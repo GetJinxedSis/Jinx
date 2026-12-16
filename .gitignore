@@ -1,0 +1,11 @@
+/target
+/builds
+/launcher/node_modules
+/launcher/dist
+/launcher/src-tauri/target
+**/*.rs.bk
+*.exe
+*.pdb
+*.log
+*token*.txt
+.env

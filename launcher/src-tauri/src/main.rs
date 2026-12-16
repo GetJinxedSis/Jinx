@@ -1,0 +1,1150 @@
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::Manager;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+static HW_CACHE: OnceLock<(String, String)> = OnceLock::new();
+static SHA_CACHE: OnceLock<Mutex<Option<(PathBuf, u64, String)>>> = OnceLock::new();
+
+fn cached_hardware_names() -> &'static (String, String) {
+    HW_CACHE.get_or_init(|| {
+        // Single hidden PowerShell call, cached for the lifetime of the launcher.
+        let out = hidden_cmd("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$c=(Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProperty Name); $g=(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1 -ExpandProperty Name); Write-Output ($c.Trim() + '|' + $g.Trim())",
+            ])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let mut parts = out.splitn(2, '|');
+        let cpu = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Windows x64 CPU")
+            .to_owned();
+        let gpu = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Direct3D 12 GPU")
+            .to_owned();
+        (cpu, gpu)
+    })
+}
+
+fn cached_sha256_short(path: &Path, size: u64) -> String {
+    let lock = SHA_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref p, s, ref h)) = *guard {
+            if p == path && s == size {
+                return h.clone();
+            }
+        }
+    }
+    let sha = fs::read(path)
+        .map(|bytes| {
+            let digest = Sha256::digest(&bytes);
+            format!("{:x}", digest)[..12].to_uppercase()
+        })
+        .unwrap_or_else(|_| "—".into());
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((path.to_path_buf(), size, sha.clone()));
+    }
+    sha
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct RuntimeSettings {
+    // Display & Upscaling
+    resolution: String,
+    fps_cap: String,
+    vsync: bool,
+    borderless: bool,
+    upscaler: String,
+    dlss_preset: String,
+    streamline: bool,
+    frame_gen: bool,
+    hdr: bool,
+    hdr_paper_white: u32,
+    hdr_tonemap: String,
+    // RT & Visuals
+    rt_ultra: bool,
+    rt_experimental: bool,
+    rt_probes: u32,
+    view_distance: f32,
+    aniso_16: bool,
+    hair_shadows: bool,
+    weather_fix: bool,
+    // DualSense & Input
+    prompts: String,
+    ds_triggers: bool,
+    ds_haptics: bool,
+    ds_haptics_gain: u32,
+    ds_lightbar: String,
+    ds_trigger_strength: String,
+    // Budgets & Env
+    stream_budget_mb: Option<u32>,
+    card_budget_mb: Option<u32>,
+    extra_env: BTreeMap<String, String>,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            resolution: "default".into(),
+            fps_cap: "menu".into(),
+            vsync: false,
+            borderless: true,
+            upscaler: "DLSS".into(),
+            dlss_preset: "K".into(),
+            streamline: true,
+            frame_gen: false,
+            hdr: false,
+            hdr_paper_white: 150,
+            hdr_tonemap: "renodrt".into(),
+            rt_ultra: false,
+            rt_experimental: false,
+            rt_probes: 32,
+            view_distance: 1.0,
+            aniso_16: true,
+            hair_shadows: true,
+            weather_fix: true,
+            prompts: "auto".into(),
+            ds_triggers: true,
+            ds_haptics: true,
+            ds_haptics_gain: 20,
+            ds_lightbar: "game".into(),
+            ds_trigger_strength: "strong".into(),
+            stream_budget_mb: None,
+            card_budget_mb: None,
+            extra_env: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct JinxConfig {
+    game_dir: String,
+    runtime_dir: String,
+    active_profile: String,
+    auto_exit_on_launch: bool,
+    hero_image_path: String,
+    settings: RuntimeSettings,
+}
+
+impl Default for JinxConfig {
+    fn default() -> Self {
+        Self {
+            game_dir: detect_default_game_dir().unwrap_or_default(),
+            runtime_dir: detect_default_runtime_dir().unwrap_or_default(),
+            active_profile: "series-x".into(),
+            auto_exit_on_launch: true,
+            hero_image_path: String::new(),
+            settings: RuntimeSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SystemStatus {
+    game_ready: bool,
+    runtime_ready: bool,
+    runtime_exe_name: String,
+    runtime_size_bytes: u64,
+    runtime_sha256_short: String,
+    cache_size_mb: f64,
+    config_path: String,
+    cpu_name: String,
+    gpu_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetrySample {
+    index: usize,
+    fps: f64,
+    gap_ms: f64,
+    submit_span_ms: Option<f64>,
+    max_submit_ms: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetrySummary {
+    found: bool,
+    log_path: String,
+    fps_estimate: Option<f64>,
+    gap_ms: Option<f64>,
+    submit_span_ms: Option<f64>,
+    max_submit_ms: Option<f64>,
+    vram_text: Option<String>,
+    samples: Vec<TelemetrySample>,
+    tail_lines: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModEntry {
+    name: String,
+    enabled: bool,
+    size_kb: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveBackup {
+    name: String,
+    created: String,
+    size_mb: f64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeComponent {
+    id: String,
+    name: String,
+    required: bool,
+    installed: bool,
+    source_label: String,
+    detail: String,
+}
+
+fn config_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join("jinx.json");
+            if local.exists() {
+                return local;
+            }
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("Jinx").join("jinx.json");
+    }
+    PathBuf::from("jinx.json")
+}
+
+fn detect_default_runtime_dir() -> Option<String> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    if dir.join("bin").join("jinx.exe").is_file() || dir.join("bin").join("larp.exe").is_file() {
+        return Some(dir.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn detect_default_game_dir() -> Option<String> {
+    let hint = std::env::current_exe().ok()?.parent()?.join("game-dir.txt");
+    if let Ok(text) = fs::read_to_string(&hint) {
+        let trimmed = text.trim_start_matches('\u{feff}').trim();
+        if !trimmed.is_empty() && Path::new(trimmed).join("game_scarlett_master.exe").is_file() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_game_exe(cfg: &JinxConfig) -> Option<PathBuf> {
+    if cfg.game_dir.trim().is_empty() {
+        return None;
+    }
+    let p = Path::new(&cfg.game_dir).join("game_scarlett_master.exe");
+    p.is_file().then_some(p)
+}
+
+fn resolve_runtime_exe(cfg: &JinxConfig) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if !cfg.runtime_dir.trim().is_empty() {
+        let root = Path::new(&cfg.runtime_dir);
+        candidates.push(root.join("bin").join("jinx.exe"));
+        candidates.push(root.join("bin").join("larp.exe"));
+        candidates.push(root.join("jinx.exe"));
+        candidates.push(root.join("larp.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_size_bytes(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let ty = entry.file_type().map_err(|e| e.to_string())?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            fs::copy(entry.path(), &to).map_err(|e| format!("copy {}: {e}", to.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn load_config() -> JinxConfig {
+    let path = config_path();
+    if let Ok(raw) = fs::read_to_string(&path) {
+        if let Ok(mut cfg) = serde_json::from_str::<JinxConfig>(&raw) {
+            if cfg.game_dir.trim().is_empty() {
+                if let Some(d) = detect_default_game_dir() {
+                    cfg.game_dir = d;
+                }
+            }
+            if cfg.runtime_dir.trim().is_empty() {
+                if let Some(d) = detect_default_runtime_dir() {
+                    cfg.runtime_dir = d;
+                }
+            }
+            return cfg;
+        }
+    }
+    let cfg = JinxConfig::default();
+    let _ = save_config(cfg.clone());
+    cfg
+}
+
+#[tauri::command]
+fn save_config(cfg: JinxConfig) -> Result<(), String> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
+    fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+#[tauri::command]
+async fn get_status(cfg: JinxConfig) -> SystemStatus {
+    tauri::async_runtime::spawn_blocking(move || {
+        let game_ready = resolve_game_exe(&cfg).is_some();
+        let runtime_exe = resolve_runtime_exe(&cfg);
+        let runtime_ready = runtime_exe.is_some();
+
+        let (runtime_exe_name, runtime_size_bytes, runtime_sha256_short) =
+            if let Some(ref exe) = runtime_exe {
+                let name = exe
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("jinx.exe")
+                    .to_owned();
+                let size = fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
+                let sha = cached_sha256_short(exe, size);
+                (name, size, sha)
+            } else {
+                ("Not found".into(), 0, "—".into())
+            };
+
+        let cache_dir = Path::new(&cfg.runtime_dir).join("cache");
+        let cache_size_mb = if cache_dir.is_dir() {
+            dir_size_bytes(&cache_dir) as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+
+        let (cpu_name, gpu_name) = cached_hardware_names().clone();
+
+        SystemStatus {
+            game_ready,
+            runtime_ready,
+            runtime_exe_name,
+            runtime_size_bytes,
+            runtime_sha256_short,
+            cache_size_mb,
+            config_path: config_path().to_string_lossy().into_owned(),
+            cpu_name,
+            gpu_name,
+        }
+    })
+    .await
+    .unwrap_or(SystemStatus {
+        game_ready: false,
+        runtime_ready: false,
+        runtime_exe_name: "Error".into(),
+        runtime_size_bytes: 0,
+        runtime_sha256_short: "—".into(),
+        cache_size_mb: 0.0,
+        config_path: config_path().to_string_lossy().into_owned(),
+        cpu_name: "Windows x64 CPU".into(),
+        gpu_name: "Direct3D 12 GPU".into(),
+    })
+}
+
+#[tauri::command]
+fn pick_folder(title: String) -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title(&title)
+        .pick_folder()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn pick_hero_image() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Choose Hero Wallpaper (PNG / JPG / WebP)")
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+#[tauri::command]
+fn read_hero_data_url(path: String) -> Option<String> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let p = Path::new(&path);
+    let bytes = fs::read(p).ok()?;
+    if bytes.len() > 15 * 1024 * 1024 {
+        return None;
+    }
+    let mime = match p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase().as_str() {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        _ => "image/jpeg",
+    };
+    Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
+}
+
+#[tauri::command]
+fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String> {
+    let runtime_exe = resolve_runtime_exe(&cfg)
+        .ok_or_else(|| "Runtime executable (jinx.exe / larp.exe) not found.".to_owned())?;
+    let game_exe = resolve_game_exe(&cfg)
+        .ok_or_else(|| "game_scarlett_master.exe not found in Game Directory.".to_owned())?;
+
+    let console_arg = match cfg.active_profile.as_str() {
+        "series-s" | "low-end-6gb" => "series-s",
+        _ => "series-x",
+    };
+
+    let mut cmd = Command::new(&runtime_exe);
+    cmd.arg("run")
+        .arg("--execute")
+        .arg("--console")
+        .arg(console_arg);
+
+    if let Some(mb) = cfg.settings.stream_budget_mb {
+        cmd.arg("--stream-budget").arg(mb.to_string());
+    }
+    if let Some(mb) = cfg.settings.card_budget_mb {
+        cmd.arg("--card-budget").arg(mb.to_string());
+    }
+    cmd.arg(&game_exe);
+
+    if let Some(bin_dir) = runtime_exe.parent() {
+        let root_dir = bin_dir.parent().unwrap_or(bin_dir);
+        cmd.current_dir(root_dir);
+        for (key, sub) in [
+            ("LARP_DLSS_PATH", "dlss"),
+            ("LARP_FSR_PATH", "fsr"),
+            ("LARP_SHADER_REPLACE", "shader-replace"),
+            ("LARP_STREAMLINE_DIR", "streamline"),
+        ] {
+            let d = bin_dir.join(sub);
+            if d.is_dir() {
+                cmd.env(key, d);
+            }
+        }
+        cmd.env("LARP_SDL_PATH", bin_dir);
+        let tune = bin_dir.join("shader_tune_table.json");
+        if tune.is_file() {
+            cmd.env("LARP_SHADER_TUNE_JSON", tune);
+        }
+        cmd.env("LARP_DATA_DIR", root_dir.join("data"));
+        cmd.env("LARP_CACHE_DIR", root_dir.join("cache"));
+    }
+
+    cmd.env("LARP_GAME_DIR", &cfg.game_dir);
+
+    for (k, v) in [
+        ("LARP_DXCACHE_WS_TRIM", "once"),
+        ("LARP_DXCACHE_MAX_AGE_S", "95"),
+        ("LARP_REPLACE_SIG_GUARD", "1"),
+        ("LARP_CS_S23_SINGLE_BANK", "1"),
+        ("LARP_CS_SINGLE_ROOT", "1"),
+        ("LARP_PROMO_FAST_USE_AT", "1"),
+        ("LARP_DESC_READ_YIELD", "1"),
+        ("LARP_TTAS_SPIN_CAP", "1024"),
+        ("LARP_FLM3", "1"),
+        ("LARP_SHADER_D2", "1"),
+        ("LARP_W32_PRESSURE_HOIST", "1"),
+        ("LARP_SWAPCHAIN_BUFFERS", "3"),
+        ("LARP_HELD_LATELY_64", "1"),
+        ("LARP_SINGLE_READ_STAND", "1"),
+        ("LARP_XMA_SIMD", "1"),
+    ] {
+        cmd.env(k, v);
+    }
+
+    if cfg.settings.borderless {
+        cmd.env("LARP_DISPLAY_MODE", "borderless");
+    }
+    if cfg.settings.resolution != "default" {
+        cmd.env("LARP_RESOLUTION", &cfg.settings.resolution);
+    }
+    if cfg.settings.fps_cap != "menu" {
+        cmd.env("LARP_FPS_CAP", &cfg.settings.fps_cap);
+    }
+    if cfg.settings.hdr {
+        cmd.env("LARP_HDR", "1");
+        cmd.env("LARP_HDR_PAPER_WHITE", cfg.settings.hdr_paper_white.to_string());
+        cmd.env("LARP_HDR_TONEMAP", &cfg.settings.hdr_tonemap);
+    }
+    if cfg.settings.rt_ultra {
+        cmd.env("LARP_RT_ULTRA", "1");
+    }
+    if cfg.settings.rt_experimental {
+        cmd.env("LARP_RT_EXPERIMENTAL", "1");
+    }
+    cmd.env("LARP_RT_Q3_PROBES", cfg.settings.rt_probes.to_string());
+    if (cfg.settings.view_distance - 1.0).abs() > 0.01 {
+        cmd.env("LARP_VIEW_DISTANCE", format!("{:.2}", cfg.settings.view_distance));
+    }
+    if cfg.settings.prompts != "auto" {
+        cmd.env("LARP_PROMPTS", &cfg.settings.prompts);
+    }
+    if !cfg.settings.ds_triggers {
+        cmd.env("LARP_DS_TRIGGERS", "off");
+    }
+    if !cfg.settings.ds_haptics {
+        cmd.env("LARP_DS_HAPTICS", "off");
+    } else {
+        cmd.env("LARP_DS_HAPTICS_GAIN", cfg.settings.ds_haptics_gain.to_string());
+    }
+    for (k, v) in &cfg.settings.extra_env {
+        if !k.trim().is_empty() {
+            cmd.env(k.trim(), v.trim());
+        }
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn runtime: {e}"))?;
+    let pid = child.id();
+
+    if cfg.auto_exit_on_launch {
+        let app_clone = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            app_clone.exit(0);
+        });
+    }
+
+    Ok(format!("Launched runtime (PID {pid})"))
+}
+
+#[tauri::command]
+async fn run_nv_profile(cfg: JinxConfig, mb: u32) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = resolve_runtime_exe(&cfg).ok_or("Runtime executable not found.")?;
+        let exe_str = exe.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-nv-' + [guid]::NewGuid().ToString('N') + '.txt')
+$inner = "& '{exe_str}' nv-profile --mb {mb} *> '$tmp'; exit `$LASTEXITCODE"
+$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+try {{
+  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$enc) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
+  $text = if (Test-Path $tmp) {{ (Get-Content $tmp -Raw).Trim() }} else {{ '' }}
+  if ($p.ExitCode -ne 0) {{ throw ("Exit code " + $p.ExitCode + "`n" + $text) }}
+  if (-not $text) {{ $text = "NVIDIA shader heap updated to {mb} MB (elevated)." }}
+  Write-Output $text
+}} catch [System.ComponentModel.Win32Exception] {{
+  if ($_.Exception.NativeErrorCode -eq 1223) {{ throw 'Administrator prompt (UAC) was cancelled.' }}
+  throw
+}} finally {{
+  Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+}}"#
+        );
+
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .output()
+            .map_err(|e| format!("Failed to request elevation: {e}"))?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "NVIDIA shader heap update failed.".into()
+            } else {
+                err
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn run_zip_logs(cfg: JinxConfig) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let exe = resolve_runtime_exe(&cfg).ok_or("Runtime executable not found.")?;
+        let root = Path::new(&cfg.runtime_dir);
+        let out = hidden_cmd(&exe)
+            .arg("zip-logs")
+            .current_dir(root)
+            .output()
+            .map_err(|e| format!("Failed to run zip-logs: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Ok(format!("{stdout}\n{stderr}").trim().to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn clear_shader_cache(cfg: JinxConfig) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cache_dir = Path::new(&cfg.runtime_dir).join("cache");
+        if !cache_dir.is_dir() {
+            return Ok("Cache folder is already empty.".into());
+        }
+        let before = dir_size_bytes(&cache_dir) as f64 / (1024.0 * 1024.0);
+        for entry in fs::read_dir(&cache_dir).map_err(|e| e.to_string())?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+            } else {
+                fs::remove_file(&p).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(format!("Cleared {before:.1} MB from shader/pipeline cache."))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn extract_metric(line: &str, key: &str) -> Option<f64> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let num: String = rest
+        .chars()
+        .skip_while(|c| *c == ' ' || *c == '=')
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    num.parse::<f64>().ok()
+}
+
+#[tauri::command]
+fn get_play_log_summary(cfg: JinxConfig) -> TelemetrySummary {
+    let candidates = [
+        Path::new(&cfg.runtime_dir).join("logs").join("play.log"),
+        Path::new(&cfg.runtime_dir).join("play.log"),
+    ];
+    let Some(path) = candidates.into_iter().find(|p| p.is_file()) else {
+        return TelemetrySummary {
+            found: false,
+            log_path: String::new(),
+            fps_estimate: None,
+            gap_ms: None,
+            submit_span_ms: None,
+            max_submit_ms: None,
+            vram_text: None,
+            samples: vec![],
+            tail_lines: vec![],
+        };
+    };
+
+    let content = fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = content.lines().collect();
+
+    let mut samples = Vec::new();
+    let mut vram_text = None;
+
+    for line in &lines {
+        if let Some(g) = extract_metric(line, "gap=").or_else(|| extract_metric(line, "gap =")) {
+            if g > 1.0 && g < 500.0 {
+                let sub = extract_metric(line, "submit_span=")
+                    .or_else(|| extract_metric(line, "submit_span ="));
+                let max_s = extract_metric(line, "max_submit=")
+                    .or_else(|| extract_metric(line, "max_submit ="));
+                samples.push(TelemetrySample {
+                    index: samples.len() + 1,
+                    fps: 1000.0 / g,
+                    gap_ms: g,
+                    submit_span_ms: sub,
+                    max_submit_ms: max_s,
+                });
+            }
+        }
+        if line.contains("VRAM") || line.contains("vram") {
+            if let Some(mb) =
+                extract_metric(line, "VRAM=").or_else(|| extract_metric(line, "vram="))
+            {
+                vram_text = Some(format!("{mb:.0} MB"));
+            }
+        }
+    }
+
+    // Keep the most recent 60 windows for smooth sparkline charts
+    if samples.len() > 60 {
+        let drop_n = samples.len() - 60;
+        samples.drain(0..drop_n);
+        for (i, s) in samples.iter_mut().enumerate() {
+            s.index = i + 1;
+        }
+    }
+
+    let last = samples.last();
+    let gap_ms = last.map(|s| s.gap_ms);
+    let fps_estimate = last.map(|s| s.fps);
+    let submit_span_ms = last.and_then(|s| s.submit_span_ms);
+    let max_submit_ms = last.and_then(|s| s.max_submit_ms);
+
+    let tail_lines = lines
+        .iter()
+        .rev()
+        .take(30)
+        .copied()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(str::to_owned)
+        .collect();
+
+    TelemetrySummary {
+        found: true,
+        log_path: path.to_string_lossy().into_owned(),
+        fps_estimate,
+        gap_ms,
+        submit_span_ms,
+        max_submit_ms,
+        vram_text,
+        samples,
+        tail_lines,
+    }
+}
+
+#[tauri::command]
+fn list_mods(cfg: JinxConfig) -> Vec<ModEntry> {
+    let dir = Path::new(&cfg.runtime_dir).join("bin").join("mods");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut mods = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let enabled = !name.ends_with(".disabled");
+        let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+        mods.push(ModEntry {
+            name: name.to_owned(),
+            enabled,
+            size_kb,
+        });
+    }
+    mods.sort_by(|a, b| a.name.cmp(&b.name));
+    mods
+}
+
+#[tauri::command]
+fn toggle_mod(cfg: JinxConfig, name: String) -> Result<Vec<ModEntry>, String> {
+    let dir = Path::new(&cfg.runtime_dir).join("bin").join("mods");
+    let from = dir.join(&name);
+    let to_name = if let Some(stripped) = name.strip_suffix(".disabled") {
+        stripped.to_owned()
+    } else {
+        format!("{name}.disabled")
+    };
+    let to = dir.join(&to_name);
+    fs::rename(&from, &to).map_err(|e| format!("rename failed: {e}"))?;
+    Ok(list_mods(cfg))
+}
+
+#[tauri::command]
+fn list_save_backups(cfg: JinxConfig) -> Vec<SaveBackup> {
+    let dir = Path::new(&cfg.runtime_dir).join("backups");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        let size_mb = dir_size_bytes(&p) as f64 / (1024.0 * 1024.0);
+        let created = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|t| {
+                let dt: chrono::DateTime<Local> = t.into();
+                dt.format("%Y-%m-%d %H:%M").to_string()
+            })
+            .unwrap_or_else(|_| "—".into());
+        out.push(SaveBackup {
+            name,
+            created,
+            size_mb,
+        });
+    }
+    out.sort_by(|a, b| b.name.cmp(&a.name));
+    out
+}
+
+#[tauri::command]
+fn create_save_backup(cfg: JinxConfig) -> Result<Vec<SaveBackup>, String> {
+    let src = Path::new(&cfg.runtime_dir).join("data");
+    if !src.is_dir() {
+        return Err("No data/ folder found in Runtime Directory.".into());
+    }
+    let stamp = Local::now().format("save-%Y%m%d-%H%M%S").to_string();
+    let dst = Path::new(&cfg.runtime_dir).join("backups").join(stamp);
+    copy_dir_recursive(&src, &dst)?;
+    Ok(list_save_backups(cfg))
+}
+
+#[tauri::command]
+fn open_folder(cfg: JinxConfig, kind: String) -> Result<(), String> {
+    let target = match kind.as_str() {
+        "game" => PathBuf::from(&cfg.game_dir),
+        "runtime" => PathBuf::from(&cfg.runtime_dir),
+        "logs" => Path::new(&cfg.runtime_dir).join("logs"),
+        "backups" => Path::new(&cfg.runtime_dir).join("backups"),
+        "config" => config_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        _ => PathBuf::from(&cfg.runtime_dir),
+    };
+    if !target.exists() {
+        let _ = fs::create_dir_all(&target);
+    }
+    Command::new("explorer")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| format!("explorer: {e}"))?;
+    Ok(())
+}
+
+fn runtime_bin_dir(cfg: &JinxConfig) -> Result<PathBuf, String> {
+    if cfg.runtime_dir.trim().is_empty() {
+        return Err("Runtime Directory is not configured.".into());
+    }
+    let bin = Path::new(&cfg.runtime_dir).join("bin");
+    fs::create_dir_all(&bin).map_err(|e| format!("create bin dir: {e}"))?;
+    Ok(bin)
+}
+
+#[tauri::command]
+fn get_runtime_components(cfg: JinxConfig) -> Vec<RuntimeComponent> {
+    let bin = Path::new(&cfg.runtime_dir).join("bin");
+    vec![
+        RuntimeComponent {
+            id: "d3d12".into(),
+            name: "Direct3D 12 Agility SDK 1.616".into(),
+            required: true,
+            installed: bin.join("D3D12").join("D3D12Core.dll").is_file(),
+            source_label: "Microsoft NuGet".into(),
+            detail: "bin\\D3D12\\D3D12Core.dll".into(),
+        },
+        RuntimeComponent {
+            id: "sdl3".into(),
+            name: "SDL3 Input Runtime".into(),
+            required: true,
+            installed: bin.join("SDL3.dll").is_file(),
+            source_label: "libsdl-org/SDL".into(),
+            detail: "bin\\SDL3.dll".into(),
+        },
+        RuntimeComponent {
+            id: "dlss".into(),
+            name: "NVIDIA DLSS".into(),
+            required: false,
+            installed: bin.join("dlss").join("nvngx_dlss.dll").is_file(),
+            source_label: "NVIDIA/DLSS".into(),
+            detail: "bin\\dlss\\nvngx_dlss.dll".into(),
+        },
+        RuntimeComponent {
+            id: "streamline".into(),
+            name: "NVIDIA Streamline SDK".into(),
+            required: false,
+            installed: bin.join("streamline").join("sl.interposer.dll").is_file(),
+            source_label: "NVIDIA-RTX/Streamline".into(),
+            detail: "bin\\streamline\\sl.interposer.dll".into(),
+        },
+        RuntimeComponent {
+            id: "fsr".into(),
+            name: "AMD FidelityFX FSR".into(),
+            required: false,
+            installed: bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file(),
+            source_label: "GPUOpen FidelityFX".into(),
+            detail: "bin\\fsr\\amd_fidelityfx_*.dll".into(),
+        },
+    ]
+}
+
+#[tauri::command]
+async fn download_component(cfg: JinxConfig, id: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let bin = runtime_bin_dir(&cfg)?;
+        let bin_str = bin.to_string_lossy().replace('\'', "''");
+
+        let script = match id.as_str() {
+            "d3d12" => format!(
+                r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-d3d12-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $zip = Join-Path $tmp 'agility.zip'
+  Invoke-WebRequest -UseBasicParsing -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.616.0' -OutFile $zip
+  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+  $dst = Join-Path '{bin_str}' 'D3D12'
+  New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  Get-ChildItem (Join-Path $tmp 'ex\build\native\bin\x64') -Filter '*.dll' | Copy-Item -Destination $dst -Force
+  Write-Output 'Installed Direct3D 12 Agility SDK 1.616 into bin\D3D12\'
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
+            ),
+            "sdl3" => format!(
+                r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-sdl3-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/libsdl-org/SDL/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
+  $asset = $rel.assets | Where-Object {{ $_.name -match '^SDL3-.*-win32-x64\.zip$' }} | Select-Object -First 1
+  if (-not $asset) {{ throw 'SDL3 win32-x64 release asset not found.' }}
+  $zip = Join-Path $tmp $asset.name
+  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+  $dll = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'SDL3.dll' -Recurse | Select-Object -First 1
+  if (-not $dll) {{ throw 'SDL3.dll missing in archive.' }}
+  Copy-Item $dll.FullName (Join-Path '{bin_str}' 'SDL3.dll') -Force
+  Write-Output ('Installed ' + $asset.name + ' -> bin\SDL3.dll')
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
+            ),
+            "dlss" => format!(
+                r#"$ErrorActionPreference='Stop'
+$dst = Join-Path '{bin_str}' 'dlss'
+New-Item -ItemType Directory -Path $dst -Force | Out-Null
+Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
+Write-Output 'Installed official NVIDIA nvngx_dlss.dll -> bin\dlss\'"#
+            ),
+            "streamline" => format!(
+                r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-sl-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
+  $asset = $rel.assets | Where-Object {{ $_.name -match 'streamline-sdk-.*\.zip$' }} | Select-Object -First 1
+  if (-not $asset) {{ throw 'Streamline SDK zip asset not found.' }}
+  $zip = Join-Path $tmp $asset.name
+  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+  $dst = Join-Path '{bin_str}' 'streamline'
+  New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  $x64 = Get-ChildItem (Join-Path $tmp 'ex') -Directory -Recurse | Where-Object {{ $_.FullName -match 'bin\\x64$' }} | Select-Object -First 1
+  if (-not $x64) {{ throw 'bin\x64 directory not found inside Streamline archive.' }}
+  Get-ChildItem $x64.FullName -Filter '*.dll' | Copy-Item -Destination $dst -Force
+  Write-Output ('Installed ' + $asset.name + ' -> bin\streamline\')
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
+            ),
+            "fsr" => format!(
+                r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-fsr-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
+  $asset = $rel.assets | Where-Object {{ $_.name -match '\.zip$' }} | Select-Object -First 1
+  if (-not $asset) {{ throw 'FidelityFX SDK zip asset not found.' }}
+  $zip = Join-Path $tmp $asset.name
+  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+  $dst = Join-Path '{bin_str}' 'fsr'
+  New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  $dlls = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'amd_fidelityfx*dx12*.dll' -Recurse
+  if (-not $dlls) {{ throw 'No amd_fidelityfx*dx12*.dll found in release archive.' }}
+  $dlls | Copy-Item -Destination $dst -Force
+  Write-Output ('Installed AMD FidelityFX DLLs -> bin\fsr\')
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
+            ),
+            _ => return Err(format!("Unknown component: {id}")),
+        };
+
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .output()
+            .map_err(|e| format!("Failed to launch downloader: {e}"))?;
+
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "Download failed.".into()
+            } else {
+                err
+            });
+        }
+
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn import_components_from_dir(cfg: JinxConfig) -> Result<String, String> {
+    let bin = runtime_bin_dir(&cfg)?;
+    let Some(picked) = rfd::FileDialog::new()
+        .set_title("Select an existing bin/ folder containing D3D12, SDL3.dll, dlss, fsr, streamline")
+        .pick_folder()
+    else {
+        return Ok("Import cancelled.".into());
+    };
+
+    let src_bin = if picked.join("bin").is_dir() {
+        picked.join("bin")
+    } else {
+        picked
+    };
+
+    let mut copied = Vec::new();
+    for dir_name in ["D3D12", "dlss", "fsr", "streamline"] {
+        let s = src_bin.join(dir_name);
+        if s.is_dir() {
+            copy_dir_recursive(&s, &bin.join(dir_name))?;
+            copied.push(dir_name);
+        }
+    }
+    for file_name in ["SDL3.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
+        let s = src_bin.join(file_name);
+        if s.is_file() {
+            fs::copy(&s, bin.join(file_name)).map_err(|e| format!("copy {file_name}: {e}"))?;
+            copied.push(file_name);
+        }
+    }
+
+    if copied.is_empty() {
+        Err("No compatible runtime DLLs found in selected folder.".into())
+    } else {
+        Ok(format!("Imported: {}", copied.join(", ")))
+    }
+}
+
+#[cfg(windows)]
+fn apply_win11_corners(hwnd: isize) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    let hwnd = hwnd as HWND;
+    if hwnd.is_null() {
+        return;
+    }
+    let dark: i32 = 1;
+    let round: i32 = 2;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, 20, (&dark as *const i32).cast::<c_void>(), 4);
+        let _ = DwmSetWindowAttribute(hwnd, 33, (&round as *const i32).cast::<c_void>(), 4);
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .setup(|app| {
+            #[cfg(windows)]
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = win.hwnd() {
+                    apply_win11_corners(hwnd.0 as isize);
+                }
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            load_config,
+            save_config,
+            get_status,
+            pick_folder,
+            pick_hero_image,
+            read_hero_data_url,
+            launch_game,
+            run_nv_profile,
+            run_zip_logs,
+            clear_shader_cache,
+            get_play_log_summary,
+            list_mods,
+            toggle_mod,
+            list_save_backups,
+            create_save_backup,
+            open_folder,
+            get_runtime_components,
+            download_component,
+            import_components_from_dir,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Jinx Launcher");
+}
