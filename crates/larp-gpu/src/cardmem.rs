@@ -329,8 +329,8 @@ fn check_wddm_spill_guard(figures: Option<Figures>) {
     }
     if action.trim && !SPILL_TRIMMING.swap(true, std::sync::atomic::Ordering::AcqRel) {
         // Trim only non-required caches; never touch Class::Required or Class::TitleDemand.
-        // Preserve SPARE_LEAST on texheap (late-read GPU-fault floor) and match sweep's card_pool floor.
-        crate::texheap::keep_empty(SPARE_LEAST);
+        // Preserve spare_least() on texheap (late-read GPU-fault floor) and match sweep's card_pool floor.
+        crate::texheap::keep_empty(spare_least());
         crate::rt::trim_spare_slabs();
         crate::mips::trim_if_needed();
         crate::heaps::trim_idle();
@@ -350,18 +350,23 @@ fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
 /// together, however much room the card has.
 pub(crate) const SPARE_MOST: u64 = 1 << 30;
 /// The bytes of empty heaps the pools keep together however tight the card
-/// is: the two heaps emptied last.
-pub(crate) const SPARE_LEAST: u64 = 2 * crate::texheap::BLOCK;
+/// is: the two heaps emptied last (2 * active texheap block size: 32 MiB on
+/// <7 GiB GPUs, 64 MiB on 7-10 GiB GPUs, 128 MiB on >=10 GiB GPUs).
+#[inline]
+pub(crate) fn spare_least() -> u64 {
+    2 * crate::texheap::block()
+}
 
 /// How many bytes of empty heaps the streamed textures' pools keep
 /// together, by the card's room: half of what the use other than the
-/// `kept` empty heaps leaves under the target, between [`SPARE_LEAST`] and
-/// [`SPARE_MOST`]; with no figures, [`SPARE_LEAST`].
+/// `kept` empty heaps leaves under the target, between [`spare_least`] and
+/// [`SPARE_MOST`]; with no figures, [`spare_least`].
 pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
+    let least = spare_least();
     let room = figures.map_or(0, |f| {
         f.target().saturating_sub(f.used.saturating_sub(kept))
     });
-    (room / 2).clamp(SPARE_LEAST, SPARE_MOST)
+    (room / 2).clamp(least, SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -783,11 +788,11 @@ mod share_tests {
     #[test]
     fn wddm_spill_guard_skips_low_end_and_24g_plus_and_trims_sustained_16g_spill() {
         use super::{
-            Figures, SPARE_LEAST, SPILL_CARD_POOL_KEEP_EMPTY, SPILL_SUSTAINED_LOOKS,
-            SPILL_TRIM_COOLDOWN_LOOKS, WddmSpillAction, WddmSpillGuard, spill_guard_eligible,
+            Figures, SPILL_CARD_POOL_KEEP_EMPTY, SPILL_SUSTAINED_LOOKS,
+            SPILL_TRIM_COOLDOWN_LOOKS, WddmSpillAction, WddmSpillGuard, spare_least, spill_guard_eligible,
         };
-        assert_eq!(SPARE_LEAST, 2 * crate::texheap::BLOCK);
-        assert!(SPARE_LEAST > 0);
+        assert_eq!(spare_least(), 2 * crate::texheap::block());
+        assert!(spare_least() > 0);
         assert_eq!(SPILL_CARD_POOL_KEEP_EMPTY, 2);
         assert!(!spill_guard_eligible(8 << 30));
         assert!(!spill_guard_eligible((9 << 30) + (512 << 20)));

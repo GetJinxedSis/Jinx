@@ -168,6 +168,17 @@ static IN_HEAPS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Objects that took no private data, so are not counted (said once).
 static UNTAGGED: AtomicU64 = AtomicU64::new(0);
 
+/// Sub-bucket live bytes for `Pool::Textures` on Card:
+/// 0 = other/buffer, 1 = committed RT/DS, 2 = committed UAV-only, 3 = committed SRV-only,
+/// 4 = depth/plane twins, 5 = present staging.
+pub(crate) const TEX_SUB_OTHER: u8 = 0;
+pub(crate) const TEX_SUB_RT_DS: u8 = 1;
+pub(crate) const TEX_SUB_UAV: u8 = 2;
+pub(crate) const TEX_SUB_SRV: u8 = 3;
+pub(crate) const TEX_SUB_TWIN: u8 = 4;
+pub(crate) const TEX_SUB_PRESENT: u8 = 5;
+static TEX_SUB_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
 fn add(pool: Pool, place: Place, bytes: u64) {
     BYTES[pool as usize][place as usize].fetch_add(bytes, Ordering::Relaxed);
 }
@@ -179,6 +190,11 @@ fn sub(pool: usize, place: usize, bytes: u64) {
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
+    committed_sub(pool, TEX_SUB_OTHER, heap, resource);
+}
+
+/// Like [`committed`], with a `Pool::Textures` sub-bucket tag (`TEX_SUB_*`).
+pub(crate) fn committed_sub(pool: Pool, tex_sub: u8, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -188,7 +204,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    tag_sub(resource, pool, tex_sub, place_of(heap), bytes);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -196,7 +212,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag_sub(heap, pool, TEX_SUB_OTHER, place_of(&desc.Properties), desc.SizeInBytes);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -224,13 +240,23 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag_sub(object: &ID3D12Object, pool: Pool, tex_sub: u8, place: Place, bytes: u64) {
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        tex_sub,
+        place,
+        bytes,
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
     // Counted first: the host may release the tag at once on a refusal.
     add(pool, place, bytes);
+    if pool == Pool::Textures && place == Place::Card {
+        TEX_SUB_BYTES[(tex_sub as usize).min(TEX_SUB_BYTES.len() - 1)].fetch_add(bytes, Ordering::Relaxed);
+    }
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own and releases it when it destroys the object.
     if let Err(e) = unsafe { object.SetPrivateDataInterface(&KEY, &unknown) } {
@@ -249,6 +275,7 @@ struct Tag {
     methods: &'static Methods,
     refs: AtomicU32,
     pool: Pool,
+    tex_sub: u8,
     place: Place,
     bytes: u64,
 }
@@ -291,9 +318,13 @@ impl Tag {
         // SAFETY: a live `Tag`.
         let left = unsafe { &*this.cast::<Tag>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `tag_sub`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.pool == Pool::Textures && tag.place == Place::Card {
+                TEX_SUB_BYTES[(tag.tex_sub as usize).min(TEX_SUB_BYTES.len() - 1)]
+                    .fetch_sub(tag.bytes, Ordering::Relaxed);
+            }
         }
         left
     }
@@ -368,30 +399,119 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
     Some([88, 48, 128].map(|at| unsafe { ((allocator + at) as *const u64).read_volatile() }))
 }
 
-/// How often the line is written.
+/// How often the debug line is written, and how often the compact release VRAM census is written.
 const EVERY: Duration = Duration::from_secs(30);
+const CENSUS_EVERY: Duration = Duration::from_secs(15);
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
 static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static CENSUS_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): writes the compact release-mode VRAM
+/// census every [`CENSUS_EVERY`] (and immediately when DXGI local usage first
+/// passes its budget), plus the full debug line every [`EVERY`].
 pub(crate) fn second() {
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
+    let now_ms = start.elapsed().as_millis() as u64;
     let groups = crate::host::host().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+
+    let last_census = CENSUS_WRITTEN.load(Ordering::Relaxed);
+    if passed || last_census == 0 || now_ms >= last_census + CENSUS_EVERY.as_millis() as u64 {
+        CENSUS_WRITTEN.store(now_ms, Ordering::Relaxed);
+        census_line(groups, passed);
+    }
+
+    if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
-    WRITTEN.store(now, Ordering::Relaxed);
+    if !passed && now_ms < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+        return;
+    }
+    WRITTEN.store(now_ms, Ordering::Relaxed);
     line(groups, passed);
+}
+
+/// Compact release-mode VRAM census (`INFO`) attributing DXGI local/shared
+/// usage across all 13 hostmem pools, texheap fragmentation/empty blocks,
+/// shadow copy sub-buckets, directslab, placed buffer heaps, and unnamed
+/// driver/DLSS/swapchain memory.
+fn census_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
+    let mb = |b: u64| b >> 20;
+    let a = now();
+    let kept_mips = crate::mips::kept_bytes();
+    let card_total = a.total(Place::Card);
+    let pc_total = a.total(Place::Pc);
+    let (local_used, local_budget, shared_used, shared_budget, unnamed_mb) = match groups {
+        Some([own, shared]) => (
+            mb(own[1]),
+            mb(own[0]),
+            mb(shared[1]),
+            mb(shared[0]),
+            (own[1] as i64 - card_total as i64) / (1 << 20),
+        ),
+        None => (0, 0, 0, 0, 0),
+    };
+    let pools_str = a
+        .largest(Place::Card)
+        .iter()
+        .map(|&(p, b)| format!("{}={}", p.name(), mb(b)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tex_str = match (crate::texheap::blocks(), crate::texheap::bytes()) {
+        (Some([blocks, pooled, all, spare]), Some([_, taken])) => {
+            let block_mb = mb(crate::texheap::block());
+            let own_mb = mb(all.saturating_sub(pooled));
+            let empty_mb = spare.saturating_mul(block_mb);
+            let frag_mb = mb(all.saturating_sub(taken)).saturating_sub(empty_mb);
+            format!(
+                "blocks={blocks}x{block_mb}MB pooled={}MB taken={}MB frag={}MB empty={}MB({spare}) own={}MB kept_mips={}MB",
+                mb(pooled),
+                mb(taken),
+                frag_mb,
+                empty_mb,
+                own_mb,
+                mb(kept_mips)
+            )
+        }
+        _ => "uninit".to_owned(),
+    };
+    let [card_side, before_twin] = crate::shadow::card_bytes();
+    let mapped_win = crate::shadow::MAPPED[0].load(Ordering::Relaxed);
+    let [owned_n, owned_b, _] = crate::shadow::owned_copies();
+    let [taken_n, taken_b] = crate::shadow::taken_copies();
+    let [up_n, up_b] = crate::shadow::uploaded_copies();
+    let [ds_slabs, ds_slab_b, ds_slices, ds_slice_b] = crate::directslab::stats();
+    let heaps_str = crate::heaps::card_census()
+        .iter()
+        .map(|(k, _, _, live)| format!("{k:?}={live}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let [ts_other, ts_rt_ds, ts_uav, ts_srv, ts_twin, ts_present] =
+        std::array::from_fn::<u64, 6, _>(|i| mb(TEX_SUB_BYTES[i].load(Ordering::Relaxed)));
+    tracing::info!(
+        "vram_census{}: dxgi_local={local_used}/{local_budget}MB dxgi_shared={shared_used}/{shared_budget}MB layer_card={}MB unnamed_card={unnamed_mb}MB free_card={}MB(streamed={}MB) pc_total={}MB | pools: [{pools_str}] | tex_sub: [rt_ds={ts_rt_ds} uav={ts_uav} srv={ts_srv} twin={ts_twin} present={ts_present} other={ts_other}] | texheap: [{tex_str}] | copies: [mapped={}MB card={}MB before={}MB owned={}MB({owned_n}) taken={}MB({taken_n}) uploaded={}MB({up_n}) directslab={ds_slabs}x4MB({}MB/{}MB,{ds_slices})] | heaps_live: [{heaps_str}] placed_tex={} retired_wait={}",
+        if passed { " [OVER_BUDGET]" } else { "" },
+        mb(card_total),
+        mb(a.free[0]),
+        mb(a.streamed_free),
+        mb(pc_total),
+        mb(mapped_win),
+        mb(card_side),
+        mb(before_twin),
+        mb(owned_b),
+        mb(taken_b),
+        mb(up_b),
+        mb(ds_slab_b),
+        mb(ds_slice_b),
+        crate::resource::placed_textures(),
+        crate::host::retired_waiting(),
+    );
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under
