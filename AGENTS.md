@@ -3,9 +3,9 @@
 All human contributors and AI coding agents working in this repository must follow these rules strictly.
 
 ## 1. Measure-First Engineering Policy (Non-Negotiable)
-- **Never optimize on guesses or assumptions.** Before changing hot-path code, add or inspect precise, broken-down counters and timings to verify the exact bottleneck.
+- **Never optimize on guesses or assumptions.**
 - **Keep only data-proven wins.** Every performance change must be validated with before/after measurements on the same scenario/route. Revert speculative or neutral changes immediately.
-- **No "Wave N" naming.** Do not use "Wave 1 / Wave 24 / Wave 31" or similar milestone jargon in commits, PR titles, docs, code comments, or binary names. Name changes clearly by subsystem, bug, or semantic version (e.g., `v0.5.1`, `heapfeed: lock-free ReBAR submit`, `descriptor: single-pass staging`).
+- **No "Wave N" naming.** Do not use "Wave 1 / Wave 24 / Wave 31" or similar milestone jargon in commits, PR titles, docs, code comments, or binary names. Name changes professionally and clearly by subsystem, bug, or semantic version (e.g., `v0.5.1`, `heapfeed: lock-free ReBAR submit`, `descriptor: single-pass staging`).
 
 ## 2. Hard Build Invariants
 - **Always build with Thin LTO (`--release`):**
