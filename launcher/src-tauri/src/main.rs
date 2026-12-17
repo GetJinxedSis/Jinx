@@ -219,13 +219,22 @@ pub struct RuntimeSettings {
     borderless: bool,
     upscaler: String,
     upscaler_mode: String,
+    upscaler_sharpening: String,
+    texture_bias: String,
     dlss_preset: String,
+    rr_mode: String,
+    rr_preset: String,
+    rr_rt_blend: String,
     streamline: bool,
     #[serde(deserialize_with = "de_frame_gen")]
     frame_gen: String,
     frame_generator: String,
     fg_hudless: String,
+    fg_target: String,
+    fg_min_fps: String,
+    mfg_unlocker: bool,
     reflex: String,
+    frame_warp: bool,
     reflex2: String,
     hdr: bool,
     hdr_auto: bool,
@@ -290,12 +299,21 @@ impl Default for RuntimeSettings {
             borderless: true,
             upscaler: "default".into(),
             upscaler_mode: "default".into(),
-            dlss_preset: "k".into(),
+            upscaler_sharpening: "default".into(),
+            texture_bias: "auto".into(),
+            dlss_preset: "default".into(),
+            rr_mode: "default".into(),
+            rr_preset: "default".into(),
+            rr_rt_blend: "auto".into(),
             streamline: true,
             frame_gen: "off".into(),
             frame_generator: "default".into(),
             fg_hudless: "auto".into(),
+            fg_target: "off".into(),
+            fg_min_fps: "off".into(),
+            mfg_unlocker: false,
             reflex: "default".into(),
+            frame_warp: false,
             reflex2: "off".into(),
             hdr: false,
             hdr_auto: true,
@@ -916,7 +934,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         }
     }
 
-    // Upscaling, Frame Generation & Reflex
+    // Upscaling, DLSS / Ray Reconstruction, Frame Generation & Reflex
     let upscaler_lc = s.upscaler.to_ascii_lowercase();
     if !upscaler_lc.is_empty() && upscaler_lc != "default" {
         let mapped = if upscaler_lc == "native" { "off" } else { upscaler_lc.as_str() };
@@ -925,14 +943,39 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     if s.upscaler_mode != "default" {
         cmd.env("LARP_UPSCALER_SCALE", &s.upscaler_mode);
     }
+    if s.upscaler_sharpening != "default" {
+        cmd.env("LARP_SHARPENING", &s.upscaler_sharpening);
+    }
+    if s.texture_bias != "default" {
+        cmd.env("LARP_TEXTURE_BIAS", &s.texture_bias);
+    }
     if s.dlss_preset != "default" {
         cmd.env("LARP_DLSS_PRESET", s.dlss_preset.to_ascii_lowercase());
+    }
+    if upscaler_lc == "dlss-rr" {
+        cmd.env("LARP_RR_HIT_DISTANCE", "1");
+        if s.rr_mode != "default" {
+            cmd.env("LARP_DLSS_RR_SCALE", &s.rr_mode);
+        }
+        if s.rr_preset != "default" {
+            cmd.env("LARP_DLSS_RR_PRESET", s.rr_preset.to_ascii_lowercase());
+        }
+        if s.rr_rt_blend != "auto" && s.rr_rt_blend != "off" {
+            cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
+        }
     }
     if s.frame_gen != "off" && s.frame_gen != "default" {
         cmd.env("LARP_FRAME_GENERATION", &s.frame_gen);
     }
+    let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
     if s.frame_generator != "default" {
-        cmd.env("LARP_FRAME_GENERATOR", &s.frame_generator);
+        // Skodar cannot run with Frame Warp; automatically fall back to DLSS
+        let fg = if warp_active && s.frame_generator == "skodar" {
+            "dlss"
+        } else {
+            s.frame_generator.as_str()
+        };
+        cmd.env("LARP_FRAME_GENERATOR", fg);
     }
     match s.fg_hudless.as_str() {
         "on" => {
@@ -943,14 +986,23 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         }
         _ => {}
     }
+    if s.fg_target != "off" && !s.fg_target.is_empty() {
+        cmd.env("LARP_FG_TARGET", &s.fg_target);
+    }
+    if s.fg_min_fps != "off" && !s.fg_min_fps.is_empty() {
+        cmd.env("LARP_FG_MIN_FPS", &s.fg_min_fps);
+    }
+    if s.mfg_unlocker {
+        cmd.env("LARP_MFG_UNLOCKER", "1");
+    }
     if s.reflex != "default" {
         cmd.env("LARP_REFLEX", &s.reflex);
     }
-    if s.reflex2 != "off" {
+    if warp_active {
         cmd.env("LARP_FRAME_WARP", "on");
-        cmd.env("LARP_FRAME_WARP_BACKEND", &s.reflex2);
+        cmd.env("LARP_FRAME_WARP_BACKEND", "native");
         cmd.env("LARP_FG_BACKEND", "native");
-    } else if s.streamline {
+    } else if s.streamline && s.frame_generator != "skodar" {
         cmd.env("LARP_FG_BACKEND", "streamline");
     }
 

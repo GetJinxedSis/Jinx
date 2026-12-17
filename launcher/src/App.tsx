@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+﻿import { useEffect, useState, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -45,6 +45,7 @@ import { GameSettingsPanel } from "./components/GameSettingsPanel";
 import { ControlsPanel } from "./components/ControlsPanel";
 import { SystemHealthCard } from "./components/SystemHealthCard";
 import { ScreenshotsPanel } from "./components/ScreenshotsPanel";
+import { DisplayPanel } from "./components/DisplayPanel";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
 type ConfigSection = "startup" | "display" | "visuals" | "ingame" | "input" | "keybinds" | "memory";
@@ -160,7 +161,7 @@ function SparklineChart({
         <div className="text-right font-mono text-[11px] text-[#8E8579] space-y-0.5">
           <div>avg {avg.toFixed(1)}</div>
           <div>
-            {higherIsBetter ? "peak" : "min"} {(higherIsBetter ? max : min).toFixed(1)} ·{" "}
+            {higherIsBetter ? "peak" : "min"} {(higherIsBetter ? max : min).toFixed(1)} Â·{" "}
             {higherIsBetter ? "low" : "max"} {(higherIsBetter ? min : max).toFixed(1)}
           </div>
         </div>
@@ -227,7 +228,7 @@ export default function App() {
           gpuName:
             prev && !prev.gpuName.startsWith("Detecting") ? prev.gpuName : quick.gpuName,
           runtimeSha256Short:
-            prev && prev.runtimeSha256Short !== "…"
+            prev && prev.runtimeSha256Short !== "â€¦"
               ? prev.runtimeSha256Short
               : quick.runtimeSha256Short,
           cacheSizeMb: prev ? prev.cacheSizeMb : quick.cacheSizeMb,
@@ -310,7 +311,7 @@ export default function App() {
         }
         notify(
           preset
-            ? `Applied "${profLabel}" base preset — tweak any setting in Configure (auto-saved)`
+            ? `Applied "${profLabel}" base preset â€” tweak any setting in Configure (auto-saved)`
             : `Switched to Custom profile (kept your current settings)`
         );
       } catch (e) {
@@ -515,7 +516,7 @@ export default function App() {
                   ) : (
                     <AlertTriangle className="w-3.5 h-3.5" />
                   )}
-                  {ready ? `${status?.runtimeExeName} · Ready` : "Configure paths in Settings"}
+                  {ready ? `${status?.runtimeExeName} Â· Ready` : "Configure paths in Settings"}
                 </span>
                 {missingRequiredDlls.length > 0 && (
                   <button
@@ -533,7 +534,7 @@ export default function App() {
                     className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-mono bg-[#14120F]/75 border border-[#E4B86A]/25 text-[#E4B86A] hover:border-[#E4B86A]/55 backdrop-blur-md transition-colors cursor-pointer"
                   >
                     <span>Last: {telemetry.fpsEstimate.toFixed(1)} FPS</span>
-                    <span className="text-[#A39A8E]">·</span>
+                    <span className="text-[#A39A8E]">Â·</span>
                     <span>{telemetry.gapMs?.toFixed(1)} ms</span>
                     <ArrowUpRight className="w-3 h-3" />
                   </button>
@@ -554,7 +555,7 @@ export default function App() {
               <div className="flex items-end justify-between gap-8">
                 <div className="space-y-2.5 max-w-[600px]">
                   <div className="text-[11px] font-mono uppercase tracking-[0.22em] text-[#E4B86A]">
-                    Jinx Runtime · {activeProfile.tag} · {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} · {cfg.settings.upscaler.toUpperCase()} · {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+                    Jinx Runtime Â· {activeProfile.tag} Â· {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} Â· {cfg.settings.upscaler.toUpperCase()} Â· {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
                   </div>
                   <h1 className="text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
                     {activeProfile.name}
@@ -830,7 +831,7 @@ export default function App() {
                     <div>
                       <h3 className="text-[14px] font-semibold">Owned Add-Ons & DLC (LARP_OWNED)</h3>
                       <p className="text-[12px] text-[#A39A8E] mt-0.5">
-                        Opt-in entitlements — only activates content already present in your game files.
+                        Opt-in entitlements â€” only activates content already present in your game files.
                       </p>
                     </div>
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-[#E4B86A]/10 border border-[#E4B86A]/25 text-[#F3D59B]">
@@ -883,395 +884,13 @@ export default function App() {
             )}
 
             {cfgSec === "display" && (
-              <div className="noir-panel rounded-2xl p-6 space-y-5">
-                <div className="grid grid-cols-3 gap-4">
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Resolution
-                    </span>
-                    <select
-                      value={cfg.settings.resolution}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, resolution: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">Display Default</option>
-                      <option value="monitor">Selected Monitor Native</option>
-                      <option value="1280x720">1280 × 720 (720p)</option>
-                      <option value="1664x936">1664 × 936 (936p)</option>
-                      <option value="1920x1080">1920 × 1080 (1080p)</option>
-                      <option value="2560x1440">2560 × 1440 (1440p)</option>
-                      <option value="3440x1440">3440 × 1440 (Ultrawide)</option>
-                      <option value="3840x2160">3840 × 2160 (4K)</option>
-                      <option value="5120x1440">5120 × 1440 (Super UW)</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Display Mode
-                    </span>
-                    <select
-                      value={cfg.settings.displayMode}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: {
-                            ...p.settings,
-                            displayMode: e.target.value,
-                            borderless: e.target.value === "borderless",
-                          },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="borderless">Borderless Fullscreen</option>
-                      <option value="windowed">Windowed</option>
-                      <option value="fullscreen">Exclusive Fullscreen</option>
-                      <option value="default">In-Game Menu Default</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Target Monitor
-                    </span>
-                    <select
-                      value={cfg.settings.monitor || "primary"}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, monitor: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="primary">Primary Display</option>
-                      {monitors.map((m) => (
-                        <option key={m.deviceName} value={m.deviceName}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Frame Rate Cap
-                    </span>
-                    <select
-                      value={cfg.settings.fpsCap}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, fpsCap: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="menu">In-Game Menu</option>
-                      <option value="30">30 FPS</option>
-                      <option value="40">40 FPS</option>
-                      <option value="60">60 FPS</option>
-                      <option value="120">120 FPS</option>
-                      <option value="240">240 FPS</option>
-                      <option value="unlimited">Unlimited</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4">
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Upscaler
-                    </span>
-                    <select
-                      value={cfg.settings.upscaler}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, upscaler: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">In-Game Menu Default</option>
-                      <option value="dlss">NVIDIA DLSS</option>
-                      <option value="dlss-rr">NVIDIA DLSS Ray Reconstruction</option>
-                      <option value="fsr">AMD FSR</option>
-                      <option value="xess">Intel XeSS</option>
-                      <option value="off">Native (Off)</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Upscaler Mode
-                    </span>
-                    <select
-                      value={cfg.settings.upscalerMode}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, upscalerMode: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">In-Game Menu Default</option>
-                      <option value="native">Native AA (100%)</option>
-                      <option value="ultra quality">Ultra Quality (77%)</option>
-                      <option value="quality">Quality (67%)</option>
-                      <option value="balanced">Balanced (58%)</option>
-                      <option value="performance">Performance (50%)</option>
-                      <option value="ultra performance">Ultra Performance (33%)</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      DLSS Preset
-                    </span>
-                    <select
-                      value={cfg.settings.dlssPreset.toLowerCase()}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, dlssPreset: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="k">Preset K (Transformer — Recommended)</option>
-                      <option value="j">Preset J (Transformer)</option>
-                      <option value="e">Preset E</option>
-                      <option value="d">Preset D</option>
-                      <option value="c">Preset C</option>
-                      <option value="default">Driver Default</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4">
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Frame Generation
-                    </span>
-                    <select
-                      value={cfg.settings.frameGen}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, frameGen: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="off">Off</option>
-                      <option value="2x">2× Frame Generation</option>
-                      <option value="3x">3× Multi-Frame Gen</option>
-                      <option value="4x">4× Multi-Frame Gen</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Frame Generator
-                    </span>
-                    <select
-                      value={cfg.settings.frameGenerator}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, frameGenerator: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">Auto</option>
-                      <option value="dlss">NVIDIA DLSS FG</option>
-                      <option value="fsr">AMD FSR FG</option>
-                      <option value="mvfg">MVFG (Universal)</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      NVIDIA Reflex / Frame Warp
-                    </span>
-                    <select
-                      value={cfg.settings.reflex}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, reflex: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">In-Game Menu Default</option>
-                      <option value="off">Off</option>
-                      <option value="on">Reflex On</option>
-                      <option value="boost">Reflex On + Boost</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4">
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      VSync
-                    </span>
-                    <select
-                      value={cfg.settings.vsync}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, vsync: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">Default</option>
-                      <option value="off">Force Off</option>
-                      <option value="on">Force On</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Background FPS Cap
-                    </span>
-                    <select
-                      value={cfg.settings.backgroundFps}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, backgroundFps: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="default">Default</option>
-                      <option value="off">Uncapped in Background</option>
-                      <option value="15">15 FPS</option>
-                      <option value="30">30 FPS</option>
-                      <option value="60">60 FPS</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Reflex 2 Frame Warp
-                    </span>
-                    <select
-                      value={cfg.settings.reflex2}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, reflex2: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                    >
-                      <option value="off">Off</option>
-                      <option value="native">Native Backend</option>
-                      <option value="ngx">NGX Backend</option>
-                    </select>
-                  </label>
-                </div>
-
-                <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                  <NoirToggle
-                    checked={cfg.settings.streamline}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, streamline: v } }))
-                    }
-                    label="NVIDIA Streamline Backend"
-                    hint="Uses Streamline interposer for DLSS Frame Generation when installed"
-                  />
-                  <NoirToggle
-                    checked={cfg.settings.hdr}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, hdr: v } }))
-                    }
-                    label="Native HDR10 Output"
-                    hint="Zero performance overhead when disabled"
-                  />
-                </div>
-
-                {cfg.settings.hdr && (
-                  <div className="space-y-4 pt-3 border-t border-[#F5E8D0]/[0.08]">
-                    <NoirToggle
-                      checked={cfg.settings.hdrAuto}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, hdrAuto: v } }))
-                      }
-                      label="Auto-Toggle Windows HDR"
-                      hint="Switches Windows HDR on for gameplay and restores it on exit"
-                    />
-                    <div className="grid grid-cols-3 gap-4">
-                      <label className="space-y-1.5">
-                        <span className="text-[12px] text-[#A39A8E]">
-                          HDR Paper White ({cfg.settings.hdrPaperWhite} nits)
-                        </span>
-                        <input
-                          type="range"
-                          min={80}
-                          max={400}
-                          step={10}
-                          value={cfg.settings.hdrPaperWhite}
-                          onChange={(e) =>
-                            updateCfg((p) => ({
-                              ...p,
-                              settings: { ...p.settings, hdrPaperWhite: Number(e.target.value) },
-                            }))
-                          }
-                          className="w-full accent-[#E4B86A]"
-                        />
-                      </label>
-                      <label className="space-y-1.5">
-                        <span className="text-[12px] text-[#A39A8E]">HDR Peak Brightness</span>
-                        <select
-                          value={cfg.settings.hdrMaxNits}
-                          onChange={(e) =>
-                            updateCfg((p) => ({
-                              ...p,
-                              settings: { ...p.settings, hdrMaxNits: e.target.value },
-                            }))
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                        >
-                          <option value="display">Windows Display Peak</option>
-                          <option value="400">400 nits</option>
-                          <option value="600">600 nits</option>
-                          <option value="800">800 nits</option>
-                          <option value="1000">1000 nits</option>
-                          <option value="1500">1500 nits</option>
-                          <option value="2000">2000 nits</option>
-                        </select>
-                      </label>
-                      <label className="space-y-1.5">
-                        <span className="text-[12px] text-[#A39A8E]">HDR Tonemapper</span>
-                        <select
-                          value={cfg.settings.hdrTonemap}
-                          onChange={(e) =>
-                            updateCfg((p) => ({
-                              ...p,
-                              settings: { ...p.settings, hdrTonemap: e.target.value },
-                            }))
-                          }
-                          className="w-full px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                        >
-                          <option value="renodrt">RenoDRT (Recommended)</option>
-                          <option value="renodx">RenoDX</option>
-                          <option value="aces">ACES</option>
-                          <option value="dice">DICE</option>
-                          <option value="reinhard">Reinhard</option>
-                          <option value="psychov">PsychoV</option>
-                          <option value="game">Game Native</option>
-                          <option value="off">Off</option>
-                        </select>
-                      </label>
-                    </div>
-                  </div>
-                )}
-              </div>
+              <DisplayPanel
+                cfg={cfg}
+                monitors={monitors}
+                updateSettings={(patch) =>
+                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
+                }
+              />
             )}
 
             {cfgSec === "visuals" && (
@@ -1345,7 +964,7 @@ export default function App() {
                     onChange={(v) =>
                       updateCfg((p) => ({ ...p, settings: { ...p.settings, aniso16: v } }))
                     }
-                    label="16× Anisotropic Filtering"
+                    label="16Ã— Anisotropic Filtering"
                     hint="Crisper ground and road textures at oblique angles"
                   />
                   <NoirToggle
@@ -1384,7 +1003,7 @@ export default function App() {
                 <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
                   <label className="space-y-1.5 block max-w-md">
                     <span className="text-[12px] text-[#A39A8E]">
-                      View Distance / Object Detail Scale ({cfg.settings.viewDistance.toFixed(2)}×)
+                      View Distance / Object Detail Scale ({cfg.settings.viewDistance.toFixed(2)}Ã—)
                     </span>
                     <input
                       type="range"
@@ -1545,7 +1164,7 @@ export default function App() {
                         <option value="default">Default</option>
                         <option value="low">Low (40 ms)</option>
                         <option value="medium">Medium (80 ms)</option>
-                        <option value="high">High (120 ms — Anti-Crackle)</option>
+                        <option value="high">High (120 ms â€” Anti-Crackle)</option>
                       </select>
                     </label>
                     <label className="space-y-1.5">
@@ -1689,7 +1308,7 @@ export default function App() {
                   <div className="flex items-center justify-between">
                     <h3 className="text-[14px] font-semibold">VRAM & Streaming Guardrails</h3>
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-400/25 text-emerald-300">
-                      6 GB Safe Floor: ≥ 2,576 MB
+                      6 GB Safe Floor: â‰¥ 2,576 MB
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-4">
@@ -1697,7 +1316,7 @@ export default function App() {
                       <span className="text-[12px] text-[#A39A8E]">Stream Budget (MB)</span>
                       <input
                         type="number"
-                        placeholder="Auto (≥ 2576)"
+                        placeholder="Auto (â‰¥ 2576)"
                         value={cfg.settings.streamBudgetMb ?? ""}
                         onChange={(e) =>
                           updateCfg((p) => ({
@@ -1894,8 +1513,8 @@ export default function App() {
                       <ShieldCheck className="w-3 h-3" /> ADMIN
                     </span>
                   </div>
-                  <div className="text-[12.5px] font-medium">NV Heap · 2048 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">12 GB+ GPUs · Prompts UAC</div>
+                  <div className="text-[12.5px] font-medium">NV Heap Â· 2048 MB</div>
+                  <div className="text-[11px] text-[#8E8579]">12 GB+ GPUs Â· Prompts UAC</div>
                 </button>
                 <button
                   disabled={busy !== null}
@@ -1910,8 +1529,8 @@ export default function App() {
                       <ShieldCheck className="w-3 h-3" /> ADMIN
                     </span>
                   </div>
-                  <div className="text-[12.5px] font-medium">NV Heap · 1024 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">6–8 GB GPUs · Prompts UAC</div>
+                  <div className="text-[12.5px] font-medium">NV Heap Â· 1024 MB</div>
+                  <div className="text-[11px] text-[#8E8579]">6â€“8 GB GPUs Â· Prompts UAC</div>
                 </button>
                 <button
                   disabled={busy !== null}
@@ -2022,7 +1641,7 @@ export default function App() {
                             {b.name}
                           </div>
                           <div className="text-[11px] text-[#8E8579]">
-                            {b.created} · {b.sizeMb.toFixed(1)} MB
+                            {b.created} Â· {b.sizeMb.toFixed(1)} MB
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -2256,7 +1875,7 @@ export default function App() {
                           </span>
                         </div>
                         <div className="text-[11.5px] font-mono text-[#8E8579] mt-0.5">
-                          {comp.detail} · {comp.sourceLabel}
+                          {comp.detail} Â· {comp.sourceLabel}
                         </div>
                       </div>
                       <div className="flex items-center gap-2.5 shrink-0">
