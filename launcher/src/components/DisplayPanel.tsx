@@ -1,567 +1,763 @@
 import { JinxConfig, MonitorInfo, RuntimeSettings } from "../types";
+import { getProfileBaseline, isSettingDifferent } from "../presets";
+import {
+  ChoiceOption,
+  ChoicePills,
+  matchesSettingFilter,
+  SectionCard,
+  SettingRow,
+  SliderSettingRow,
+  ToggleSettingRow,
+} from "./SettingControls";
 
 interface Props {
   cfg: JinxConfig;
   monitors: MonitorInfo[];
+  search: string;
+  modifiedOnly: boolean;
   updateSettings: (patch: Partial<RuntimeSettings>) => void;
 }
 
-function ToggleRow({
-  checked,
-  onChange,
-  label,
-  hint,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label: string;
-  hint?: string;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(!checked)}
-      className="flex items-center justify-between gap-4 w-full text-left py-2.5 px-3 rounded-xl hover:bg-[#F5E8D0]/[0.04] transition-colors cursor-pointer"
-    >
-      <div>
-        <div className="text-[13px] font-medium text-[#F5F1EB]">{label}</div>
-        {hint && <div className="text-[11.5px] text-[#A39A8E] mt-0.5">{hint}</div>}
-      </div>
-      <div
-        className={`w-10 h-5.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
-          checked
-            ? "bg-gradient-to-r from-[#E4B86A] to-[#C28D38]"
-            : "bg-[#26221E] border border-[#F5E8D0]/10"
-        }`}
-      >
-        <div
-          className={`w-4.5 h-4.5 rounded-full bg-[#0B0A09] shadow transition-transform ${
-            checked ? "translate-x-4.5" : "translate-x-0"
-          }`}
-        />
-      </div>
-    </button>
-  );
-}
+const RES_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Display Default", tooltip: "Leaves the title's own output resolution untouched" },
+  { value: "monitor", label: "Monitor Native", tooltip: "Auto-detects the selected monitor's exact native pixel resolution at launch" },
+  { value: "1280x720", label: "720p", tooltip: "1280 × 720 — lightest GPU load" },
+  { value: "1664x936", label: "936p", tooltip: "1664 × 936 — console-style dynamic resolution step" },
+  { value: "1920x1080", label: "1080p", tooltip: "1920 × 1080 — recommended for 6–8 GB GPUs" },
+  { value: "2560x1440", label: "1440p", tooltip: "2560 × 1440 — balanced sharpness for 8–12 GB+ GPUs" },
+  { value: "3440x1440", label: "3440×1440 UW", tooltip: "21:9 ultrawide 1440p" },
+  { value: "3840x2160", label: "4K", tooltip: "3840 × 2160 — high-end 12–16 GB+ GPUs" },
+  { value: "5120x1440", label: "5120×1440 SUW", tooltip: "32:9 super-ultrawide" },
+];
 
-export function DisplayPanel({ cfg, monitors, updateSettings }: Props) {
+const DISPLAY_MODE_OPTS: ChoiceOption[] = [
+  { value: "borderless", label: "Borderless", tooltip: "Instant Alt-Tab with full screen coverage (recommended)" },
+  { value: "windowed", label: "Windowed", tooltip: "Standard resizable desktop window" },
+  { value: "fullscreen", label: "Exclusive Fullscreen", tooltip: "Dedicated display mode; may slightly reduce latency on older Windows builds" },
+  { value: "default", label: "Menu Default", tooltip: "Let the in-game display setting decide" },
+];
+
+const FPS_CAP_OPTS: ChoiceOption[] = [
+  { value: "menu", label: "In-Game Menu", tooltip: "Uses whatever cap is set inside the game's F10 menu" },
+  { value: "30", label: "30 FPS", tooltip: "Steady console-style 30 FPS pacing (lowest GPU/thermal load)" },
+  { value: "40", label: "40 FPS", tooltip: "Smooth 40 FPS target (ideal for 120 Hz VRR displays)" },
+  { value: "60", label: "60 FPS", tooltip: "Standard 60 FPS target" },
+  { value: "120", label: "120 FPS", tooltip: "High-refresh 120 FPS cap" },
+  { value: "240", label: "240 FPS", tooltip: "Ultra-high refresh cap" },
+  { value: "unlimited", label: "Unlimited", tooltip: "No frame-rate ceiling (recommended for mouse & keyboard responsiveness)" },
+];
+
+const VSYNC_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (Off)", tooltip: "Leaves explicit Present VSync off (recommended with G-Sync / FreeSync)" },
+  { value: "off", label: "Force Off", tooltip: "Forces VSync off (LARP_VSYNC=0)" },
+  { value: "on", label: "Force On", tooltip: "Forces VSync on (try if VRR flickers or frames tear)" },
+];
+
+const TEARING_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (Allow)", tooltip: "Allows DXGI tearing for lowest latency on VRR displays" },
+  { value: "on", label: "Disable Tearing", tooltip: "Forces composed flip (LARP_NO_TEARING=1); try if VRR flickers or display loses signal" },
+  { value: "off", label: "Allow Tearing", tooltip: "Explicitly allows swap-chain tearing (LARP_NO_TEARING=0)" },
+];
+
+const BG_FPS_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default", tooltip: "Runtime default unfocused frame pacing" },
+  { value: "off", label: "Uncapped", tooltip: "Keep full frame rate while alt-tabbed" },
+  { value: "15", label: "15 FPS", tooltip: "Throttle to 15 FPS in background to save power/heat" },
+  { value: "30", label: "30 FPS", tooltip: "Throttle to 30 FPS while alt-tabbed" },
+  { value: "60", label: "60 FPS", tooltip: "Cap background rendering at 60 FPS" },
+];
+
+const UPSCALER_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Menu Default", tooltip: "Uses the upscaler currently saved in settings.ini" },
+  { value: "dlss", label: "NVIDIA DLSS", tooltip: "NVIDIA DLSS Super Resolution (requires bin\\dlss\\nvngx_dlss.dll)" },
+  { value: "dlss-rr", label: "DLSS Ray Reconstruction", tooltip: "DLSS Super Resolution + AI Ray Reconstruction denoiser for cleaner reflections & GI" },
+  { value: "fsr", label: "AMD FSR", tooltip: "AMD FidelityFX Super Resolution (FSR 4 on supported AMD GPUs, else FSR 3.1)" },
+  { value: "xess", label: "Intel XeSS", tooltip: "Intel XeSS upscaler (requires bin\\xess\\libxess.dll)" },
+  { value: "off", label: "Native (Off)", tooltip: "Disables PC upscalers and uses the title's built-in temporal path" },
+];
+
+const UPSCALER_MODE_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Menu Default", tooltip: "Follows settings.ini" },
+  { value: "native", label: "Native AA (100%)", tooltip: "Full output resolution (DLAA / Native AA) — sharpest image, highest GPU cost" },
+  { value: "ultra quality", label: "Ultra Quality (77%)", tooltip: "77% internal render scale" },
+  { value: "quality", label: "Quality (67%)", tooltip: "67% internal render scale — great balance of clarity and performance" },
+  { value: "balanced", label: "Balanced (58%)", tooltip: "58% internal render scale — solid 1440p/4K middle ground" },
+  { value: "performance", label: "Performance (50%)", tooltip: "50% internal render scale — recommended for 6 GB GPUs or 4K" },
+  { value: "ultra performance", label: "Ultra Perf (33%)", tooltip: "33% internal render scale — maximum frame rate" },
+];
+
+const DLSS_PRESET_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (M)", tooltip: "Engine default — uses Preset M (fast transformer)" },
+  { value: "m", label: "Preset M", tooltip: "Fast transformer model — NVIDIA's Performance default; crisp with low overhead" },
+  { value: "l", label: "Preset L", tooltip: "Sharper transformer model — NVIDIA's Ultra Performance preset; slightly costlier" },
+  { value: "k", label: "Preset K", tooltip: "Transformer model — NVIDIA's Quality default; best overall image stability" },
+  { value: "j", label: "Preset J", tooltip: "Older transformer model — slightly less ghosting, can flicker more on fine detail" },
+];
+
+const SHARPEN_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default", tooltip: "Runtime default sharpening" },
+  { value: "off", label: "Off", tooltip: "No post-upscale sharpening" },
+  { value: "0.1", label: "0.1", tooltip: "Very light sharpening" },
+  { value: "0.2", label: "0.2", tooltip: "Subtle sharpening (recommended if image looks soft)" },
+  { value: "0.3", label: "0.3", tooltip: "Mild sharpening" },
+  { value: "0.5", label: "0.5", tooltip: "Medium sharpening" },
+  { value: "0.7", label: "0.7", tooltip: "Strong sharpening" },
+  { value: "1", label: "1.0", tooltip: "Maximum sharpening" },
+];
+
+const TEX_BIAS_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto", tooltip: "Automatically adjusts mip LOD bias for the active render scale (recommended)" },
+  { value: "default", label: "Default", tooltip: "Uses settings.ini value" },
+  { value: "0", label: "0 (Raw)", tooltip: "Raw title mip bias with no upscaler adjustment" },
+  { value: "0.25", label: "0.25", tooltip: "Slightly softer textures to reduce shimmer" },
+  { value: "0.5", label: "0.50", tooltip: "Moderate positive mip bias" },
+  { value: "0.75", label: "0.75", tooltip: "Stronger anti-moire bias" },
+  { value: "1", label: "1.00", tooltip: "Maximum softness bias" },
+];
+
+const RR_PRESET_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Auto (E / F)", tooltip: "Selects Preset E for Quality/Balanced and Preset F for Performance/Ultra Perf" },
+  { value: "d", label: "Preset D", tooltip: "Ray Reconstruction transformer model D" },
+  { value: "e", label: "Preset E", tooltip: "Ray Reconstruction transformer model E (quality-oriented)" },
+  { value: "f", label: "Preset F", tooltip: "Ray Reconstruction transformer model F (performance-oriented)" },
+];
+
+const RR_SCALE_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Follow Upscaler", tooltip: "Uses the same render scale as Upscaler Mode" },
+  { value: "native", label: "Native (100%)", tooltip: "Full native Ray Reconstruction" },
+  { value: "quality", label: "Quality (67%)", tooltip: "67% RR render scale" },
+  { value: "balanced", label: "Balanced (58%)", tooltip: "58% RR render scale" },
+  { value: "performance", label: "Performance (50%)", tooltip: "50% RR render scale" },
+  { value: "ultra performance", label: "Ultra Perf (33%)", tooltip: "33% RR render scale" },
+];
+
+const RR_BLEND_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto (Game Denoiser)", tooltip: "Keeps the game's filtered opaque RT denoiser to prevent 1-spp specular boil" },
+  { value: "off", label: "Off (Game Denoiser)", tooltip: "Explicitly keeps the game's denoiser active" },
+  { value: "0.5", label: "Half Cap (0.5)", tooltip: "Caps temporal blending at 0.5 for faster lighting response" },
+  { value: "0", label: "Bypass (Raw 1-Frame)", tooltip: "Feeds raw 1-frame RT directly into Ray Reconstruction (experimental)" },
+];
+
+const FG_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Menu Default", tooltip: "Leaves frame generation to the in-game F10 menu" },
+  { value: "off", label: "Off", tooltip: "Disables frame generation (lowest input latency & VRAM usage)" },
+  { value: "2x", label: "2×", tooltip: "Generates 1 interpolated frame per rendered frame" },
+  { value: "3x", label: "3×", tooltip: "Multi-Frame Gen (2 generated frames per rendered frame)" },
+  { value: "4x", label: "4×", tooltip: "Multi-Frame Gen (3 generated frames per rendered frame)" },
+  { value: "5x", label: "5×", tooltip: "Multi-Frame Gen (MVFG / supported hardware)" },
+  { value: "6x", label: "6×", tooltip: "Maximum Multi-Frame Gen multiplier" },
+];
+
+const FG_GEN_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Auto", tooltip: "DLSS / Streamline on NVIDIA, FSR on AMD" },
+  { value: "dlss", label: "NVIDIA DLSS", tooltip: "NVIDIA DLSS Frame Generation via Streamline" },
+  { value: "skodar", label: "Skodar (NVIDIA)", tooltip: "Uses Skodar's Streamline swap chain & HUD-less frame (restart required)" },
+  { value: "fsr", label: "AMD FSR", tooltip: "AMD FSR Frame Generation (2×)" },
+  { value: "mvfg", label: "MVFG (Universal)", tooltip: "Runtime's built-in motion-vector frame generator (any GPU, up to 6×)" },
+];
+
+const REFLEX_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Menu Default", tooltip: "Follows settings.ini" },
+  { value: "off", label: "Off", tooltip: "Disables NVIDIA Reflex low-latency pacing" },
+  { value: "on", label: "On", tooltip: "Minimizes render queue latency on NVIDIA GPUs" },
+  { value: "boost", label: "On + Boost", tooltip: "Reflex On plus keeps GPU clocks boosted for lowest possible input lag" },
+];
+
+const FG_TARGET_OPTS: ChoiceOption[] = [
+  { value: "off", label: "Off (Fixed)", tooltip: "Always uses the fixed Frame Generation multiplier above" },
+  { value: "auto", label: "Auto (FPS Cap)", tooltip: "Dynamically adjusts DLSS FG multiplier up to your frame rate cap" },
+  { value: "60", label: "60 FPS", tooltip: "Dynamic target: 60 FPS" },
+  { value: "90", label: "90 FPS", tooltip: "Dynamic target: 90 FPS" },
+  { value: "120", label: "120 FPS", tooltip: "Dynamic target: 120 FPS" },
+  { value: "144", label: "144 FPS", tooltip: "Dynamic target: 144 FPS" },
+  { value: "165", label: "165 FPS", tooltip: "Dynamic target: 165 FPS" },
+  { value: "240", label: "240 FPS", tooltip: "Dynamic target: 240 FPS" },
+  { value: "360", label: "360 FPS", tooltip: "Dynamic target: 360 FPS" },
+];
+
+const FG_MIN_FPS_OPTS: ChoiceOption[] = [
+  { value: "off", label: "Off", tooltip: "Always keeps the requested FG multiplier" },
+  { value: "30", label: "30 FPS", tooltip: "Lowers FG multiplier if base FPS would dip below 30" },
+  { value: "40", label: "40 FPS", tooltip: "Protects a 40 FPS minimum base rate" },
+  { value: "45", label: "45 FPS", tooltip: "Protects a 45 FPS minimum base rate" },
+  { value: "50", label: "50 FPS", tooltip: "Protects a 50 FPS minimum base rate" },
+  { value: "60", label: "60 FPS", tooltip: "Protects a 60 FPS minimum base rate for crisp input feel" },
+  { value: "80", label: "80 FPS", tooltip: "Protects an 80 FPS minimum base rate" },
+  { value: "100", label: "100 FPS", tooltip: "Protects a 100 FPS minimum base rate" },
+  { value: "120", label: "120 FPS", tooltip: "Protects a 120 FPS minimum base rate" },
+];
+
+const FG_HUDLESS_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto", tooltip: "On everywhere except FSR FG (avoids a known RX 9000 cutscene crash)" },
+  { value: "on", label: "On", tooltip: "Generates frames from HUD-less buffer so reticles & minimap stay razor-sharp" },
+  { value: "off", label: "Off", tooltip: "Disables HUD-less masking" },
+];
+
+const HDR_NITS_OPTS: ChoiceOption[] = [
+  { value: "display", label: "Windows Peak", tooltip: "Uses your Windows HDR Calibration reported peak luminance" },
+  { value: "400", label: "400 nits", tooltip: "DisplayHDR 400 laptops & monitors" },
+  { value: "600", label: "600 nits", tooltip: "DisplayHDR 600 panels" },
+  { value: "800", label: "800 nits", tooltip: "Mid-range OLED / Mini-LED displays" },
+  { value: "1000", label: "1000 nits", tooltip: "High-brightness OLED / HDR1000 monitors" },
+  { value: "1500", label: "1500 nits", tooltip: "Flagship Mini-LED / QD-OLED" },
+  { value: "2000", label: "2000 nits", tooltip: "Extreme HDR peak" },
+];
+
+const HDR_TONEMAP_OPTS: ChoiceOption[] = [
+  { value: "renodrt", label: "RenoDRT", tooltip: "Reference highlight-preserving HDR tone mapper (recommended)" },
+  { value: "renodx", label: "RenoDX", tooltip: "Full RenoDX shader grading & highlight restoration pipeline" },
+  { value: "aces", label: "ACES", tooltip: "Filmic ACES curve with higher contrast" },
+  { value: "dice", label: "DICE", tooltip: "Smooth shoulder roll-off curve" },
+  { value: "reinhard", label: "Reinhard", tooltip: "Soft natural highlight compression" },
+  { value: "psychov", label: "PsychoV", tooltip: "Perceptual PsychoV tone mapper" },
+  { value: "game", label: "Game Native", tooltip: "Keeps the title's own HDR curve" },
+  { value: "off", label: "Off", tooltip: "Leaves the HDR output untouched" },
+];
+
+export function DisplayPanel({
+  cfg,
+  monitors,
+  search,
+  modifiedOnly,
+  updateSettings,
+}: Props) {
   const s = cfg.settings;
+  const base = getProfileBaseline(cfg.activeProfile);
   const upscalerLc = s.upscaler.toLowerCase();
   const isDlss = upscalerLc === "dlss" || upscalerLc === "dlss-rr" || upscalerLc === "default";
   const isRr = upscalerLc === "dlss-rr";
 
+  const monitorOpts: ChoiceOption[] = [
+    { value: "primary", label: "Primary Display", tooltip: "Launches on Windows' main display" },
+    ...monitors.map((m) => ({
+      value: m.deviceName,
+      label: m.label,
+      tooltip: `Launch on ${m.deviceName} (${m.width}×${m.height})`,
+    })),
+  ];
+
+  const diff = <K extends keyof RuntimeSettings>(k: K) => isSettingDifferent(s, base, k);
+  const show = <K extends keyof RuntimeSettings>(k: K, ...text: string[]) =>
+    matchesSettingFilter(search, modifiedOnly, diff(k), ...text);
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {/* Card 1: Display, Window & Sync */}
-      <div className="noir-panel rounded-2xl p-6 space-y-5">
-        <div>
-          <h3 className="text-[14px] font-semibold">Display, Window & Sync</h3>
-          <p className="text-[12px] text-[#A39A8E] mt-0.5">
-            Output resolution, monitor target, frame pacing, and HDR10 presentation.
-          </p>
-        </div>
-        <div className="grid grid-cols-3 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Resolution
-            </span>
-            <select
+      <SectionCard
+        title="Display, Window & Sync"
+        description="Output resolution, monitor placement, frame-rate pacing, and swap-chain behavior."
+        badge="Window & Pacing"
+      >
+        {show("resolution", "Resolution", "1080p 1440p 4k monitor output") && (
+          <SettingRow
+            label="Output Resolution"
+            description="Target backbuffer and window size. Render resolution scales from this when an upscaler is active."
+            f10Live
+            isModified={diff("resolution")}
+            defaultLabel={base.resolution}
+            onReset={() => updateSettings({ resolution: base.resolution })}
+          >
+            <ChoicePills
               value={s.resolution}
-              onChange={(e) => updateSettings({ resolution: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Display Default</option>
-              <option value="monitor">Selected Monitor Native</option>
-              <option value="1280x720">1280 × 720 (720p)</option>
-              <option value="1664x936">1664 × 936 (936p)</option>
-              <option value="1920x1080">1920 × 1080 (1080p)</option>
-              <option value="2560x1440">2560 × 1440 (1440p)</option>
-              <option value="3440x1440">3440 × 1440 (Ultrawide)</option>
-              <option value="3840x2160">3840 × 2160 (4K)</option>
-              <option value="5120x1440">5120 × 1440 (Super UW)</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Display Mode
-            </span>
-            <select
+              defaultValue={base.resolution}
+              options={RES_OPTS}
+              onChange={(v) => updateSettings({ resolution: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("displayMode", "Display Mode", "borderless windowed fullscreen") && (
+          <SettingRow
+            label="Display Mode"
+            description="Controls whether the game window runs borderless, windowed, or exclusive fullscreen."
+            isModified={diff("displayMode")}
+            defaultLabel={base.displayMode}
+            onReset={() =>
+              updateSettings({
+                displayMode: base.displayMode,
+                borderless: base.displayMode === "borderless",
+              })
+            }
+          >
+            <ChoicePills
               value={s.displayMode}
-              onChange={(e) =>
-                updateSettings({
-                  displayMode: e.target.value,
-                  borderless: e.target.value === "borderless",
-                })
+              defaultValue={base.displayMode}
+              options={DISPLAY_MODE_OPTS}
+              onChange={(v) =>
+                updateSettings({ displayMode: v, borderless: v === "borderless" })
               }
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="borderless">Borderless Fullscreen</option>
-              <option value="windowed">Windowed</option>
-              <option value="fullscreen">Exclusive Fullscreen</option>
-              <option value="default">In-Game Menu Default</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Target Monitor
-            </span>
-            <select
+            />
+          </SettingRow>
+        )}
+
+        {show("monitor", "Target Monitor", "display screen multi-monitor") && (
+          <SettingRow
+            label="Target Monitor"
+            description="Select which connected display the game opens on."
+            isModified={diff("monitor")}
+            defaultLabel={base.monitor}
+            onReset={() => updateSettings({ monitor: base.monitor })}
+          >
+            <ChoicePills
               value={s.monitor || "primary"}
-              onChange={(e) => updateSettings({ monitor: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="primary">Primary Display</option>
-              {monitors.map((m) => (
-                <option key={m.deviceName} value={m.deviceName}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
+              defaultValue={base.monitor}
+              options={monitorOpts}
+              onChange={(v) => updateSettings({ monitor: v })}
+            />
+          </SettingRow>
+        )}
 
-        <div className="grid grid-cols-4 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Frame Rate Cap
-            </span>
-            <select
-              value={s.fpsCap}
-              onChange={(e) => updateSettings({ fpsCap: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="menu">In-Game Menu</option>
-              <option value="30">30 FPS</option>
-              <option value="40">40 FPS</option>
-              <option value="60">60 FPS</option>
-              <option value="120">120 FPS</option>
-              <option value="240">240 FPS</option>
-              <option value="unlimited">Unlimited</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              VSync
-            </span>
-            <select
+        {show("fpsCap", "Frame Rate Cap", "fps limit 30 60 120 unlimited") && (
+          <SettingRow
+            label="Frame Rate Cap"
+            description="Sets the title's target frame interval and game clock step. Unlimited is best for mouse & keyboard."
+            f10Live
+            isModified={diff("fpsCap")}
+            defaultLabel={base.fpsCap}
+            onReset={() => updateSettings({ fpsCap: base.fpsCap })}
+          >
+            <ChoicePills
+              value={s.fpsCap === "0" ? "unlimited" : s.fpsCap}
+              defaultValue={base.fpsCap}
+              options={FPS_CAP_OPTS}
+              onChange={(v) => updateSettings({ fpsCap: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("vsync", "VSync", "vertical sync tear") && (
+          <SettingRow
+            label="VSync (Swap Chain)"
+            description="Explicit Present VSync (LARP_VSYNC). Leave at Default/Off when using G-Sync or FreeSync."
+            isModified={diff("vsync")}
+            defaultLabel={base.vsync}
+            onReset={() => updateSettings({ vsync: base.vsync })}
+          >
+            <ChoicePills
               value={s.vsync}
-              onChange={(e) => updateSettings({ vsync: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Default (Off)</option>
-              <option value="off">Force Off</option>
-              <option value="on">Force On</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Swap-Chain Tearing
-            </span>
-            <select
-              value={s.noTearing}
-              onChange={(e) => updateSettings({ noTearing: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Default (Allow Tearing)</option>
-              <option value="on">Disable Tearing (Composed Flip)</option>
-              <option value="off">Allow Tearing</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Background FPS
-            </span>
-            <select
-              value={s.backgroundFps}
-              onChange={(e) => updateSettings({ backgroundFps: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Default</option>
-              <option value="off">Uncapped</option>
-              <option value="15">15 FPS</option>
-              <option value="30">30 FPS</option>
-              <option value="60">60 FPS</option>
-            </select>
-          </label>
-        </div>
+              defaultValue={base.vsync}
+              options={VSYNC_OPTS}
+              onChange={(v) => updateSettings({ vsync: v })}
+            />
+          </SettingRow>
+        )}
 
-        <div className="pt-1 border-t border-[#F5E8D0]/[0.06]">
-          <ToggleRow
-            checked={s.hdr}
-            onChange={(v) => updateSettings({ hdr: v })}
-            label="Native HDR10 Output"
-            hint="Zero performance overhead when disabled"
-          />
-          {s.hdr && (
-            <div className="space-y-4 pt-3 mt-2 border-t border-[#F5E8D0]/[0.08]">
-              <ToggleRow
-                checked={s.hdrAuto}
-                onChange={(v) => updateSettings({ hdrAuto: v })}
-                label="Auto-Toggle Windows HDR"
-                hint="Switches Windows HDR on for gameplay and restores it on exit"
-              />
-              <div className="grid grid-cols-3 gap-4">
-                <label className="space-y-1.5">
-                  <span className="text-[12px] text-[#A39A8E]">
-                    HDR Paper White ({s.hdrPaperWhite} nits)
-                  </span>
-                  <input
-                    type="range"
-                    min={80}
-                    max={400}
-                    step={10}
-                    value={s.hdrPaperWhite}
-                    onChange={(e) => updateSettings({ hdrPaperWhite: Number(e.target.value) })}
-                    className="w-full accent-[#E4B86A]"
-                  />
-                </label>
-                <label className="space-y-1.5">
-                  <span className="text-[12px] text-[#A39A8E]">HDR Peak Brightness</span>
-                  <select
-                    value={s.hdrMaxNits}
-                    onChange={(e) => updateSettings({ hdrMaxNits: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                  >
-                    <option value="display">Windows Display Peak</option>
-                    <option value="400">400 nits</option>
-                    <option value="600">600 nits</option>
-                    <option value="800">800 nits</option>
-                    <option value="1000">1000 nits</option>
-                    <option value="1500">1500 nits</option>
-                    <option value="2000">2000 nits</option>
-                  </select>
-                </label>
-                <label className="space-y-1.5">
-                  <span className="text-[12px] text-[#A39A8E]">HDR Tonemapper</span>
-                  <select
-                    value={s.hdrTonemap}
-                    onChange={(e) => updateSettings({ hdrTonemap: e.target.value })}
-                    className="w-full px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                  >
-                    <option value="renodrt">RenoDRT (Recommended)</option>
-                    <option value="renodx">RenoDX</option>
-                    <option value="aces">ACES</option>
-                    <option value="dice">DICE</option>
-                    <option value="reinhard">Reinhard</option>
-                    <option value="psychov">PsychoV</option>
-                    <option value="game">Game Native</option>
-                    <option value="off">Off</option>
-                  </select>
-                </label>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
+        {show("noTearing", "Swap-Chain Tearing", "no_tearing vrr flicker") && (
+          <SettingRow
+            label="Swap-Chain Tearing"
+            description="Controls DXGI tearing flag (LARP_NO_TEARING). Disable tearing if VRR flickers or borderless drops signal."
+            isModified={diff("noTearing")}
+            defaultLabel={base.noTearing}
+            onReset={() => updateSettings({ noTearing: base.noTearing })}
+          >
+            <ChoicePills
+              value={s.noTearing}
+              defaultValue={base.noTearing}
+              options={TEARING_OPTS}
+              onChange={(v) => updateSettings({ noTearing: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("backgroundFps", "Background FPS", "unfocused alt-tab throttle") && (
+          <SettingRow
+            label="Background FPS Cap"
+            description="Caps rendering rate while the game window is unfocused or alt-tabbed (LARP_UNFOCUSED_FPS)."
+            isModified={diff("backgroundFps")}
+            defaultLabel={base.backgroundFps}
+            onReset={() => updateSettings({ backgroundFps: base.backgroundFps })}
+          >
+            <ChoicePills
+              value={s.backgroundFps}
+              defaultValue={base.backgroundFps}
+              options={BG_FPS_OPTS}
+              onChange={(v) => updateSettings({ backgroundFps: v })}
+            />
+          </SettingRow>
+        )}
+      </SectionCard>
 
       {/* Card 2: Upscaling & DLSS */}
-      <div className="noir-panel rounded-2xl p-6 space-y-5">
-        <div>
-          <h3 className="text-[14px] font-semibold">Upscaling & DLSS</h3>
-          <p className="text-[12px] text-[#A39A8E] mt-0.5">
-            Super Resolution models (Presets M / L / K / J), sharpening, mip bias, and Ray Reconstruction.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-3 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Upscaler
-            </span>
-            <select
+      <SectionCard
+        title="Upscaling & DLSS"
+        description="Super Resolution upscaler, transformer presets (M / L / K / J), sharpening, mip bias, and Ray Reconstruction."
+        badge="Super Resolution"
+      >
+        {show("upscaler", "Upscaler", "dlss fsr xess ray reconstruction native") && (
+          <SettingRow
+            label="Upscaler"
+            description="Replaces the console title's internal scaler with NVIDIA DLSS, DLSS Ray Reconstruction, AMD FSR, or Intel XeSS."
+            f10Live
+            isModified={diff("upscaler")}
+            defaultLabel={base.upscaler}
+            onReset={() => updateSettings({ upscaler: base.upscaler })}
+          >
+            <ChoicePills
               value={upscalerLc === "native" ? "off" : upscalerLc}
-              onChange={(e) => updateSettings({ upscaler: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">In-Game Menu Default</option>
-              <option value="dlss">NVIDIA DLSS</option>
-              <option value="dlss-rr">NVIDIA DLSS Ray Reconstruction</option>
-              <option value="fsr">AMD FSR</option>
-              <option value="xess">Intel XeSS</option>
-              <option value="off">Native (Off)</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Upscaler Mode
-            </span>
-            <select
+              defaultValue={base.upscaler}
+              options={UPSCALER_OPTS}
+              onChange={(v) => updateSettings({ upscaler: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("upscalerMode", "Upscaler Mode", "quality balanced performance dlaa native") && (
+          <SettingRow
+            label="Upscaler Mode (Render Scale)"
+            description="Internal render resolution ratio before upscaling. Lower modes save substantial GPU time and VRAM."
+            f10Live
+            isModified={diff("upscalerMode")}
+            defaultLabel={base.upscalerMode}
+            onReset={() => updateSettings({ upscalerMode: base.upscalerMode })}
+          >
+            <ChoicePills
               value={s.upscalerMode}
-              onChange={(e) => updateSettings({ upscalerMode: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">In-Game Menu Default</option>
-              <option value="native">Native AA / DLAA (100%)</option>
-              <option value="ultra quality">Ultra Quality (77%)</option>
-              <option value="quality">Quality (67%)</option>
-              <option value="balanced">Balanced (58%)</option>
-              <option value="performance">Performance (50%)</option>
-              <option value="ultra performance">Ultra Performance (33%)</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              DLSS Model Preset
-            </span>
-            <select
+              defaultValue={base.upscalerMode}
+              options={UPSCALER_MODE_OPTS}
+              onChange={(v) => updateSettings({ upscalerMode: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("dlssPreset", "DLSS Model Preset", "preset m l k j transformer") && (
+          <SettingRow
+            label="DLSS Model Preset"
+            description="Selects NVIDIA's DLSS Super Resolution transformer model (LARP_DLSS_PRESET). K is NVIDIA's Quality default; M is its Performance default."
+            isModified={diff("dlssPreset")}
+            defaultLabel={base.dlssPreset.toUpperCase()}
+            onReset={() => updateSettings({ dlssPreset: base.dlssPreset })}
+            dimmed={!isDlss}
+          >
+            <ChoicePills
               disabled={!isDlss}
               value={s.dlssPreset.toLowerCase()}
-              onChange={(e) => updateSettings({ dlssPreset: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB] disabled:opacity-45"
-            >
-              <option value="default">Default (Preset M)</option>
-              <option value="m">Preset M (Fast Transformer · Perf Default)</option>
-              <option value="l">Preset L (Sharper Transformer · Ultra Perf)</option>
-              <option value="k">Preset K (Transformer · Best Quality)</option>
-              <option value="j">Preset J (Less Ghosting, More Flicker)</option>
-            </select>
-          </label>
-        </div>
-
-        <div className="grid grid-cols-2 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Upscaler Sharpening (NIS / FSR)
-            </span>
-            <select
-              value={s.upscalerSharpening}
-              onChange={(e) => updateSettings({ upscalerSharpening: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Default</option>
-              <option value="off">Off</option>
-              <option value="0.1">0.1</option>
-              <option value="0.2">0.2 (Subtle)</option>
-              <option value="0.3">0.3</option>
-              <option value="0.4">0.4</option>
-              <option value="0.5">0.5 (Medium)</option>
-              <option value="0.7">0.7</option>
-              <option value="1">1.0 (Max)</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Texture Sharpness Mip Bias
-            </span>
-            <select
-              value={s.textureBias}
-              onChange={(e) => updateSettings({ textureBias: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="auto">Auto (Adjusts by Render Scale)</option>
-              <option value="default">Title Default</option>
-              <option value="0">0 (Raw Title Bias)</option>
-              <option value="0.25">0.25</option>
-              <option value="0.5">0.50</option>
-              <option value="0.75">0.75</option>
-              <option value="1">1.00</option>
-            </select>
-          </label>
-        </div>
-
-        {isRr && (
-          <div className="p-4 rounded-xl bg-[#0F0E0C] border border-[#E4B86A]/25 space-y-3">
-            <div className="text-[12px] font-semibold text-[#F3D59B]">
-              DLSS Ray Reconstruction Options
-            </div>
-            <div className="grid grid-cols-3 gap-4">
-              <label className="space-y-1.5">
-                <span className="text-[11px] uppercase tracking-wider text-[#A39A8E]">
-                  RR Model Preset
-                </span>
-                <select
-                  value={s.rrPreset.toLowerCase()}
-                  onChange={(e) => updateSettings({ rrPreset: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-[#161411] border border-[#F5E8D0]/12 text-[12.5px] text-[#F5F1EB]"
-                >
-                  <option value="default">Auto (E Quality / F Perf)</option>
-                  <option value="d">Preset D</option>
-                  <option value="e">Preset E</option>
-                  <option value="f">Preset F</option>
-                </select>
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-[11px] uppercase tracking-wider text-[#A39A8E]">
-                  RR Render Scale
-                </span>
-                <select
-                  value={s.rrMode}
-                  onChange={(e) => updateSettings({ rrMode: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-[#161411] border border-[#F5E8D0]/12 text-[12.5px] text-[#F5F1EB]"
-                >
-                  <option value="default">Follow Upscaler Mode</option>
-                  <option value="native">Native (100%)</option>
-                  <option value="quality">Quality (67%)</option>
-                  <option value="balanced">Balanced (58%)</option>
-                  <option value="performance">Performance (50%)</option>
-                  <option value="ultra performance">Ultra Performance (33%)</option>
-                </select>
-              </label>
-              <label className="space-y-1.5">
-                <span className="text-[11px] uppercase tracking-wider text-[#A39A8E]">
-                  RR Opaque Denoiser Bypass
-                </span>
-                <select
-                  value={s.rrRtBlend}
-                  onChange={(e) => updateSettings({ rrRtBlend: e.target.value })}
-                  className="w-full px-3 py-2 rounded-xl bg-[#161411] border border-[#F5E8D0]/12 text-[12.5px] text-[#F5F1EB]"
-                >
-                  <option value="auto">Auto (Keep Game Denoiser)</option>
-                  <option value="off">Off (Keep Game Denoiser)</option>
-                  <option value="0.5">Half Temporal Cap (0.5)</option>
-                  <option value="0">Bypass (0 — Raw 1-Frame)</option>
-                </select>
-              </label>
-            </div>
-          </div>
+              defaultValue={base.dlssPreset}
+              options={DLSS_PRESET_OPTS}
+              onChange={(v) => updateSettings({ dlssPreset: v })}
+            />
+          </SettingRow>
         )}
-      </div>
+
+        {show("upscalerSharpening", "Upscaler Sharpening", "nis rcas sharpness") && (
+          <SettingRow
+            label="Upscaler Sharpening"
+            description="Post-upscale sharpening pass (NVIDIA Image Scaling under DLSS, RCAS under FSR)."
+            f10Live
+            isModified={diff("upscalerSharpening")}
+            defaultLabel={base.upscalerSharpening}
+            onReset={() => updateSettings({ upscalerSharpening: base.upscalerSharpening })}
+          >
+            <ChoicePills
+              value={s.upscalerSharpening}
+              defaultValue={base.upscalerSharpening}
+              options={SHARPEN_OPTS}
+              onChange={(v) => updateSettings({ upscalerSharpening: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("textureBias", "Texture Sharpness Mip Bias", "lod mip moire") && (
+          <SettingRow
+            label="Texture Sharpness Mip Bias"
+            description="Adjusts texture mip selection for the upscaler render scale. Auto keeps road and foliage textures sharp without shimmering."
+            f10Live
+            isModified={diff("textureBias")}
+            defaultLabel={base.textureBias}
+            onReset={() => updateSettings({ textureBias: base.textureBias })}
+          >
+            <ChoicePills
+              value={s.textureBias}
+              defaultValue={base.textureBias}
+              options={TEX_BIAS_OPTS}
+              onChange={(v) => updateSettings({ textureBias: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("rrPreset", "RR Model Preset", "ray reconstruction d e f") && (
+          <SettingRow
+            label="Ray Reconstruction Preset"
+            description="DLSS Ray Reconstruction transformer model (active when Upscaler is set to DLSS Ray Reconstruction)."
+            f10Live
+            isModified={diff("rrPreset")}
+            defaultLabel={base.rrPreset}
+            onReset={() => updateSettings({ rrPreset: base.rrPreset })}
+            dimmed={!isRr}
+          >
+            <ChoicePills
+              value={s.rrPreset.toLowerCase()}
+              defaultValue={base.rrPreset}
+              options={RR_PRESET_OPTS}
+              onChange={(v) => updateSettings({ rrPreset: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("rrMode", "RR Render Scale", "ray reconstruction scale") && (
+          <SettingRow
+            label="Ray Reconstruction Render Scale"
+            description="Independent internal render scale while DLSS Ray Reconstruction is active."
+            f10Live
+            isModified={diff("rrMode")}
+            defaultLabel={base.rrMode}
+            onReset={() => updateSettings({ rrMode: base.rrMode })}
+            dimmed={!isRr}
+          >
+            <ChoicePills
+              value={s.rrMode}
+              defaultValue={base.rrMode}
+              options={RR_SCALE_OPTS}
+              onChange={(v) => updateSettings({ rrMode: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("rrRtBlend", "RR Opaque Denoiser Bypass", "ray reconstruction denoiser boil") && (
+          <SettingRow
+            label="RR Opaque Denoiser Bypass"
+            description="Keep Auto/Off to preserve the game's filtered RT denoiser and avoid 1-spp specular boil; 0 or 0.5 are experimental."
+            isModified={diff("rrRtBlend")}
+            defaultLabel={base.rrRtBlend}
+            onReset={() => updateSettings({ rrRtBlend: base.rrRtBlend })}
+            dimmed={!isRr}
+          >
+            <ChoicePills
+              value={s.rrRtBlend}
+              defaultValue={base.rrRtBlend}
+              options={RR_BLEND_OPTS}
+              onChange={(v) => updateSettings({ rrRtBlend: v })}
+            />
+          </SettingRow>
+        )}
+      </SectionCard>
 
       {/* Card 3: Frame Generation & Low Latency */}
-      <div className="noir-panel rounded-2xl p-6 space-y-5">
-        <div>
-          <h3 className="text-[14px] font-semibold">Frame Generation & Low Latency</h3>
-          <p className="text-[12px] text-[#A39A8E] mt-0.5">
-            DLSS / FSR / MVFG frame generation, dynamic multipliers, NVIDIA Reflex, and experimental Reflex 2 Frame Warp.
-          </p>
-        </div>
-
-        <div className="grid grid-cols-3 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Frame Generation
-            </span>
-            <select
+      <SectionCard
+        title="Frame Generation & Low Latency"
+        description="Interpolated frame generation, dynamic multipliers, NVIDIA Reflex, and experimental Reflex 2 Frame Warp."
+        badge="FG & Reflex"
+      >
+        {show("frameGen", "Frame Generation", "2x 3x 4x 5x 6x fg mfg") && (
+          <SettingRow
+            label="Frame Generation"
+            description="Generates intermediate frames between rendered frames. Requires DLSS, FSR, or MVFG."
+            f10Live
+            isModified={diff("frameGen")}
+            defaultLabel={base.frameGen}
+            onReset={() => updateSettings({ frameGen: base.frameGen })}
+          >
+            <ChoicePills
               value={s.frameGen}
-              onChange={(e) => updateSettings({ frameGen: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">In-Game Menu Default</option>
-              <option value="off">Off</option>
-              <option value="2x">2× Frame Generation</option>
-              <option value="3x">3× Multi-Frame Gen</option>
-              <option value="4x">4× Multi-Frame Gen</option>
-              <option value="5x">5× Multi-Frame Gen</option>
-              <option value="6x">6× Multi-Frame Gen</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Frame Generator
-            </span>
-            <select
+              defaultValue={base.frameGen}
+              options={FG_OPTS}
+              onChange={(v) => updateSettings({ frameGen: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("frameGenerator", "Frame Generator", "dlss skodar fsr mvfg") && (
+          <SettingRow
+            label="Frame Generator Backend"
+            description="Selects which frame generation engine runs when Frame Generation is enabled."
+            f10Live
+            isModified={diff("frameGenerator")}
+            defaultLabel={base.frameGenerator}
+            onReset={() => updateSettings({ frameGenerator: base.frameGenerator })}
+          >
+            <ChoicePills
               value={s.frameGenerator}
-              onChange={(e) => updateSettings({ frameGenerator: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">Auto (DLSS on NVIDIA, else FSR)</option>
-              <option value="dlss">NVIDIA DLSS (Streamline)</option>
-              <option value="skodar">Skodar (NVIDIA, Restart Required)</option>
-              <option value="fsr">AMD FSR FG</option>
-              <option value="mvfg">MVFG (Universal, up to 6×)</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              NVIDIA Reflex (Low Latency)
-            </span>
-            <select
+              defaultValue={base.frameGenerator}
+              options={FG_GEN_OPTS}
+              onChange={(v) => updateSettings({ frameGenerator: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("reflex", "NVIDIA Reflex", "low latency boost") && (
+          <SettingRow
+            label="NVIDIA Reflex (Low Latency)"
+            description="Starts each frame's simulation as late as possible to minimize input latency on NVIDIA GPUs."
+            f10Live
+            isModified={diff("reflex")}
+            defaultLabel={base.reflex}
+            onReset={() => updateSettings({ reflex: base.reflex })}
+          >
+            <ChoicePills
               value={s.reflex}
-              onChange={(e) => updateSettings({ reflex: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="default">In-Game Menu Default</option>
-              <option value="off">Off</option>
-              <option value="on">On</option>
-              <option value="boost">On + Boost</option>
-            </select>
-          </label>
-        </div>
+              defaultValue={base.reflex}
+              options={REFLEX_OPTS}
+              onChange={(v) => updateSettings({ reflex: v })}
+            />
+          </SettingRow>
+        )}
 
-        <div className="grid grid-cols-3 gap-4">
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              Dynamic FG Target (DLSS)
-            </span>
-            <select
+        {show("fgTarget", "Dynamic FG Target", "dynamic frame gen fps") && (
+          <SettingRow
+            label="Dynamic Frame Generation Target (DLSS)"
+            description="Automatically adjusts the DLSS FG multiplier to hit your target FPS instead of locking a fixed multiplier."
+            isModified={diff("fgTarget")}
+            defaultLabel={base.fgTarget}
+            onReset={() => updateSettings({ fgTarget: base.fgTarget })}
+          >
+            <ChoicePills
               value={s.fgTarget}
-              onChange={(e) => updateSettings({ fgTarget: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="off">Off (Fixed Multiplier)</option>
-              <option value="auto">Dynamic (Up to FPS Cap)</option>
-              <option value="60">Dynamic: 60 FPS</option>
-              <option value="90">Dynamic: 90 FPS</option>
-              <option value="120">Dynamic: 120 FPS</option>
-              <option value="144">Dynamic: 144 FPS</option>
-              <option value="165">Dynamic: 165 FPS</option>
-              <option value="200">Dynamic: 200 FPS</option>
-              <option value="240">Dynamic: 240 FPS</option>
-              <option value="360">Dynamic: 360 FPS</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              FG Minimum Base FPS
-            </span>
-            <select
-              value={s.fgMinFps}
-              onChange={(e) => updateSettings({ fgMinFps: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="off">Off (Keep Multiplier)</option>
-              <option value="30">At least 30 FPS</option>
-              <option value="40">At least 40 FPS</option>
-              <option value="45">At least 45 FPS</option>
-              <option value="50">At least 50 FPS</option>
-              <option value="60">At least 60 FPS</option>
-              <option value="80">At least 80 FPS</option>
-              <option value="100">At least 100 FPS</option>
-              <option value="120">At least 120 FPS</option>
-            </select>
-          </label>
-          <label className="space-y-1.5">
-            <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-              HUD Mask (HUD-Less FG)
-            </span>
-            <select
-              value={s.fgHudless}
-              onChange={(e) => updateSettings({ fgHudless: e.target.value })}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-            >
-              <option value="auto">Auto (On except FSR)</option>
-              <option value="on">On (Sharper Reticle & Minimap)</option>
-              <option value="off">Off</option>
-            </select>
-          </label>
-        </div>
+              defaultValue={base.fgTarget}
+              options={FG_TARGET_OPTS}
+              onChange={(v) => updateSettings({ fgTarget: v })}
+            />
+          </SettingRow>
+        )}
 
-        <div className="divide-y divide-[#F5E8D0]/[0.06] pt-1 border-t border-[#F5E8D0]/[0.06]">
-          <ToggleRow
-            checked={s.streamline}
-            onChange={(v) => updateSettings({ streamline: v })}
+        {show("fgMinFps", "FG Minimum Base FPS", "min fps floor latency") && (
+          <SettingRow
+            label="FG Minimum Base FPS"
+            description="Lowers the active FG multiplier if needed so the game itself never renders below this real base frame rate."
+            isModified={diff("fgMinFps")}
+            defaultLabel={base.fgMinFps}
+            onReset={() => updateSettings({ fgMinFps: base.fgMinFps })}
+          >
+            <ChoicePills
+              value={s.fgMinFps}
+              defaultValue={base.fgMinFps}
+              options={FG_MIN_FPS_OPTS}
+              onChange={(v) => updateSettings({ fgMinFps: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("fgHudless", "HUD Mask", "hudless reticle minimap") && (
+          <SettingRow
+            label="HUD Mask for Frame Generation"
+            description="Separates the HUD from generated frames so crosshairs, text, and minimap don't smear or ghost."
+            isModified={diff("fgHudless")}
+            defaultLabel={base.fgHudless}
+            onReset={() => updateSettings({ fgHudless: base.fgHudless })}
+          >
+            <ChoicePills
+              value={s.fgHudless}
+              defaultValue={base.fgHudless}
+              options={FG_HUDLESS_OPTS}
+              onChange={(v) => updateSettings({ fgHudless: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("streamline", "NVIDIA Streamline Backend", "sl.interposer") && (
+          <ToggleSettingRow
             label="NVIDIA Streamline Backend"
-            hint="Uses Streamline interposer for DLSS Frame Generation when installed"
+            description="Routes DLSS Frame Generation through NVIDIA's Streamline interposer when installed in bin\\streamline."
+            checked={s.streamline}
+            defaultValue={base.streamline}
+            onChange={(v) => updateSettings({ streamline: v })}
           />
-          <ToggleRow
+        )}
+
+        {show("mfgUnlocker", "MFG Unlocker", "rtx 20 30 40 multi frame gen") && (
+          <ToggleSettingRow
+            label="MFG Unlocker (RTX 20 / 30 / 40)"
+            description="Enables Multi-Frame Gen unlock on RTX 40 (RTX 20/30 also require a DLL in bin\\mfg). Auto-selects DLSS + Streamline."
             checked={s.mfgUnlocker}
+            defaultValue={base.mfgUnlocker}
             onChange={(v) =>
               updateSettings({
                 mfgUnlocker: v,
                 ...(v ? { streamline: true, frameGenerator: "dlss" } : {}),
               })
             }
-            label="MFG Unlocker (RTX 20 / 30 / 40)"
-            hint="Enables Multi-Frame Gen unlock on RTX 40 (RTX 20/30 also need bin\\mfg DLL). Takes effect next launch."
           />
-          <ToggleRow
-            checked={s.frameWarp}
-            onChange={(v) => updateSettings({ frameWarp: v })}
+        )}
+
+        {show("frameWarp", "Reflex 2 Frame Warp", "experimental latewarp") && (
+          <ToggleSettingRow
             label="Reflex 2 Frame Warp (Experimental)"
-            hint="Very experimental — warps the camera before native present; can stutter or crash with FG. Uses native backend automatically."
+            description="Very experimental — warps the camera right before native present. Can stutter or crash with FG; automatically uses the native backend."
+            checked={s.frameWarp}
+            defaultValue={base.frameWarp}
+            onChange={(v) => updateSettings({ frameWarp: v })}
           />
-        </div>
-      </div>
+        )}
+      </SectionCard>
+
+      {/* Card 4: Native HDR10 */}
+      <SectionCard
+        title="Native HDR10"
+        description="HDR10 swap-chain output and RenoDRT / RenoDX tone mapping. Zero overhead when HDR10 is Off."
+        badge={s.hdr ? "HDR Active" : "HDR Off"}
+        dimmed={!s.hdr}
+      >
+        {show("hdr", "Native HDR10 Output", "hdr10 wide gamut") && (
+          <ToggleSettingRow
+            label="Native HDR10 Output"
+            description="Enables 10-bit HDR10 output and unlocks the title's internal HDR menu."
+            checked={s.hdr}
+            defaultValue={base.hdr}
+            onChange={(v) => updateSettings({ hdr: v })}
+          />
+        )}
+
+        {show("hdrAuto", "Auto-Toggle Windows HDR", "hdrauto") && (
+          <ToggleSettingRow
+            label="Auto-Toggle Windows HDR"
+            description="Automatically switches Windows HDR on when launching and restores SDR on exit."
+            checked={s.hdrAuto}
+            defaultValue={base.hdrAuto}
+            onChange={(v) => updateSettings({ hdrAuto: v })}
+            dimmed={!s.hdr}
+          />
+        )}
+
+        {show("hdrPaperWhite", "HDR Paper White", "nits brightness") && (
+          <SliderSettingRow
+            label="HDR Paper White (UI & Scene Reference)"
+            description="Target white luminance in nits (150–250 typical; 203 is ITU reference)."
+            value={s.hdrPaperWhite}
+            defaultValue={base.hdrPaperWhite}
+            min={80}
+            max={400}
+            step={10}
+            formatValue={(v) => `${v} nits`}
+            onChange={(v) => updateSettings({ hdrPaperWhite: v })}
+            dimmed={!s.hdr}
+          />
+        )}
+
+        {show("hdrMaxNits", "HDR Peak Brightness", "nits max luminance") && (
+          <SettingRow
+            label="HDR Peak Brightness"
+            description="Maximum highlight brightness the tone mapper targets."
+            isModified={diff("hdrMaxNits")}
+            defaultLabel={base.hdrMaxNits}
+            onReset={() => updateSettings({ hdrMaxNits: base.hdrMaxNits })}
+            dimmed={!s.hdr}
+          >
+            <ChoicePills
+              value={s.hdrMaxNits}
+              defaultValue={base.hdrMaxNits}
+              options={HDR_NITS_OPTS}
+              onChange={(v) => updateSettings({ hdrMaxNits: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("hdrTonemap", "HDR Tonemapper", "renodrt renodx aces dice") && (
+          <SettingRow
+            label="HDR Tonemapper"
+            description="Tone-mapping curve applied before the HUD in HDR10 mode."
+            f10Live
+            isModified={diff("hdrTonemap")}
+            defaultLabel={base.hdrTonemap}
+            onReset={() => updateSettings({ hdrTonemap: base.hdrTonemap })}
+            dimmed={!s.hdr}
+          >
+            <ChoicePills
+              value={s.hdrTonemap}
+              defaultValue={base.hdrTonemap}
+              options={HDR_TONEMAP_OPTS}
+              onChange={(v) => updateSettings({ hdrTonemap: v })}
+            />
+          </SettingRow>
+        )}
+      </SectionCard>
     </div>
   );
 }
