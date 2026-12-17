@@ -19,13 +19,21 @@ export interface RuntimeSettings {
   borderless: boolean;
   upscaler: string;
   upscalerMode: string;
+  upscalerSharpening: string;
+  textureBias: string;
   dlssPreset: string;
+  rrMode: string;
+  rrPreset: string;
+  rrRtBlend: string;
   streamline: boolean;
   frameGen: string;
   frameGenerator: string;
   fgHudless: string;
+  fgTarget: string;
+  fgMinFps: string;
+  mfgUnlocker: boolean;
   reflex: string;
-  reflex2: string;
+  frameWarp: boolean;
   hdr: boolean;
   hdrAuto: boolean;
   hdrPaperWhite: number;
@@ -376,7 +384,11 @@ export const PROFILE_PRESETS: Record<string, ProfilePresetBundle> = {
       fpsCap: "60",
       upscaler: "dlss-rr",
       upscalerMode: "balanced",
-      dlssPreset: "k",
+      upscalerSharpening: "0.2",
+      dlssPreset: "m",
+      rrMode: "balanced",
+      rrPreset: "default",
+      rrRtBlend: "off",
       streamline: true,
       frameGen: "2x",
       frameGenerator: "dlss",
