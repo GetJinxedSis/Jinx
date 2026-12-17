@@ -12,7 +12,6 @@ import {
   FileArchive,
   Trash2,
   FolderOpen,
-  Plus,
   RefreshCw,
   Gamepad2,
   Monitor,
@@ -27,6 +26,8 @@ import {
   RotateCcw,
   Upload,
   Bookmark,
+  Search,
+  Filter,
 } from "lucide-react";
 import {
   GameSettingsIni,
@@ -41,52 +42,21 @@ import {
   TelemetrySample,
   TelemetrySummary,
 } from "./types";
+import { computeModifiedCounts } from "./presets";
 import { GameSettingsPanel } from "./components/GameSettingsPanel";
 import { ControlsPanel } from "./components/ControlsPanel";
 import { SystemHealthCard } from "./components/SystemHealthCard";
 import { ScreenshotsPanel } from "./components/ScreenshotsPanel";
 import { DisplayPanel } from "./components/DisplayPanel";
+import {
+  InputAudioPanel,
+  PerfEnvPanel,
+  StartupPanel,
+  VisualsPanel,
+} from "./components/ConfigurePanels";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
 type ConfigSection = "startup" | "display" | "visuals" | "ingame" | "input" | "keybinds" | "memory";
-
-function NoirToggle({
-  checked,
-  onChange,
-  label,
-  hint,
-}: {
-  checked: boolean;
-  onChange: (v: boolean) => void;
-  label: string;
-  hint?: string;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(!checked)}
-      className="flex items-center justify-between gap-4 w-full text-left py-2.5 px-3 rounded-xl hover:bg-[#F5E8D0]/[0.04] transition-colors cursor-pointer"
-    >
-      <div>
-        <div className="text-[13px] font-medium text-[#F5F1EB]">{label}</div>
-        {hint && <div className="text-[11.5px] text-[#A39A8E] mt-0.5">{hint}</div>}
-      </div>
-      <div
-        className={`w-10 h-5.5 rounded-full p-0.5 transition-colors flex items-center shrink-0 ${
-          checked
-            ? "bg-gradient-to-r from-[#E4B86A] to-[#C28D38]"
-            : "bg-[#26221E] border border-[#F5E8D0]/10"
-        }`}
-      >
-        <div
-          className={`w-4.5 h-4.5 rounded-full transition-transform ${
-            checked ? "translate-x-4.5 bg-[#0B0A09]" : "translate-x-0 bg-[#A39A8E]"
-          }`}
-        />
-      </div>
-    </button>
-  );
-}
 
 function SparklineChart({
   title,
@@ -210,6 +180,14 @@ export default function App() {
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [presetName, setPresetName] = useState("");
   const [settingsSyncVer, setSettingsSyncVer] = useState(0);
+  const [cfgSearch, setCfgSearch] = useState("");
+  const [modifiedOnly, setModifiedOnly] = useState(false);
+  const [ingameModifiedCount, setIngameModifiedCount] = useState(0);
+
+  const modCounts = useMemo(
+    () => (cfg ? computeModifiedCounts(cfg, ingameModifiedCount) : null),
+    [cfg, ingameModifiedCount]
+  );
 
   const notify = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToast({ text, kind });
@@ -457,11 +435,19 @@ export default function App() {
               <button
                 key={id}
                 onClick={() => setTab(id)}
-                className={`relative px-4 py-2 text-[13px] font-medium transition-colors cursor-pointer ${
+                className={`relative px-4 py-2 text-[13px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
                   active ? "text-[#F5F1EB]" : "text-[#9C9387] hover:text-[#E7DFD3]"
                 }`}
               >
-                {label}
+                <span>{label}</span>
+                {id === "configure" && modCounts && modCounts.total > 0 && (
+                  <span
+                    title={`${modCounts.total} setting${modCounts.total > 1 ? "s" : ""} modified from ${activeProfile.name} preset`}
+                    className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B]"
+                  >
+                    {modCounts.total}
+                  </span>
+                )}
                 {active && (
                   <span className="absolute left-3 right-3 -bottom-[11px] h-[2px] bg-gradient-to-r from-transparent via-[#E4B86A] to-transparent" />
                 )}
@@ -641,20 +627,89 @@ export default function App() {
                     ["keybinds", "Keybinds", Keyboard],
                     ["memory", "Perf & Env", ShieldCheck],
                   ] as [ConfigSection, string, typeof Monitor][]
-                ).map(([sec, label, Icon]) => (
-                  <button
-                    key={sec}
-                    onClick={() => setCfgSec(sec)}
-                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
-                      cfgSec === sec
-                        ? "bg-[#E4B86A] text-[#0B0A09]"
-                        : "text-[#A39A8E] hover:text-[#F5F1EB]"
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                    {label}
-                  </button>
-                ))}
+                ).map(([sec, label, Icon]) => {
+                  const modCount = modCounts ? modCounts[sec] : 0;
+                  const active = cfgSec === sec;
+                  return (
+                    <button
+                      key={sec}
+                      onClick={() => setCfgSec(sec)}
+                      title={
+                        modCount > 0
+                          ? `${modCount} modified setting${modCount > 1 ? "s" : ""} from ${activeProfile.name} preset`
+                          : undefined
+                      }
+                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#E4B86A] text-[#0B0A09]"
+                          : "text-[#A39A8E] hover:text-[#F5F1EB]"
+                      }`}
+                    >
+                      <Icon className="w-3.5 h-3.5" />
+                      <span>{label}</span>
+                      {modCount > 0 && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                            active
+                              ? "bg-[#0B0A09]/20 text-[#0B0A09]"
+                              : "bg-[#E4B86A]/20 text-[#F3D59B] border border-[#E4B86A]/40"
+                          }`}
+                        >
+                          {modCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Search, Modified Filter & Legend Bar */}
+            <div className="noir-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
+                <div className="relative flex-1 max-w-xs">
+                  <Search className="w-3.5 h-3.5 text-[#8E8579] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    placeholder="Filter settings (e.g. dlss, hdr, dlc, threads)..."
+                    value={cfgSearch}
+                    onChange={(e) => setCfgSearch(e.target.value)}
+                    className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB]"
+                  />
+                  {cfgSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setCfgSearch("")}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModifiedOnly((v) => !v)}
+                  className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    modifiedOnly
+                      ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold"
+                      : "bg-[#0F0E0C] text-[#C8BFB3] border-[#F5E8D0]/12 hover:border-[#E4B86A]/40"
+                  }`}
+                >
+                  <Filter className="w-3 h-3" />
+                  Modified Only{modCounts && modCounts.total > 0 ? ` (${modCounts.total})` : ""}
+                </button>
+              </div>
+              <div className="flex items-center gap-3 text-[11px] text-[#8E8579]">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[#E4B86A]" />
+                  Preset default ({activeProfile.name})
+                </span>
+                <span className="flex items-center gap-1">
+                  <span className="px-1 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300 font-mono text-[9.5px]">
+                    F10 Live
+                  </span>
+                  Editable in-game
+                </span>
               </div>
             </div>
 
@@ -750,143 +805,23 @@ export default function App() {
               </div>
             </div>
 
-            {cfgSec === "ingame" && (
-              <GameSettingsPanel
-                cfg={cfg}
-                syncVersion={settingsSyncVer}
-                notify={notify}
-              />
-            )}
-            {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
-
             {cfgSec === "startup" && (
-              <div className="space-y-4">
-                <div className="noir-panel rounded-2xl p-6 space-y-5">
-                  <div>
-                    <h3 className="text-[14px] font-semibold">Boot, Logos & Startup Movies</h3>
-                    <p className="text-[12px] text-[#A39A8E] mt-0.5">
-                      Control boot logo skipping and Bink movie playback when launching the title.
-                    </p>
-                  </div>
-                  <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                    <NoirToggle
-                      checked={cfg.settings.skipToIis}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, skipToIis: v } }))
-                      }
-                      label="Skip Boot Logos & Legal Screens (-skipToIIS)"
-                      hint="Jumps straight past startup logos to the title screen (recommended)"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.screenOverlay}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, screenOverlay: v } }))
-                      }
-                      label="In-Game Performance & Settings Overlay (F9 / F10)"
-                      hint="Disable to hide the runtime HUD and in-game settings menu"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.vise}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, vise: v } }))
-                      }
-                      label="VISE Integration (LARP_VISE)"
-                      hint="Enables VISE loader integration when present in bin\\mods"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.firstPerson}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, firstPerson: v } }))
-                      }
-                      label="Start in First-Person View (F7)"
-                      hint="Opt-in first-person camera on foot and driving (toggleable live with F7)"
-                    />
-                  </div>
-                  <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
-                    <label className="space-y-1.5 block max-w-md">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        Startup Movies / Bink Skip
-                      </span>
-                      <select
-                        value={cfg.settings.movies}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, movies: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
-                      >
-                        <option value="off">Play All Movies</option>
-                        <option value="intro">Skip Intro Movie (Recommended)</option>
-                        <option value="once">Skip Bink Movies Once (LARP_SKIP_BINK=1)</option>
-                        <option value="all">Skip All Bink Movies (LARP_SKIP_BINK=all)</option>
-                      </select>
-                    </label>
-                  </div>
-                </div>
-
-                <div className="noir-panel rounded-2xl p-6 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <h3 className="text-[14px] font-semibold">Owned Add-Ons & DLC (LARP_OWNED)</h3>
-                      <p className="text-[12px] text-[#A39A8E] mt-0.5">
-                        Opt-in entitlements — only activates content already present in your game files.
-                      </p>
-                    </div>
-                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-[#E4B86A]/10 border border-[#E4B86A]/25 text-[#F3D59B]">
-                      Opt-in
-                    </span>
-                  </div>
-                  <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                    <NoirToggle
-                      checked={cfg.settings.dlcUltimateEdition}
-                      onChange={(v) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, dlcUltimateEdition: v },
-                        }))
-                      }
-                      label="Ultimate Edition Add-On"
-                      hint="Store ID: 9PN4LLBR8RCH"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.dlcViceCityPack}
-                      onChange={(v) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, dlcViceCityPack: v },
-                        }))
-                      }
-                      label="Vice City Pack"
-                      hint="Store ID: 9PLVSSH8849X"
-                    />
-                  </div>
-                  <label className="space-y-1.5 block pt-2 border-t border-[#F5E8D0]/[0.08]">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Additional Store Product IDs (comma-separated)
-                    </span>
-                    <input
-                      type="text"
-                      placeholder="e.g. 9PN4LLBR8RCH, 9PLVSSH8849X"
-                      value={cfg.settings.ownedAddons}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, ownedAddons: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] font-mono text-[#F5F1EB]"
-                    />
-                  </label>
-                </div>
-              </div>
+              <StartupPanel
+                cfg={cfg}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                updateSettings={(patch) =>
+                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
+                }
+              />
             )}
 
             {cfgSec === "display" && (
               <DisplayPanel
                 cfg={cfg}
                 monitors={monitors}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
                 updateSettings={(patch) =>
                   updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
                 }
@@ -894,553 +829,53 @@ export default function App() {
             )}
 
             {cfgSec === "visuals" && (
-              <div className="noir-panel rounded-2xl p-6 space-y-5">
-                <div className="grid grid-cols-3 gap-4">
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      RT Ultra Mode
-                    </span>
-                    <select
-                      value={cfg.settings.rtUltra}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, rtUltra: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                    >
-                      <option value="off">Off (Default)</option>
-                      <option value="auto">Auto (Crisp)</option>
-                      <option value="crisp">Crisp</option>
-                      <option value="max">Max</option>
-                      <option value="raw">Raw</option>
-                      <option value="rr">Ray Reconstruction</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      Experimental RT Passes
-                    </span>
-                    <select
-                      value={cfg.settings.rtExperimental}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, rtExperimental: e.target.value },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                    >
-                      <option value="off">Off (Safe Default)</option>
-                      <option value="default">Auto (&gt;8 GB NVIDIA)</option>
-                      <option value="on">Force On</option>
-                    </select>
-                  </label>
-                  <label className="space-y-1.5">
-                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                      RT Q3 Probes
-                    </span>
-                    <select
-                      value={cfg.settings.rtProbes}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, rtProbes: Number(e.target.value) },
-                        }))
-                      }
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                    >
-                      <option value={8}>8 Probes (Fastest)</option>
-                      <option value={16}>16 Probes (Light)</option>
-                      <option value={32}>32 Probes (Balanced)</option>
-                    </select>
-                  </label>
-                </div>
+              <VisualsPanel
+                cfg={cfg}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                updateSettings={(patch) =>
+                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
+                }
+              />
+            )}
 
-                <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                  <NoirToggle
-                    checked={cfg.settings.aniso16}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, aniso16: v } }))
-                    }
-                    label="16× Anisotropic Filtering"
-                    hint="Crisper ground and road textures at oblique angles"
-                  />
-                  <NoirToggle
-                    checked={cfg.settings.hairShadows}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, hairShadows: v } }))
-                    }
-                    label="Hair Tile Shadows"
-                    hint="Keeps D3D12 hair shadow shader accuracy fix enabled"
-                  />
-                  <NoirToggle
-                    checked={cfg.settings.weatherFix}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, weatherFix: v } }))
-                    }
-                    label="Weather & Atmosphere Fix"
-                    hint="Keeps volumetric weather translation fixes enabled"
-                  />
-                  <NoirToggle
-                    checked={cfg.settings.depthOfField}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, depthOfField: v } }))
-                    }
-                    label="Depth of Field"
-                    hint="Disable to skip DoF post-process pipelines for sharper distant visuals"
-                  />
-                  <NoirToggle
-                    checked={cfg.settings.darkEdges}
-                    onChange={(v) =>
-                      updateCfg((p) => ({ ...p, settings: { ...p.settings, darkEdges: v } }))
-                    }
-                    label="Screen Vignette (Dark Edges)"
-                    hint="Disable to remove darkened corners in both SDR and HDR"
-                  />
-                </div>
-                <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
-                  <label className="space-y-1.5 block max-w-md">
-                    <span className="text-[12px] text-[#A39A8E]">
-                      View Distance / Object Detail Scale ({cfg.settings.viewDistance.toFixed(2)}×)
-                    </span>
-                    <input
-                      type="range"
-                      min={0.75}
-                      max={1.5}
-                      step={0.05}
-                      value={cfg.settings.viewDistance}
-                      onChange={(e) =>
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: { ...p.settings, viewDistance: Number(e.target.value) },
-                        }))
-                      }
-                      className="w-full accent-[#E4B86A]"
-                    />
-                  </label>
-                </div>
-              </div>
+            {cfgSec === "ingame" && (
+              <GameSettingsPanel
+                cfg={cfg}
+                syncVersion={settingsSyncVer}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                onModifiedCountChange={setIngameModifiedCount}
+                notify={notify}
+              />
             )}
 
             {cfgSec === "input" && (
-              <div className="space-y-4">
-                <div className="noir-panel rounded-2xl p-6 space-y-5">
-                  <div className="grid grid-cols-3 gap-4">
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        Button Prompts
-                      </span>
-                      <select
-                        value={cfg.settings.prompts === "kbm" ? "keys" : cfg.settings.prompts}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, prompts: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="auto">Auto-Detect</option>
-                        <option value="xbox">Xbox</option>
-                        <option value="playstation">PlayStation</option>
-                        <option value="keys">Keyboard & Mouse</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        DualSense Trigger Strength
-                      </span>
-                      <select
-                        value={cfg.settings.dsTriggerStrength}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, dsTriggerStrength: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="strong">Strong</option>
-                        <option value="medium">Medium</option>
-                        <option value="weak">Weak</option>
-                        <option value="off">Off</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        Trigger Rumble Style
-                      </span>
-                      <select
-                        value={cfg.settings.dsTriggerRumble}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, dsTriggerRumble: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="vibration">Vibration (Default)</option>
-                        <option value="wall">Resistance Wall</option>
-                      </select>
-                    </label>
-                  </div>
-                  <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                    <NoirToggle
-                      checked={cfg.settings.darnerMouse}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, darnerMouse: v } }))
-                      }
-                      label="Direct Mouse & Keyboard Mode (LARP_CONTROLS=mnk)"
-                      hint="Forces native mouse/keyboard control profile at startup"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.mouseConfine}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, mouseConfine: v } }))
-                      }
-                      label="Confine Mouse to Game Window"
-                      hint="Prevents cursor from drifting onto secondary monitors"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.dsTriggers}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, dsTriggers: v } }))
-                      }
-                      label="DualSense Adaptive Triggers"
-                      hint="Enables native resistance effects on PS5 controllers"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.dsHaptics}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, dsHaptics: v } }))
-                      }
-                      label="DualSense Haptics"
-                      hint={`Gain: ${cfg.settings.dsHapticsGain} dB`}
-                    />
-                  </div>
-                  {cfg.settings.dsHaptics && (
-                    <label className="block space-y-1.5 pt-1">
-                      <span className="text-[12px] text-[#A39A8E]">
-                        Haptics Gain ({cfg.settings.dsHapticsGain} dB)
-                      </span>
-                      <input
-                        type="range"
-                        min={0}
-                        max={40}
-                        step={2}
-                        value={cfg.settings.dsHapticsGain}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, dsHapticsGain: Number(e.target.value) },
-                          }))
-                        }
-                        className="w-full accent-[#E4B86A]"
-                      />
-                    </label>
-                  )}
-                </div>
-
-                <div className="noir-panel rounded-2xl p-6 space-y-4">
-                  <h3 className="text-[14px] font-semibold">Audio Engine</h3>
-                  <div className="grid grid-cols-2 gap-4">
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        WASAPI Audio Buffer
-                      </span>
-                      <select
-                        value={cfg.settings.audioBuffer}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, audioBuffer: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="default">Default</option>
-                        <option value="low">Low (40 ms)</option>
-                        <option value="medium">Medium (80 ms)</option>
-                        <option value="high">High (120 ms — Anti-Crackle)</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        DualSense Lightbar
-                      </span>
-                      <select
-                        value={cfg.settings.dsLightbar}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, dsLightbar: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="game">Game Controlled</option>
-                        <option value="off">Off</option>
-                        <option value="white">White</option>
-                        <option value="blue">Blue</option>
-                        <option value="amber">Amber</option>
-                      </select>
-                    </label>
-                  </div>
-                  <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                    <NoirToggle
-                      checked={cfg.settings.audioPriority}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, audioPriority: v } }))
-                      }
-                      label="Audio Thread Priority Boost"
-                      hint="Keeps audio decode & mixing above background shader compilation"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.audioReverb}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, audioReverb: v } }))
-                      }
-                      label="Spatial Audio Reverb"
-                      hint="Disable to reduce CPU audio DSP overhead"
-                    />
-                  </div>
-                </div>
-              </div>
+              <InputAudioPanel
+                cfg={cfg}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                updateSettings={(patch) =>
+                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
+                }
+              />
             )}
 
+            {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
+
             {cfgSec === "memory" && (
-              <div className="space-y-4">
-                <div className="noir-panel rounded-2xl p-6 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[14px] font-semibold">Shader Compilation, CPU & Stability</h3>
-                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-[#E4B86A]/10 border border-[#E4B86A]/25 text-[#F3D59B]">
-                      Engine Tuning
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-4">
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        Shader Compile Threads
-                      </span>
-                      <select
-                        value={cfg.settings.compileThreads}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, compileThreads: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="default">Auto (RAM-Safe Default)</option>
-                        <option value="low">Low (25% CPU)</option>
-                        <option value="medium">Medium (50% CPU)</option>
-                        <option value="6">6 Threads</option>
-                        <option value="8">8 Threads</option>
-                        <option value="high">High (75% CPU)</option>
-                        <option value="max">Max (All Threads)</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        CPU Core Policy
-                      </span>
-                      <select
-                        value={cfg.settings.cpuCores}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, cpuCores: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="fast">Fast (Hybrid-Aware Default)</option>
-                        <option value="free">Free (OS Scheduler)</option>
-                        <option value="title">Title Default</option>
-                      </select>
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
-                        Pipeline Wait Budget
-                      </span>
-                      <select
-                        value={cfg.settings.pipelineWait}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, pipelineWait: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="full">Full (Wait for Shaders)</option>
-                        <option value="8">8 ms Max Wait</option>
-                        <option value="16">16 ms Max Wait</option>
-                        <option value="32">32 ms Max Wait</option>
-                      </select>
-                    </label>
-                  </div>
-                  <div className="divide-y divide-[#F5E8D0]/[0.06]">
-                    <NoirToggle
-                      checked={cfg.settings.nvapiCvv}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, nvapiCvv: v } }))
-                      }
-                      label="NVAPI CPU-Visible VRAM (LARP_CVV)"
-                      hint="Opt-in for Resizable BAR NVIDIA GPUs on Windows 10 / pre-24H2"
-                    />
-                    <NoirToggle
-                      checked={cfg.settings.gpuDebug}
-                      onChange={(v) =>
-                        updateCfg((p) => ({ ...p, settings: { ...p.settings, gpuDebug: v } }))
-                      }
-                      label="GPU Crash Diagnostics (D3D12 DRED)"
-                      hint="Captures detailed GPU breadcrumb logs if a Device Removed crash occurs"
-                    />
-                  </div>
-                </div>
-
-                <div className="noir-panel rounded-2xl p-6 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="text-[14px] font-semibold">VRAM & Streaming Guardrails</h3>
-                    <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-400/25 text-emerald-300">
-                      6 GB Safe Floor: ≥ 2,576 MB
-                    </span>
-                  </div>
-                  <div className="grid grid-cols-3 gap-4">
-                    <label className="space-y-1.5">
-                      <span className="text-[12px] text-[#A39A8E]">Stream Budget (MB)</span>
-                      <input
-                        type="number"
-                        placeholder="Auto (≥ 2576)"
-                        value={cfg.settings.streamBudgetMb ?? ""}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: {
-                              ...p.settings,
-                              streamBudgetMb: e.target.value ? Number(e.target.value) : null,
-                            },
-                          }))
-                        }
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] font-mono"
-                      />
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[12px] text-[#A39A8E]">Card VRAM Budget (MB)</span>
-                      <input
-                        type="number"
-                        placeholder="Auto (detect)"
-                        value={cfg.settings.cardBudgetMb ?? ""}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: {
-                              ...p.settings,
-                              cardBudgetMb: e.target.value ? Number(e.target.value) : null,
-                            },
-                          }))
-                        }
-                        className="w-full px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] font-mono"
-                      />
-                    </label>
-                    <label className="space-y-1.5">
-                      <span className="text-[12px] text-[#A39A8E]">VRAM Cap (%)</span>
-                      <select
-                        value={cfg.settings.vramLimit}
-                        onChange={(e) =>
-                          updateCfg((p) => ({
-                            ...p,
-                            settings: { ...p.settings, vramLimit: e.target.value },
-                          }))
-                        }
-                        className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px]"
-                      >
-                        <option value="menu">In-Game Menu</option>
-                        <option value="off">Off</option>
-                        <option value="90">90%</option>
-                        <option value="85">85%</option>
-                        <option value="80">80%</option>
-                        <option value="75">75%</option>
-                        <option value="70">70%</option>
-                        <option value="65">65%</option>
-                        <option value="60">60%</option>
-                        <option value="55">55%</option>
-                        <option value="50">50%</option>
-                      </select>
-                    </label>
-                  </div>
-                  {cfg.settings.streamBudgetMb !== null && cfg.settings.streamBudgetMb < 2576 && (
-                    <div className="flex items-center gap-2 text-[12px] text-amber-300 bg-amber-500/10 border border-amber-400/30 rounded-xl px-3.5 py-2.5">
-                      <AlertTriangle className="w-4 h-4 shrink-0" />
-                      Stream budget below 2,576 MB can cause blurry streaming textures during driving on 6 GB GPUs.
-                    </div>
-                  )}
-                </div>
-
-                <div className="noir-panel rounded-2xl p-6 space-y-3">
-                  <h3 className="text-[14px] font-semibold">Custom LARP_* Environment Overrides</h3>
-                  <div className="flex gap-2">
-                    <input
-                      placeholder="LARP_..."
-                      value={envKey}
-                      onChange={(e) => setEnvKey(e.target.value)}
-                      className="flex-1 px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12.5px] font-mono"
-                    />
-                    <input
-                      placeholder="Value"
-                      value={envVal}
-                      onChange={(e) => setEnvVal(e.target.value)}
-                      className="w-40 px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12.5px] font-mono"
-                    />
-                    <button
-                      onClick={() => {
-                        if (!envKey.trim()) return;
-                        updateCfg((p) => ({
-                          ...p,
-                          settings: {
-                            ...p.settings,
-                            extraEnv: { ...p.settings.extraEnv, [envKey.trim()]: envVal.trim() },
-                          },
-                        }));
-                        setEnvKey("");
-                        setEnvVal("");
-                      }}
-                      className="px-4 py-2 rounded-xl bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" /> Add
-                    </button>
-                  </div>
-                  {Object.entries(cfg.settings.extraEnv).map(([k, v]) => (
-                    <div
-                      key={k}
-                      className="flex items-center justify-between px-3.5 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08] font-mono text-[12px]"
-                    >
-                      <span>
-                        <span className="text-[#E4B86A]">{k}</span>
-                        <span className="text-[#787066]"> = </span>
-                        <span>{v}</span>
-                      </span>
-                      <button
-                        onClick={() =>
-                          updateCfg((p) => {
-                            const copy = { ...p.settings.extraEnv };
-                            delete copy[k];
-                            return { ...p, settings: { ...p.settings, extraEnv: copy } };
-                          })
-                        }
-                        className="text-[#787066] hover:text-rose-400 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              </div>
+              <PerfEnvPanel
+                cfg={cfg}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                updateSettings={(patch) =>
+                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
+                }
+                envKey={envKey}
+                envVal={envVal}
+                setEnvKey={setEnvKey}
+                setEnvVal={setEnvVal}
+              />
             )}
           </div>
         ) : tab === "telemetry" ? (

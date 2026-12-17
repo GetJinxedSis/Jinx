@@ -300,7 +300,7 @@ impl Default for RuntimeSettings {
             upscaler: "default".into(),
             upscaler_mode: "default".into(),
             upscaler_sharpening: "default".into(),
-            texture_bias: "auto".into(),
+            texture_bias: "0".into(),
             dlss_preset: "default".into(),
             rr_mode: "default".into(),
             rr_preset: "default".into(),
@@ -832,7 +832,6 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         ("LARP_HELD_LATELY_64", "1"),
         ("LARP_SINGLE_READ_STAND", "1"),
         ("LARP_XMA_SIMD", "1"),
-        ("LARP_TEXTURE_BIAS", "auto"),
     ] {
         cmd.env(k, v);
     }
@@ -877,14 +876,21 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         }
     }
 
-    // Overlay, VISE & First-Person
+    // Overlay & VISE (launch-only env vars)
     if !s.screen_overlay {
         cmd.env("LARP_SCREEN_OVERLAY", "0");
     }
     cmd.env("LARP_VISE", if s.vise { "1" } else { "0" });
-    if s.first_person {
-        cmd.env("LARP_FIRST_PERSON", "1");
-    }
+
+    // Collect F10-live settings to write directly into data\*\settings.ini instead of
+    // locking them with LARP_* env vars, so every launcher setting applies cleanly on
+    // launch AND remains editable live in-game via the F10 menu!
+    let mut f10_ini: Vec<(&str, &str, String)> = Vec::new();
+    f10_ini.push((
+        "picture",
+        "first_person",
+        if s.first_person { "on".into() } else { "off".into() },
+    ));
 
     // Display & Windowing
     if s.display_mode != "default" {
@@ -897,14 +903,14 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     }
     if s.resolution == "monitor" {
         if let Some(native_res) = features::resolve_monitor_resolution(&s.monitor) {
-            cmd.env("LARP_RESOLUTION", native_res);
+            f10_ini.push(("picture", "resolution", native_res));
         }
-    } else if s.resolution != "default" {
-        cmd.env("LARP_RESOLUTION", &s.resolution);
+    } else {
+        f10_ini.push(("picture", "resolution", s.resolution.clone()));
     }
     if s.fps_cap != "menu" {
         let val = if s.fps_cap == "0" { "unlimited" } else { s.fps_cap.as_str() };
-        cmd.env("LARP_FRAME_RATE", val);
+        f10_ini.push(("picture", "frame_rate", val.to_owned()));
     }
     match s.vsync.as_str() {
         "on" => {
@@ -936,46 +942,41 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
 
     // Upscaling, DLSS / Ray Reconstruction, Frame Generation & Reflex
     let upscaler_lc = s.upscaler.to_ascii_lowercase();
-    if !upscaler_lc.is_empty() && upscaler_lc != "default" {
+    if !upscaler_lc.is_empty() {
         let mapped = if upscaler_lc == "native" { "off" } else { upscaler_lc.as_str() };
-        cmd.env("LARP_UPSCALER", mapped);
+        f10_ini.push(("picture", "upscaler", mapped.to_owned()));
     }
-    if s.upscaler_mode != "default" {
-        cmd.env("LARP_UPSCALER_SCALE", &s.upscaler_mode);
+    if !s.upscaler_mode.is_empty() {
+        f10_ini.push(("picture", "upscaler_mode", s.upscaler_mode.clone()));
     }
-    if s.upscaler_sharpening != "default" {
-        cmd.env("LARP_SHARPENING", &s.upscaler_sharpening);
+    if !s.upscaler_sharpening.is_empty() {
+        f10_ini.push(("picture", "upscaler_sharpening", s.upscaler_sharpening.clone()));
     }
-    if s.texture_bias != "default" {
-        cmd.env("LARP_TEXTURE_BIAS", &s.texture_bias);
+    if !s.texture_bias.is_empty() {
+        f10_ini.push(("picture", "texture_bias", s.texture_bias.clone()));
     }
     if s.dlss_preset != "default" {
         cmd.env("LARP_DLSS_PRESET", s.dlss_preset.to_ascii_lowercase());
     }
     if upscaler_lc == "dlss-rr" {
         cmd.env("LARP_RR_HIT_DISTANCE", "1");
-        if s.rr_mode != "default" {
-            cmd.env("LARP_DLSS_RR_SCALE", &s.rr_mode);
-        }
-        if s.rr_preset != "default" {
-            cmd.env("LARP_DLSS_RR_PRESET", s.rr_preset.to_ascii_lowercase());
-        }
+        f10_ini.push(("picture", "rr_mode", s.rr_mode.clone()));
+        f10_ini.push(("picture", "rr_preset", s.rr_preset.to_ascii_lowercase()));
         if s.rr_rt_blend != "auto" && s.rr_rt_blend != "off" {
             cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
         }
     }
     if !s.frame_gen.is_empty() && s.frame_gen != "default" {
-        cmd.env("LARP_FRAME_GENERATION", &s.frame_gen);
+        f10_ini.push(("picture", "frame_generation", s.frame_gen.clone()));
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
-    if s.frame_generator != "default" {
-        // Skodar cannot run with Frame Warp; automatically fall back to DLSS
+    if !s.frame_generator.is_empty() {
         let fg = if warp_active && s.frame_generator == "skodar" {
             "dlss"
         } else {
             s.frame_generator.as_str()
         };
-        cmd.env("LARP_FRAME_GENERATOR", fg);
+        f10_ini.push(("picture", "frame_generator", fg.to_owned()));
     }
     match s.fg_hudless.as_str() {
         "on" => {
@@ -995,8 +996,8 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     if s.mfg_unlocker {
         cmd.env("LARP_MFG_UNLOCKER", "1");
     }
-    if s.reflex != "default" {
-        cmd.env("LARP_REFLEX", &s.reflex);
+    if !s.reflex.is_empty() {
+        f10_ini.push(("picture", "reflex", s.reflex.clone()));
     }
     if warp_active {
         cmd.env("LARP_FRAME_WARP", "on");
@@ -1016,7 +1017,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         if s.hdr_max_nits != "display" && !s.hdr_max_nits.trim().is_empty() {
             cmd.env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim());
         }
-        cmd.env("LARP_HDR_TONEMAP", &s.hdr_tonemap);
+        f10_ini.push(("picture", "hdr_tonemap", s.hdr_tonemap.clone()));
     }
 
     // RT & Visuals
@@ -1093,14 +1094,27 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         cmd.env("LARP_PIPELINE_WAIT_MS", &s.pipeline_wait);
     }
     if s.vram_limit != "menu" {
-        cmd.env("LARP_CARD_BUDGET_PERCENT", &s.vram_limit);
+        let vl = if s.vram_limit == "off" || s.vram_limit == "default" {
+            s.vram_limit.clone()
+        } else if s.vram_limit.ends_with('%') {
+            s.vram_limit.clone()
+        } else {
+            format!("{}%", s.vram_limit)
+        };
+        f10_ini.push(("picture", "vram_limit", vl));
     }
-    if s.nvapi_cvv {
-        cmd.env("LARP_CVV", "1");
-    }
+    f10_ini.push((
+        "picture",
+        "nvapi_cvv",
+        if s.nvapi_cvv { "on".into() } else { "off".into() },
+    ));
     if s.gpu_debug {
         cmd.env("LARP_D3D12_DRED", "1");
     }
+
+    // Write F10-live settings into data\*\settings.ini before launch so they apply
+    // immediately while staying editable live via the in-game F10 menu.
+    features::sync_launch_settings_to_ini(&cfg.runtime_dir, &f10_ini);
 
     // Custom LARP_* overrides always win last
     for (k, v) in &s.extra_env {

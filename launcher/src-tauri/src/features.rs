@@ -551,6 +551,53 @@ fn find_game_settings_ini(runtime_dir: &str) -> PathBuf {
     data.join("7952987A").join("settings.ini")
 }
 
+/// Updates specific `(section, key, value)` pairs inside `data\*\settings.ini`
+/// while preserving all comments and untouched keys. Used at launch so
+/// launcher-configured F10 settings take effect without locking out the
+/// in-game F10 menu via `LARP_*` environment variables.
+pub fn sync_launch_settings_to_ini(runtime_dir: &str, updates: &[(&str, &str, String)]) {
+    if updates.is_empty() || runtime_dir.trim().is_empty() {
+        return;
+    }
+    let path = find_game_settings_ini(runtime_dir);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_else(|_| "[picture]\n\n[untested]\n".into());
+    let mut lines: Vec<String> = existing.lines().map(String::from).collect();
+    let mut seen = std::collections::HashSet::new();
+
+    for line in &mut lines {
+        let code_part = line.split(';').next().unwrap_or("").trim();
+        if let Some((k, _)) = code_part.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            if let Some((_, _, val)) = updates.iter().find(|(_, uk, _)| *uk == key) {
+                *line = format!("{key} = {val}");
+                seen.insert(key);
+            }
+        }
+    }
+
+    for (section, key, val) in updates {
+        if seen.contains(*key) {
+            continue;
+        }
+        let header = format!("[{section}]");
+        if let Some(pos) = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(&header))
+        {
+            lines.insert(pos + 1, format!("{key} = {val}"));
+        } else {
+            lines.push(String::new());
+            lines.push(header);
+            lines.push(format!("{key} = {val}"));
+        }
+    }
+
+    let _ = fs::write(&path, lines.join("\r\n") + "\r\n");
+}
+
 #[tauri::command]
 pub fn load_game_settings(cfg: JinxConfig) -> GameSettingsIni {
     let path = find_game_settings_ini(&cfg.runtime_dir);
