@@ -14,9 +14,9 @@ use super::host::{
 
 pub(crate) const GFX_UNIFIED_ROOT_ENV: &str = "LARP_GFX_UNIFIED_ROOT";
 
-pub(crate) const MS_USER_DATA_MAX: u32 = 20;
-pub(crate) const VS_USER_DATA_MAX: u32 = 24;
-pub(crate) const PS_USER_DATA_MAX: u32 = 28;
+pub(crate) const MS_USER_DATA_MAX: u32 = 4;
+pub(crate) const VS_USER_DATA_MAX: u32 = 8;
+pub(crate) const PS_USER_DATA_MAX: u32 = 8;
 
 pub(crate) const PARAM_UP_USER_DATA: u32 = 0;
 pub(crate) const PARAM_PS_USER_DATA: u32 = 1;
@@ -45,11 +45,11 @@ pub(crate) const VS_DWORDS: u32 = VS_USER_DATA_MAX
 pub(crate) const MS_PARAMS: u32 = PARAM_UP_VIEWS + MS_TITLE_VIEWS.len() as u32;
 pub(crate) const VS_PARAMS: u32 = PARAM_UP_VIEWS + VS_TITLE_VIEWS.len() as u32;
 
-const _: () = assert!(MS_DWORDS == 58 && MS_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(VS_DWORDS == 64 && VS_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(MS_DWORDS == 22 && MS_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(VS_DWORDS == 28 && VS_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
 const _: () = assert!(MS_PARAMS == 8 && VS_PARAMS == 9);
 
-pub(crate) const PS_S23_USER_DATA_MAX: u32 = 20;
+pub(crate) const PS_S23_USER_DATA_MAX: u32 = 4;
 pub(crate) const PS_S23_PROMO_SLOTS: u32 = 2;
 pub(crate) const MS_S23_FLAT_SLOTS: u32 = 3;
 pub(crate) const VS_S23_FLAT_SLOTS: u32 = 2;
@@ -69,8 +69,8 @@ pub(crate) const VS_S23_DWORDS: u32 = VS_USER_DATA_MAX
 pub(crate) const MS_S23_PARAMS: u32 = MS_PARAMS + MS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS;
 pub(crate) const VS_S23_PARAMS: u32 = VS_PARAMS + VS_S23_FLAT_SLOTS + PS_S23_PROMO_SLOTS;
 
-const _: () = assert!(MS_S23_DWORDS == 60 && MS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
-const _: () = assert!(VS_S23_DWORDS == 64 && VS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(MS_S23_DWORDS == 28 && MS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
+const _: () = assert!(VS_S23_DWORDS == 32 && VS_S23_DWORDS <= MAX_ROOT_SIGNATURE_DWORDS);
 const _: () = assert!(MS_S23_PARAMS == 13 && VS_S23_PARAMS == 13);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -559,6 +559,70 @@ pub(crate) fn shared_samplers(aniso16: bool) -> Vec<D3D12_STATIC_SAMPLER_DESC> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_shader::emit::UserData;
+    use larp_shader::{HwStage, RootType};
+
+    fn reading(stage: HwStage, places: &[(u32, u32)]) -> HostShader {
+        HostShader {
+            stage,
+            dxil: Vec::new(),
+            user_data: places
+                .iter()
+                .enumerate()
+                .map(|(n, &(index, sparse))| UserData { index, slot: n as u8, root: RootType::Table, dword: 0, sparse })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_sampler_regs: false,
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn dense_mesh_and_pixel_stages_share_the_28_dword_root() {
+        let ms = reading(HwStage::Ms, &[(0, 8), (1, 9), (2, 16), (3, 17)]);
+        let ps = reading(HwStage::Ps, &[(0, 9), (1, 17), (2, 12)]);
+        let mapped = try_map(&[(&ms, D3D12_SHADER_VISIBILITY_MESH, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], true)
+            .expect("dense stages map onto the canonical root");
+        assert_eq!(mapped.kind, GfxCanonKind::MeshS23);
+        assert_eq!(mapped.kind.dwords(), 28);
+        assert_eq!(mapped.stages[0].user_data, Some((PARAM_UP_USER_DATA, 4)));
+        assert_eq!(mapped.stages[1].user_data, Some((PARAM_PS_USER_DATA, 4)));
+    }
+
+    #[test]
+    fn a_replacement_on_the_uncompacted_layout_keeps_its_own_root() {
+        let ms = reading(HwStage::Ms, &[(0, 8), (1, 9)]);
+        let mut ps = reading(HwStage::Ps, &[(0, 9), (1, 17), (2, 12)]);
+        ps.sparse_user_data();
+        assert_eq!(ps.user_data_dwords(), 20);
+        assert_eq!(
+            try_map(&[(&ms, D3D12_SHADER_VISIBILITY_MESH, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, true)], true),
+            Err(GfxCanonRefusal::UserData)
+        );
+    }
+
+    #[test]
+    fn dense_vertex_stages_fit_the_32_dword_root() {
+        let vs = reading(HwStage::Vs, &[(0, 9), (1, 10), (2, 11), (3, 12), (4, 16), (5, 17)]);
+        let ps = reading(HwStage::Ps, &[(0, 9), (1, 17)]);
+        let mapped = try_map(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], true)
+            .expect("dense stages map onto the canonical root");
+        assert_eq!(mapped.kind, GfxCanonKind::VertexS23);
+        assert_eq!(mapped.kind.dwords(), 32);
+        assert_eq!(mapped.stages[0].user_data, Some((PARAM_UP_USER_DATA, 8)));
+    }
 
     #[test]
     fn unified_root_is_on_unless_turned_off() {
@@ -598,7 +662,7 @@ mod tests {
 
     #[test]
     fn canonical_s23_roots_fit_the_budget_with_one_shared_sampler_array() {
-        for (kind, max, unused) in [(GfxCanonKind::MeshS23, 60, 5), (GfxCanonKind::VertexS23, 64, 4)] {
+        for (kind, max, unused) in [(GfxCanonKind::MeshS23, 28, 5), (GfxCanonKind::VertexS23, 32, 4)] {
             let (params, ranges) = desc(kind, RootDataStatic::Off);
             assert_eq!(root_signature_dwords(&params), max);
             assert_eq!(ranges.len(), 2);

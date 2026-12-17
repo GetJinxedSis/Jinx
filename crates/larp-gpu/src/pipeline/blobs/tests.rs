@@ -74,6 +74,43 @@ fn scratch_folders_made_at_once_on_many_threads_are_all_different() {
     }
 }
 
+#[test]
+fn idle_hydration_only_calls_the_driver_for_a_valid_in_budget_disk_blob() {
+    for (use_packfile, loose) in [(false, true), (true, true), (true, false)] {
+        let scratch = Scratch::new();
+        let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), use_packfile);
+        let dir = store.entries.as_ref().unwrap();
+        let load = |limit: &mut usize, idle: fn() -> bool, accept| {
+            cached_only(limit, idle, || {
+                pipeline_in(Some(&store), PSO, "graphics", |payload| {
+                    assert_eq!(payload, Some(BLOB_A));
+                    if accept { Ok(()) } else { Err(E_INVALIDARG.into()) }
+                }, |_| panic!("idle work must not compile a blob"))
+            })
+        };
+        let mut limit = BLOB_A.len() * 2;
+        assert_eq!(load(&mut limit, || true, true).unwrap_err().code(), E_ABORT);
+        if let Some(pack) = &store.pack
+            && !loose
+        {
+            assert!(keep(&store, PSO, BLOB_A, false));
+            pack.flush_blocking();
+        } else {
+            write_indexed(dir, None, PSO, BLOB_A, false);
+        }
+        let mut too_small = BLOB_A.len() - 1;
+        assert_eq!(load(&mut too_small, || true, true).unwrap_err().code(), E_ABORT);
+        assert_eq!(too_small, BLOB_A.len() - 1);
+        assert_eq!(load(&mut limit, || false, true).unwrap_err().code(), E_ABORT);
+        assert_eq!(limit, BLOB_A.len() * 2);
+        assert_eq!(load(&mut limit, || true, false).unwrap_err().code(), E_ABORT);
+        assert_eq!(limit, BLOB_A.len());
+        assert!(load(&mut limit, || true, true).is_ok());
+        assert_eq!(limit, 0);
+        assert_eq!(load(&mut limit, || true, true).unwrap_err().code(), E_ABORT);
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Call<T> {
     Accepted(T),
@@ -86,7 +123,7 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
-        let (result, skipped) = unless_on_disk(warmup, || {
+        let (result, warmed) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
                 PSO,
@@ -108,6 +145,7 @@ impl Driver {
                 |pso| Ok(pso.clone()),
             )
         });
+        let skipped = warmed.passed;
         if skipped {
             assert_eq!(result.unwrap_err().code(), E_ABORT);
         } else {
@@ -152,6 +190,110 @@ fn await_persistence(store: &Store, blob: &[u8]) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+fn warm_once(store: &Store, blob: &'static [u8]) -> Warmed {
+    let (made, warmed) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(store),
+            PSO,
+            "graphics",
+            |_| Ok(Arc::<[u8]>::from(blob)),
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert_eq!(&*made.unwrap(), blob);
+    warmed
+}
+
+fn warm_with(
+    store: Option<&Store>,
+    cached_blob: impl FnOnce(&Arc<[u8]>) -> windows::core::Result<Arc<[u8]>>,
+) -> Warmed {
+    warm_kind(store, "graphics", cached_blob)
+}
+
+fn warm_kind(
+    store: Option<&Store>,
+    kind: &str,
+    cached_blob: impl FnOnce(&Arc<[u8]>) -> windows::core::Result<Arc<[u8]>>,
+) -> Warmed {
+    let (made, warmed) = unless_on_disk(true, || {
+        pipeline_in(store, PSO, kind, |_| Ok(Arc::<[u8]>::from(BLOB_A)), cached_blob)
+    });
+    assert_eq!(&*made.unwrap(), BLOB_A);
+    warmed
+}
+
+#[test]
+fn a_warmup_whose_blob_was_empty_failed_or_had_no_store_is_reported_unkept() {
+    let scratch = Scratch::new();
+    let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let unkept = Warmed { passed: false, kept: 0, refused: 1 };
+
+    assert_eq!(warm_with(Some(&store), |_| Ok(Arc::from(&[][..]))), unkept);
+    assert!(!store.on_disk(PSO));
+    let failed = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    assert_eq!(warm_with(Some(&store), |_| Err(failed)), unkept);
+    assert!(!store.on_disk(PSO));
+    assert_eq!(warm_with(None, |pso| Ok(pso.clone())), unkept);
+
+    assert_eq!(warm_with(Some(&store), |pso| Ok(pso.clone())), Warmed { passed: false, kept: 1, refused: 0 });
+    assert!(store.on_disk(PSO));
+}
+
+#[test]
+fn a_blob_the_memory_cache_cannot_hold_is_reported_unkept() {
+    let mut store = Store::new(Path::new("unused"), Scope::NativeWindows(None));
+    store.memory_cap = BLOB_A.len() - 1;
+    assert_eq!(warm_with(Some(&store), |pso| Ok(pso.clone())), Warmed { passed: false, kept: 0, refused: 1 });
+    assert!(!store.on_disk(PSO));
+
+    store.memory_cap = BLOB_A.len();
+    assert_eq!(warm_with(Some(&store), |pso| Ok(pso.clone())), Warmed { passed: false, kept: 1, refused: 0 });
+    assert!(store.on_disk(PSO));
+}
+
+#[test]
+fn a_compute_warmup_created_from_its_stored_blob_counts_as_kept() {
+    let scratch = Scratch::new();
+    let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let kept = Warmed { passed: false, kept: 1, refused: 0 };
+    assert_eq!(warm_kind(Some(&store), "compute", |pso| Ok(pso.clone())), kept);
+    let unused = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+    assert_eq!(warm_kind(Some(&store), "compute", |_| Err(unused)), kept);
+}
+
+#[test]
+fn a_packfile_persists_only_while_writable_and_its_writer_has_not_failed() {
+    assert!(pack_persists(false, false));
+    assert!(!pack_persists(true, false));
+    assert!(!pack_persists(false, true));
+    assert!(!pack_persists(true, true));
+}
+
+#[test]
+fn only_a_store_that_can_write_its_packfile_persists_blobs() {
+    let scratch = Scratch::new();
+    let owner = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let reader = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    assert!(owner.persists());
+    assert!(!reader.persists());
+    assert!(Store::new(Path::new("unused"), Scope::NativeWindows(None)).persists());
+}
+
+#[test]
+fn a_blob_the_packfile_refuses_is_reported_so_its_warmup_pipeline_is_not_released() {
+    let scratch = Scratch::new();
+    let owner = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    let reader = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
+    assert!(!owner.pack.as_ref().unwrap().read_only());
+    assert!(reader.pack.as_ref().unwrap().read_only());
+
+    assert_eq!(warm_once(&reader, BLOB_A), Warmed { passed: false, kept: 0, refused: 1 });
+    assert!(!reader.on_disk(PSO));
+    assert_eq!(warm_once(&owner, BLOB_A), Warmed { passed: false, kept: 1, refused: 0 });
+    assert!(owner.on_disk(PSO));
 }
 
 #[test]

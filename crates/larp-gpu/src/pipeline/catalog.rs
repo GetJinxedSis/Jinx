@@ -17,7 +17,54 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+/// Guest bytecode from an immutable catalog prefix or a private allocation.
+pub(super) enum ContainerBytes {
+    Mapped { catalog: Arc<Catalog>, start: usize, len: usize },
+    Owned(Arc<[u8]>),
+}
+
+impl Default for ContainerBytes {
+    fn default() -> Self {
+        Self::Owned(Arc::from([]))
+    }
+}
+
+impl ContainerBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped { catalog, start, len } => {
+                let end = start.checked_add(*len).expect("mapped shader range overflow");
+                &catalog.bytes()[*start..end]
+            }
+            Self::Owned(bytes) => bytes,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_mapped(&self) -> bool {
+        matches!(self, Self::Mapped { .. })
+    }
+}
+
+impl std::ops::Deref for ContainerBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for ContainerBytes {
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
 
 /// File bytes, mapped or copied, with the valid length worked out at open.
 pub(crate) struct Catalog {
@@ -127,7 +174,6 @@ impl Catalog {
     }
 
     /// The valid length in bytes.
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.valid
     }
@@ -167,6 +213,13 @@ struct Mapped {
     view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
     len: usize,
 }
+
+// SAFETY: both handles belong to this object. Catalog exposes only shared
+// slices of the fixed read-only view and Drops it after all readers are gone.
+#[cfg(windows)]
+unsafe impl Send for Mapped {}
+#[cfg(windows)]
+unsafe impl Sync for Mapped {}
 
 #[cfg(windows)]
 impl Mapped {
@@ -223,7 +276,7 @@ fn mmap_enabled() -> bool {
     *ENABLED.get_or_init(|| parse_mmap(std::env::var("LARP_CATALOG_MMAP").ok().as_deref()))
 }
 
-fn parse_mmap(value: Option<&str>) -> bool {
+pub(super) fn parse_mmap(value: Option<&str>) -> bool {
     !value.is_some_and(|value| {
         matches!(
             value.trim().to_ascii_lowercase().as_str(),

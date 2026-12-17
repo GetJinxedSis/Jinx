@@ -38,10 +38,13 @@
 //! reading ends at the first record that does not read (one a kill cut
 //! short), and the next append writes over it.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -50,8 +53,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::PCSTR;
 
 use super::Shader;
-use super::catalog::Catalog;
+use super::catalog::{Catalog, ContainerBytes};
 use super::host::GraphicsState;
+use super::make::{PipelineKey, ShaderKey};
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
@@ -63,6 +67,7 @@ const CATALOG_BUFFER_CAPACITY: usize = 64 * 1024;
 const QUADS_FILE: &str = "quad-pipelines.txt";
 /// The keys of the graphics pipelines a draw actually used, a line each.
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
+const DISPATCHED_COMPUTE_FILE: &str = "dispatched-compute.txt";
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -159,6 +164,8 @@ struct Noted {
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
     fresh_drawn: Vec<String>,
+    dispatched: HashSet<String>,
+    fresh_dispatched: Vec<String>,
 }
 
 impl Noted {
@@ -213,6 +220,17 @@ pub(crate) fn note_drawn(key: &str) {
     }
 }
 
+pub(crate) fn note_dispatched_compute(key: &str) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let noted = noted.get_or_insert_with(Noted::default);
+    if noted.dispatched.insert(key.to_owned()) {
+        noted.fresh_dispatched.push(key.to_owned());
+    }
+}
+
 /// Whether anything waits for a save.
 pub(crate) fn waiting() -> bool {
     NOTED
@@ -224,6 +242,7 @@ pub(crate) fn waiting() -> bool {
                 || !n.fresh_shaders.is_empty()
                 || !n.fresh_quads.is_empty()
                 || !n.fresh_drawn.is_empty()
+                || !n.fresh_dispatched.is_empty()
         })
 }
 
@@ -232,13 +251,19 @@ pub(crate) fn waiting() -> bool {
 /// its last whole record, the pipelines with a quad mask variant, and the
 /// graphics pipelines draws asked for.
 struct Disk {
-    keys: HashSet<String>,
+    keys: HashSet<PipelineKey>,
     whole: u64,
-    shaders: HashSet<String>,
+    shaders: HashSet<ShaderKey>,
     shaders_whole: u64,
     quads: HashSet<String>,
-    drawn: HashSet<String>,
-    drawn_whole: u64,
+    drawn: KeyLog,
+    dispatched: KeyLog,
+}
+
+#[derive(Default)]
+struct KeyLog {
+    keys: HashSet<String>,
+    whole: u64,
 }
 
 static DISK: Mutex<Option<Disk>> = Mutex::new(None);
@@ -248,9 +273,13 @@ impl Disk {
         let mut keys = HashSet::new();
         let mut whole = 0;
         Catalog::visit(&dir.join(FILE), |bytes| {
-            whole = visit_listed(bytes, |record| { keys.insert(record.key()); });
+            let mut states = HashMap::new();
+            whole = visit_listed(bytes, |record| {
+                let graphics = record.intern_graphics(&mut states);
+                keys.insert(PipelineKey::parse(&record.key_with(graphics.as_deref())));
+            });
         })?;
-        let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
+        let (shaders, shaders_whole) = index_shaders(&dir.join(SHADERS_FILE), ShaderKey::from_digest)?;
         Ok(Self {
             keys,
             whole,
@@ -258,16 +287,18 @@ impl Disk {
             shaders_whole,
             quads: read_key_file(dir, QUADS_FILE),
             // Index drawn keys on their first save, independently of the shader catalog.
-            drawn: HashSet::new(),
-            drawn_whole: 0,
+            drawn: KeyLog::default(),
+            dispatched: KeyLog::default(),
         })
     }
+}
 
-    fn append_drawn(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
+impl KeyLog {
+    fn append(&mut self, path: &Path, pending: &mut Vec<String>) -> io::Result<()> {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         // A failed write can leave whole keys before a torn one. Re-index on the
         // first nonempty file or a changed length. Normal saves reuse the index.
-        if file.metadata()?.len() != self.drawn_whole {
+        if file.metadata()?.len() != self.whole {
             let bytes = std::fs::read(path)?;
             let (keys, whole) = drawn_index(&bytes);
             let mut end = whole as u64;
@@ -276,21 +307,34 @@ impl Disk {
                 // that changed while we were reading it.
                 let repair = OpenOptions::new().write(true).open(path)?;
                 if repair.metadata()?.len() != bytes.len() as u64 {
-                    return Err(io::Error::other("drawn pipeline history changed during recovery"));
+                    return Err(io::Error::other("pipeline key history changed during recovery"));
                 }
                 repair.set_len(end)?;
             } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
                 file.write_all(b"\n")?;
                 end += 1;
             }
-            self.drawn = keys;
-            self.drawn_whole = end;
+            self.keys = keys;
+            self.whole = end;
         }
-        pending.retain(|key| !self.drawn.contains(key));
+        pending.retain(|key| !self.keys.contains(key));
         let batch: String = pending.iter().map(|key| format!("{key}\n")).collect();
         file.write_all(batch.as_bytes())?;
-        self.drawn_whole += batch.len() as u64;
+        self.whole += batch.len() as u64;
         Ok(())
+    }
+
+    fn save(&mut self, path: &Path, mut pending: Vec<String>) -> Result<(), (io::Error, Vec<String>)> {
+        if pending.iter().all(|key| self.keys.contains(key)) {
+            return Ok(());
+        }
+        match self.append(path, &mut pending) {
+            Ok(()) => {
+                self.keys.extend(pending);
+                Ok(())
+            }
+            Err(e) => Err((e, pending)),
+        }
     }
 }
 
@@ -311,7 +355,16 @@ fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
 fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> io::Result<u64> {
-    let mut out = buffered_writer(open_at(path, whole)?);
+    append_records(open_at(path, whole)?, whole, tag, bodies)
+}
+
+fn append_records<'a>(
+    file: File,
+    whole: u64,
+    tag: &[u8; 8],
+    bodies: impl Iterator<Item = &'a [u8]>,
+) -> io::Result<u64> {
+    let mut out = buffered_writer(file);
     let end = write_records(&mut out, whole, tag, bodies).and_then(|end| {
         out.flush()?;
         Ok(end)
@@ -345,7 +398,77 @@ fn write_records<'a>(
 }
 
 fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Result<u64> {
-    append(path, whole, SHADERS_TAG, shaders.iter().map(|shader| shader.container.as_slice()))
+    let bodies = shaders.iter().map(|shader| shader.container.as_slice());
+    match open_at(path, whole) {
+        Ok(file) => append_records(file, whole, SHADERS_TAG, bodies),
+        #[cfg(windows)]
+        Err(error) if whole >= SHADERS_TAG.len() as u64
+            && error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_USER_MAPPED_FILE as i32) =>
+        {
+            resume_mapped_append(path, whole, bodies)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn resume_mapped_append<'a>(
+    path: &Path,
+    whole: u64,
+    bodies: impl Iterator<Item = &'a [u8]>,
+) -> io::Result<u64> {
+    // A failed append can leave a torn tail after a still-mapped clean prefix.
+    // Verify that the tail matches the retried batch, then append only the
+    // missing bytes. Never truncate or overwrite bytes in a live view.
+    struct Resume {
+        prefix: BufReader<io::Take<File>>,
+        out: BufWriter<File>,
+    }
+
+    impl Write for Resume {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let prefix = self.prefix.fill_buf()?;
+            if prefix.is_empty() {
+                if self.prefix.get_ref().limit() != 0 {
+                    return Err(io::Error::other("shader catalog changed during append retry"));
+                }
+                return self.out.write(bytes);
+            }
+            let len = prefix.len().min(bytes.len());
+            if prefix[..len] != bytes[..len] {
+                return Err(io::Error::other("shader catalog tail does not match the append retry"));
+            }
+            self.prefix.consume(len);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.out.flush()
+        }
+    }
+
+    let mut input = File::open(path)?;
+    let len = input.metadata()?.len();
+    let Some(written) = len.checked_sub(whole) else {
+        return Err(io::Error::other("shader catalog shrank during append retry"));
+    };
+    input.seek(SeekFrom::Start(whole))?;
+    let output = OpenOptions::new().append(true).open(path)?;
+    if output.metadata()?.len() != len {
+        return Err(io::Error::other("shader catalog changed during append retry"));
+    }
+    let mut out = Resume { prefix: BufReader::new(input.take(written)), out: buffered_writer(output) };
+    let end = write_records(&mut out, whole, SHADERS_TAG, bodies).and_then(|end| {
+        if end < len {
+            return Err(io::Error::other("shader catalog tail exceeds the append retry"));
+        }
+        out.flush()?;
+        Ok(end)
+    });
+    let (file, _) = out.out.into_parts();
+    let end = end?;
+    file.sync_data()?;
+    Ok(end)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -353,6 +476,7 @@ fn append_shaders(path: &Path, whole: u64, shaders: &[Arc<Shader>]) -> io::Resul
 /// it wrote and how many the list holds then; `None` with no cache folder
 /// or nothing put aside. What a failed write leaves unwritten is put aside
 /// again.
+#[inline(never)]
 pub(crate) fn save() -> Option<io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
@@ -366,7 +490,7 @@ fn save_to(
     noted: &Mutex<Option<Noted>>,
     append_shaders: impl FnOnce(&Path, u64, &[Arc<Shader>]) -> io::Result<u64>,
 ) -> Option<io::Result<(usize, usize)>> {
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_dispatched) = {
         let mut noted = noted.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -374,17 +498,28 @@ fn save_to(
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
+            std::mem::take(&mut noted.fresh_dispatched),
         )
     };
-    if fresh.is_empty() && fresh_shaders.is_empty() && fresh_quads.is_empty() && fresh_drawn.is_empty() {
+    if fresh.is_empty()
+        && fresh_shaders.is_empty()
+        && fresh_quads.is_empty()
+        && fresh_drawn.is_empty()
+        && fresh_dispatched.is_empty()
+    {
         return None;
     }
-    let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
+    let put_back = |mut new_shaders: Vec<_>, new, new_quads: Vec<String>, new_drawn: Vec<String>, new_dispatched: Vec<String>| {
         if let Some(noted) = noted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            noted.fresh_shaders.extend::<Vec<_>>(new_shaders);
+            if !new_shaders.is_empty() {
+                // Retry the same shader prefix even if new records arrived during the write.
+                new_shaders.append(&mut noted.fresh_shaders);
+                noted.fresh_shaders = new_shaders;
+            }
             noted.fresh.extend::<Vec<_>>(new);
             noted.fresh_quads.extend(new_quads);
             noted.fresh_drawn.extend(new_drawn);
+            noted.fresh_dispatched.extend(new_dispatched);
         }
     };
     let disk = match disk {
@@ -392,23 +527,24 @@ fn save_to(
         slot => match Disk::read(dir) {
             Ok(index) => slot.insert(index),
             Err(error) => {
-                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn);
+                put_back(fresh_shaders, fresh, fresh_quads, fresh_drawn, fresh_dispatched);
                 return Some(Err(error));
             }
         },
     };
-    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
-    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
+    let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&ShaderKey::parse(&s.hash))).collect();
+    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(&PipelineKey::parse(key))).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
-    let mut new_drawn = fresh_drawn;
+    let new_drawn = fresh_drawn;
+    let new_dispatched = fresh_dispatched;
     if !new_shaders.is_empty() {
         match append_shaders(&dir.join(SHADERS_FILE), disk.shaders_whole, &new_shaders) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
-                disk.shaders.extend(new_shaders.iter().map(|s| s.hash.clone()));
+                disk.shaders.extend(new_shaders.iter().map(|s| ShaderKey::parse(&s.hash)));
             }
             Err(e) => {
-                put_back(new_shaders, new, new_quads, new_drawn);
+                put_back(new_shaders, new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
@@ -417,13 +553,13 @@ fn save_to(
         match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
-                put_back(Vec::new(), new, new_quads, new_drawn);
+                put_back(Vec::new(), new, new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    disk.keys.extend(new.into_iter().map(|(key, _)| PipelineKey::parse(&key)));
     if !new_quads.is_empty() {
         let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
             file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
@@ -431,27 +567,36 @@ fn save_to(
         match written {
             Ok(()) => disk.quads.extend(new_quads),
             Err(e) => {
-                put_back(Vec::new(), Vec::new(), new_quads, new_drawn);
+                put_back(Vec::new(), Vec::new(), new_quads, new_drawn, new_dispatched);
                 return Some(Err(e));
             }
         }
     }
-    if new_drawn.iter().any(|key| !disk.drawn.contains(key)) {
-        if let Err(e) = disk.append_drawn(&dir.join(DRAWN_FILE), &mut new_drawn) {
-            put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn);
-            return Some(Err(e));
-        }
-        disk.drawn.extend(new_drawn);
+    if let Err((e, new_drawn)) = disk.drawn.save(&dir.join(DRAWN_FILE), new_drawn) {
+        put_back(Vec::new(), Vec::new(), Vec::new(), new_drawn, new_dispatched);
+        return Some(Err(e));
+    }
+    if let Err((e, new_dispatched)) = disk.dispatched.save(&dir.join(DISPATCHED_COMPUTE_FILE), new_dispatched) {
+        put_back(Vec::new(), Vec::new(), Vec::new(), Vec::new(), new_dispatched);
+        return Some(Err(e));
     }
     Some(Ok((count, disk.keys.len())))
 }
 
+#[cfg(test)]
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
+    index_shaders(path, |full| full.to_hex()[..16].to_owned())
+}
+
+fn index_shaders<K: Eq + std::hash::Hash>(
+    path: &Path,
+    key: impl Fn(blake3::Hash) -> K,
+) -> io::Result<(HashSet<K>, u64)> {
     let mut shaders = HashSet::new();
     let mut whole = 0;
     Catalog::visit(path, |bytes| {
         whole = visit_shaders(bytes, |full, _| {
-            shaders.insert(full.to_hex()[..16].to_owned());
+            shaders.insert(key(full));
         });
     })?;
     Ok((shaders, whole))
@@ -475,28 +620,58 @@ fn visit_shader_records<'a>(bytes: &'a [u8], mut visit: impl FnMut(&'a [u8])) ->
     whole as u64
 }
 
-pub(crate) fn container_catalog() -> Catalog {
-    super::blobs::dir()
-        .and_then(|dir| Catalog::open(&dir.join(SHADERS_FILE), |bytes| visit_shader_records(bytes, |_| {})).ok())
-        .unwrap_or_else(Catalog::empty)
+pub(super) fn container_catalog() -> Arc<Catalog> {
+    // Keep the writer from truncating a torn file while it is being mapped
+    // and checked. Afterwards only a clean, append-only view can stay live.
+    let _disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
+    Arc::new(super::blobs::dir().and_then(|dir| {
+        Catalog::open(&dir.join(SHADERS_FILE), |bytes| visit_shader_records(bytes, |_| {})).ok()
+    }).unwrap_or_else(Catalog::empty))
+}
+
+pub(super) fn guest_shader_mmap() -> bool {
+    super::catalog::parse_mmap(std::env::var("LARP_GUEST_SHADER_MMAP").ok().as_deref())
 }
 
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
-pub(crate) struct ListedShaders<'a>(HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
+pub(super) struct ListedShaders<'a>(
+    HashMap<String, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>,
+    Option<&'a Arc<Catalog>>,
+);
 
 impl<'a> ListedShaders<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    fn new(bytes: &'a [u8]) -> Self {
         let mut entries = HashMap::new();
         visit_shaders(bytes, |full, container| {
             entries.insert(full.to_hex()[..16].to_owned(), (full, container, None));
         });
-        Self(entries)
+        Self(entries, None)
     }
 
-    pub(crate) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+    pub(super) fn from_catalog(catalog: &'a Arc<Catalog>, borrow_mapped: bool) -> Self {
+        let mut listed = Self::new(catalog.bytes());
+        if borrow_mapped && catalog.mapped() && catalog.len() as u64 == catalog.full_len() {
+            listed.1 = Some(catalog);
+        }
+        listed
+    }
+
+    pub(super) fn resolve(&mut self, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
+        self.resolve_in(&super::SHADERS, stage, short)
+    }
+
+    fn resolve_in(&mut self, registry: &super::ShaderRegistry, stage: &'static str, short: &str) -> Option<Arc<Shader>> {
         let (full, bytes, held) = self.0.get_mut(short)?;
-        Some(held.get_or_insert_with(|| super::shader_hashed(stage, bytes, *full)).clone())
+        Some(held.get_or_insert_with(|| super::shader_hashed(registry, stage, bytes, *full, || {
+            if let Some(catalog) = self.1 {
+                // This record was indexed from a subslice of this catalog.
+                let start = bytes.as_ptr().addr() - catalog.bytes().as_ptr().addr();
+                ContainerBytes::Mapped { catalog: catalog.clone(), start, len: bytes.len() }
+            } else {
+                ContainerBytes::Owned(Arc::from(*bytes))
+            }
+        })).clone())
     }
 }
 
@@ -513,6 +688,12 @@ pub(crate) fn drawn() -> HashSet<String> {
         .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
         .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0);
     seeded(local, |seed| seed.drawn)
+}
+
+pub(crate) fn dispatched_compute() -> HashSet<String> {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(DISPATCHED_COMPUTE_FILE)).ok())
+        .map_or_else(HashSet::new, |bytes| drawn_index(&bytes).0)
 }
 
 struct Seed {
@@ -584,31 +765,45 @@ fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {
     listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
+/// The catalog's exact serialized subobjects, borrowed for one scan.
+pub(super) type GraphicsStates<'a> = HashMap<&'a [u8], Arc<GraphicsState>>;
+
 /// One creation read back from the file.
-pub(crate) struct Listed {
+pub(crate) struct Listed<'a> {
     /// Stage and container hash, as `Shader` has them.
     pub(crate) shaders: Vec<(&'static str, String)>,
-    /// A stream's subobjects, type and data; `None` if it was no stream.
-    state: Option<Vec<(u32, Vec<u8>)>>,
+    /// Complete serialized subobjects. Only tests collect owned records.
+    state: Option<Cow<'a, [u8]>>,
 }
 
-impl Listed {
+impl<'a> Listed<'a> {
+    pub(super) fn intern_graphics(&self, states: &mut GraphicsStates<'a>) -> Option<Arc<GraphicsState>> {
+        match self.state.as_ref()? {
+            Cow::Borrowed(bytes) => {
+                Some(states.entry(bytes).or_insert_with(|| Arc::new(Self::decode_graphics(bytes))).clone())
+            }
+            // The scan's index borrows its keys. An owned record can be dropped independently.
+            Cow::Owned(bytes) => Some(Arc::new(Self::decode_graphics(bytes))),
+        }
+    }
+
     /// The graphics state the title's call made of these subobjects.
-    pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
-        let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
-            if *kind == INPUT_LAYOUT {
+    fn decode_graphics(bytes: &[u8]) -> GraphicsState {
+        let mut graphics = GraphicsState::default();
+        let mut at = Reader(bytes);
+        while let Some((kind, data)) = at.subobject() {
+            if kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
                 let layout =
                     D3D12_INPUT_LAYOUT_DESC { pInputElementDescs: elements.as_ptr(), NumElements: elements.len() as u32 };
                 let mut subobject = [0u64; 3];
-                subobject[0] = u64::from(*kind);
+                subobject[0] = u64::from(kind);
                 // SAFETY: the layout fits at +8 of the 24 bytes; the state
                 // copies the elements and their names (`names` and
                 // `elements` live until after the call).
                 unsafe {
                     subobject.as_mut_ptr().cast::<u8>().add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().write_unaligned(layout);
-                    graphics.read(*kind, subobject.as_ptr().cast());
+                    graphics.read(kind, subobject.as_ptr().cast());
                 }
                 drop(names);
             } else {
@@ -620,15 +815,20 @@ impl Listed {
                 let len = data.len().min(336);
                 subobject[4..4 + len].copy_from_slice(&data[..len]);
                 // SAFETY: a whole subobject of any type the state reads.
-                unsafe { graphics.read(*kind, subobject.as_ptr()) };
+                unsafe { graphics.read(kind, subobject.as_ptr()) };
             }
         }
-        Some(graphics)
+        graphics
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
-    pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+    pub(super) fn key_with(&self, graphics: Option<&GraphicsState>) -> String {
+        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
+    }
+
+    #[cfg(test)]
+    fn key(&self) -> String {
+        self.key_with(self.state.as_deref().map(Self::decode_graphics).as_ref())
     }
 }
 
@@ -676,13 +876,19 @@ impl<'a> Reader<'a> {
         self.bytes(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
     }
 
+    fn subobject(&mut self) -> Option<(u32, &'a [u8])> {
+        let kind = self.u32()?;
+        let len = self.u32()? as usize;
+        Some((kind, self.bytes(len)?))
+    }
+
     fn u64(&mut self) -> Option<u64> {
         self.bytes(8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
     }
 }
 
 /// One record's body.
-fn listed(body: &[u8]) -> Option<Listed> {
+fn listed(body: &[u8]) -> Option<Listed<'_>> {
     let mut at = Reader(body);
     let mut shaders = Vec::new();
     for _ in 0..at.u8()? {
@@ -692,13 +898,11 @@ fn listed(body: &[u8]) -> Option<Listed> {
     let state = match at.u8()? {
         0 => None,
         _ => {
-            let mut state = Vec::new();
+            let bytes = at.0;
             while !at.0.is_empty() {
-                let kind = at.u32()?;
-                let len = at.u32()? as usize;
-                state.push((kind, at.bytes(len)?.to_vec()));
+                at.subobject()?;
             }
-            Some(state)
+            Some(Cow::Borrowed(bytes))
         }
     };
     Some(Listed { shaders, state })
@@ -707,7 +911,7 @@ fn listed(body: &[u8]) -> Option<Listed> {
 /// Visits each valid recipe in file order, returning the append boundary.
 /// Process one at a time so the decoded graphics state of every earlier
 /// recipe does not accumulate while the pending pipelines are made.
-fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
+fn visit_listed<'a>(bytes: &'a [u8], mut visit: impl FnMut(Listed<'a>)) -> u64 {
     if !bytes.starts_with(TAG) {
         return 0;
     }
@@ -723,16 +927,22 @@ fn visit_listed(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
 }
 
 #[cfg(test)]
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+fn parse(bytes: &[u8]) -> (Vec<Listed<'static>>, u64) {
     let mut records = Vec::new();
-    let whole = visit_listed(bytes, |record| records.push(record));
+    let whole = visit_listed(bytes, |record| records.push(Listed {
+        shaders: record.shaders,
+        state: record.state.map(|state| Cow::Owned(state.into_owned())),
+    }));
     (records, whole)
 }
 
 /// Visits every saved creation, or nothing without a catalog file.
-pub(crate) fn visit_list(visit: impl FnMut(Listed)) -> (u64, bool) {
+pub(super) fn visit_list(mut visit: impl for<'a> FnMut(Listed<'a>, &mut GraphicsStates<'a>)) -> (u64, bool) {
     super::blobs::dir()
-        .and_then(|dir| Catalog::visit(&dir.join(FILE), |bytes| { visit_listed(bytes, visit); }).ok())
+        .and_then(|dir| Catalog::visit(&dir.join(FILE), |bytes| {
+            let mut states = HashMap::new();
+            visit_listed(bytes, |listed| visit(listed, &mut states));
+        }).ok())
         .unwrap_or_default()
 }
 
@@ -795,6 +1005,126 @@ mod tests {
     }
 
     #[test]
+    fn guest_catalog_borrows_clean_views_and_owns_fallbacks() {
+        let scratch = registration_tests::TestDir::new();
+        let path = scratch.0.join(SHADERS_FILE);
+        let code: &[u8] = b"guest payload from a clean mapped catalog";
+        let next: &[u8] = b"new guest shader appended while the view lives";
+        let end = append(&path, 0, SHADERS_TAG, [code].into_iter()).unwrap();
+        let open = |mapped| Arc::new(Catalog::open_with(&path, mapped, |bytes| {
+            visit_shader_records(bytes, |_| {})
+        }).unwrap());
+        let digest = blake3::hash(code);
+        let short_hash = digest.to_hex();
+        let resolve = |catalog: &Arc<Catalog>, enabled| {
+            // A test registry guarantees the temp file is unmapped before deletion.
+            let registry = Mutex::new(None);
+            ListedShaders::from_catalog(catalog, enabled)
+                .resolve_in(&registry, "pixel", &short_hash[..16])
+                .unwrap()
+        };
+
+        let mapped = resolve(&open(true), super::super::catalog::parse_mmap(None));
+        assert!(mapped.container.is_mapped());
+        assert_eq!(mapped.container.as_slice(), code);
+        assert_eq!(blake3::hash(&mapped.container), digest);
+
+        let after_append = append(&path, end, SHADERS_TAG, [next].into_iter()).unwrap();
+        assert_eq!(mapped.container.as_slice(), code);
+        assert_eq!(open(true).full_len(), after_append);
+        drop(mapped);
+
+        let clean = open(true);
+        assert!(clean.mapped());
+        let disabled = resolve(&clean, super::super::catalog::parse_mmap(Some("0")));
+        assert!(!disabled.container.is_mapped());
+        assert_eq!(disabled.container.as_slice(), code);
+        drop(clean);
+        assert!(!resolve(&open(false), true).container.is_mapped());
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&42u32.to_le_bytes()).unwrap();
+        file.write_all(b"torn").unwrap();
+        drop(file);
+        let torn = open(true);
+        assert_eq!(torn.full_len(), after_append + 8);
+        assert_eq!(torn.len() as u64, after_append);
+        let owned = resolve(&torn, true);
+        assert!(!owned.container.is_mapped());
+        assert_eq!(blake3::hash(&owned.container), digest);
+        drop(open_at(&path, after_append).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), after_append);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mapped_shader_append_resumes_a_partial_tail() {
+        let scratch = registration_tests::TestDir::new();
+        let path = scratch.0.join(SHADERS_FILE);
+        let first: &[u8] = b"mapped guest container";
+        let second: &[u8] = b"guest container written in two parts";
+        let end = append(&path, 0, SHADERS_TAG, [first].into_iter()).unwrap();
+        let mapped = Catalog::open_with(&path, true, |bytes| visit_shader_records(bytes, |_| {})).unwrap();
+        assert!(mapped.mapped());
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(&(second.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(&second[..8]).unwrap();
+        drop(file);
+
+        let partial = std::fs::read(&path).unwrap();
+        assert!(resume_mapped_append(&path, end, [&second[1..]].into_iter()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), partial);
+        let expected_end = end + 4 + second.len() as u64;
+        assert_eq!(resume_mapped_append(&path, end, [second].into_iter()).unwrap(), expected_end);
+        let bytes = std::fs::read(&path).unwrap();
+        let mut records = Vec::new();
+        assert_eq!(visit_shader_records(&bytes, |bytes| records.push(bytes)), expected_end);
+        assert_eq!(records, [first, second]);
+        assert_eq!(mapped.bytes(), &bytes[..end as usize]);
+    }
+
+    #[test]
+    fn recipes_intern_the_complete_serialized_graphics_state() {
+        let mut body = vec![1, 1];
+        body.extend_from_slice(&1u64.to_le_bytes());
+        body.push(1);
+        let mut offsets = Vec::new();
+        for (kind, len) in [(8u32, 336u32), (10, 44), (11, 52), (12, 33)] {
+            body.extend_from_slice(&kind.to_le_bytes());
+            body.extend_from_slice(&len.to_le_bytes());
+            offsets.push(body.len());
+            body.resize(body.len() + len as usize, 0);
+        }
+        let layout = offsets[3];
+        body[layout..layout + 9].copy_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, b'P']);
+        offsets[3] += 8;
+
+        let mut recipes = vec![body.clone(), body.clone()];
+        recipes[1][2] = 2; // a different shader can use exactly the same graphics state
+        for offset in offsets {
+            let mut changed = body.clone();
+            changed[offset] ^= 1;
+            recipes.push(changed);
+        }
+        let mut catalog = Vec::new();
+        write_records(&mut catalog, 0, TAG, recipes.iter().map(Vec::as_slice)).unwrap();
+        let mut states = HashMap::new();
+        let mut decoded = Vec::new();
+        assert_eq!(visit_listed(&catalog, |record| {
+            decoded.push(record.intern_graphics(&mut states).unwrap());
+        }), catalog.len() as u64);
+        assert!(Arc::ptr_eq(&decoded[0], &decoded[1]));
+        assert!(decoded[2..].iter().all(|state| !Arc::ptr_eq(&decoded[0], state)));
+        assert_eq!(states.len(), 5);
+
+        let (owned, _) = parse(&catalog);
+        let mut owned_states = HashMap::new();
+        let replayed = owned[0].intern_graphics(&mut owned_states).unwrap();
+        assert_eq!(replayed.describe(), decoded[0].describe());
+        assert!(owned_states.is_empty());
+    }
+
+    #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
         let recipe = [0, 0];
         let mut file = TAG.to_vec();
@@ -819,10 +1149,10 @@ mod tests {
         let capacity = |record: &Listed| {
             record.shaders.capacity() * std::mem::size_of::<(&str, String)>()
                 + record.shaders.iter().map(|(_, hash)| hash.capacity()).sum::<usize>()
-                + record.state.as_ref().map_or(0, |state| {
-                    state.capacity() * std::mem::size_of::<(u32, Vec<u8>)>()
-                        + state.iter().map(|(_, data)| data.capacity()).sum::<usize>()
-                })
+                + match &record.state {
+                    Some(Cow::Owned(state)) => state.capacity(),
+                    _ => 0,
+                }
         };
         let mut expected = None;
         for visit in [false, true, true, false] {
@@ -904,6 +1234,50 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatched_compute_keys_save_without_a_cap_deduplicate_and_reload_beside_drawn_ones() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-dispatched-keys-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let many: Vec<String> = (0..5000).map(|i| format!("{i:032x}")).collect();
+        let noted = Mutex::new(Some(Noted {
+            dispatched: many.iter().cloned().collect(),
+            fresh_dispatched: many.clone(),
+            drawn: HashSet::from(["d1".to_owned()]),
+            fresh_drawn: vec!["d1".to_owned()],
+            ..Noted::default()
+        }));
+        let mut disk = None;
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let on_disk = |file| drawn_index(&std::fs::read(dir.join(file)).unwrap()).0;
+        assert_eq!(on_disk(DISPATCHED_COMPUTE_FILE), many.iter().cloned().collect::<HashSet<_>>());
+        assert_eq!(on_disk(DRAWN_FILE), HashSet::from(["d1".to_owned()]));
+        {
+            let mut guard = noted.lock().unwrap();
+            let n = guard.as_mut().unwrap();
+            n.fresh_dispatched.push(many[7].clone());
+            n.fresh_dispatched.push("ffffffffffffffffffffffffffffffff".to_owned());
+        }
+        assert!(matches!(save_to(&dir, &mut disk, &noted, append_shaders), Some(Ok((0, 0)))));
+        let raw = std::fs::read_to_string(dir.join(DISPATCHED_COMPUTE_FILE)).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 5001);
+        assert_eq!(lines.last(), Some(&"ffffffffffffffffffffffffffffffff"));
+        assert_eq!(read_key_file(&dir, DRAWN_FILE), HashSet::from(["d1".to_owned()]));
+        assert!(noted.lock().unwrap().as_ref().unwrap().fresh_dispatched.is_empty());
+        let mut reread = None;
+        noted.lock().unwrap().as_mut().unwrap().fresh_dispatched.push(many[0].clone());
+        assert!(matches!(save_to(&dir, &mut reread, &noted, append_shaders), Some(Ok((0, 0)))));
+        assert_eq!(std::fs::read_to_string(dir.join(DISPATCHED_COMPUTE_FILE)).unwrap().lines().count(), 5001);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

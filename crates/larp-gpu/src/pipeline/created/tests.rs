@@ -126,6 +126,20 @@ fn register_batch() -> Vec<Arc<Shader>> {
 
 #[test]
 fn catalog_shares_registered_shader_payloads() {
+    crate::cardmem::isolated_gpu_test(
+        concat!(module_path!(), "::catalog_shares_registered_shader_payloads"),
+        None,
+        check_registered_shader_payloads,
+    );
+}
+
+fn check_registered_shader_payloads() {
+    // Keep registration on the real pipeline path without sending the
+    // synthetic containers to the background translator.
+    #[cfg(windows)]
+    unsafe {
+        std::env::set_var("LARP_PIPELINE_DEMAND_ONLY", "1");
+    }
     let dir = TestDir::new();
     super::super::blobs::use_pipeline_cache(dir.0.clone());
     let live = register_batch();
