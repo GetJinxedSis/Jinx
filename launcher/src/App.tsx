@@ -1,4 +1,4 @@
-﻿import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -161,7 +161,7 @@ function SparklineChart({
         <div className="text-right font-mono text-[11px] text-[#8E8579] space-y-0.5">
           <div>avg {avg.toFixed(1)}</div>
           <div>
-            {higherIsBetter ? "peak" : "min"} {(higherIsBetter ? max : min).toFixed(1)} Â·{" "}
+            {higherIsBetter ? "peak" : "min"} {(higherIsBetter ? max : min).toFixed(1)} ·{" "}
             {higherIsBetter ? "low" : "max"} {(higherIsBetter ? min : max).toFixed(1)}
           </div>
         </div>
@@ -228,7 +228,7 @@ export default function App() {
           gpuName:
             prev && !prev.gpuName.startsWith("Detecting") ? prev.gpuName : quick.gpuName,
           runtimeSha256Short:
-            prev && prev.runtimeSha256Short !== "â€¦"
+            prev && prev.runtimeSha256Short !== "…"
               ? prev.runtimeSha256Short
               : quick.runtimeSha256Short,
           cacheSizeMb: prev ? prev.cacheSizeMb : quick.cacheSizeMb,
@@ -311,7 +311,7 @@ export default function App() {
         }
         notify(
           preset
-            ? `Applied "${profLabel}" base preset â€” tweak any setting in Configure (auto-saved)`
+            ? `Applied "${profLabel}" base preset — tweak any setting in Configure (auto-saved)`
             : `Switched to Custom profile (kept your current settings)`
         );
       } catch (e) {
@@ -516,7 +516,7 @@ export default function App() {
                   ) : (
                     <AlertTriangle className="w-3.5 h-3.5" />
                   )}
-                  {ready ? `${status?.runtimeExeName} Â· Ready` : "Configure paths in Settings"}
+                  {ready ? `${status?.runtimeExeName} · Ready` : "Configure paths in Settings"}
                 </span>
                 {missingRequiredDlls.length > 0 && (
                   <button
@@ -534,7 +534,7 @@ export default function App() {
                     className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-mono bg-[#14120F]/75 border border-[#E4B86A]/25 text-[#E4B86A] hover:border-[#E4B86A]/55 backdrop-blur-md transition-colors cursor-pointer"
                   >
                     <span>Last: {telemetry.fpsEstimate.toFixed(1)} FPS</span>
-                    <span className="text-[#A39A8E]">Â·</span>
+                    <span className="text-[#A39A8E]">·</span>
                     <span>{telemetry.gapMs?.toFixed(1)} ms</span>
                     <ArrowUpRight className="w-3 h-3" />
                   </button>
@@ -555,7 +555,7 @@ export default function App() {
               <div className="flex items-end justify-between gap-8">
                 <div className="space-y-2.5 max-w-[600px]">
                   <div className="text-[11px] font-mono uppercase tracking-[0.22em] text-[#E4B86A]">
-                    Jinx Runtime Â· {activeProfile.tag} Â· {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} Â· {cfg.settings.upscaler.toUpperCase()} Â· {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+                    Jinx Runtime · {activeProfile.tag} · {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} · {cfg.settings.upscaler.toUpperCase()} · {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
                   </div>
                   <h1 className="text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
                     {activeProfile.name}
@@ -831,7 +831,7 @@ export default function App() {
                     <div>
                       <h3 className="text-[14px] font-semibold">Owned Add-Ons & DLC (LARP_OWNED)</h3>
                       <p className="text-[12px] text-[#A39A8E] mt-0.5">
-                        Opt-in entitlements â€” only activates content already present in your game files.
+                        Opt-in entitlements — only activates content already present in your game files.
                       </p>
                     </div>
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-[#E4B86A]/10 border border-[#E4B86A]/25 text-[#F3D59B]">
@@ -964,7 +964,7 @@ export default function App() {
                     onChange={(v) =>
                       updateCfg((p) => ({ ...p, settings: { ...p.settings, aniso16: v } }))
                     }
-                    label="16Ã— Anisotropic Filtering"
+                    label="16× Anisotropic Filtering"
                     hint="Crisper ground and road textures at oblique angles"
                   />
                   <NoirToggle
@@ -1003,7 +1003,7 @@ export default function App() {
                 <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
                   <label className="space-y-1.5 block max-w-md">
                     <span className="text-[12px] text-[#A39A8E]">
-                      View Distance / Object Detail Scale ({cfg.settings.viewDistance.toFixed(2)}Ã—)
+                      View Distance / Object Detail Scale ({cfg.settings.viewDistance.toFixed(2)}×)
                     </span>
                     <input
                       type="range"
@@ -1164,7 +1164,7 @@ export default function App() {
                         <option value="default">Default</option>
                         <option value="low">Low (40 ms)</option>
                         <option value="medium">Medium (80 ms)</option>
-                        <option value="high">High (120 ms â€” Anti-Crackle)</option>
+                        <option value="high">High (120 ms — Anti-Crackle)</option>
                       </select>
                     </label>
                     <label className="space-y-1.5">
@@ -1308,7 +1308,7 @@ export default function App() {
                   <div className="flex items-center justify-between">
                     <h3 className="text-[14px] font-semibold">VRAM & Streaming Guardrails</h3>
                     <span className="text-[11px] font-mono px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-400/25 text-emerald-300">
-                      6 GB Safe Floor: â‰¥ 2,576 MB
+                      6 GB Safe Floor: ≥ 2,576 MB
                     </span>
                   </div>
                   <div className="grid grid-cols-3 gap-4">
@@ -1316,7 +1316,7 @@ export default function App() {
                       <span className="text-[12px] text-[#A39A8E]">Stream Budget (MB)</span>
                       <input
                         type="number"
-                        placeholder="Auto (â‰¥ 2576)"
+                        placeholder="Auto (≥ 2576)"
                         value={cfg.settings.streamBudgetMb ?? ""}
                         onChange={(e) =>
                           updateCfg((p) => ({
@@ -1513,8 +1513,8 @@ export default function App() {
                       <ShieldCheck className="w-3 h-3" /> ADMIN
                     </span>
                   </div>
-                  <div className="text-[12.5px] font-medium">NV Heap Â· 2048 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">12 GB+ GPUs Â· Prompts UAC</div>
+                  <div className="text-[12.5px] font-medium">NV Heap · 2048 MB</div>
+                  <div className="text-[11px] text-[#8E8579]">12 GB+ GPUs · Prompts UAC</div>
                 </button>
                 <button
                   disabled={busy !== null}
@@ -1529,8 +1529,8 @@ export default function App() {
                       <ShieldCheck className="w-3 h-3" /> ADMIN
                     </span>
                   </div>
-                  <div className="text-[12.5px] font-medium">NV Heap Â· 1024 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">6â€“8 GB GPUs Â· Prompts UAC</div>
+                  <div className="text-[12.5px] font-medium">NV Heap · 1024 MB</div>
+                  <div className="text-[11px] text-[#8E8579]">6–8 GB GPUs · Prompts UAC</div>
                 </button>
                 <button
                   disabled={busy !== null}
@@ -1641,7 +1641,7 @@ export default function App() {
                             {b.name}
                           </div>
                           <div className="text-[11px] text-[#8E8579]">
-                            {b.created} Â· {b.sizeMb.toFixed(1)} MB
+                            {b.created} · {b.sizeMb.toFixed(1)} MB
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -1875,7 +1875,7 @@ export default function App() {
                           </span>
                         </div>
                         <div className="text-[11.5px] font-mono text-[#8E8579] mt-0.5">
-                          {comp.detail} Â· {comp.sourceLabel}
+                          {comp.detail} · {comp.sourceLabel}
                         </div>
                       </div>
                       <div className="flex items-center gap-2.5 shrink-0">
