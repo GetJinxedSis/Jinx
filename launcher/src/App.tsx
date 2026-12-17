@@ -22,10 +22,16 @@ import {
   ArrowUpRight,
   Download,
   Sparkles,
+  SlidersHorizontal,
+  Keyboard,
+  RotateCcw,
+  Upload,
+  Bookmark,
 } from "lucide-react";
 import {
   JinxConfig,
   ModEntry,
+  MonitorInfo,
   PROFILES,
   RuntimeComponent,
   SaveBackup,
@@ -33,9 +39,13 @@ import {
   TelemetrySample,
   TelemetrySummary,
 } from "./types";
+import { GameSettingsPanel } from "./components/GameSettingsPanel";
+import { ControlsPanel } from "./components/ControlsPanel";
+import { SystemHealthCard } from "./components/SystemHealthCard";
+import { ScreenshotsPanel } from "./components/ScreenshotsPanel";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
-type ConfigSection = "startup" | "display" | "visuals" | "input" | "memory";
+type ConfigSection = "startup" | "display" | "visuals" | "ingame" | "input" | "keybinds" | "memory";
 
 function NoirToggle({
   checked,
@@ -194,37 +204,69 @@ export default function App() {
   const [busy, setBusy] = useState<string | null>(null);
   const [envKey, setEnvKey] = useState("");
   const [envVal, setEnvVal] = useState("");
+  const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
+  const [presetName, setPresetName] = useState("");
 
   const notify = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToast({ text, kind });
     setTimeout(() => setToast((cur) => (cur?.text === text ? null : cur)), 4500);
   }, []);
 
-  const refreshData = useCallback(async (c: JinxConfig) => {
-    const [st, tel, m, b, comps, img] = await Promise.all([
-      invoke<SystemStatus>("get_status", { cfg: c }),
-      invoke<TelemetrySummary>("get_play_log_summary", { cfg: c }),
-      invoke<ModEntry[]>("list_mods", { cfg: c }),
-      invoke<SaveBackup[]>("list_save_backups", { cfg: c }),
-      invoke<RuntimeComponent[]>("get_runtime_components", { cfg: c }),
-      c.heroImagePath
-        ? invoke<string | null>("read_hero_data_url", { path: c.heroImagePath })
-        : Promise.resolve(null),
-    ]);
-    setStatus(st);
-    setTelemetry(tel);
-    setMods(m);
-    setBackups(b);
-    setComponents(comps);
-    setHeroUrl(img);
+  const refreshData = useCallback((c: JinxConfig) => {
+    // 1. Instant (<1ms) path & readiness check so Play unlocks immediately
+    invoke<SystemStatus>("get_quick_status", { cfg: c })
+      .then((quick) =>
+        setStatus((prev) => ({
+          ...quick,
+          // Preserve already-detected hardware/hash/cache if we're refreshing
+          cpuName:
+            prev && !prev.cpuName.startsWith("Detecting") ? prev.cpuName : quick.cpuName,
+          gpuName:
+            prev && !prev.gpuName.startsWith("Detecting") ? prev.gpuName : quick.gpuName,
+          runtimeSha256Short:
+            prev && prev.runtimeSha256Short !== "…"
+              ? prev.runtimeSha256Short
+              : quick.runtimeSha256Short,
+          cacheSizeMb: prev ? prev.cacheSizeMb : quick.cacheSizeMb,
+        }))
+      )
+      .catch(() => {});
+
+    // 2. Hero wallpaper loads independently without waiting on CIM or cache scan
+    if (c.heroImagePath) {
+      invoke<string | null>("read_hero_data_url", { path: c.heroImagePath })
+        .then(setHeroUrl)
+        .catch(() => setHeroUrl(null));
+    } else {
+      setHeroUrl(null);
+    }
+
+    // 3. Fast filesystem lists load independently
+    invoke<RuntimeComponent[]>("get_runtime_components", { cfg: c })
+      .then(setComponents)
+      .catch(() => {});
+    invoke<ModEntry[]>("list_mods", { cfg: c }).then(setMods).catch(() => {});
+    invoke<SaveBackup[]>("list_save_backups", { cfg: c })
+      .then(setBackups)
+      .catch(() => {});
+    invoke<TelemetrySummary>("get_play_log_summary", { cfg: c })
+      .then(setTelemetry)
+      .catch(() => {});
+
+    // 4. Full status (hardware names, SHA-256, cache folder size) finishes in background
+    invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
   }, []);
 
   useEffect(() => {
-    (async () => {
-      const loaded = await invoke<JinxConfig>("load_config");
+    // Load jinx.json alone first (<1ms) so UI, paths & settings appear on frame 1
+    invoke<JinxConfig>("load_config").then((loaded) => {
       setCfg(loaded);
-      await refreshData(loaded);
-    })();
+      refreshData(loaded);
+    });
+    // Enumerate displays asynchronously in background without blocking startup
+    invoke<MonitorInfo[]>("list_monitors")
+      .then(setMonitors)
+      .catch(() => {});
   }, [refreshData]);
 
   const updateCfg = useCallback(
@@ -551,20 +593,22 @@ export default function App() {
                   Stored in jinx.json and translated cleanly to runtime flags & LARP_* variables at launch.
                 </p>
               </div>
-              <div className="flex items-center gap-1 p-1 rounded-xl bg-[#14120F]/90 border border-[#F5E8D0]/10">
+              <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#14120F]/90 border border-[#F5E8D0]/10">
                 {(
                   [
                     ["startup", "Startup & DLC", Sparkles],
                     ["display", "Display", Monitor],
                     ["visuals", "RT & Visuals", Sun],
+                    ["ingame", "In-Game", SlidersHorizontal],
                     ["input", "Input & Audio", Gamepad2],
+                    ["keybinds", "Keybinds", Keyboard],
                     ["memory", "Perf & Env", ShieldCheck],
                   ] as [ConfigSection, string, typeof Monitor][]
                 ).map(([sec, label, Icon]) => (
                   <button
                     key={sec}
                     onClick={() => setCfgSec(sec)}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-colors cursor-pointer ${
+                    className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
                       cfgSec === sec
                         ? "bg-[#E4B86A] text-[#0B0A09]"
                         : "text-[#A39A8E] hover:text-[#F5F1EB]"
@@ -576,6 +620,91 @@ export default function App() {
                 ))}
               </div>
             </div>
+
+            {/* Custom User Presets Bar */}
+            <div className="noir-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] uppercase tracking-wider text-[#A39A8E] flex items-center gap-1.5 mr-1">
+                  <Bookmark className="w-3.5 h-3.5 text-[#E4B86A]" /> Presets
+                </span>
+                {(cfg.userPresets ?? []).length === 0 ? (
+                  <span className="text-[12px] text-[#8E8579]">
+                    Save your current configuration as a reusable preset.
+                  </span>
+                ) : (
+                  (cfg.userPresets ?? []).map((pr) => (
+                    <div
+                      key={pr.name}
+                      className="flex items-center gap-1 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 pl-2.5 pr-1 py-1"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          updateCfg((p) => ({
+                            ...p,
+                            activeProfile: pr.activeProfile,
+                            settings: { ...p.settings, ...pr.settings },
+                          }));
+                          notify(`Loaded preset "${pr.name}"`);
+                        }}
+                        className="text-[12px] text-[#F3D59B] hover:underline cursor-pointer"
+                      >
+                        {pr.name}
+                      </button>
+                      <button
+                        type="button"
+                        title="Delete preset"
+                        onClick={() => {
+                          updateCfg((p) => ({
+                            ...p,
+                            userPresets: (p.userPresets ?? []).filter((x) => x.name !== pr.name),
+                          }));
+                          notify(`Deleted preset "${pr.name}"`);
+                        }}
+                        className="p-0.5 text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="New preset name..."
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  className="w-40 px-2.5 py-1.5 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB]"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const name = presetName.trim();
+                    if (!name) return;
+                    updateCfg((p) => ({
+                      ...p,
+                      userPresets: [
+                        ...(p.userPresets ?? []).filter((x) => x.name !== name),
+                        {
+                          name,
+                          activeProfile: p.activeProfile,
+                          settings: { ...p.settings, extraEnv: { ...p.settings.extraEnv } },
+                        },
+                      ],
+                    }));
+                    setPresetName("");
+                    notify(`Saved preset "${name}"`);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 text-[12px] font-medium cursor-pointer"
+                >
+                  Save Preset
+                </button>
+              </div>
+            </div>
+
+            {cfgSec === "ingame" && <GameSettingsPanel cfg={cfg} notify={notify} />}
+            {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
 
             {cfgSec === "startup" && (
               <div className="space-y-4">
@@ -719,6 +848,7 @@ export default function App() {
                       className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
                     >
                       <option value="default">Display Default</option>
+                      <option value="monitor">Selected Monitor Native</option>
                       <option value="1280x720">1280 × 720 (720p)</option>
                       <option value="1664x936">1664 × 936 (936p)</option>
                       <option value="1920x1080">1920 × 1080 (1080p)</option>
@@ -750,6 +880,28 @@ export default function App() {
                       <option value="windowed">Windowed</option>
                       <option value="fullscreen">Exclusive Fullscreen</option>
                       <option value="default">In-Game Menu Default</option>
+                    </select>
+                  </label>
+                  <label className="space-y-1.5">
+                    <span className="text-[11.5px] uppercase tracking-wider text-[#A39A8E]">
+                      Target Monitor
+                    </span>
+                    <select
+                      value={cfg.settings.monitor || "primary"}
+                      onChange={(e) =>
+                        updateCfg((p) => ({
+                          ...p,
+                          settings: { ...p.settings, monitor: e.target.value },
+                        }))
+                      }
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
+                    >
+                      <option value="primary">Primary Display</option>
+                      {monitors.map((m) => (
+                        <option key={m.deviceName} value={m.deviceName}>
+                          {m.label}
+                        </option>
+                      ))}
                     </select>
                   </label>
                   <label className="space-y-1.5">
@@ -1759,104 +1911,181 @@ export default function App() {
             </div>
           </div>
         ) : tab === "library" ? (
-          <div className="max-w-[980px] mx-auto px-8 py-6 grid grid-cols-2 gap-5">
-            <div className="noir-panel rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[15px] font-semibold">Save Backups</h2>
-                <button
-                  onClick={async () => {
-                    try {
-                      const list = await invoke<SaveBackup[]>("create_save_backup", { cfg });
-                      setBackups(list);
-                      notify("Save snapshot created");
-                    } catch (e) {
-                      notify(String(e), "err");
-                    }
-                  }}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[12px] font-semibold cursor-pointer"
-                >
-                  + Backup Saves
-                </button>
-              </div>
-              {backups.length === 0 ? (
-                <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
-                  No backups yet. Create a timestamped snapshot of your data/ folder anytime.
-                </p>
-              ) : (
-                <div className="space-y-2 max-h-80 overflow-y-auto">
-                  {backups.map((b) => (
-                    <div
-                      key={b.name}
-                      className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+          <div className="max-w-[980px] mx-auto px-8 py-6 space-y-5">
+            <div className="grid grid-cols-2 gap-5">
+              <div className="noir-panel rounded-2xl p-6 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-[15px] font-semibold">Save Backups ({backups.length})</h2>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={async () => {
+                        try {
+                          const picked = await invoke<string | null>("pick_folder", {
+                            title: "Select folder containing saves (runtime root or data/)",
+                          });
+                          if (!picked) return;
+                          const [list, msg] = await invoke<[SaveBackup[], string]>(
+                            "import_saves_from_dir",
+                            { cfg, sourceDir: picked }
+                          );
+                          setBackups(list);
+                          notify(msg);
+                        } catch (e) {
+                          notify(String(e), "err");
+                        }
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[12px] text-[#E7DFD3] flex items-center gap-1 cursor-pointer"
                     >
-                      <div>
-                        <div className="text-[12.5px] font-mono text-[#F5F1EB]">{b.name}</div>
-                        <div className="text-[11px] text-[#8E8579]">{b.created}</div>
-                      </div>
-                      <span className="text-[11.5px] font-mono text-[#E4B86A]">
-                        {b.sizeMb.toFixed(1)} MB
-                      </span>
-                    </div>
-                  ))}
+                      <Upload className="w-3.5 h-3.5 text-[#E4B86A]" /> Import
+                    </button>
+                    <button
+                      onClick={async () => {
+                        try {
+                          const list = await invoke<SaveBackup[]>("create_save_backup", { cfg });
+                          setBackups(list);
+                          notify("Save snapshot created");
+                        } catch (e) {
+                          notify(String(e), "err");
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[12px] font-semibold cursor-pointer"
+                    >
+                      + Backup
+                    </button>
+                  </div>
                 </div>
-              )}
+                {backups.length === 0 ? (
+                  <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
+                    No backups yet. Create a timestamped snapshot or import saves from another folder.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                    {backups.map((b) => (
+                      <div
+                        key={b.name}
+                        className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
+                            {b.name}
+                          </div>
+                          <div className="text-[11px] text-[#8E8579]">
+                            {b.created} · {b.sizeMb.toFixed(1)} MB
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            title="Restore this backup (creates a safety snapshot of current saves first)"
+                            onClick={async () => {
+                              try {
+                                const list = await invoke<SaveBackup[]>("restore_save_backup", {
+                                  cfg,
+                                  name: b.name,
+                                });
+                                setBackups(list);
+                                notify(`Restored "${b.name}" (previous saves backed up)`);
+                              } catch (e) {
+                                notify(String(e), "err");
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/35 text-[#F3D59B] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" /> Restore
+                          </button>
+                          <button
+                            title="Delete backup"
+                            onClick={async () => {
+                              try {
+                                const list = await invoke<SaveBackup[]>("delete_save_backup", {
+                                  cfg,
+                                  name: b.name,
+                                });
+                                setBackups(list);
+                                notify(`Deleted "${b.name}"`);
+                              } catch (e) {
+                                notify(String(e), "err");
+                              }
+                            }}
+                            className="p-1.5 rounded-lg text-[#8E8579] hover:text-rose-300 hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="noir-panel rounded-2xl p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="text-[15px] font-semibold">Mods ({mods.length})</h2>
+                  <button
+                    onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
+                    className="text-[12px] text-[#E4B86A] hover:underline flex items-center gap-1 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" /> Open Folder
+                  </button>
+                </div>
+                {mods.length === 0 ? (
+                  <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
+                    No mods detected in bin\mods\.
+                  </p>
+                ) : (
+                  <div className="space-y-2 max-h-80 overflow-y-auto">
+                    {mods.map((m) => (
+                      <div
+                        key={m.name}
+                        className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                      >
+                        <div className="truncate pr-2">
+                          <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
+                            {m.name}
+                          </div>
+                          <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
+                        </div>
+                        <button
+                          onClick={async () => {
+                            try {
+                              const next = await invoke<ModEntry[]>("toggle_mod", {
+                                cfg,
+                                name: m.name,
+                              });
+                              setMods(next);
+                            } catch (e) {
+                              notify(String(e), "err");
+                            }
+                          }}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                            m.enabled
+                              ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
+                              : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
+                          }`}
+                        >
+                          {m.enabled ? "Enabled" : "Disabled"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="noir-panel rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="text-[15px] font-semibold">Mods ({mods.length})</h2>
-                <button
-                  onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
-                  className="text-[12px] text-[#E4B86A] hover:underline flex items-center gap-1 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" /> Open Folder
-                </button>
-              </div>
-              {mods.length === 0 ? (
-                <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
-                  No mods detected in bin\mods\.
-                </p>
-              ) : (
-                <div className="space-y-2 max-h-80 overflow-y-auto">
-                  {mods.map((m) => (
-                    <div
-                      key={m.name}
-                      className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
-                    >
-                      <div className="truncate pr-2">
-                        <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
-                          {m.name}
-                        </div>
-                        <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
-                      </div>
-                      <button
-                        onClick={async () => {
-                          try {
-                            const next = await invoke<ModEntry[]>("toggle_mod", {
-                              cfg,
-                              name: m.name,
-                            });
-                            setMods(next);
-                          } catch (e) {
-                            notify(String(e), "err");
-                          }
-                        }}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                          m.enabled
-                            ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                            : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
-                        }`}
-                      >
-                        {m.enabled ? "Enabled" : "Disabled"}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <ScreenshotsPanel cfg={cfg} notify={notify} />
           </div>
         ) : (
           <div className="max-w-[880px] mx-auto px-8 py-6 space-y-5">
+            <SystemHealthCard
+              cfg={cfg}
+              onFixNvHeap={async (mb) => {
+                try {
+                  const res = await invoke<string>("run_nv_profile", { cfg, mb });
+                  notify(res);
+                } catch (e) {
+                  notify(String(e), "err");
+                }
+              }}
+            />
             <div className="noir-panel rounded-2xl p-6 space-y-4">
               <h2 className="text-[16px] font-semibold">Directories & Build Identity</h2>
               {[

@@ -10,6 +10,7 @@ export interface RuntimeSettings {
   firstPerson: boolean;
   // Display & Upscaling
   resolution: string;
+  monitor: string;
   displayMode: string;
   fpsCap: string;
   vsync: string;
@@ -65,6 +66,12 @@ export interface RuntimeSettings {
   extraEnv: Record<string, string>;
 }
 
+export interface UserPreset {
+  name: string;
+  activeProfile: string;
+  settings: RuntimeSettings;
+}
+
 export interface JinxConfig {
   gameDir: string;
   runtimeDir: string;
@@ -72,6 +79,71 @@ export interface JinxConfig {
   autoExitOnLaunch: boolean;
   heroImagePath: string;
   settings: RuntimeSettings;
+  userPresets: UserPreset[];
+}
+
+export interface ScreenshotEntry {
+  name: string;
+  path: string;
+  sizeKb: number;
+  created: string;
+  isHdr: boolean;
+  dataUrl: string | null;
+}
+
+export interface SystemHealth {
+  ramTotalGb: number;
+  commitLimitGb: number;
+  cacheFreeGb: number;
+  nvShaderHeapMb: number | null;
+  nvShaderHeapStatus: string;
+  gameRunning: boolean;
+  warnings: string[];
+}
+
+export interface MonitorInfo {
+  deviceName: string;
+  label: string;
+  width: number;
+  height: number;
+  primary: boolean;
+}
+
+export interface GameSettingsIni {
+  found: boolean;
+  filePath: string;
+  motionBlur: string;
+  motionBlurScale: string;
+  taa: string;
+  textureDetail: string;
+  hudPlacement: string;
+  hudScale: string;
+  exposure: string;
+  gamma: string;
+  directionalShadowQuality: string;
+  localShadowQuality: string;
+  globalIlluminationQuality: string;
+  lightingQuality: string;
+  reflectionQuality: string;
+  mirrorQuality: string;
+  particleQuality: string;
+  subsurfaceScatterQuality: string;
+  language: string;
+}
+
+export interface ControlsConfig {
+  exists: boolean;
+  filePath: string;
+  profile: string;
+  sensitivity: number;
+  adsSensitivity: number;
+  invertY: boolean;
+  wheelInvert: boolean;
+  vehicleAutoCenter: boolean;
+  keyboardDriving: boolean;
+  lmbMelee: boolean;
+  flightMouse: boolean;
+  bindings: Record<string, string>;
 }
 
 export interface SystemStatus {
