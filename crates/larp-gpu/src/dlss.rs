@@ -466,8 +466,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
-const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_Default` (0): lets `nvngx_dlss.dll` pick
+/// NVIDIA's per-mode official default (DLSS 310.5+: Preset K for DLAA/Quality/
+/// Balanced, Preset M for Performance, Preset L for Ultra Performance) without
+/// forcing Preset M onto Quality/DLAA or older DLLs.
+const PRESET_DEFAULT: u32 = 0;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -1010,20 +1013,30 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: `auto`/`default`, a letter `A`..`O`,
+/// or a number `0`..`15`), else NVIDIA's per-mode `Default` (`0`).
 fn preset() -> u32 {
-    match std::env::var("LARP_DLSS_PRESET") {
-        Ok(v) => {
-            let v = v.trim();
-            match v.parse::<u32>() {
-                Ok(n) => n,
-                Err(_) => match v.to_ascii_uppercase().as_bytes() {
-                    [c @ b'A'..=b'O'] => u32::from(c - b'A') + 1,
-                    _ => PRESET_M,
-                },
-            }
-        }
-        Err(_) => PRESET_M,
+    let value = std::env::var("LARP_DLSS_PRESET").ok();
+    parse_preset(value.as_deref()).unwrap_or_else(|v| {
+        tracing::warn!(
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (auto/default, A to O, or 0 to 15): NVIDIA default (0) is asked"
+        );
+        PRESET_DEFAULT
+    })
+}
+
+fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+    let v = value.unwrap_or("").trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("auto") || v.eq_ignore_ascii_case("default") {
+        return Ok(PRESET_DEFAULT);
+    }
+    match v.parse::<u32>() {
+        Ok(n @ 0..=15) => Ok(n),
+        Ok(_) => Err(v),
+        Err(_) => match v.to_ascii_uppercase().as_bytes() {
+            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            _ => Err(v),
+        },
     }
 }
 
@@ -1605,6 +1618,14 @@ fn halton(index: i32, base: i32) -> f32 {
     result
 }
 
+/// NVIDIA DLSS Programming Guide jitter phase count: `ceil(8 * (display / render)^2)`
+/// floored at 16 phases so Native/DLAA (`1.0x`) and Ultra Quality (`~0.77x`) maintain
+/// full temporal sub-pixel coverage without shimmering.
+fn jitter_phase_count(render: u32, display: u32) -> i32 {
+    let ratio = display as f32 / render as f32;
+    ((8.0f32 * ratio * ratio).ceil() as i32).max(16)
+}
+
 /// `ffxQuery(context, description)`: on an FSR context the runtime's
 /// answer ([`crate::fsr::query`]), else answered here.
 pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -1639,8 +1660,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
             if render == 0 || out.is_null() {
                 return FFX_PARAMETER;
             }
-            // As FSR: 8 times the ratio of pixel areas.
-            let count = (8.0f32 * (display as f32 / render as f32).powf(2.0)) as i32;
+            let count = jitter_phase_count(render, display);
             // SAFETY: the title's out pointer.
             unsafe { out.write(count) };
             FFX_OK
@@ -1865,6 +1885,37 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+
+fn parse_auto_exposure_override(raw: Option<&str>) -> Option<bool> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "1" | "on" | "true" | "yes" => Some(true),
+        "0" | "off" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn use_auto_exposure(texture: bool, value: Option<bool>) -> bool {
+    !texture || value.unwrap_or(false)
+}
+
+fn exposure_override(dlss: Option<&str>, general: Option<&str>) -> Option<bool> {
+    parse_auto_exposure_override(dlss).or_else(|| parse_auto_exposure_override(general))
+}
+
+fn auto_exposure_override() -> Option<bool> {
+    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let value = exposure_override(
+            std::env::var("LARP_DLSS_AUTO_EXPOSURE").ok().as_deref(),
+            std::env::var("LARP_UPSCALER_AUTO_EXPOSURE").ok().as_deref(),
+        );
+        if value.is_some() {
+            tracing::info!(?value, "DLSS: auto-exposure override active");
+        }
+        value
+    })
+}
 
 fn parse_reactive_env(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
@@ -2138,7 +2189,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old) = {
                 let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
-                let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+                let auto_exposure = use_auto_exposure(exposure.is_some(), auto_exposure_override());
+                static SEEN_EXPOSURE: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+                SEEN_EXPOSURE[usize::from(exposure.is_some())].call_once(|| {
+                    tracing::info!(texture = exposure.is_some(), auto_exposure, "DLSS: exposure source");
+                });
                 let size_ok = |made: [u32; 2], asked: [u32; 2]| {
                     if rr {
                         made == asked
@@ -2149,7 +2204,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let fits = slot.as_ref().is_some_and(|f| {
                     f.output == upscale
                         && size_ok(f.render, if rr { wanted_render } else { render })
-                        && (f.auto_exposure || !auto_exposure)
+                        && f.auto_exposure == auto_exposure
                         && f.rr == rr
                         && f.preset == wanted_preset
                 });
@@ -2422,7 +2477,46 @@ fn bind_rr_guide_params(
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter};
+    use super::{
+        History, exposure_override, jitter_phase_count, parse_negate_jitter, parse_preset, use_auto_exposure,
+    };
+
+    #[test]
+    fn jitter_phase_count_uses_ceil_and_floors_at_sixteen() {
+        // Native / DLAA (1.0x) and Ultra Quality (~0.77x) floor at 16 phases.
+        assert_eq!(jitter_phase_count(1920, 1920), 16);
+        assert_eq!(jitter_phase_count(1478, 1920), 16);
+        // Quality (2/3x): 8 * 1.5^2 = 18.
+        assert_eq!(jitter_phase_count(1280, 1920), 18);
+        // Balanced (0.58x): 8 * (1/0.58)^2 = 23.78 -> ceil = 24.
+        assert_eq!(jitter_phase_count(1114, 1920), 24);
+        // Performance (0.5x): 8 * 4 = 32.
+        assert_eq!(jitter_phase_count(960, 1920), 32);
+    }
+
+    #[test]
+    fn preset_defaults_to_ngx_per_mode_auto_and_parses_letters_and_numbers() {
+        assert_eq!(parse_preset(None), Ok(0));
+        assert_eq!(parse_preset(Some("")), Ok(0));
+        assert_eq!(parse_preset(Some("auto")), Ok(0));
+        assert_eq!(parse_preset(Some("DEFAULT")), Ok(0));
+        assert_eq!(parse_preset(Some("0")), Ok(0));
+        assert_eq!(parse_preset(Some("k")), Ok(11));
+        assert_eq!(parse_preset(Some("M")), Ok(13));
+        assert_eq!(parse_preset(Some("15")), Ok(15));
+        assert!(parse_preset(Some("16")).is_err());
+        assert!(parse_preset(Some("Z")).is_err());
+    }
+
+    #[test]
+    fn exposure_policy_prefers_title_texture_and_honors_overrides() {
+        assert_eq!(exposure_override(Some("0"), Some("1")), Some(false));
+        assert_eq!(exposure_override(Some("auto"), Some("1")), Some(true));
+        assert_eq!(exposure_override(None, None), None);
+        assert!(use_auto_exposure(false, Some(false)));
+        assert!(use_auto_exposure(true, Some(true)));
+        assert!(!use_auto_exposure(true, None));
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
