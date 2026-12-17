@@ -530,6 +530,10 @@ pub(crate) struct State {
     /// `list.deferred` mutex locks when PSOs alternate within the same list.
     kept_psos_list: u64,
     kept_psos: crate::host::FastSet<usize>,
+    /// Host list (`list.id()`) that already holds the `heapfeed` (`FED`) shadow
+    /// copy, avoiding tens of thousands of redundant `hold_copy` calls per frame
+    /// across `bytes_word` and `table_constants`.
+    fed_held_list: u64,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -2418,6 +2422,7 @@ fn table_constants(
     list: &HostList,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    fed_held_list: &mut u64,
     address: u64,
     size: u32,
     min_reach: u64,
@@ -2434,7 +2439,13 @@ fn table_constants(
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
-            shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            if cfg!(feature = "diagnostics") || *fed_held_list != list.id() {
+                shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    *fed_held_list = list.id();
+                }
+            }
             tls_constants_in_place();
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
@@ -3708,6 +3719,7 @@ impl State {
             heap_tables,
             kept_psos_list,
             kept_psos,
+            fed_held_list,
             dynamic,
             held,
             live,
@@ -3794,6 +3806,7 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         *kept_psos_list = 0;
         kept_psos.clear();
+        *fed_held_list = 0;
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -8183,28 +8196,44 @@ impl State {
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
             const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
-            let expected_words = count.max(1) as usize;
-            let shape_ok = built.entries.len() == built.before.len()
-                && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
-            if from_before && shape_ok && (built.records.len() != built.entries.len() || built.words.len() != expected_words || built.at.len() != expected_words) {
-                // Issues #3844 / #4031: rebuild whole when carried slices disagree with entry/word counts.
-                once!(
-                    entries = built.entries.len(),
-                    records = built.records.len(),
-                    words = built.words.len(),
-                    at = built.at.len(),
-                    count,
-                    "descriptor tables: carried list size mismatch; rebuilt whole (said once)"
-                );
-            }
-            let from_before = from_before
-                && count == built.count
-                && shape_ok
-                && built.records.len() == built.entries.len()
-                && built.words.len() == expected_words
-                && built.at.len() == expected_words;
+            let (count, from_before) = if from_before
+                && built.records.len() == built.before.len()
+                && built.words.len() == built.count.max(1) as usize
+                && built.at.len() == built.words.len()
+            {
+                // Same immutable transient layout pointer as the prior fill on
+                // this slot: reuse the layout's entry shape without re-reading
+                // title memory.
+                built.entries.reserve(built.before.len());
+                for &old in &built.before {
+                    built.entries.push(old & SHAPE);
+                }
+                (built.count, true)
+            } else {
+                let count = tablefill::entries(described, &mut built.entries)?;
+                let expected_words = count.max(1) as usize;
+                let shape_ok = built.entries.len() == built.before.len()
+                    && built.entries.iter().zip(&built.before).all(|(e, old)| (e ^ old) & SHAPE == 0);
+                if from_before && shape_ok && (built.records.len() != built.entries.len() || built.words.len() != expected_words || built.at.len() != expected_words) {
+                    // Issues #3844 / #4031: rebuild whole when carried slices disagree with entry/word counts.
+                    once!(
+                        entries = built.entries.len(),
+                        records = built.records.len(),
+                        words = built.words.len(),
+                        at = built.at.len(),
+                        count,
+                        "descriptor tables: carried list size mismatch; rebuilt whole (said once)"
+                    );
+                }
+                let ok = from_before
+                    && count == built.count
+                    && shape_ok
+                    && built.records.len() == built.entries.len()
+                    && built.words.len() == expected_words
+                    && built.at.len() == expected_words;
+                (count, ok)
+            };
             let sorted = if !from_before && single_read && table_memo_v2_enabled() && !table_memo_probe_enabled() {
                 let bind = MemoBind {
                     heap_key,
@@ -8269,10 +8298,14 @@ impl State {
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
             let (mut carried, mut next_bytes) = (0u64, 0);
+            let owing_words = built.words.len().div_ceil(64);
             built.found.clear();
             if from_before {
-                built.found.resize(built.words.len().div_ceil(64), 0);
+                built.found.resize(owing_words, 0);
             }
+            built.owing.clear();
+            built.owing.resize(owing_words, 0);
+            built.owed = 0;
             let mut memo_probe = (layout != 0 && table_memo_probe_enabled()).then(|| {
                 let mut hash = blake3::Hasher::new();
                 for part in [layout, heap_key as u64, self.live.serial(), now.moved, u64::from(count)] {
@@ -8320,11 +8353,16 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, input, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        let new_e = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.entries[i] = new_e;
+                        if new_e & OWED != 0 {
+                            built.owing[k as usize / 64] |= 1 << (k % 64);
+                            built.owed += 1;
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -8340,7 +8378,7 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let (entry, promo_upd) = match bytes_word(list, host, input) {
+                let (entry, promo_upd) = match bytes_word(list, host, input, &mut self.fed_held_list) {
                     Some(word) => {
                         built.bytes.push(slot);
                         (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, PromoUpdate::Clear)
@@ -8369,11 +8407,17 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+                if entry.owed {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
             if let Some(hash) = memo_probe {
                 count_table_memo_probe(hash);
             }
-            built.owe();
+            if sorted.is_some() {
+                built.owe();
+            }
             if changed {
                 let _rec_sput = SampledSub::enter(16);
                 (built.chunk, built.offset, built.gpu, built.room) =
@@ -8682,7 +8726,7 @@ impl State {
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
                 constants(index, PromoUpdate::Set(BuiltPromo::Zero))
             }
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size, min_reach) {
+            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size, min_reach) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     #[cfg(feature = "diagnostics")]
@@ -8866,7 +8910,7 @@ impl State {
     ) {
         use crate::tablefill::{self, N};
         let found = if was_bytes {
-            bytes_word(list, host, input)
+            bytes_word(list, host, input, &mut self.fed_held_list)
         } else {
             self.list_entry(list, input, host, heap_key, staged_here, entry_kind(old), false, None, 0, ScratchCbvMemo::None)
                 .filter(|(e, _)| e.own == Own::of(old))
@@ -9260,7 +9304,7 @@ impl State {
             }
             Some(View::Constant(address, size)) => {
                 let _rec_scbv = SampledSub::enter(14);
-                match table_constants(list, host, &mut self.memo, address, size, min_reach) {
+                match table_constants(list, host, &mut self.memo, &mut self.fed_held_list, address, size, min_reach) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     #[cfg(feature = "diagnostics")]
@@ -11206,12 +11250,25 @@ impl PromoReaches {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, record: TableRecord) -> Option<u32> {
+fn bytes_word(
+    list: &HostList,
+    host: &crate::descriptor::host::HostHeap,
+    record: TableRecord,
+    fed_held_list: &mut u64,
+) -> Option<u32> {
     let r = record.staged()?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
     let units = host.heap_view(at, len)?;
-    let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
-    copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+    if cfg!(feature = "diagnostics") || *fed_held_list != list.id() {
+        let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+        copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            *fed_held_list = list.id();
+        }
+    } else if !crate::heapfeed::holds(at, u64::from(len)) {
+        return None;
+    }
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
 }
 
