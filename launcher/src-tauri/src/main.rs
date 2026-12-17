@@ -14,14 +14,74 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
 
+mod features;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
+pub(crate) fn hidden_cmd(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct LauncherCache {
+    cpu_name: String,
+    gpu_name: String,
+    runtime_exe_path: String,
+    runtime_size_bytes: u64,
+    runtime_sha256_short: String,
+    cache_size_mb: f64,
+}
+
+fn launcher_cache_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("jinx-cache.json");
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("Jinx").join("jinx-cache.json");
+    }
+    PathBuf::from("jinx-cache.json")
+}
+
+fn load_disk_cache() -> LauncherCache {
+    let primary = launcher_cache_path();
+    if let Ok(raw) = fs::read_to_string(&primary) {
+        if let Ok(c) = serde_json::from_str::<LauncherCache>(&raw) {
+            return c;
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let fallback = PathBuf::from(appdata).join("Jinx").join("jinx-cache.json");
+        if fallback != primary {
+            if let Ok(raw) = fs::read_to_string(&fallback) {
+                if let Ok(c) = serde_json::from_str::<LauncherCache>(&raw) {
+                    return c;
+                }
+            }
+        }
+    }
+    LauncherCache::default()
+}
+
+fn save_disk_cache(cache: &LauncherCache) {
+    let Ok(json) = serde_json::to_string_pretty(cache) else {
+        return;
+    };
+    let primary = launcher_cache_path();
+    if fs::write(&primary, &json).is_ok() {
+        return;
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let dir = PathBuf::from(appdata).join("Jinx");
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("jinx-cache.json"), json);
+    }
 }
 
 static HW_CACHE: OnceLock<(String, String)> = OnceLock::new();
@@ -29,7 +89,12 @@ static SHA_CACHE: OnceLock<Mutex<Option<(PathBuf, u64, String)>>> = OnceLock::ne
 
 fn cached_hardware_names() -> &'static (String, String) {
     HW_CACHE.get_or_init(|| {
-        // Single hidden PowerShell call, cached for the lifetime of the launcher.
+        // Fast path: reuse CPU/GPU names from jinx-cache.json beside the launcher exe.
+        let disk = load_disk_cache();
+        if !disk.cpu_name.is_empty() && !disk.gpu_name.is_empty() {
+            return (disk.cpu_name, disk.gpu_name);
+        }
+        // Fallback: single hidden PowerShell call, persisted to jinx-cache.json for next launch.
         let out = hidden_cmd("powershell")
             .args([
                 "-NoProfile",
@@ -65,6 +130,18 @@ fn cached_sha256_short(path: &Path, size: u64) -> String {
                 return h.clone();
             }
         }
+    }
+    let path_str = path.to_string_lossy();
+    let disk = load_disk_cache();
+    if disk.runtime_exe_path == path_str
+        && disk.runtime_size_bytes == size
+        && !disk.runtime_sha256_short.is_empty()
+        && disk.runtime_sha256_short != "—"
+    {
+        if let Ok(mut guard) = lock.lock() {
+            *guard = Some((path.to_path_buf(), size, disk.runtime_sha256_short.clone()));
+        }
+        return disk.runtime_sha256_short;
     }
     let sha = fs::read(path)
         .map(|bytes| {
@@ -120,7 +197,7 @@ fn de_rt_experimental<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct RuntimeSettings {
+pub struct RuntimeSettings {
     // Startup, Movies & DLC
     skip_to_iis: bool,
     movies: String,
@@ -132,6 +209,7 @@ struct RuntimeSettings {
     first_person: bool,
     // Display & Upscaling
     resolution: String,
+    monitor: String,
     display_mode: String,
     fps_cap: String,
     #[serde(deserialize_with = "de_vsync")]
@@ -203,6 +281,7 @@ impl Default for RuntimeSettings {
             vise: true,
             first_person: false,
             resolution: "default".into(),
+            monitor: "primary".into(),
             display_mode: "borderless".into(),
             fps_cap: "menu".into(),
             vsync: "default".into(),
@@ -258,14 +337,23 @@ impl Default for RuntimeSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserPreset {
+    pub name: String,
+    pub active_profile: String,
+    pub settings: RuntimeSettings,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-struct JinxConfig {
-    game_dir: String,
-    runtime_dir: String,
-    active_profile: String,
-    auto_exit_on_launch: bool,
-    hero_image_path: String,
-    settings: RuntimeSettings,
+pub struct JinxConfig {
+    pub game_dir: String,
+    pub runtime_dir: String,
+    pub active_profile: String,
+    pub auto_exit_on_launch: bool,
+    pub hero_image_path: String,
+    pub settings: RuntimeSettings,
+    pub user_presets: Vec<UserPreset>,
 }
 
 impl Default for JinxConfig {
@@ -277,6 +365,7 @@ impl Default for JinxConfig {
             auto_exit_on_launch: true,
             hero_image_path: String::new(),
             settings: RuntimeSettings::default(),
+            user_presets: Vec::new(),
         }
     }
 }
@@ -329,10 +418,10 @@ struct ModEntry {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SaveBackup {
-    name: String,
-    created: String,
-    size_mb: f64,
+pub struct SaveBackup {
+    pub name: String,
+    pub created: String,
+    pub size_mb: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -388,7 +477,7 @@ fn resolve_game_exe(cfg: &JinxConfig) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn resolve_runtime_exe(cfg: &JinxConfig) -> Option<PathBuf> {
+pub(crate) fn resolve_runtime_exe(cfg: &JinxConfig) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if !cfg.runtime_dir.trim().is_empty() {
         let root = Path::new(&cfg.runtime_dir);
@@ -415,7 +504,7 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     for entry in fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -466,6 +555,55 @@ fn save_config(cfg: JinxConfig) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_quick_status(cfg: JinxConfig) -> SystemStatus {
+    let game_ready = resolve_game_exe(&cfg).is_some();
+    let runtime_exe = resolve_runtime_exe(&cfg);
+    let runtime_ready = runtime_exe.is_some();
+    let disk = load_disk_cache();
+
+    let (runtime_exe_name, runtime_size_bytes, runtime_sha256_short) =
+        if let Some(ref exe) = runtime_exe {
+            let name = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("jinx.exe")
+                .to_owned();
+            let size = fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
+            let sha = if disk.runtime_exe_path == exe.to_string_lossy()
+                && disk.runtime_size_bytes == size
+                && !disk.runtime_sha256_short.is_empty()
+            {
+                disk.runtime_sha256_short.clone()
+            } else {
+                "…".into()
+            };
+            (name, size, sha)
+        } else {
+            ("Not found".into(), 0, "—".into())
+        };
+
+    let (cpu_name, gpu_name) = HW_CACHE.get().cloned().unwrap_or_else(|| {
+        if !disk.cpu_name.is_empty() && !disk.gpu_name.is_empty() {
+            (disk.cpu_name.clone(), disk.gpu_name.clone())
+        } else {
+            ("Detecting CPU...".into(), "Detecting GPU...".into())
+        }
+    });
+
+    SystemStatus {
+        game_ready,
+        runtime_ready,
+        runtime_exe_name,
+        runtime_size_bytes,
+        runtime_sha256_short,
+        cache_size_mb: disk.cache_size_mb,
+        config_path: config_path().to_string_lossy().into_owned(),
+        cpu_name,
+        gpu_name,
+    }
+}
+
+#[tauri::command]
 async fn get_status(cfg: JinxConfig) -> SystemStatus {
     tauri::async_runtime::spawn_blocking(move || {
         let game_ready = resolve_game_exe(&cfg).is_some();
@@ -494,6 +632,19 @@ async fn get_status(cfg: JinxConfig) -> SystemStatus {
         };
 
         let (cpu_name, gpu_name) = cached_hardware_names().clone();
+
+        // Persist fast-startup cache beside jinx-launcher.exe
+        save_disk_cache(&LauncherCache {
+            cpu_name: cpu_name.clone(),
+            gpu_name: gpu_name.clone(),
+            runtime_exe_path: runtime_exe
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            runtime_size_bytes,
+            runtime_sha256_short: runtime_sha256_short.clone(),
+            cache_size_mb,
+        });
 
         SystemStatus {
             game_ready,
@@ -538,7 +689,7 @@ fn pick_hero_image() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-fn encode_base64(bytes: &[u8]) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -582,10 +733,18 @@ fn read_hero_data_url(path: String) -> Option<String> {
 
 #[tauri::command]
 fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String> {
+    if features::is_game_running() {
+        return Err("Jinx / Larp is already running. Close the existing game window first.".into());
+    }
     let runtime_exe = resolve_runtime_exe(&cfg)
         .ok_or_else(|| "Runtime executable (jinx.exe / larp.exe) not found.".to_owned())?;
     let game_exe = resolve_game_exe(&cfg)
         .ok_or_else(|| "game_scarlett_master.exe not found in Game Directory.".to_owned())?;
+
+    if let Some(bin_dir) = runtime_exe.parent() {
+        let root_dir = bin_dir.parent().unwrap_or(bin_dir);
+        features::rotate_play_logs(root_dir);
+    }
 
     let console_arg = match cfg.active_profile.as_str() {
         "series-s" | "low-end-6gb" => "series-s",
@@ -715,7 +874,14 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     } else if s.borderless {
         cmd.env("LARP_DISPLAY_MODE", "borderless");
     }
-    if s.resolution != "default" {
+    if s.monitor != "primary" && !s.monitor.trim().is_empty() {
+        cmd.env("LARP_MONITOR", s.monitor.trim());
+    }
+    if s.resolution == "monitor" {
+        if let Some(native_res) = features::resolve_monitor_resolution(&s.monitor) {
+            cmd.env("LARP_RESOLUTION", native_res);
+        }
+    } else if s.resolution != "default" {
         cmd.env("LARP_RESOLUTION", &s.resolution);
     }
     if s.fps_cap != "menu" {
@@ -888,6 +1054,18 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     for (k, v) in &s.extra_env {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v.trim());
+        }
+    }
+
+    // Redirect runtime stdout/stderr to <runtimeDir>\logs\play.log so the Telemetry
+    // tab and VRAM diagnostics always capture every session.
+    let logs_dir = Path::new(&cfg.runtime_dir).join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("play.log");
+    if let Ok(out_file) = fs::File::create(&log_path) {
+        if let Ok(err_file) = out_file.try_clone() {
+            cmd.stdout(std::process::Stdio::from(out_file));
+            cmd.stderr(std::process::Stdio::from(err_file));
         }
     }
 
@@ -1132,8 +1310,7 @@ fn toggle_mod(cfg: JinxConfig, name: String) -> Result<Vec<ModEntry>, String> {
     Ok(list_mods(cfg))
 }
 
-#[tauri::command]
-fn list_save_backups(cfg: JinxConfig) -> Vec<SaveBackup> {
+pub(crate) fn list_save_backups_inner(cfg: &JinxConfig) -> Vec<SaveBackup> {
     let dir = Path::new(&cfg.runtime_dir).join("backups");
     let Ok(entries) = fs::read_dir(dir) else {
         return vec![];
@@ -1169,6 +1346,11 @@ fn list_save_backups(cfg: JinxConfig) -> Vec<SaveBackup> {
 }
 
 #[tauri::command]
+fn list_save_backups(cfg: JinxConfig) -> Vec<SaveBackup> {
+    list_save_backups_inner(&cfg)
+}
+
+#[tauri::command]
 fn create_save_backup(cfg: JinxConfig) -> Result<Vec<SaveBackup>, String> {
     let src = Path::new(&cfg.runtime_dir).join("data");
     if !src.is_dir() {
@@ -1187,6 +1369,7 @@ fn open_folder(cfg: JinxConfig, kind: String) -> Result<(), String> {
         "runtime" => PathBuf::from(&cfg.runtime_dir),
         "logs" => Path::new(&cfg.runtime_dir).join("logs"),
         "backups" => Path::new(&cfg.runtime_dir).join("backups"),
+        "screenshots" => Path::new(&cfg.runtime_dir).join("screenshots"),
         "config" => config_path()
             .parent()
             .map(Path::to_path_buf)
@@ -1435,6 +1618,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
+            get_quick_status,
             get_status,
             pick_folder,
             pick_hero_image,
@@ -1448,6 +1632,17 @@ fn main() {
             toggle_mod,
             list_save_backups,
             create_save_backup,
+            features::restore_save_backup,
+            features::delete_save_backup,
+            features::import_saves_from_dir,
+            features::list_screenshots,
+            features::open_file,
+            features::get_system_health,
+            features::list_monitors,
+            features::load_game_settings,
+            features::save_game_settings,
+            features::load_controls_ini,
+            features::save_controls_ini,
             open_folder,
             get_runtime_components,
             download_component,
