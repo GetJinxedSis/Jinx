@@ -266,7 +266,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if process_budget == 0 || !crate::heaps::low_end(physical) {
         return 0;
     }
-    let floor = AUTO_FLOOR.min(process_budget / 2);
+    let floor = AUTO_FLOOR.min(process_budget * 3 / 5);
     (process_budget.min(physical) / 3).max(floor) & !0xFFFF
 }
 
@@ -2044,9 +2044,9 @@ mod tests {
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30), 2560 * MIB);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), 2 << 30);
-        assert_eq!(auto_stream_budget(0, (4 << 30) + 1, 6 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4 << 30) * 3 / 5) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, (4 << 30) + 1, 6 << 30), (((4 << 30) + 1) * 3 / 5) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
