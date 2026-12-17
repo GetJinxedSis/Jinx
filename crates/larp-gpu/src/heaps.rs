@@ -296,6 +296,21 @@ fn take(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<(
     })
 }
 
+/// Preserve contiguous holes for larger placements by selecting the tightest
+/// fitting free range within the chosen (fullest) GPU heap.
+fn tight_gap(free: &BTreeMap<u64, u64>, len: u64, first: (u64, u64)) -> (u64, u64) {
+    let mut best = first;
+    for (&offset, &bytes) in free.range(first.0..) {
+        if bytes >= len && bytes < best.1 {
+            best = (offset, bytes);
+            if bytes == len {
+                break;
+            }
+        }
+    }
+    best
+}
+
 fn take_with(
     table: &Mutex<[Pool; KIND_COUNT]>,
     kind: Kind,
@@ -321,6 +336,11 @@ fn take_with(
         if let Some((_, i, at, n)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
+            let (at, n) = if kind.on_card() && n > len && h.free.len() > 1 {
+                tight_gap(&h.free, len, (at, n))
+            } else {
+                (at, n)
+            };
             h.free.remove(&at);
             if n > len {
                 h.free.insert(at + len, n - len);
@@ -1102,5 +1122,12 @@ mod lifetime_heap_tests {
                 assert!(used.saturating_sub(trimmed) >= 2 << 20, "DXGI usage {used} -> {trimmed}");
             },
         );
+    }
+
+    #[test]
+    fn tight_gap_preserves_large_contiguous_range() {
+        let free = BTreeMap::from([(0, 8 * STEP), (9 * STEP, STEP), (11 * STEP, 3 * STEP), (15 * STEP, 2 * STEP)]);
+        assert_eq!(tight_gap(&free, 2 * STEP, (0, 8 * STEP)), (15 * STEP, 2 * STEP));
+        assert_eq!(tight_gap(&free, 4 * STEP, (0, 8 * STEP)), (0, 8 * STEP));
     }
 }

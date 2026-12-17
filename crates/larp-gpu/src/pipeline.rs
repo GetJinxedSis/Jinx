@@ -801,9 +801,8 @@ fn translate_for(container: &[u8], quad_masked: bool, overrides: bool) -> Result
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (stores, stores_by_address, stores_images) =
+        classify_programs(programs.iter().map(|p| &p.code[..]));
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -846,67 +845,58 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+/// Single-pass RDNA2 access classifier returning `(stores, stores_by_address, stores_images)`.
+/// Unknown or undecodable programs stay conservative `(true, true, true)`.
+fn classify_programs<'a>(programs: impl Iterator<Item = &'a [u8]>) -> (bool, bool, bool) {
+    use larp_shader::gfx10::Encoding::*;
+    let mut flags = (false, false, false);
+    let mut any = false;
+    for bytes in programs {
+        any = true;
+        let Ok(code) = larp_shader::gfx10::decode(bytes) else {
+            return (true, true, true);
+        };
+        for inst in &code {
+            let is_store = |n: &str| n.contains("store") || n.contains("atomic");
+            match inst.encoding {
+                Mubuf | Mtbuf | Smem | Flat | Global => {
+                    if inst.name().is_none_or(|n| is_store(n) && !n.contains("scratch")) {
+                        flags.0 = true;
+                        flags.1 |= matches!(inst.encoding, Smem | Flat | Global);
+                    }
+                }
+                Sop1 if inst.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) => {
+                    flags.0 = true;
+                    flags.1 = true;
+                }
+                Mimg => flags.2 |= inst.name().is_none_or(is_store),
+                _ => {}
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            if flags == (true, true, true) {
+                return flags;
+            }
         }
-    })
+    }
+    if any { flags } else { (true, true, true) }
+}
+
+#[test]
+fn classify_programs_checks_reachability_and_invalid_code() {
+    let stream = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let end = 0xbf81_0000;
+    let store = 0xe000_0000 | (0x1c << 18);
+    let image = 0xf000_0000 | (8 << 18);
+    let global = 0xdc00_0000 | (0x1c << 18) | (2 << 14);
+    for (words, want) in [
+        (vec![end, store, 0], (false, false, false)),
+        (vec![store, 0, end], (true, false, false)),
+        (vec![global, 0, end], (true, true, false)),
+        (vec![0xbf82_0002, store, 0, image, 0, end], (false, false, true)),
+        (vec![store], (true, true, true)),
+    ] {
+        assert_eq!(classify_programs(std::iter::once(stream(&words).as_slice())), want);
+    }
+    assert_eq!(classify_programs(std::iter::empty()), (true, true, true));
 }
 
 #[repr(C)]
