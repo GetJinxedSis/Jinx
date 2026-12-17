@@ -98,7 +98,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::VramLimit => Some("off"),
-            Target::TextureBias => Some("auto"),
+            Target::TextureBias => Some("0"),
             Target::HdrTonemap { field: 0 } => Some("the launcher's tone mapper, where HDR is on"),
             Target::HdrTonemap { field: 1 } => Some("the launcher's peak, else the display's"),
             Target::HdrTonemap { field: 14 } => Some("the launcher's screen vignette setting"),

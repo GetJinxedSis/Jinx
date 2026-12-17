@@ -37,7 +37,12 @@ impl Fields {
 
     fn host_with_aniso16(&self, aniso16: bool) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // CreateSamplerX encodes point sampling as ANISO_POINT on both
+        // axes. At 1x this is one point tap. D3D12's anisotropic filter
+        // (especially with LARP_ANISO_16) would blend neighbouring texels
+        // and force linear mip filtering.
+        let point_1x = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        let aniso = !point_1x && (self.mag >= 2 || self.min >= 2);
         const LESS: u32 = 2;
         const GREATER_EQUAL: u32 = 7;
         let compares = (LESS..=GREATER_EQUAL).contains(&self.compare);
@@ -75,15 +80,23 @@ impl Fields {
     }
 }
 
+/// Secondary LOD bias in the sampler's signed 1.4 field (`LOD_BIAS_SEC`).
+/// Truncates magnitude toward zero and limits to `[-31/16, +31/16]`.
+/// The title also sends a NaN when resetting the upscaler; it must not reach D3D12.
+fn secondary_bias(second: f32) -> f32 {
+    if !second.is_finite() {
+        return 0.0;
+    }
+    (second * 16.0).trunc().clamp(-31.0, 31.0) / 16.0
+}
+
 /// The host's level bias for the console description's two bias words: LOD bias (word 11) and
 /// secondary LOD bias (word 12). When the secondary bias is negative (marked by the title for its
-/// upscaler), `offset` eases it toward `0.0` (never past `0.0`) so textures stay sharp under
-/// DLSS/FSR without fine-pattern moire.
+/// upscaler), `offset` optionally eases it toward `0.0` (never past `0.0`). Default offset is
+/// `0.0` so DLSS/FSR/XeSS receive full-resolution texture detail for temporal reconstruction.
 fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
-    /// `LOD_BIAS_SEC`'s range: six bits, four of them fraction.
-    const SECOND: (f32, f32) = (-2.0, 31.0 / 16.0);
     let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let second = number(second).clamp(SECOND.0, SECOND.1);
+    let second = secondary_bias(second);
     let second = if second < 0.0 {
         (second + offset).min(0.0)
     } else {
@@ -94,25 +107,26 @@ fn level_bias_with_offset(first: f32, second: f32, offset: f32) -> f32 {
 }
 
 fn level_bias(first: f32, second: f32) -> f32 {
-    let number = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let sec_clamped = number(second).clamp(-2.0, 31.0 / 16.0);
-    let off = if sec_clamped < 0.0 {
-        offset_for(sec_clamped)
+    let sec_quant = secondary_bias(second);
+    let off = if sec_quant < 0.0 {
+        offset_for(sec_quant)
     } else {
         0.0
     };
     level_bias_with_offset(first, second, off)
 }
 
-/// Auto by default (`-1.0f32`).
-static OFFSET_BITS: AtomicU32 = AtomicU32::new(0xBF80_0000);
+/// Full title secondary mip bias by default (`0.0f32`; negative = `auto` scale-softened).
+static OFFSET_BITS: AtomicU32 = AtomicU32::new(0x0000_0000);
 
 fn upscaler_bias_offset() -> f32 {
     static FROM_ENV: std::sync::Once = std::sync::Once::new();
     FROM_ENV.call_once(|| {
         let v = std::env::var("LARP_TEXTURE_BIAS").ok();
         let v = v.as_deref().map(str::trim);
-        if let Some(n) = v
+        if v.is_some_and(|s| s.eq_ignore_ascii_case("auto")) {
+            OFFSET_BITS.store((-1.0_f32).to_bits(), Ordering::Relaxed);
+        } else if let Some(n) = v
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
         {
@@ -248,13 +262,19 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 
 #[cfg(test)]
 mod tests {
-    use super::{auto_offset_for_scale, level_bias_with_offset};
+    use super::{auto_offset_for_scale, level_bias_with_offset, secondary_bias};
+    use windows::Win32::Graphics::Direct3D12::*;
 
     #[test]
     fn the_secondary_bias_reaches_the_host_sampler() {
-        // Zero softening offset reproduces raw console secondary bias.
-        assert_eq!(level_bias_with_offset(0.0, -2.0, 0.0), -2.0);
-        assert_eq!(level_bias_with_offset(0.0, -1.585, 0.0), -1.585);
+        // Zero softening offset reproduces hardware-quantized signed 1.4 secondary bias.
+        assert_eq!(secondary_bias(-1.580), -1.5625);
+        assert_eq!(secondary_bias(-1.778), -1.75);
+        assert_eq!(secondary_bias(-2.58), -1.9375);
+        assert_eq!(secondary_bias(3.0), 1.9375);
+        assert_eq!(secondary_bias(-0.0624), 0.0);
+        assert_eq!(level_bias_with_offset(0.0, -2.0, 0.0), -1.9375);
+        assert_eq!(level_bias_with_offset(0.0, -1.585, 0.0), -1.5625);
         assert_eq!(level_bias_with_offset(0.0, 0.0, 0.0), 0.0);
         assert_eq!(level_bias_with_offset(0.5, 0.0, 0.0), 0.5);
         assert_eq!(level_bias_with_offset(0.5, -1.5, 0.0), -1.0);
@@ -262,11 +282,11 @@ mod tests {
 
     #[test]
     fn a_bias_stays_within_what_the_hardware_and_the_host_take() {
-        assert_eq!(level_bias_with_offset(0.0, -2.585, 0.0), -2.0);
+        assert_eq!(level_bias_with_offset(0.0, -2.585, 0.0), -1.9375);
         assert_eq!(level_bias_with_offset(0.0, 3.0, 0.0), 1.9375);
         assert_eq!(level_bias_with_offset(-15.0, -2.0, 0.0), -16.0);
         assert_eq!(level_bias_with_offset(15.0, 1.0, 0.0), 15.99);
-        assert_eq!(level_bias_with_offset(f32::NAN, -2.0, 0.0), -2.0);
+        assert_eq!(level_bias_with_offset(f32::NAN, -2.0, 0.0), -1.9375);
         assert_eq!(level_bias_with_offset(0.5, f32::INFINITY, 0.0), 0.5);
     }
 
@@ -278,7 +298,7 @@ mod tests {
         assert_eq!(auto_offset_for_scale(0.5, -2.0), 1.0);
         assert_eq!(auto_offset_for_scale(1.0 / 3.0, -2.0), 1.25);
         // Offset eases negative secondary bias without pushing it past 0.0.
-        assert!((level_bias_with_offset(0.0, -1.585, 0.58) - -1.005).abs() < 1e-5);
+        assert!((level_bias_with_offset(0.0, -1.585, 0.58) - -0.9825).abs() < 1e-5);
         assert_eq!(level_bias_with_offset(0.0, -0.5, 1.25), 0.0);
     }
 
@@ -308,5 +328,17 @@ mod tests {
 
         let linear = super::Fields { mag: 1, min: 1, anisotropy: 4, ..aniso4 };
         assert_eq!(linear.host_with_aniso16(true).MaxAnisotropy, 1);
+
+        // CreateSamplerX 1-tap ANISO_POINT must remain point-sampled even when LARP_ANISO_16=1.
+        let point_1x = super::Fields { mag: 2, min: 2, mip: 1, anisotropy: 1, ..aniso4 };
+        let desc = point_1x.host_with_aniso16(true);
+        assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+        assert_eq!(desc.MaxAnisotropy, 1);
+
+        let point_1x_mip_linear = super::Fields { mip: 2, ..point_1x };
+        assert_eq!(
+            point_1x_mip_linear.host_with_aniso16(true).Filter,
+            D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR
+        );
     }
 }
