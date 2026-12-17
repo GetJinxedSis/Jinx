@@ -964,7 +964,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
             cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
         }
     }
-    if s.frame_gen != "off" && s.frame_gen != "default" {
+    if !s.frame_gen.is_empty() && s.frame_gen != "default" {
         cmd.env("LARP_FRAME_GENERATION", &s.frame_gen);
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
