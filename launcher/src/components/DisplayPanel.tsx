@@ -436,6 +436,7 @@ export function DisplayPanel({ cfg, monitors, updateSettings }: Props) {
               onChange={(e) => updateSettings({ frameGen: e.target.value })}
               className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
             >
+              <option value="default">In-Game Menu Default</option>
               <option value="off">Off</option>
               <option value="2x">2× Frame Generation</option>
               <option value="3x">3× Multi-Frame Gen</option>
