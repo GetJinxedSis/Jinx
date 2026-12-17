@@ -600,8 +600,9 @@ fn host_texture(resource: usize, uav: bool) -> Option<Arc<crate::resource::HostT
     if uav
         && copy.flags() & DEPTH_STENCIL != 0
         && let Some((_, Some(twin))) = crate::resource::host_side(resource as This)
+        && let Some(ct) = twin.colour_if_made()
     {
-        return Some(twin.colour.clone());
+        return Some(ct.texture.clone());
     }
     Some(copy)
 }

@@ -1104,6 +1104,7 @@ fn sweep_worker() -> &'static std::sync::mpsc::SyncSender<(u64, u64)> {
                 crate::rt::trim_spare_slabs();
                 crate::heaps::trim_idle();
                 crate::card_pool::trim(2);
+                trim_scratch_spares();
                 crate::copyslab::warm();
                 crate::perf_flags::log_crown_cpu_flags();
                 crate::drivercache::second();
@@ -3659,13 +3660,16 @@ impl DepthTwinCensus {
         sub: [u32; 6],
         into_twin: bool,
     ) {
+        let Some(ct) = twin.colour_if_made() else {
+            return;
+        };
         let shape = depth.shape();
-        let through = twin.through.is_some();
+        let through = ct.through.is_some();
         // SAFETY: the held twin is a live resource.
-        let desc = unsafe { twin.colour.texture.GetDesc() };
+        let desc = unsafe { ct.texture.texture.GetDesc() };
         let (subresources, bytes) = depth_twin_payload(desc, shape, sub);
         let (subresource_transfers, bounce_footprint_bytes) = if through {
-            let rows = &twin.through_rows;
+            let rows = &ct.through_rows;
             let footprint = rows.iter().map(|r| {
                 let f = r.Footprint;
                 u64::from(f.RowPitch) * u64::from(f.Height) * u64::from(f.Depth)
@@ -3783,6 +3787,7 @@ fn record_twin_copy(
     list: &ID3D12GraphicsCommandList,
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
+    ct: &crate::resource::ColourTwin,
     sub: [u32; 6],
     colour: bool,
 ) {
@@ -3790,9 +3795,9 @@ fn record_twin_copy(
     let [mips, slices, _] = depth.shape();
     let depth = &depth.texture;
     let (from, to) = if colour {
-        (depth, &twin.colour.texture)
+        (depth, &ct.texture.texture)
     } else {
-        (&twin.colour.texture, depth)
+        (&ct.texture.texture, depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
     // shortcut: the depth plane's twin is not given the plane (that is a
@@ -3812,7 +3817,7 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let Some(through) = &twin.through else {
+    let Some(through) = &ct.through else {
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -3835,7 +3840,7 @@ fn record_twin_copy(
     // and from the buffer into the other texture, whole subresources both
     // times. In the depth texture the stencil plane's subresources follow
     // the depth plane's; the twin has the one plane.
-    let rows = &twin.through_rows;
+    let rows = &ct.through_rows;
     let planes = rows.len() as u32;
     if planes == 0 {
         return;
@@ -4492,13 +4497,106 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    let low_vram = crate::heaps::low_end(crate::heaps::dedicated());
+    if (!low_vram || crate::cardmem::may_place(size))
+        && let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size)
+    {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+}
+
+#[inline]
+fn scratch_spare_most() -> u64 {
+    let dedicated = crate::heaps::dedicated();
+    if dedicated != 0 && dedicated < (7 << 30) {
+        16 << 20
+    } else if crate::heaps::low_end(dedicated) {
+        32 << 20
+    } else {
+        SPARE_MOST
+    }
+}
+
+static CARD_ARENA_SPARE: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+#[inline]
+fn card_arena_spare_cap() -> usize {
+    let dedicated = crate::heaps::dedicated();
+    if dedicated != 0 && dedicated < (7 << 30) {
+        4
+    } else if crate::heaps::low_end(dedicated) {
+        8
+    } else {
+        32
+    }
+}
+
+fn take_card_arena(host: &Host, label: &'static str) -> Option<ID3D12Resource> {
+    if let Some(buf) = CARD_ARENA_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(buf);
+    }
+    let buffer = host.uav_buffer(Pool::Bind, 1 << 20)?;
+    name(&buffer, || label.into());
+    Some(buffer)
+}
+
+fn give_card_arena(buffer: ID3D12Resource) {
+    let cap = card_arena_spare_cap();
+    let dropped = {
+        let mut spare = CARD_ARENA_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < cap {
+            spare.push(buffer);
+            None
+        } else {
+            Some(buffer)
+        }
+    };
+    drop(dropped);
+}
+
+fn trim_scratch_spares() {
+    let Some(f) = crate::cardmem::figures() else { return };
+    let cap = if f.used > f.budget {
+        0
+    } else if f.used.saturating_add(f.reserve()) >= f.target() {
+        4 << 20
+    } else {
+        scratch_spare_most()
+    };
+    let mut freed = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.bytes > cap {
+            let Some((chunk, size)) = spare.kept.pop() else { break };
+            spare.bytes = spare.bytes.saturating_sub(size);
+            ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+            ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+            ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+            freed.push(chunk);
+        }
+    }
+    drop(freed);
+    let arena_cap = if f.used > f.budget {
+        0
+    } else if f.used.saturating_add(f.reserve()) >= f.target() {
+        2
+    } else {
+        card_arena_spare_cap()
+    };
+    let freed_arenas: Vec<ID3D12Resource> = {
+        let mut spare = CARD_ARENA_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() > arena_cap {
+            spare.split_off(arena_cap)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(freed_arenas);
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -4569,7 +4667,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, scratch_spare_most()) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -14646,13 +14744,13 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         crate::hudless::discarded(self.take_hudless());
-        if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            // Every submission of the list has run: the buffer is free, and
-            // in the common state again.
-            (c.1, c.2) = (0, false);
+        if let Some((buf, _, _)) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Every submission of the list has run: the buffer is free and
+            // back in the common state; return it to the bounded shared pool.
+            give_card_arena(buf);
         }
-        if let Some(c) = self.card_promoted.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            (c.1, c.2) = (0, false);
+        if let Some((buf, _, _)) = self.card_promoted.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_card_arena(buf);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
@@ -14955,7 +15053,10 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        let Some(ct) = twin.colour_if_made() else {
+            return false;
+        };
+        if twin.has_through() && sub != crate::barriers::WHOLE {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -14979,9 +15080,9 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_work();
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        self.own_use(&ct.texture, if colour { COPY_DEST } else { COPY_SOURCE });
+        record_twin_copy(&self.list, depth, twin, ct, sub, colour);
+        self.own_use(&ct.texture, UNORDERED_ACCESS);
         #[cfg(feature = "diagnostics")]
         if let Some(generation) = depth_twin_before {
             self.depth_twin_census.note(self.id(), generation, depth, twin, sub, colour);
@@ -15542,8 +15643,7 @@ impl HostList {
         }
         let mut arena = self.card_promoted.lock().unwrap_or_else(|e| e.into_inner());
         if arena.as_ref().is_none_or(|(_, used, _)| used + room > SIZE) {
-            let buffer = host()?.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list promoted constant views".into());
+            let buffer = take_card_arena(host()?, "list promoted constant views")?;
             if let Some((old, _, _)) = arena.replace((buffer, 0, false)) {
                 self.keep(&old);
             }
@@ -15605,8 +15705,7 @@ impl HostList {
         let room = len.next_multiple_of(256);
         let mut c = self.card_constants.lock().unwrap_or_else(|e| e.into_inner());
         if c.is_none() {
-            let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
-            name(&buffer, || "list constants on the card".into());
+            let buffer = take_card_arena(host, "list constants on the card")?;
             *c = Some((buffer, 0, false));
         }
         let (buffer, used, readable) = c.as_mut()?;

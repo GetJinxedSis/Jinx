@@ -402,7 +402,12 @@ impl PresentQueue {
         };
         match (created, made) {
             (Ok(()), Some(made)) => {
-                crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &made);
+                crate::hostmem::committed_sub(
+                    crate::hostmem::Pool::Textures,
+                    crate::hostmem::TEX_SUB_PRESENT,
+                    &heap,
+                    &made,
+                );
                 if let Some((earlier, _)) = plain.staging.replace((made.clone(), key)) {
                     plain.old.push(earlier);
                 }

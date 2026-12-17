@@ -97,8 +97,8 @@ const CLASSES: usize = 3;
 impl Class {
     fn tile_kind(self) -> crate::heaps::Kind {
         match self {
-            Class::Positions => crate::heaps::Kind::CardRtTiles,
-            Class::Structures | Class::Geometry => crate::heaps::Kind::CardTiles,
+            Class::Positions | Class::Structures => crate::heaps::Kind::CardRtTiles,
+            Class::Geometry => crate::heaps::Kind::CardTiles,
         }
     }
 
