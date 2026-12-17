@@ -100,8 +100,9 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
         return HEAP;
     }
     match kind {
-        Kind::Card if dedicated < TINY_CARD => 32 << 20,
+        Kind::Card if dedicated < TINY_CARD => 16 << 20,
         Kind::Card => 64 << 20,
+        Kind::CardTiles if dedicated < TINY_CARD => 4 << 20,
         Kind::CardTiles => 16 << 20,
         Kind::CardSlabs | Kind::CardRtTiles if dedicated < TINY_CARD => 2 << 20,
         Kind::CardSlabs | Kind::CardRtTiles => 8 << 20,
@@ -111,7 +112,11 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
 
 fn piece_len_for_dedicated(kind: Kind, size: u64, dedicated: u64, small_pc: bool) -> Option<u64> {
     let heap = heap_size(kind, dedicated, small_pc);
-    let cap = if kind == Kind::CardSlabs { heap } else { heap / 2 };
+    let cap = if kind == Kind::CardSlabs || (kind == Kind::CardTiles && dedicated < TINY_CARD) {
+        heap
+    } else {
+        heap / 2
+    };
     let len = size.max(1).checked_next_multiple_of(STEP)?;
     (len <= MOST.min(cap)).then_some(len)
 }
@@ -1030,13 +1035,17 @@ mod lifetime_heap_tests {
         let tiny = 6 << 30;
         let small = 8 << 30;
         for (kind, tiny_mib, small_mib) in [
-            (Kind::Card, 32, 64), (Kind::CardSlabs, 2, 8),
-            (Kind::CardTiles, 16, 16), (Kind::CardRtTiles, 2, 8),
+            (Kind::Card, 16, 64), (Kind::CardSlabs, 2, 8),
+            (Kind::CardTiles, 4, 16), (Kind::CardRtTiles, 2, 8),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
             assert_eq!(heap_size(kind, tiny, false), tiny_mib << 20);
             assert_eq!(heap_size(kind, small, false), small_mib << 20);
-            let cap = if kind == Kind::CardSlabs { tiny_mib << 20 } else { tiny_mib << 19 };
+            let cap = if matches!(kind, Kind::CardSlabs | Kind::CardTiles) {
+                tiny_mib << 20
+            } else {
+                tiny_mib << 19
+            };
             assert_eq!(piece_len_for_dedicated(kind, cap, tiny, false), Some(cap));
             assert_eq!(piece_len_for_dedicated(kind, cap + 1, tiny, false), None);
         }

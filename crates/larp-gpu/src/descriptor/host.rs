@@ -4172,20 +4172,19 @@ fn stores(format: u32, unordered: bool) -> bool {
 /// in the format of the depth plane of a depth-stencil format (21, 46)
 /// takes the twin's colour format too.
 fn twin_uav(
-    twin: &ID3D12Resource,
+    format: u32,
+    depth_or_array_size: u16,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    // SAFETY: a live resource.
-    let d = unsafe { twin.GetDesc() };
     let mut desc = desc.cloned().unwrap_or_else(|| {
         let mut all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
-        if d.DepthOrArraySize > 1 {
+        if depth_or_array_size > 1 {
             all.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
             all.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
-                ArraySize: u32::from(d.DepthOrArraySize),
+                ArraySize: u32::from(depth_or_array_size),
                 ..Default::default()
             };
         }
@@ -4193,7 +4192,7 @@ fn twin_uav(
     });
     // A stencil plane's twin (R8 typeless, 60): the title's view is of the
     // stencil plane if it names plane 1 or a stencil view format (22, 47).
-    if d.Format.0 == 60 {
+    if format == 60 {
         let mut plane = 0;
         match desc.ViewDimension {
             D3D12_UAV_DIMENSION_TEXTURE2D => {
@@ -4219,7 +4218,7 @@ fn twin_uav(
     // None, typeless and depth formats (R16: 0, 53, 55; R32: 0, 39, 40),
     // and those of a depth-stencil format's depth plane (19 to 21, 44 to
     // 46), for the twin of such a plane.
-    desc.Format.0 = match (desc.Format.0, d.Format.0) {
+    desc.Format.0 = match (desc.Format.0, format) {
         (0 | 53 | 55 | 19..=21 | 44..=46, 53) => 56,
         (0 | 39 | 40 | 19..=21 | 44..=46, 39) => 41,
         (other, _) => other,
@@ -4387,8 +4386,8 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
                 }
             }
             let mut desc = desc.as_ref().map(uav_desc);
-            let twin = crate::resource::twin_resource_if(resource, |twin| twin_uav(twin, desc.as_ref()))
-                .or_else(|| crate::resource::twin_plane_resource_if(resource, |twin| twin_uav(twin, desc.as_ref())));
+            let twin = crate::resource::twin_resource_if(resource, |format, slices| twin_uav(format, slices, desc.as_ref()))
+                .or_else(|| crate::resource::twin_plane_resource_if(resource, |format, slices| twin_uav(format, slices, desc.as_ref())));
             let texture = match twin {
                 Some((twin, view)) => {
                     desc = Some(view);
