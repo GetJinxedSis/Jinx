@@ -1,28 +1,65 @@
 export interface RuntimeSettings {
+  // Startup, Movies & DLC
+  skipToIis: boolean;
+  movies: string;
+  dlcUltimateEdition: boolean;
+  dlcViceCityPack: boolean;
+  ownedAddons: string;
+  screenOverlay: boolean;
+  vise: boolean;
+  firstPerson: boolean;
+  // Display & Upscaling
   resolution: string;
+  displayMode: string;
   fpsCap: string;
-  vsync: boolean;
+  vsync: string;
+  noTearing: string;
+  backgroundFps: string;
   borderless: boolean;
   upscaler: string;
+  upscalerMode: string;
   dlssPreset: string;
   streamline: boolean;
-  frameGen: boolean;
+  frameGen: string;
+  frameGenerator: string;
+  fgHudless: string;
+  reflex: string;
+  reflex2: string;
   hdr: boolean;
+  hdrAuto: boolean;
   hdrPaperWhite: number;
+  hdrMaxNits: string;
   hdrTonemap: string;
-  rtUltra: boolean;
-  rtExperimental: boolean;
+  // RT & Visuals
+  rtUltra: string;
+  rtExperimental: string;
   rtProbes: number;
   viewDistance: number;
   aniso16: boolean;
   hairShadows: boolean;
   weatherFix: boolean;
+  depthOfField: boolean;
+  darkEdges: boolean;
+  // Input, Audio & DualSense
   prompts: string;
+  darnerMouse: boolean;
+  mouseConfine: boolean;
   dsTriggers: boolean;
   dsHaptics: boolean;
   dsHapticsGain: number;
   dsLightbar: string;
   dsTriggerStrength: string;
+  dsTriggerRumble: string;
+  audioBuffer: string;
+  audioPriority: boolean;
+  audioReverb: boolean;
+  // Performance, Shader Compile, Budgets & Env
+  compileThreads: string;
+  cpuCores: string;
+  pipelineWait: string;
+  vramLimit: string;
+  nvapiCvv: boolean;
+  gpuDebug: boolean;
   streamBudgetMb: number | null;
   cardBudgetMb: number | null;
   extraEnv: Record<string, string>;

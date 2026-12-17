@@ -78,37 +78,114 @@ fn cached_sha256_short(path: &Path, size: u64) -> String {
     sha
 }
 
+fn de_vsync<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(true) => "on".into(),
+        serde_json::Value::Bool(false) => "default".into(),
+        serde_json::Value::String(s) => s,
+        _ => "default".into(),
+    })
+}
+
+fn de_frame_gen<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(true) => "2x".into(),
+        serde_json::Value::Bool(false) => "off".into(),
+        serde_json::Value::String(s) => s,
+        _ => "off".into(),
+    })
+}
+
+fn de_rt_ultra<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(true) => "auto".into(),
+        serde_json::Value::Bool(false) => "off".into(),
+        serde_json::Value::String(s) => s,
+        _ => "off".into(),
+    })
+}
+
+fn de_rt_experimental<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::Bool(true) => "on".into(),
+        serde_json::Value::Bool(false) => "off".into(),
+        serde_json::Value::String(s) => s,
+        _ => "off".into(),
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct RuntimeSettings {
+    // Startup, Movies & DLC
+    skip_to_iis: bool,
+    movies: String,
+    dlc_ultimate_edition: bool,
+    dlc_vice_city_pack: bool,
+    owned_addons: String,
+    screen_overlay: bool,
+    vise: bool,
+    first_person: bool,
     // Display & Upscaling
     resolution: String,
+    display_mode: String,
     fps_cap: String,
-    vsync: bool,
+    #[serde(deserialize_with = "de_vsync")]
+    vsync: String,
+    no_tearing: String,
+    background_fps: String,
     borderless: bool,
     upscaler: String,
+    upscaler_mode: String,
     dlss_preset: String,
     streamline: bool,
-    frame_gen: bool,
+    #[serde(deserialize_with = "de_frame_gen")]
+    frame_gen: String,
+    frame_generator: String,
+    fg_hudless: String,
+    reflex: String,
+    reflex2: String,
     hdr: bool,
+    hdr_auto: bool,
     hdr_paper_white: u32,
+    hdr_max_nits: String,
     hdr_tonemap: String,
     // RT & Visuals
-    rt_ultra: bool,
-    rt_experimental: bool,
+    #[serde(deserialize_with = "de_rt_ultra")]
+    rt_ultra: String,
+    #[serde(deserialize_with = "de_rt_experimental")]
+    rt_experimental: String,
     rt_probes: u32,
     view_distance: f32,
     aniso_16: bool,
     hair_shadows: bool,
     weather_fix: bool,
-    // DualSense & Input
+    depth_of_field: bool,
+    dark_edges: bool,
+    // Input, Audio & DualSense
     prompts: String,
+    darner_mouse: bool,
+    mouse_confine: bool,
     ds_triggers: bool,
     ds_haptics: bool,
     ds_haptics_gain: u32,
     ds_lightbar: String,
     ds_trigger_strength: String,
-    // Budgets & Env
+    ds_trigger_rumble: String,
+    audio_buffer: String,
+    audio_priority: bool,
+    audio_reverb: bool,
+    // Performance, Shader Compile, Budgets & Env
+    compile_threads: String,
+    cpu_cores: String,
+    pipeline_wait: String,
+    vram_limit: String,
+    nvapi_cvv: bool,
+    gpu_debug: bool,
     stream_budget_mb: Option<u32>,
     card_budget_mb: Option<u32>,
     extra_env: BTreeMap<String, String>,
@@ -117,30 +194,62 @@ struct RuntimeSettings {
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            skip_to_iis: true,
+            movies: "intro".into(),
+            dlc_ultimate_edition: false,
+            dlc_vice_city_pack: false,
+            owned_addons: String::new(),
+            screen_overlay: true,
+            vise: true,
+            first_person: false,
             resolution: "default".into(),
+            display_mode: "borderless".into(),
             fps_cap: "menu".into(),
-            vsync: false,
+            vsync: "default".into(),
+            no_tearing: "default".into(),
+            background_fps: "default".into(),
             borderless: true,
-            upscaler: "DLSS".into(),
-            dlss_preset: "K".into(),
+            upscaler: "default".into(),
+            upscaler_mode: "default".into(),
+            dlss_preset: "k".into(),
             streamline: true,
-            frame_gen: false,
+            frame_gen: "off".into(),
+            frame_generator: "default".into(),
+            fg_hudless: "auto".into(),
+            reflex: "default".into(),
+            reflex2: "off".into(),
             hdr: false,
+            hdr_auto: true,
             hdr_paper_white: 150,
+            hdr_max_nits: "display".into(),
             hdr_tonemap: "renodrt".into(),
-            rt_ultra: false,
-            rt_experimental: false,
+            rt_ultra: "off".into(),
+            rt_experimental: "off".into(),
             rt_probes: 32,
             view_distance: 1.0,
             aniso_16: true,
             hair_shadows: true,
             weather_fix: true,
+            depth_of_field: true,
+            dark_edges: true,
             prompts: "auto".into(),
+            darner_mouse: false,
+            mouse_confine: true,
             ds_triggers: true,
             ds_haptics: true,
             ds_haptics_gain: 20,
             ds_lightbar: "game".into(),
             ds_trigger_strength: "strong".into(),
+            ds_trigger_rumble: "vibration".into(),
+            audio_buffer: "default".into(),
+            audio_priority: true,
+            audio_reverb: true,
+            compile_threads: "default".into(),
+            cpu_cores: "fast".into(),
+            pipeline_wait: "full".into(),
+            vram_limit: "menu".into(),
+            nvapi_cvv: false,
+            gpu_debug: false,
             stream_budget_mb: None,
             card_budget_mb: None,
             extra_env: BTreeMap::new(),
@@ -496,6 +605,9 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         cmd.arg("--card-budget").arg(mb.to_string());
     }
     cmd.arg(&game_exe);
+    if cfg.settings.skip_to_iis {
+        cmd.arg("--").arg("-skipToIIS");
+    }
 
     if let Some(bin_dir) = runtime_exe.parent() {
         let root_dir = bin_dir.parent().unwrap_or(bin_dir);
@@ -505,6 +617,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
             ("LARP_FSR_PATH", "fsr"),
             ("LARP_SHADER_REPLACE", "shader-replace"),
             ("LARP_STREAMLINE_DIR", "streamline"),
+            ("LARP_XESS_PATH", "xess"),
         ] {
             let d = bin_dir.join(sub);
             if d.is_dir() {
@@ -518,6 +631,10 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         }
         cmd.env("LARP_DATA_DIR", root_dir.join("data"));
         cmd.env("LARP_CACHE_DIR", root_dir.join("cache"));
+        cmd.env("LARP_SCREENSHOTS", root_dir.join("screenshots"));
+        if cfg.settings.hdr {
+            cmd.env("LARP_HDR_SHOTS", root_dir.join("hdrcalibration"));
+        }
     }
 
     cmd.env("LARP_GAME_DIR", &cfg.game_dir);
@@ -538,46 +655,237 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         ("LARP_HELD_LATELY_64", "1"),
         ("LARP_SINGLE_READ_STAND", "1"),
         ("LARP_XMA_SIMD", "1"),
+        ("LARP_TEXTURE_BIAS", "auto"),
     ] {
         cmd.env(k, v);
     }
 
-    if cfg.settings.borderless {
+    let s = &cfg.settings;
+
+    // Startup movies & Bink skip
+    match s.movies.as_str() {
+        "intro" => {
+            cmd.env("LARP_SKIP_INTRO", "1");
+        }
+        "once" => {
+            cmd.env("LARP_SKIP_BINK", "1");
+        }
+        "all" => {
+            cmd.env("LARP_SKIP_BINK", "all");
+        }
+        _ => {}
+    }
+
+    // Owned add-ons / DLC (opt-in; only activates content already in user's game files)
+    {
+        let mut ids: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_id = |raw: &str| {
+            let norm = raw.trim().to_ascii_uppercase();
+            if !norm.is_empty() && norm != "NONE" && seen.insert(norm.clone()) {
+                ids.push(norm);
+            }
+        };
+        if s.dlc_ultimate_edition {
+            push_id("9PN4LLBR8RCH");
+        }
+        if s.dlc_vice_city_pack {
+            push_id("9PLVSSH8849X");
+        }
+        for part in s.owned_addons.split(',') {
+            push_id(part);
+        }
+        if !ids.is_empty() {
+            cmd.env("LARP_OWNED", ids.join(","));
+        }
+    }
+
+    // Overlay, VISE & First-Person
+    if !s.screen_overlay {
+        cmd.env("LARP_SCREEN_OVERLAY", "0");
+    }
+    cmd.env("LARP_VISE", if s.vise { "1" } else { "0" });
+    if s.first_person {
+        cmd.env("LARP_FIRST_PERSON", "1");
+    }
+
+    // Display & Windowing
+    if s.display_mode != "default" {
+        cmd.env("LARP_DISPLAY_MODE", &s.display_mode);
+    } else if s.borderless {
         cmd.env("LARP_DISPLAY_MODE", "borderless");
     }
-    if cfg.settings.resolution != "default" {
-        cmd.env("LARP_RESOLUTION", &cfg.settings.resolution);
+    if s.resolution != "default" {
+        cmd.env("LARP_RESOLUTION", &s.resolution);
     }
-    if cfg.settings.fps_cap != "menu" {
-        cmd.env("LARP_FPS_CAP", &cfg.settings.fps_cap);
+    if s.fps_cap != "menu" {
+        let val = if s.fps_cap == "0" { "unlimited" } else { s.fps_cap.as_str() };
+        cmd.env("LARP_FRAME_RATE", val);
     }
-    if cfg.settings.hdr {
+    match s.vsync.as_str() {
+        "on" => {
+            cmd.env("LARP_VSYNC", "1");
+        }
+        "off" => {
+            cmd.env("LARP_VSYNC", "0");
+        }
+        _ => {}
+    }
+    match s.no_tearing.as_str() {
+        "on" => {
+            cmd.env("LARP_NO_TEARING", "1");
+        }
+        "off" => {
+            cmd.env("LARP_NO_TEARING", "0");
+        }
+        _ => {}
+    }
+    match s.background_fps.as_str() {
+        "default" | "" => {}
+        "off" | "0" => {
+            cmd.env("LARP_UNFOCUSED_FPS", "0");
+        }
+        v => {
+            cmd.env("LARP_UNFOCUSED_FPS", v);
+        }
+    }
+
+    // Upscaling, Frame Generation & Reflex
+    let upscaler_lc = s.upscaler.to_ascii_lowercase();
+    if !upscaler_lc.is_empty() && upscaler_lc != "default" {
+        let mapped = if upscaler_lc == "native" { "off" } else { upscaler_lc.as_str() };
+        cmd.env("LARP_UPSCALER", mapped);
+    }
+    if s.upscaler_mode != "default" {
+        cmd.env("LARP_UPSCALER_SCALE", &s.upscaler_mode);
+    }
+    if s.dlss_preset != "default" {
+        cmd.env("LARP_DLSS_PRESET", s.dlss_preset.to_ascii_lowercase());
+    }
+    if s.frame_gen != "off" && s.frame_gen != "default" {
+        cmd.env("LARP_FRAME_GENERATION", &s.frame_gen);
+    }
+    if s.frame_generator != "default" {
+        cmd.env("LARP_FRAME_GENERATOR", &s.frame_generator);
+    }
+    match s.fg_hudless.as_str() {
+        "on" => {
+            cmd.env("LARP_FG_HUDLESS", "1");
+        }
+        "off" => {
+            cmd.env("LARP_FG_HUDLESS", "0");
+        }
+        _ => {}
+    }
+    if s.reflex != "default" {
+        cmd.env("LARP_REFLEX", &s.reflex);
+    }
+    if s.reflex2 != "off" {
+        cmd.env("LARP_FRAME_WARP", "on");
+        cmd.env("LARP_FRAME_WARP_BACKEND", &s.reflex2);
+        cmd.env("LARP_FG_BACKEND", "native");
+    } else if s.streamline {
+        cmd.env("LARP_FG_BACKEND", "streamline");
+    }
+
+    // Native HDR
+    if s.hdr {
         cmd.env("LARP_HDR", "1");
-        cmd.env("LARP_HDR_PAPER_WHITE", cfg.settings.hdr_paper_white.to_string());
-        cmd.env("LARP_HDR_TONEMAP", &cfg.settings.hdr_tonemap);
+        if !s.hdr_auto {
+            cmd.env("LARP_HDR_AUTO", "0");
+        }
+        cmd.env("LARP_HDR_PAPER_WHITE", s.hdr_paper_white.to_string());
+        if s.hdr_max_nits != "display" && !s.hdr_max_nits.trim().is_empty() {
+            cmd.env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim());
+        }
+        cmd.env("LARP_HDR_TONEMAP", &s.hdr_tonemap);
     }
-    if cfg.settings.rt_ultra {
-        cmd.env("LARP_RT_ULTRA", "1");
+
+    // RT & Visuals
+    cmd.env("LARP_RT_ULTRA", &s.rt_ultra);
+    cmd.env("LARP_RT_EXPERIMENTAL", &s.rt_experimental);
+    cmd.env("LARP_RT_Q3_PROBES", s.rt_probes.to_string());
+    cmd.env("LARP_LOD_SCALE_DEFAULT", format!("{:.2}", s.view_distance));
+    cmd.env("LARP_ANISO_16", if s.aniso_16 { "1" } else { "0" });
+    cmd.env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1" } else { "0" });
+    cmd.env("LARP_WEATHER_FIX", if s.weather_fix { "1" } else { "0" });
+    if !s.depth_of_field {
+        cmd.env("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449");
     }
-    if cfg.settings.rt_experimental {
-        cmd.env("LARP_RT_EXPERIMENTAL", "1");
+    if !s.dark_edges {
+        cmd.env("LARP_VIGNETTE", "0");
+        cmd.env("LARP_HDR_VIGNETTE", "0");
     }
-    cmd.env("LARP_RT_Q3_PROBES", cfg.settings.rt_probes.to_string());
-    if (cfg.settings.view_distance - 1.0).abs() > 0.01 {
-        cmd.env("LARP_VIEW_DISTANCE", format!("{:.2}", cfg.settings.view_distance));
+
+    // Input, DualSense & Audio
+    if s.prompts != "auto" {
+        let p = if s.prompts == "kbm" { "keys" } else { s.prompts.as_str() };
+        cmd.env("LARP_PROMPTS", p);
     }
-    if cfg.settings.prompts != "auto" {
-        cmd.env("LARP_PROMPTS", &cfg.settings.prompts);
+    if s.darner_mouse {
+        cmd.env("LARP_CONTROLS", "mnk");
     }
-    if !cfg.settings.ds_triggers {
-        cmd.env("LARP_DS_TRIGGERS", "off");
+    if !s.mouse_confine {
+        cmd.env("LARP_MOUSE_CONFINE", "0");
     }
-    if !cfg.settings.ds_haptics {
-        cmd.env("LARP_DS_HAPTICS", "off");
-    } else {
-        cmd.env("LARP_DS_HAPTICS_GAIN", cfg.settings.ds_haptics_gain.to_string());
+    if !s.ds_triggers {
+        cmd.env("LARP_DS_TRIGGERS", "0");
     }
-    for (k, v) in &cfg.settings.extra_env {
+    if !s.ds_haptics {
+        cmd.env("LARP_DS_HAPTICS", "0");
+    }
+    cmd.env("LARP_HAPTICS_GAIN_DB", s.ds_haptics_gain.to_string());
+    cmd.env("LARP_DS_TRIGGER_STRENGTH", &s.ds_trigger_strength);
+    if s.ds_trigger_rumble == "wall" {
+        cmd.env("LARP_DS_TRIGGER_RUMBLE", "wall");
+    }
+    if s.ds_lightbar != "game" {
+        cmd.env("LARP_DS_LIGHTBAR", &s.ds_lightbar);
+    }
+    match s.audio_buffer.as_str() {
+        "low" => {
+            cmd.env("LARP_AUDIO_DEVICE_MS", "40");
+        }
+        "medium" => {
+            cmd.env("LARP_AUDIO_DEVICE_MS", "80");
+        }
+        "high" => {
+            cmd.env("LARP_AUDIO_DEVICE_MS", "120");
+        }
+        "40" | "80" | "120" => {
+            cmd.env("LARP_AUDIO_DEVICE_MS", &s.audio_buffer);
+        }
+        _ => {}
+    }
+    if !s.audio_priority {
+        cmd.env("LARP_AUDIO_PRIORITY", "0");
+    }
+    if !s.audio_reverb {
+        cmd.env("LARP_AUDIO_REVERB", "0");
+    }
+
+    // Shader compilation, CPU & Memory tuning
+    if s.compile_threads != "default" {
+        cmd.env("LARP_PRELOAD_THREADS", &s.compile_threads);
+    }
+    if s.cpu_cores != "fast" {
+        cmd.env("LARP_CORES", &s.cpu_cores);
+    }
+    if s.pipeline_wait != "full" {
+        cmd.env("LARP_PIPELINE_WAIT_MS", &s.pipeline_wait);
+    }
+    if s.vram_limit != "menu" {
+        cmd.env("LARP_CARD_BUDGET_PERCENT", &s.vram_limit);
+    }
+    if s.nvapi_cvv {
+        cmd.env("LARP_CVV", "1");
+    }
+    if s.gpu_debug {
+        cmd.env("LARP_D3D12_DRED", "1");
+    }
+
+    // Custom LARP_* overrides always win last
+    for (k, v) in &s.extra_env {
         if !k.trim().is_empty() {
             cmd.env(k.trim(), v.trim());
         }
