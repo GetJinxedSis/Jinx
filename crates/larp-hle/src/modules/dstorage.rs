@@ -672,11 +672,13 @@ fn depth_now() -> (usize, usize) {
 fn work(scheduler: &'static Scheduler) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
+    // SAFETY: pseudo-handle is valid for the current thread; keep decompression
+    // at NORMAL on Ring-E cores (strictly below Render/Subrender +2 HIGHEST on
+    // P-cores, without starving world/collision streaming behind E-core overflow).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
         );
     }
     let mut lanes = scheduler.lock();
