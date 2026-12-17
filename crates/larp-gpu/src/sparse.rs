@@ -757,6 +757,11 @@ pub(crate) struct Counts {
     pub(crate) unmaps: u64,
 }
 
+/// Bytes of chunks currently backed by card memory for `class`.
+pub(crate) fn held_bytes(class: Class) -> u64 {
+    HELD[class as usize].load(Ordering::Relaxed)
+}
+
 /// [`Counts`] of `class` (the report takes those since the last).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn counts(class: Class) -> Counts {

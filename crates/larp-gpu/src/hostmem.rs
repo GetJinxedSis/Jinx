@@ -43,10 +43,39 @@
 //! nothing else. The counts are atomics, read without a lock of the
 //! layer's by the panel four times a second ([`now`]).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Opt-in detailed VRAM audit (`LARP_VRAM_AUDIT=1`): zero overhead when off.
+#[inline]
+pub(crate) fn audit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_VRAM_AUDIT").ok().as_deref().map(str::trim).is_some_and(|v| {
+            matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+#[derive(Clone, Copy)]
+struct TexAudit {
+    bytes: u64,
+    width: u64,
+    height: u32,
+    depth: u16,
+    mips: u16,
+    format: i32,
+    flags: i32,
+    tex_sub: u8,
+}
+
+static AUDIT_TEX: Mutex<Option<HashMap<usize, TexAudit>>> = Mutex::new(None);
+static AUDIT_COPIES: Mutex<Option<HashMap<usize, (u64, u64)>>> = Mutex::new(None);
+static AUDIT_WRITTEN: AtomicU64 = AtomicU64::new(0);
+const AUDIT_EVERY: Duration = Duration::from_secs(30);
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -204,7 +233,33 @@ pub(crate) fn committed_sub(pool: Pool, tex_sub: u8, heap: &D3D12_HEAP_PROPERTIE
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag_sub(resource, pool, tex_sub, place_of(heap), bytes);
+    let place = place_of(heap);
+    let key = if audit_enabled() && place == Place::Card && matches!(pool, Pool::Textures | Pool::Copies) {
+        let k = resource.as_raw() as usize;
+        if pool == Pool::Textures {
+            let mut g = AUDIT_TEX.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_or_insert_with(HashMap::new).insert(
+                k,
+                TexAudit {
+                    bytes,
+                    width: desc.Width,
+                    height: desc.Height,
+                    depth: desc.DepthOrArraySize,
+                    mips: desc.MipLevels,
+                    format: desc.Format.0,
+                    flags: desc.Flags.0,
+                    tex_sub,
+                },
+            );
+        } else {
+            let mut g = AUDIT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            g.get_or_insert_with(HashMap::new).insert(k, (desc.Width, bytes));
+        }
+        k
+    } else {
+        0
+    };
+    tag_sub(resource, pool, tex_sub, place, bytes, key);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -212,7 +267,7 @@ pub(crate) fn committed_sub(pool: Pool, tex_sub: u8, heap: &D3D12_HEAP_PROPERTIE
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag_sub(heap, pool, TEX_SUB_OTHER, place_of(&desc.Properties), desc.SizeInBytes);
+    tag_sub(heap, pool, TEX_SUB_OTHER, place_of(&desc.Properties), desc.SizeInBytes, 0);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -240,7 +295,7 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag_sub(object: &ID3D12Object, pool: Pool, tex_sub: u8, place: Place, bytes: u64) {
+fn tag_sub(object: &ID3D12Object, pool: Pool, tex_sub: u8, place: Place, bytes: u64, audit_key: usize) {
     let tag = Box::into_raw(Box::new(Tag {
         methods: &METHODS,
         refs: AtomicU32::new(1),
@@ -248,6 +303,7 @@ fn tag_sub(object: &ID3D12Object, pool: Pool, tex_sub: u8, place: Place, bytes: 
         tex_sub,
         place,
         bytes,
+        audit_key,
     }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
@@ -278,6 +334,7 @@ struct Tag {
     tex_sub: u8,
     place: Place,
     bytes: u64,
+    audit_key: usize,
 }
 
 #[repr(C)]
@@ -324,6 +381,19 @@ impl Tag {
             if tag.pool == Pool::Textures && tag.place == Place::Card {
                 TEX_SUB_BYTES[(tag.tex_sub as usize).min(TEX_SUB_BYTES.len() - 1)]
                     .fetch_sub(tag.bytes, Ordering::Relaxed);
+                if tag.audit_key != 0 {
+                    if let Ok(mut g) = AUDIT_TEX.lock()
+                        && let Some(map) = g.as_mut()
+                    {
+                        map.remove(&tag.audit_key);
+                    }
+                }
+            } else if tag.pool == Pool::Copies && tag.place == Place::Card && tag.audit_key != 0 {
+                if let Ok(mut g) = AUDIT_COPIES.lock()
+                    && let Some(map) = g.as_mut()
+                {
+                    map.remove(&tag.audit_key);
+                }
             }
         }
         left
@@ -427,6 +497,14 @@ pub(crate) fn second() {
         census_line(groups, passed);
     }
 
+    if audit_enabled() {
+        let last_audit = AUDIT_WRITTEN.load(Ordering::Relaxed);
+        if passed || last_audit == 0 || now_ms >= last_audit + AUDIT_EVERY.as_millis() as u64 {
+            AUDIT_WRITTEN.store(now_ms, Ordering::Relaxed);
+            audit_line();
+        }
+    }
+
     if !tracing::enabled!(tracing::Level::DEBUG) {
         return;
     }
@@ -511,6 +589,107 @@ fn census_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         mb(ds_slice_b),
         crate::resource::placed_textures(),
         crate::host::retired_waiting(),
+    );
+}
+
+fn tex_sub_name(sub: u8) -> &'static str {
+    match sub {
+        TEX_SUB_RT_DS => "rt_ds",
+        TEX_SUB_UAV => "uav",
+        TEX_SUB_SRV => "srv",
+        TEX_SUB_TWIN => "twin",
+        TEX_SUB_PRESENT => "present",
+        _ => "other",
+    }
+}
+
+/// Opt-in detailed VRAM audit (`LARP_VRAM_AUDIT=1`): logs top committed
+/// `Pool::Textures` (including twins), `pieces.rs` live-vs-mapped chunk waste,
+/// `Pool::Copies` size/padding histogram, and shader-visible descriptor heap count.
+fn audit_line() {
+    let mb = |b: u64| b >> 20;
+    let (pieces_n, pieces_live_b) = crate::pieces::audit_live().unwrap_or((0, 0));
+    let geom_held_b = crate::sparse::held_bytes(crate::sparse::Class::Geometry);
+    let rt_pos_b = crate::sparse::held_bytes(crate::sparse::Class::Positions);
+    let rt_str_b = crate::sparse::held_bytes(crate::sparse::Class::Structures);
+    let (view_heaps_n, view_heaps_b) = crate::descriptor::host::view_heap_audit();
+
+    let (copy_total_n, copy_req_b, copy_alloc_b, copy_hist) = {
+        let g = AUDIT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hist = [(0u64, 0u64); 4]; // <=64K, 64K..256K, 256K..1M, >1M
+        let (mut n, mut req, mut alloc) = (0u64, 0u64, 0u64);
+        if let Some(map) = g.as_ref() {
+            for &(w, b) in map.values() {
+                n += 1;
+                req += w;
+                alloc += b;
+                let idx = if w <= 64 << 10 {
+                    0
+                } else if w <= 256 << 10 {
+                    1
+                } else if w <= 1 << 20 {
+                    2
+                } else {
+                    3
+                };
+                hist[idx].0 += 1;
+                hist[idx].1 += b;
+            }
+        }
+        (n, req, alloc, hist)
+    };
+
+    let (tex_count, top_tex) = {
+        let g = AUDIT_TEX.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = g.as_ref() {
+            let mut entries: Vec<TexAudit> = map.values().copied().collect();
+            let count = entries.len();
+            entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.bytes));
+            entries.truncate(20);
+            (count, entries)
+        } else {
+            (0, Vec::new())
+        }
+    };
+
+    let top_str = top_tex
+        .iter()
+        .map(|e| {
+            format!(
+                "{}MB({} {}x{}x{} m{} f{} fl{:#x})",
+                mb(e.bytes),
+                tex_sub_name(e.tex_sub),
+                e.width,
+                e.height,
+                e.depth,
+                e.mips,
+                e.format,
+                e.flags
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    tracing::info!(
+        "vram_audit: geom[pieces={} live={}MB sparse_held={}MB waste={}MB] rt_sparse[pos={}MB struct={}MB] view_heaps[n={} vram={}MB] copies_card[n={} req={}MB alloc={}MB pad={}MB | <=64K:{}({}MB) 64-256K:{}({}MB) 256K-1M:{}({}MB) >1M:{}({}MB)] tex_committed[n={} top20: {}]",
+        pieces_n,
+        mb(pieces_live_b),
+        mb(geom_held_b),
+        mb(geom_held_b.saturating_sub(pieces_live_b)),
+        mb(rt_pos_b),
+        mb(rt_str_b),
+        view_heaps_n,
+        mb(view_heaps_b),
+        copy_total_n,
+        mb(copy_req_b),
+        mb(copy_alloc_b),
+        mb(copy_alloc_b.saturating_sub(copy_req_b)),
+        copy_hist[0].0, mb(copy_hist[0].1),
+        copy_hist[1].0, mb(copy_hist[1].1),
+        copy_hist[2].0, mb(copy_hist[2].1),
+        copy_hist[3].0, mb(copy_hist[3].1),
+        tex_count,
+        top_str,
     );
 }
 

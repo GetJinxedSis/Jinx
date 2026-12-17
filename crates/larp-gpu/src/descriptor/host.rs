@@ -436,6 +436,17 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 
 /// The most samplers a host sampler heap takes, and what shaders clamp a
 /// computed sampler index to.
+/// Audit counters for shader-visible CBV/SRV/UAV descriptor heaps (`LARP_VRAM_AUDIT=1`).
+static VIEW_HEAPS_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEW_HEAPS_VRAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn view_heap_audit() -> (u64, u64) {
+    (
+        VIEW_HEAPS_MADE.load(std::sync::atomic::Ordering::Relaxed),
+        VIEW_HEAPS_VRAM_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 const SAMPLERS: u32 = 2048;
 
 impl HostHeap {
@@ -452,6 +463,11 @@ impl HostHeap {
             if !sampler {
                 host.log_video_memory(&format!("right before a view heap of {count} is made"));
             }
+            let before_vram = if !sampler && crate::hostmem::audit_enabled() {
+                host.video_memory().map(|[_, used, ..]| used)
+            } else {
+                None
+            };
             // SAFETY: plain heap creation.
             let heap = unsafe {
                 host.device
@@ -464,6 +480,18 @@ impl HostHeap {
             };
             if !sampler {
                 host.log_video_memory("right after that view heap is made");
+                if heap.is_ok() {
+                    VIEW_HEAPS_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let (Some(before), Some([_, after, ..])) = (before_vram, host.video_memory()) {
+                        let delta = after.saturating_sub(before);
+                        VIEW_HEAPS_VRAM_BYTES.fetch_add(delta, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(
+                            count,
+                            delta_mb = delta >> 20,
+                            "vram_audit: shader-visible CBV/SRV/UAV descriptor heap created"
+                        );
+                    }
+                }
             }
             heap
         };
