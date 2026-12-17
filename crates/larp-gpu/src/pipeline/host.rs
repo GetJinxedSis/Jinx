@@ -36,6 +36,13 @@ pub(crate) struct GraphicsState {
     samples: DXGI_SAMPLE_DESC,
 }
 
+// SAFETY: the only raw pointers are input semantic names in owned CString
+// allocations. Moving the state does not move those allocations.
+unsafe impl Send for GraphicsState {}
+// SAFETY: shared access cannot mutate the descriptors or their owned names.
+// Replacing an input layout requires an exclusive borrow of the state.
+unsafe impl Sync for GraphicsState {}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -152,6 +159,10 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Whether render target 0 enables blending (used by runtime DoF skip safety, #108).
+    pub(crate) fn rt0_blend_enabled(&self) -> bool {
+        self.blend.RenderTarget[0].BlendEnable.as_bool()
+    }
     #[cfg(test)]
     pub(super) fn shed_test_state() -> Self {
         let mut graphics = Self {
@@ -578,6 +589,14 @@ impl Plan {
     }
 }
 
+fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
+    if replaced {
+        return crate::shader_replace::heap_structures(hash);
+    }
+    root_srvs.iter().copied().any(larp_shader::emit::sites::is_rtas_slot)
+        && u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::sites::heap_views)
+}
+
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if let Some(t) = &self.specialized {
@@ -603,7 +622,10 @@ fn shadow_pipeline(
     dynamic: bool,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<(ID3D12PipelineState, Option<Arc<ShadowSlot>>)> {
-    if !dynamic {
+    // Idle driver calls must not hold the shared slot across creation.
+    // A different title PSO with this exact host state can be requested
+    // while the idle driver call is already under way.
+    if !dynamic || super::blobs::is_cached_only() {
         return create().map(|pso| (pso, None));
     }
     let slot = {
@@ -798,6 +820,25 @@ pub(crate) fn root_descriptor_flags(
     D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
 }
 
+fn hdr_layer_constants(hash: &str) -> bool {
+    crate::shader_replace::layer_constants(hash)
+        || u64::from_str_radix(hash, 16).is_ok_and(larp_shader::emit::hdr_join::needs_layer_constants)
+}
+
+fn hdr_layer_cbv(visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
+                RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+            },
+        },
+        ShaderVisibility: visibility,
+    }
+}
+
 pub(crate) fn root_signature_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
     params
         .iter()
@@ -896,7 +937,7 @@ impl HostPipeline {
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
         let dynamic = g.is_some_and(|g| g.host_raster(true).1.is_some()) && host()?.dynamic_depth_bias;
         let made = Self::build(shaders, g, quad, dynamic, false, true);
-        if dynamic && made.is_none() && !super::blobs::passed_over() {
+        if dynamic && made.is_none() && !super::blobs::passed_over() && !super::blobs::is_cached_only() {
             return Self::build(shaders, g, quad, false, false, true);
         }
         made
@@ -980,6 +1021,15 @@ impl HostPipeline {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+            if super::blobs::is_cached_only() {
+                return if quad {
+                    s.quad.get()?.as_deref()
+                } else if fallback {
+                    s.unreplaced.get()?.as_deref()
+                } else {
+                    s.translated.get()?.as_ref()
+                };
+            }
             if quad {
                 s.quad_translated()
             } else if fallback {
@@ -1043,25 +1093,20 @@ impl HostPipeline {
             if let Some(s) = spec.get(i).and_then(|o| o.as_deref()) {
                 return Some(s);
             }
-            stages.get(i).and_then(|&(s, _, q)| {
-                if q {
-                    s.quad_translated()
-                } else if fallback {
-                    s.unreplaced_translated()
-                } else {
-                    s.translated()
-                }
-            })
+            stages.get(i).and_then(|&(s, _, q)| translation(s, q, fallback))
         }
 
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(stages.len());
         let mut places = Vec::new();
         let mut canon_made: Option<(ID3D12RootSignature, Arc<[u8]>)> = None;
         let aniso16 = super::samplers::aniso16_enabled();
         let mut gfx_canon = false;
         let has_layer_constants = stages
             .iter()
-            .any(|(s, _, _)| crate::shader_replace::layer_constants(&s.hash));
+            .any(|(s, _, _)| hdr_layer_constants(&s.hash));
+        let hdr_mode = stages.iter().find_map(|(shader, _, _)| {
+            u64::from_str_radix(&shader.hash, 16).ok().and_then(larp_shader::emit::hdr_join::cache_tag)
+        });
         if try_gfx_canon
             && !has_layer_constants
             && compute.is_none()
@@ -1101,7 +1146,7 @@ impl HostPipeline {
                             root_srvs: mapped.root_srvs,
                             root_uavs: Vec::new(),
                             walks_listed: u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                            heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
+                            heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                             quad,
                             layer_constants: None,
                             fallback,
@@ -1164,7 +1209,7 @@ impl HostPipeline {
                                 root_uavs: mapped.root_uavs,
                                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                                heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
+                                heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                                 quad,
                                 layer_constants: None,
                                 fallback,
@@ -1242,26 +1287,16 @@ impl HostPipeline {
                         root_uavs: Vec::new(),
                         walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                             && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                        heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
+                        heap_structures: uses_heap_structures(&shader.hash, translated.replaced, &t.root_srvs),
                         quad,
                         layer_constants: None,
                         fallback,
                         specialized: specialized_stages[i].clone(),
                         plan: Plan::of(translated),
                     };
-                    if !fallback && crate::shader_replace::layer_constants(&shader.hash) {
+                    if hdr_layer_constants(&shader.hash) {
                         stage.layer_constants = Some(params.len() as u32);
-                        params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                Constants: D3D12_ROOT_CONSTANTS {
-                                    ShaderRegister: crate::tonemap::LAYER_CONSTANTS_REGISTER,
-                                    RegisterSpace: crate::tonemap::LAYER_CONSTANTS_SPACE,
-                                    Num32BitValues: crate::tonemap::LAYER_CONSTANTS_DWORDS,
-                                },
-                            },
-                            ShaderVisibility: visibility,
-                        });
+                        params.push(hdr_layer_cbv(visibility));
                     }
                     let dwords = t.user_data_dwords();
                     if dwords > 0 {
@@ -1440,12 +1475,22 @@ impl HostPipeline {
                     }
                 }
                 for (i, &(shader, visibility, q)) in stages.iter().enumerate() {
-                    let t = &resolve_stage(&stages, &specialized_stages, i, fallback)?.host;
+                    let resolved = resolve_stage(&stages, &specialized_stages, i, fallback)?;
+                    let t = &resolved.host;
                     if retry.retranslate(
                         visibility,
                         !t.flat_tables.is_empty(),
                         !t.promo_cbvs.is_empty(),
                     ) {
+                        if resolved.replaced {
+                            tracing::warn!(
+                                hash = %shader.hash,
+                                stage = shader.stage,
+                                ?retry,
+                                dwords,
+                                "root budget retry (> 64 DWORDs): dropping shader replacement with retained flat_tables in favor of ULDC-free translation"
+                            );
+                        }
                         let translated = if retry == RootBudgetRetry::DropPromo {
                             if preserve_ps_flat {
                                 shader
@@ -1457,9 +1502,26 @@ impl HostPipeline {
                         } else {
                             shader.translated_without_uldc(q, true, true, preserve_ps_flat)
                         };
-                        specialized_stages[i] = Some(translated?);
+                        let Some(translated) = translated else {
+                            if can_fallback {
+                                return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon);
+                            }
+                            return None;
+                        };
+                        specialized_stages[i] = Some(translated);
                     }
                 }
+            }
+            if has_layer_constants {
+                let dwords = root_signature_dwords(&params);
+                if dwords > MAX_ROOT_SIGNATURE_DWORDS {
+                    if can_fallback {
+                        return Self::build(shaders, g, quad, dynamic, true, try_gfx_canon);
+                    }
+                    tracing::warn!(?shaders, dwords, "HDR root signature exceeds the DWORD limit");
+                    return None;
+                }
+                tracing::debug!(?shaders, dwords, "HDR root signature with layer CBV");
             }
             let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
             let has_inputs = compute.is_none() && mesh.is_none() && g.is_some_and(|g| !g.inputs.is_empty());
@@ -1514,8 +1576,8 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let hdr_layer = has_layer_constants && crate::tonemap::wanted();
-            let name = super::blobs::name_with_hdr("compute", &root_blob, &[code_bytes(&code(0))], "", hdr_layer);
+            let hdr_layer = has_layer_constants;
+            let name = super::blobs::name_with_hdr_mode("compute", &root_blob, &[code_bytes(&code(0))], "", hdr_layer, hdr_mode);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -1562,6 +1624,9 @@ impl HostPipeline {
                     && !s.heap_structures
                     && s.layer_constants.is_none()
                     && !s.walks_listed
+                    && s.flat_tables.is_empty()
+                    && s.promo_cbvs.is_empty()
+                    && s.canon_unused_cbvs.is_empty()
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             let uber = bound.first().and_then(|stage| super::dual::load_compute(stage, &bytecode[0], &host.device, &root));
@@ -1623,15 +1688,16 @@ impl HostPipeline {
         } else {
             D3D12_PIPELINE_STATE_FLAG_NONE
         };
-        let hdr_layer = has_layer_constants && crate::tonemap::wanted();
+        let hdr_layer = has_layer_constants;
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name_with_hdr(
+            let name = super::blobs::name_with_hdr_mode(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
                 hdr_layer,
+                hdr_mode,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -1686,6 +1752,9 @@ impl HostPipeline {
                     && !s.heap_structures
                     && s.layer_constants.is_none()
                     && !s.walks_listed
+                    && s.flat_tables.is_empty()
+                    && s.promo_cbvs.is_empty()
+                    && s.canon_unused_cbvs.is_empty()
                     && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
             });
             return Some(HostPipeline {
@@ -1762,19 +1831,21 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name_with_hdr(
+            Some(gs) => super::blobs::name_with_hdr_mode(
                 "graphics rectangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1)), &gs[..]],
                 &state,
                 hdr_layer,
+                hdr_mode,
             ),
-            None => super::blobs::name_with_hdr(
+            None => super::blobs::name_with_hdr_mode(
                 "graphics",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
                 &state,
                 hdr_layer,
+                hdr_mode,
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1841,6 +1912,9 @@ impl HostPipeline {
                 && !s.heap_structures
                 && s.layer_constants.is_none()
                 && !s.walks_listed
+                && s.flat_tables.is_empty()
+                && s.promo_cbvs.is_empty()
+                && s.canon_unused_cbvs.is_empty()
                 && s.plan.tables.iter().all(|tp| tp.indexed.is_empty())
         });
         let uber = bound.iter().enumerate().rev().find_map(|(i, stage)| {
@@ -2443,6 +2517,96 @@ mod tests {
             assert_eq!(retry, RootBudgetRetry::DropAllFlat);
             assert!(retry.retranslate(D3D12_SHADER_VISIBILITY_PIXEL, true, false));
         }
+    }
+
+    #[test]
+    fn canonical_28_32_dw_and_bespoke_sparse_flat_table_roots_serialize_legally() {
+        for (kind, expected_dw) in [(super::super::gfx_canon::GfxCanonKind::MeshS23, 28), (super::super::gfx_canon::GfxCanonKind::VertexS23, 32)] {
+            let (params, _ranges) = super::super::gfx_canon::desc(kind, RootDataStatic::Off);
+            assert_eq!(root_signature_dwords(&params), expected_dw);
+            let samplers = super::super::gfx_canon::shared_samplers(false);
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                        NumParameters: params.len() as u32,
+                        pParameters: params.as_ptr(),
+                        NumStaticSamplers: samplers.len() as u32,
+                        pStaticSamplers: samplers.as_ptr(),
+                        Flags: root_flags(false, kind.mesh(), true, !kind.mesh(), true),
+                    },
+                },
+            };
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: params, ranges, and static samplers live through serialization.
+            unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, None) }
+                .expect("canonical 28/32-DW root signature must serialize cleanly");
+            assert!(blob.is_some());
+        }
+
+        // Bespoke root signature: dense MS (4 DW) + replaced PS with uncompacted sparse user_data (20 DW)
+        // + retained b0 space3 FLAT_TABLE_SPACE CBV (2 DW) = 26 DW <= 64 DW.
+        let bespoke_params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 4,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 20,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: larp_shader::emit::FLAT_TABLE_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+        ];
+        assert_eq!(root_signature_dwords(&bespoke_params), 26);
+        let bespoke_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: bespoke_params.len() as u32,
+                    pParameters: bespoke_params.as_ptr(),
+                    Flags: root_flags(false, true, true, false, true),
+                    ..Default::default()
+                },
+            },
+        };
+        let mut bespoke_blob: Option<ID3DBlob> = None;
+        // SAFETY: bespoke_params lives through serialization.
+        unsafe { D3D12SerializeVersionedRootSignature(&bespoke_desc, &mut bespoke_blob, None) }
+            .expect("bespoke dense-MS + sparse-replaced-PS + FLAT_TABLE_SPACE root signature must serialize cleanly");
+        assert!(bespoke_blob.is_some());
+    }
+
+    #[test]
+    fn hdr_layer_uses_two_root_dwords_at_b13_space50() {
+        let param = hdr_layer_cbv(D3D12_SHADER_VISIBILITY_PIXEL);
+        assert_eq!(root_signature_dwords(&[param]), 2);
+        assert_eq!(param.ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
+        let descriptor = unsafe { param.Anonymous.Descriptor };
+        assert_eq!((descriptor.ShaderRegister, descriptor.RegisterSpace), (13, 50));
     }
 
     #[test]

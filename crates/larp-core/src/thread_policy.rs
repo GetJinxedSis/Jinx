@@ -1467,6 +1467,25 @@ fn refresh_critical_placement(
     None
 }
 
+/// Soft-pin the calling thread to `tier` on hybrid CPUs when affinity is
+/// enabled, under the same gating as [`apply_ring_e_thread`].
+pub fn apply_hybrid_tier_thread(name: &str, tier: HybridTier) -> PlacementOutcome {
+    if !matches!(mode(), SmtPolicyMode::HybridAuto | SmtPolicyMode::Full)
+        || std::env::var("LARP_CORES").as_deref().map(str::trim) == Ok("free")
+    {
+        return PlacementOutcome::Unsupported;
+    }
+    #[cfg(windows)]
+    {
+        apply_hybrid_tier_platform(name, tier)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (name, tier);
+        PlacementOutcome::Unsupported
+    }
+}
+
 /// Initialize policy state and emit a single startup summary log line.
 pub fn init() {
     static LOGGED: OnceLock<()> = OnceLock::new();

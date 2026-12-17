@@ -13,8 +13,8 @@
 //! list, and the title creates its second batch 23 s before its world)
 //! asks for it ahead of the queue and waits ([`ready`]).
 //!
-//! By default, a graphics pipeline made before any draw asked for it is released as
-//! soon as it is made ([`Pending::make`]): what its making leaves is its
+//! Graphics pipelines outside the residency policy are released as
+//! soon as they are made ([`Pending::make`]): what each leaves is its
 //! cached blob on disk (`super::blobs`), compiled if the host had none or
 //! refused the one it had, and the first draw with it makes it again from
 //! that blob, in milliseconds, on the thread that asks ([`claim`]). Kept
@@ -38,10 +38,12 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+mod hydrate;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
-    pub(crate) graphics: Option<Box<GraphicsState>>,
+    pub(crate) graphics: Option<Arc<GraphicsState>>,
     queue_state: AtomicU8,
     /// The worker making it now, as its index plus one; 0 while no worker
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
@@ -72,16 +74,11 @@ pub(crate) struct Pending {
     done: AtomicBool,
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
+    drain_queued: AtomicBool,
 }
 
-// SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
-// elements point into its own names) is only read after creation.
-unsafe impl Send for Pending {}
-// SAFETY: as above.
-unsafe impl Sync for Pending {}
-
 impl Pending {
-    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
+    pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Arc<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
         Pending {
             shaders,
@@ -97,6 +94,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: None,
+            drain_queued: AtomicBool::new(false),
         }
     }
 
@@ -118,6 +116,7 @@ impl Pending {
             dropped_once: AtomicBool::new(false),
             done: AtomicBool::new(false),
             base: Some(base.clone()),
+            drain_queued: AtomicBool::new(false),
         }
     }
 
@@ -134,10 +133,9 @@ impl Pending {
         &self.key
     }
 
-    /// Makes the host pipeline, and keeps it if it is a compute pipeline,
-    /// if a draw has asked for it or if it cannot be made (which is kept
-    /// as the answer); a graphics pipeline nothing has asked for is
-    /// released, its blob on disk, and stands as not queued again. That
+    /// Keeps resident pipelines, requested pipelines and failures. Other
+    /// graphics pipelines are released with their blob on disk until
+    /// a draw queues them again. That
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
@@ -162,7 +160,7 @@ impl Pending {
                 made
             }
         };
-        // A graphics pipeline nothing has asked for is made only for its
+        // An unrequested, nonresident graphics pipeline is made only for its
         // blob (released below), so not at all when its blob is there
         // already (`super::blobs::unless_on_disk`): at a start after the
         // first, the listed ones were all read and created from their blobs
@@ -170,11 +168,9 @@ impl Pending {
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
         // In resident mode an existing blob must still become a live D3D12
-        // object during warmup, including for a quad-mask variant. Graphics
-        // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
-        // are also kept resident unless opted out or Windows commit headroom is low.
+        // object during warmup, including for a quad-mask variant.
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_for_draws = !compute && self.keep_for_draws();
         // A quad mask variant is kept once made, under a lower critical commit
         // guard (`QUAD_COMMIT_LOW`, 2 GiB pause / 3 GiB resume) than the full
         // drawn-pipeline set (4 GiB / 6 GiB): the runs list only a few hundred
@@ -182,20 +178,26 @@ impl Pending {
         // headroom dips causes visible ~0.5s base-pipeline fallbacks on dithered
         // foliage/clouds while workers rebuild them.
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), QUAD_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn;
+        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_for_draws;
         let warming = self.needs_blob_only(keep_resident);
-        let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
-        if passed {
+        if warming && !super::blobs::can_keep_blobs() && self.leave_unmade() {
+            notify_done();
+            return;
+        }
+        let (mut made, warmed) = super::blobs::unless_on_disk(warming, host);
+        if warmed.passed {
             if self.release_if_unasked(keep_resident) {
                 notify_done();
                 return;
             }
             made = host();
         }
-        if made.is_none() || !self.release_if_unasked(keep_resident) {
+        if !releases_after_warmup(made.is_some(), warmed) || !self.release_if_unasked(keep_resident) {
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            if (keep_drawn || keep_quad) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+            // Count every retained graphics PSO so a mix of requested and
+            // prewarmed pipelines cannot repeatedly miss the sample boundary.
+            if !compute && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
@@ -228,6 +230,15 @@ impl Pending {
             return false;
         }
         self.warmed.store(true, Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        true
+    }
+
+    fn leave_unmade(&self) -> bool {
+        let _queue = QUEUE.lock();
+        if self.asked.load(Ordering::Relaxed) != u64::MAX {
+            return false;
+        }
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
         true
     }
@@ -272,9 +283,26 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
-            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
+        self.computes() || self.bakes() || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
+    }
+
+    fn bakes(&self) -> bool {
+        self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// The same draws that bypass the short wait in ready() must hydrate
+    /// their on-disk blobs during warmup to avoid a synchronous first use.
+    fn blocks_draw(&self) -> bool {
+        self.lasting() || (self.shaders.iter().any(|s| s.cull) && crate::cullfirst::on())
+    }
+
+    fn keep_for_draws(&self) -> bool {
+        // Sample before deciding even if drawn-pipelines.txt is disabled.
+        static INITIAL: std::sync::Once = std::sync::Once::new();
+        INITIAL.call_once(refresh_drawn_commit_guard);
+        !DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+            && ((keep_lasting_pipelines_enabled() && self.blocks_draw())
+                || (keep_drawn_pipelines_enabled() && drawn_before(&self.key)))
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -367,7 +395,7 @@ static KEEP_GRAPHICS_PIPELINES: OnceLock<bool> = OnceLock::new();
 // Warn about comparable workloads at startup without imposing a hard limit.
 const STARTUP_COMMIT_HEADROOM_BYTES: u64 = 64 << 30;
 const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
-/// Pause retaining additional previously-drawn graphics pipelines once Windows
+/// Pause retaining previously drawn and blocking graphics pipelines once Windows
 /// commit headroom drops below 4 GiB, and resume once headroom recovers to at
 /// least 6 GiB (hysteresis prevents one transient world-load spike from
 /// disabling retention permanently for the rest of the session).
@@ -383,6 +411,23 @@ const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 static QUAD_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
 
+fn keep_lasting_pipelines_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let value = std::env::var("LARP_KEEP_LASTING_PIPELINES").ok();
+        let on = !offline_preload() && keep_lasting_pipelines(value.as_deref(), total_ram_mib);
+        tracing::info!(on, "pipelines: retain blocking graphics pipelines (LARP_KEEP_LASTING_PIPELINES)");
+        on
+    })
+}
+
+fn keep_lasting_pipelines(value: Option<&str>, ram_mib: impl FnOnce() -> Option<u64>) -> bool {
+    match value {
+        Some(value) => parse_keep_drawn_pipelines(Some(value)),
+        None => ram_mib().is_some_and(|ram| ram > 32_768),
+    }
+}
+
 fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
     !value.is_some_and(|v| {
         matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
@@ -392,11 +437,15 @@ fn parse_keep_drawn_pipelines(value: Option<&str>) -> bool {
 fn keep_drawn_pipelines_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        // The same reading as the preload run's own check (`preload_asked`),
-        // so `LARP_PRELOAD=0 ` (cmd keeps the space) is a normal run here too.
-        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
-        !preload && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
+        !offline_preload()
+            && parse_keep_drawn_pipelines(std::env::var("LARP_KEEP_DRAWN_PIPELINES").ok().as_deref())
     })
+}
+
+/// Offline preload exits after writing blobs. Only gameplay benefits from
+/// making a live pipeline when the blob is already on disk.
+fn offline_preload() -> bool {
+    preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -439,7 +488,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
                 headroom_mib = headroom >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
                 resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline retention to avoid OOM"
+                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn and blocking pipeline retention to avoid OOM"
             );
         } else {
             tracing::info!(
@@ -447,7 +496,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
                 limit_mib = commit.limit >> 20,
                 headroom_mib = headroom >> 20,
                 resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom recovered; resuming drawn-pipeline retention"
+                "pipelines: Windows commit headroom recovered; resuming drawn and blocking pipeline retention"
             );
         }
     }
@@ -489,7 +538,6 @@ fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
-            refresh_drawn_commit_guard();
             let drawn = super::created::drawn();
             tracing::info!(
                 count = drawn.len(),
@@ -504,12 +552,12 @@ fn drawn_before(key: &str) -> bool {
 /// Windows commit headroom fell below the drawn-pipeline floor
 /// ([`refresh_drawn_commit_guard`]), which pauses this retention as it does
 /// the drawn pipelines'.
-fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
-    is_quad_variant && !commit_low
+fn releases_after_warmup(made: bool, warmed: super::blobs::Warmed) -> bool {
+    made && warmed.kept > 0 && warmed.refused == 0
 }
 
-fn keep_drawn_pipeline(key: &str) -> bool {
-    keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
+    is_quad_variant && !commit_low
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -620,13 +668,31 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+fn first_ask(p: &Pending, frame: u64) -> bool {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
+        larp_pipeline::packfile::wake_waiters();
+    }
+    first
+}
+
+/// Non-blocking check for whether `p` has already finished compiling to a valid host pipeline.
+pub(crate) fn is_ready(p: &Pending) -> bool {
+    p.made.get().is_some_and(Option::is_some)
+}
+
+/// A completed translation or host compilation that produced no pipeline.
+pub(super) fn failed(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
+#[inline(never)]
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    if first_ask(p, frame) {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -634,13 +700,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+        } else {
+            super::created::note_dispatched_compute(&p.key);
         }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         match budgeted_wait(
-            p.lasting() || cull,
+            p.blocks_draw(),
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
@@ -779,6 +846,10 @@ fn waits_for_all() -> bool {
 
 /// The title's watchdog heartbeat (0: not known for this build).
 static HEARTBEAT: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn title_watchdog_known() -> bool {
+    HEARTBEAT.load(Ordering::Relaxed) != 0
+}
 
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`).
 pub(crate) fn feed_watchdog_at(at: usize) {
@@ -1048,36 +1119,41 @@ fn feeder() {
             let mut fed = false;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || QUEUE.at_phases()
-                        || feeds_always())
-                {
-                    // SAFETY: the heartbeat of this build of the title
-                    // (`larp_loader::watchdog_heartbeat`), an aligned
-                    // 8-byte value in its mapped data; the title only
-                    // stores times there and compares them.
-                    unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
-                    FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
-                        fed = true;
-                        if feeds_always() {
-                            tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
-                        } else {
-                            tracing::info!("title's watchdog: fed while pipelines are being made");
-                        }
-                    }
-                }
-                end_episode();
-                tell_episode();
+                feed_tick(&mut fed);
             }
         });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "title's watchdog: no thread to feed it");
         }
     });
+}
+
+fn feed_tick(fed: &mut bool) {
+    let at = HEARTBEAT.load(Ordering::Relaxed);
+    let pipelines =
+        WAITING.load(Ordering::Relaxed) != 0 || IN_WAIT.load(Ordering::Relaxed) != 0 || QUEUE.at_phases() || feeds_always();
+    if feeds_now(at, pipelines, false) {
+        // SAFETY: the heartbeat of this build of the title
+        // (`larp_loader::watchdog_heartbeat`), an aligned
+        // 8-byte value in its mapped data; the title only
+        // stores times there and compares them.
+        unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
+        FEEDS.fetch_add(1, Ordering::Relaxed);
+        if pipelines && !*fed {
+            *fed = true;
+            if feeds_always() {
+                tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
+            } else {
+                tracing::info!("title's watchdog: fed while pipelines are being made");
+            }
+        }
+    }
+    end_episode();
+    tell_episode();
+}
+
+fn feeds_now(heartbeat: usize, pipelines: bool, stalled: bool) -> bool {
+    heartbeat != 0 && (pipelines || stalled)
 }
 
 /// Times the watchdog was fed ([`feeder`]).
@@ -1273,15 +1349,52 @@ fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
+/// Catalog identities normally fit in their decoded bytes. Keep unfamiliar
+/// keys intact for compatibility.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(super) enum CompactKey<T> {
+    Hex(T),
+    Other(Box<str>),
+}
+
+pub(super) type PipelineKey = CompactKey<[u8; 16]>;
+pub(super) type ShaderKey = CompactKey<u64>;
+
+impl PipelineKey {
+    pub(super) fn parse(key: &str) -> Self {
+        if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(value) = u128::from_str_radix(key, 16)
+        {
+            return Self::Hex(value.to_be_bytes());
+        }
+        Self::Other(key.into())
+    }
+}
+
+impl ShaderKey {
+    pub(super) fn parse(key: &str) -> Self {
+        if key.len() == 16 && key.bytes().all(|b| b.is_ascii_hexdigit())
+            && let Ok(value) = u64::from_str_radix(key, 16)
+        {
+            return Self::Hex(value);
+        }
+        Self::Other(key.into())
+    }
+
+    pub(super) fn from_digest(digest: blake3::Hash) -> Self {
+        Self::Hex(u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap()))
+    }
+}
+
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<PipelineKey, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(HashMap::new).entry(PipelineKey::parse(p.key())).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1294,8 +1407,11 @@ fn queue(p: &Arc<Pending>) {
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         if prewarms(p) {
             start(p, QUEUED);
-        } else {
+        } else if !p.drain_queued.swap(true, Ordering::Relaxed) {
             DEFERRED.fetch_add(1, Ordering::Relaxed);
+            if deferred_drain() {
+                QUEUE.defer(p);
+            }
         }
     }
 }
@@ -1304,15 +1420,52 @@ fn queue(p: &Arc<Pending>) {
 enum PrewarmTier {
     Full,
     Essential,
+    Fast,
 }
 
 static DEFERRED: AtomicU64 = AtomicU64::new(0);
+static DRAINED_DEFERRED: AtomicU64 = AtomicU64::new(0);
+const DRAIN_WORKERS: usize = 2;
+const DEFERRED_SCAN: usize = 32;
+const DRAIN_RETRY: Duration = Duration::from_secs(1);
+
+fn deferred_drain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_deferred_drain(std::env::var("LARP_DEFERRED_DRAIN").ok().as_deref());
+        tracing::info!(
+            on,
+            "pipelines: pipelines the prewarm tier leaves out are made in the background once the title has its \
+             input (LARP_DEFERRED_DRAIN=0 to disable)"
+        );
+        on
+    })
+}
+
+fn parse_deferred_drain(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+fn drains_deferred(worker: usize, workers: usize, play_cap: usize, waiting: u64, bulk: bool, demand_only: bool) -> bool {
+    worker < workers.min(play_cap).saturating_sub(1).min(DRAIN_WORKERS) && waiting == 0 && !bulk && !demand_only
+}
+
+fn say_deferred_drained() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            drained = DRAINED_DEFERRED.load(Ordering::Relaxed),
+            deferred = DEFERRED.load(Ordering::Relaxed),
+            "pipelines: the background drain of pipelines the prewarm tier left out is done"
+        );
+    });
+}
 
 fn prewarm_tier() -> PrewarmTier {
     static TIER: OnceLock<PrewarmTier> = OnceLock::new();
     *TIER.get_or_init(|| {
         let tier = parse_prewarm_tier(std::env::var("LARP_PREWARM_TIER").ok().as_deref());
-        tracing::info!(?tier, "pipelines: prewarm tier (LARP_PREWARM_TIER=full|essential)");
+        tracing::info!(?tier, "pipelines: prewarm tier (LARP_PREWARM_TIER=full|essential|fast)");
         tier
     })
 }
@@ -1320,17 +1473,55 @@ fn prewarm_tier() -> PrewarmTier {
 fn parse_prewarm_tier(value: Option<&str>) -> PrewarmTier {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("essential") => PrewarmTier::Essential,
+        Some("fast") => PrewarmTier::Fast,
         _ => PrewarmTier::Full,
     }
 }
 
 fn prewarms(p: &Pending) -> bool {
-    prewarm_tier() == PrewarmTier::Full || essential(p, drawn_or_quad())
+    match prewarm_tier() {
+        PrewarmTier::Full => true,
+        PrewarmTier::Essential => essential(p, drawn_or_quad()),
+        PrewarmTier::Fast => {
+            fast_or_essential(p, HEARTBEAT.load(Ordering::Relaxed) != 0, dispatched_compute(), drawn_or_quad())
+        }
+    }
+}
+
+fn fast_or_essential(
+    p: &Pending,
+    syncs_first_dispatch: bool,
+    dispatched: &std::collections::HashSet<String>,
+    drawn: &std::collections::HashSet<String>,
+) -> bool {
+    if !syncs_first_dispatch || dispatched.is_empty() {
+        static FELL_BACK: std::sync::Once = std::sync::Once::new();
+        FELL_BACK.call_once(|| {
+            tracing::info!(
+                syncs_first_dispatch,
+                dispatched = dispatched.len(),
+                "pipelines: LARP_PREWARM_TIER=fast prewarms the essential tier (no watchdog heartbeat or no dispatched \
+                 compute list yet)"
+            );
+        });
+        return essential(p, drawn);
+    }
+    let key = p.base.as_ref().map_or(&p.key, |base| &base.key);
+    p.bakes() || p.shaders.iter().any(|s| s.cull) || drawn.contains(key) || (p.computes() && dispatched.contains(&p.key))
+}
+
+fn dispatched_compute() -> &'static std::collections::HashSet<String> {
+    static KEYS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let keys = super::created::dispatched_compute();
+        tracing::info!(dispatched = keys.len(), "pipelines: compute pipelines earlier runs dispatched");
+        keys
+    })
 }
 
 fn essential(p: &Pending, drawn: &std::collections::HashSet<String>) -> bool {
     let key = p.base.as_ref().map_or(&p.key, |base| &base.key);
-    p.lasting() || p.shaders.iter().any(|s| s.cull || s.shadow) || drawn.contains(key)
+    p.computes() || p.bakes() || p.shaders.iter().any(|s| s.cull) || drawn.contains(key)
 }
 
 fn drawn_or_quad() -> &'static std::collections::HashSet<String> {
@@ -1387,10 +1578,10 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let catalog = super::created::container_catalog();
-        let mut stored = super::created::ListedShaders::new(catalog.bytes());
+        let mut stored = super::created::ListedShaders::from_catalog(&catalog, super::created::guest_shader_mmap());
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        let (recipe_bytes, recipes_mapped) = super::created::visit_list(|listed| {
+        let (recipe_bytes, recipes_mapped) = super::created::visit_list(|listed, states| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1400,7 +1591,7 @@ fn listed() {
                 without_shader += 1;
                 return;
             };
-            let p = shared(Pending::new(shaders, listed.graphics()));
+            let p = shared(Pending::new(shaders, listed.intern_graphics(states)));
             queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
@@ -1605,7 +1796,7 @@ fn progress() {
                     if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
                         preload_done(made);
                     }
-                    super::start_shed_dxil();
+                    super::start_post_warmup();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1759,6 +1950,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    deferred: VecDeque<Arc<Pending>>,
     /// One bit per worker making a compute pipeline, including requested work.
     compute_in_flight: u64,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
@@ -1775,6 +1967,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            deferred: VecDeque::new(),
             compute_in_flight: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
@@ -1844,6 +2037,11 @@ impl Queue {
         } else {
             requested.or_else(|| self.pop_background(workers))?
         };
+        self.take(worker, &p);
+        Some((p, from_requested))
+    }
+
+    fn take(&mut self, worker: usize, p: &Arc<Pending>) {
         if p.computes() {
             self.compute_in_flight |= 1 << worker;
         }
@@ -1854,7 +2052,20 @@ impl Queue {
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some((p, from_requested))
+    }
+
+    fn pop_deferred(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        for _ in 0..DEFERRED_SCAN {
+            let p = self.deferred.pop_front()?;
+            let untouched = p.queue_state.load(Ordering::Relaxed) == NOT_QUEUED
+                && !p.warmed.load(Ordering::Relaxed)
+                && p.made.get().is_none();
+            if untouched {
+                self.take(worker, &p);
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn pop_background(&mut self, workers: usize) -> Option<Arc<Pending>> {
@@ -1954,6 +2165,12 @@ impl CompileQueue {
         self.phase_waiters.load(Ordering::Relaxed) != 0
     }
 
+    fn defer(&self, p: &Arc<Pending>) {
+        let mut queue = self.lock();
+        queue.deferred.push_back(p.clone());
+        self.available.notify_one();
+    }
+
     fn phase_wait(&self) -> PhaseWait<'_> {
         // Serialize changes with queue claims and the condition-variable wait.
         let _queue = self.lock();
@@ -1969,25 +2186,84 @@ impl CompileQueue {
         play_cap: usize,
         demand_only: bool,
         mode: impl Fn() -> (usize, bool),
+        waiting: impl Fn() -> u64,
         check_headroom: impl Fn(),
-    ) -> (Arc<Pending>, bool) {
+        mut hydration: Option<&mut hydrate::Pass>,
+    ) -> (Arc<Pending>, Lane) {
         let available = if worker < play_cap { &self.available } else { &self.extra_available };
         let mut queue = self.lock();
         queue.done(worker);
         loop {
-            let (mut workers, bulk) = mode();
+            let (mut workers, mut bulk) = mode();
             if worker >= 2 && worker < workers && bulk {
                 drop(queue);
                 check_headroom();
                 queue = self.lock();
-                (workers, _) = mode();
+                (workers, bulk) = mode();
             }
-            if worker < workers && let Some(job) = queue.pop_job(worker, workers, demand_only) {
-                return job;
+            if worker < workers && let Some((p, requested)) = queue.pop_job(worker, workers, demand_only) {
+                return (p, if requested { Lane::Requested } else { Lane::Queued });
             }
-            queue = available.wait(queue).unwrap_or_else(|e| e.into_inner());
+            let has_deferred = !queue.deferred.is_empty() && worker < DRAIN_WORKERS;
+            if has_deferred && drains_deferred(worker, workers, play_cap, waiting(), bulk, demand_only) {
+                drop(queue);
+                let room = Headroom::sample();
+                queue = self.lock();
+                let (workers, bulk) = mode();
+                if !drains_deferred(worker, workers, play_cap, waiting(), bulk, demand_only) {
+                    continue;
+                }
+                if !room.short(true) {
+                    if let Some(p) = queue.pop_deferred(worker) {
+                        return (p, Lane::Deferred);
+                    }
+                    if queue.deferred.is_empty() {
+                        say_deferred_drained();
+                    }
+                    continue;
+                }
+            }
+
+            let mut retry = has_deferred.then_some(DRAIN_RETRY);
+            if let Some(pass) = hydration.as_deref_mut()
+                && !pass.exhausted()
+            {
+                let (active, bulk) = mode();
+                if worker < active && !bulk && pass.delay().is_zero() && hydrate::idle() {
+                    drop(queue);
+                    let ready = pass.prepare();
+                    queue = self.lock();
+                    let (active, bulk) = mode();
+                    if waiting() != 0 {
+                        continue;
+                    }
+                    if ready && worker < active && !bulk && hydrate::idle()
+                        && let Some(p) = pass.claim(&mut queue, worker)
+                    {
+                        return (p, Lane::Hydrate);
+                    }
+                } else if pass.delay().is_zero() {
+                    pass.postpone();
+                }
+                // Either background lane can time out without delaying demand.
+                let delay = pass.delay().max(hydrate::GAP);
+                retry = Some(retry.map_or(delay, |limit| limit.min(delay)));
+            }
+            queue = if let Some(delay) = retry {
+                available.wait_timeout(queue, delay).unwrap_or_else(|e| e.into_inner()).0
+            } else {
+                available.wait(queue).unwrap_or_else(|e| e.into_inner())
+            };
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lane {
+    Queued,
+    Requested,
+    Deferred,
+    Hydrate,
 }
 
 struct PhaseWait<'a>(&'a CompileQueue);
@@ -2024,6 +2300,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
         if bulk_building() || crate::queue::presented() < IN_PLAY_AFTER_PRESENTS {
             QUEUE.extra_available.notify_one();
         }
+    } else if priority == REQUESTED && p.queue_state.load(Ordering::Relaxed) == MAKING {
+        // A background pop beat this request. It won't donate on pop, and
+        // a spent frame budget or quad fallback can skip the wait entirely.
+        drop(queue);
+        boost_maker(p);
     }
 }
 
@@ -2074,6 +2355,10 @@ fn worker_policy(logical: usize, ram_gib: Option<u64>, override_value: Option<&s
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
 pub(crate) fn total_ram_gib() -> Option<u64> {
+    total_ram_mib().map(|mib| mib >> 10)
+}
+
+fn total_ram_mib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     static RAM: OnceLock<Option<u64>> = OnceLock::new();
     *RAM.get_or_init(|| {
@@ -2083,15 +2368,15 @@ pub(crate) fn total_ram_gib() -> Option<u64> {
         };
         // SAFETY: `dwLength` is initialized to the struct's exact size.
         (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 && mem.ullTotalPhys > 0)
-            .then_some(mem.ullTotalPhys >> 30)
+            .then_some(mem.ullTotalPhys >> 20)
     })
 }
 
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
-        Some(gb) if gb <= 12 => 3,
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 12 => 4,
+        Some(gb) if gb <= 16 => 8,
+        Some(gb) if gb <= 24 => 12,
         Some(_) | None => usize::MAX,
     }
 }
@@ -2145,7 +2430,7 @@ fn active_workers(pool: usize, steady: usize, play_cap: usize, presented: u64, h
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
 /// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
+/// the title's programs.
 /// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
 /// under Wine, the default elsewhere. Reserved, not committed: it costs
 /// address space, not memory.
@@ -2158,9 +2443,7 @@ fn worker_stack() -> Option<usize> {
     }
 }
 
-/// Opts a pipeline compile worker out of Windows 11 EcoQoS thread power
-/// throttling so unfocused/Alt-Tabbed pipeline builds keep full CPU clocks.
-fn disable_worker_power_throttling() {
+fn set_power_throttling_opt_out(opt_out: bool) {
     // SAFETY: plain call on our own thread; `state` outlives the call.
     unsafe {
         use windows::Win32::System::Threading::{
@@ -2170,7 +2453,7 @@ fn disable_worker_power_throttling() {
         };
         let state = THREAD_POWER_THROTTLING_STATE {
             Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+            ControlMask: if opt_out { THREAD_POWER_THROTTLING_EXECUTION_SPEED } else { 0 },
             StateMask: 0,
         };
         let _ = SetThreadInformation(
@@ -2203,9 +2486,52 @@ fn bulk_building() -> bool {
     holding_input() || QUEUE.at_phases()
 }
 
-const PHYS_LOW_BYTES: u64 = 2 << 30;
-const PHYS_RESUME_BYTES: u64 = 3 << 30;
-const HALVING_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
+fn worker_tier(bulk: bool) -> larp_core::thread_policy::HybridTier {
+    use larp_core::thread_policy::HybridTier;
+    if bulk { HybridTier::TierB } else { HybridTier::TierC }
+}
+
+fn move_to<T: Copy + PartialEq>(current: &mut Option<T>, want: T, apply: impl FnOnce(T) -> bool) {
+    if *current != Some(want) && apply(want) {
+        *current = Some(want);
+    }
+}
+
+fn placement_settled(outcome: larp_core::thread_policy::PlacementOutcome) -> bool {
+    use larp_core::thread_policy::PlacementOutcome;
+    matches!(outcome, PlacementOutcome::Applied | PlacementOutcome::Unsupported)
+}
+
+pub(super) fn blob_writers_raised() -> bool {
+    bulk_building() || preload_run()
+}
+
+fn preload_run() -> bool {
+    static PRELOAD: OnceLock<bool> = OnceLock::new();
+    *PRELOAD.get_or_init(|| preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()))
+}
+
+fn set_blob_writer_priority(raised: bool) -> bool {
+    let set = set_own_thread_priority(raised);
+    set_power_throttling_opt_out(raised);
+    set
+}
+
+pub(super) fn follow_blob_writer_priority(current: &mut Option<bool>) {
+    follow_priority(current, blob_writers_raised(), set_blob_writer_priority);
+}
+
+fn follow_priority(current: &mut Option<bool>, raised: bool, set: impl FnOnce(bool) -> bool) {
+    move_to(current, raised, set);
+}
+
+const PHYS_LOW_BYTES: u64 = 1 << 30;
+const PHYS_RESUME_BYTES: u64 = 1536 << 20;
+const COMPILE_LOW_COMMIT_HEADROOM_BYTES: u64 = 2 << 30;
+const COMPILE_RESUME_COMMIT_HEADROOM_BYTES: u64 = 3 << 30;
+const HALVING_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+const HALVED_WORKERS_FLOOR: u64 = 4;
+const LOW_COMMIT_KEPT_WORKERS: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Headroom {
@@ -2233,25 +2559,25 @@ impl Headroom {
         if throttled { PHYS_RESUME_BYTES } else { PHYS_LOW_BYTES }
     }
 
-    fn short(&self, throttled: bool) -> bool {
-        let commit_floor = if throttled {
-            DRAWN_RESUME_COMMIT_HEADROOM_BYTES
-        } else {
-            DRAWN_LOW_COMMIT_HEADROOM_BYTES
-        };
-        self.commit.unwrap_or(u64::MAX) < commit_floor || self.phys < Self::phys_floor(throttled)
+    fn commit_floor(throttled: bool) -> u64 {
+        if throttled { COMPILE_RESUME_COMMIT_HEADROOM_BYTES } else { COMPILE_LOW_COMMIT_HEADROOM_BYTES }
     }
 
-    fn only_phys_short(&self, throttled: bool) -> bool {
-        self.commit_at_least(DRAWN_LOW_COMMIT_HEADROOM_BYTES)
-            && self.phys < Self::phys_floor(throttled)
+    fn short(&self, throttled: bool) -> bool {
+        self.commit.unwrap_or(u64::MAX) < Self::commit_floor(throttled) || self.phys_short(throttled)
+    }
+
+    fn phys_short(&self, throttled: bool) -> bool {
+        self.phys < Self::phys_floor(throttled)
     }
 
     fn kept_workers(&self, workers: u64) -> u64 {
         if self.commit_at_least(HALVING_COMMIT_HEADROOM_BYTES) {
-            (workers / 2).max(2)
+            (workers / 2).max(HALVED_WORKERS_FLOOR)
+        } else if self.commit_at_least(COMPILE_LOW_COMMIT_HEADROOM_BYTES) {
+            workers.min(HALVED_WORKERS_FLOOR).max(LOW_COMMIT_KEPT_WORKERS)
         } else {
-            2
+            LOW_COMMIT_KEPT_WORKERS
         }
     }
 
@@ -2322,7 +2648,7 @@ impl CompileMemory for LiveCompileMemory {
 }
 
 fn headroom_after_trim(throttled: bool, room: Headroom, memory: &impl CompileMemory) -> Headroom {
-    if !room.only_phys_short(throttled) {
+    if !room.phys_short(throttled) {
         return room;
     }
     let trimmed = memory.trim();
@@ -2391,14 +2717,14 @@ pub(super) fn commit_headroom() -> Option<u64> {
 }
 
 thread_local! {
-    static BLOB_BACKGROUND: std::cell::RefCell<Option<(usize, Arc<Pending>)>> = const { std::cell::RefCell::new(None) };
+    static BLOB_BACKGROUND: std::cell::RefCell<Option<(usize, Arc<Pending>, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
-struct BlobBackground(Option<(usize, Arc<Pending>)>);
+struct BlobBackground(Option<(usize, Arc<Pending>, bool)>);
 
 impl BlobBackground {
-    fn enter(worker: usize, pipeline: &Arc<Pending>) -> Self {
-        Self(BLOB_BACKGROUND.with(|slot| slot.replace(Some((worker, pipeline.clone())))))
+    fn enter(worker: usize, pipeline: &Arc<Pending>, requested: bool) -> Self {
+        Self(BLOB_BACKGROUND.with(|slot| slot.replace(Some((worker, pipeline.clone(), requested)))))
     }
 }
 
@@ -2408,14 +2734,26 @@ impl Drop for BlobBackground {
     }
 }
 
-/// Every worker may wait on large PCs. The low-RAM pool's two reserve
-/// workers and pipelines a draw has asked for use the nonblocking budget.
+/// The idle worker itself accounts for one BUSY slot. Before disk or driver
+/// work, yield if a draw, phase drain or normal compile showed up.
+fn hydrate_can_read() -> bool {
+    !bulk_building()
+        && WAITING.load(Ordering::Relaxed) == 0
+        && DONE_WAITERS.load(Ordering::Relaxed) == 0
+        && making_now() == 1
+}
+
 pub(super) fn can_wait_for_blob_writer(responsive: bool) -> bool {
     BLOB_BACKGROUND.with(|slot| {
-        slot.borrow().as_ref().is_some_and(|(worker, p)| {
-            !responsive || (*worker >= 2 && p.asked.load(Ordering::Relaxed) == u64::MAX)
+        slot.borrow().as_ref().is_some_and(|(worker, p, requested)| {
+            let asked = p.asked.load(Ordering::Relaxed) != u64::MAX;
+            blob_writer_wait_allowed(responsive, *worker, *requested, asked)
         })
     })
+}
+
+fn blob_writer_wait_allowed(responsive: bool, worker: usize, requested: bool, asked: bool) -> bool {
+    !requested && !asked && (!responsive || worker >= 2)
 }
 
 /// Starts the workers ([`worker_count`]) on first use.
@@ -2432,8 +2770,7 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    let _ = larp_core::thread_policy::apply_ring_e_thread("pipeline compiler");
-                    disable_worker_power_throttling();
+                    set_power_throttling_opt_out(true);
                     register_worker(i);
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
                     let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
@@ -2441,10 +2778,12 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut placed = None;
                     let mut was_at_phases = false;
+                    let mut hydration = (i == 1 && play_cap >= 2).then(hydrate::Pass::new).flatten();
                     loop {
                         let asked = Instant::now();
-                        let (p, requested) = QUEUE.next(
+                        let (p, lane) = QUEUE.next(
                             i,
                             play_cap,
                             demand_only(),
@@ -2455,28 +2794,37 @@ fn workers() -> bool {
                                 let limit = active_workers(pool, steady, play_cap, crate::queue::presented(), held, phases);
                                 (limit, held || phases)
                             },
+                            || WAITING.load(Ordering::Relaxed),
                             || wait_for_commit_headroom(i),
+                            hydration.as_mut(),
                         );
+                        move_to(&mut placed, worker_tier(bulk_building()), |tier| {
+                            placement_settled(larp_core::thread_policy::apply_hybrid_tier_thread("pipeline compiler", tier))
+                        });
                         let at_phases = QUEUE.at_phases();
                         if at_phases != was_at_phases {
                             raised = None;
                             was_at_phases = at_phases;
                         }
+                        let requested = lane == Lane::Requested;
+                        let speculative = lane == Lane::Hydrate;
                         if boost_on_pop(lock, mark, &p, requested, || set_own_thread_priority(true)) {
                             BOOSTS.fetch_add(1, Ordering::Relaxed);
                         }
                         // Below the title's own threads (loading, recording),
                         // but not while it is held at its menu or waiting for
                         // its render phases to finish compiling.
-                        let want = raised_now(holding_input(), raise_in_hold()) || at_phases;
+                        let want = !speculative && (raised_now(holding_input(), raise_in_hold()) || at_phases);
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             let _ = set_own_thread_priority(normal);
                         });
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
+                        if speculative {
+                            hydration.as_mut().expect("idle pass owns the claim").make(&p);
+                        } else {
                             let _making = Making::new(&p.maker, worker_id(i));
-                            let _blob = BlobBackground::enter(i, &p);
+                            let _blob = BlobBackground::enter(i, &p, requested);
                             p.make();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -2489,7 +2837,13 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        match lane {
+                            Lane::Deferred => {
+                                DRAINED_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Lane::Hydrate => {}
+                            Lane::Queued | Lane::Requested => finished(),
+                        }
                     }
                 });
             if let Err(e) = spawned {
@@ -2960,7 +3314,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 /// list and the blobs are on disk; the next start finds them all and its
 /// hold at the menu is short. `LARP_PRELOAD_FLUSH_S` (default 120): how long
 /// it waits at most for the blob writer before leaving.
-fn preload_done(made: u64) {
+fn preload_done(made: u64) -> ! {
     super::blobs::save_created();
     // The blobs are written by their own thread: until it has none left.
     let limit = Duration::from_secs(flush_limit_s(std::env::var("LARP_PRELOAD_FLUSH_S").ok().as_deref()));
@@ -2968,8 +3322,9 @@ fn preload_done(made: u64) {
     while !flushed(super::blobs::queued_writes(), began.elapsed(), limit) {
         std::thread::sleep(Duration::from_millis(100));
     }
+    let pack_flushed = super::blobs::flush_pack(limit.saturating_sub(began.elapsed()));
     let not_written = super::blobs::queued_writes();
-    tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    tracing::info!(made, blobs_not_written = not_written, pack_flushed, "pipelines: preload done, leaving");
     larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
     std::process::exit(0);
 }
@@ -3002,11 +3357,206 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_watchdog_is_fed_while_pipelines_are_made_or_a_submission_stall_holds_a_lease() {
+        assert!(feeds_now(0x1000, true, false));
+        assert!(feeds_now(0x1000, false, true));
+        assert!(!feeds_now(0x1000, false, false));
+        assert!(!feeds_now(0, true, true));
+    }
+
+    #[test]
+    fn catalog_keys_decode_hex_and_preserve_legacy_strings() {
+        let key = "0123456789abcdefFEDCBA9876543210";
+        let binary = PipelineKey::parse(key);
+        assert_eq!(binary, PipelineKey::parse(&key.to_ascii_uppercase()));
+        let CompactKey::Hex(bytes) = binary else { panic!("expected a binary pipeline key") };
+        assert_eq!(format!("{:032x}", u128::from_be_bytes(bytes)), key.to_ascii_lowercase());
+
+        let digest = blake3::hash(b"shader catalog key");
+        let hash = digest.to_hex();
+        let hash = &hash[..16];
+        let binary = ShaderKey::parse(hash);
+        assert_eq!(binary, ShaderKey::parse(&hash.to_ascii_uppercase()));
+        assert_eq!(binary, ShaderKey::from_digest(digest));
+        let CompactKey::Hex(value) = binary else { panic!("expected a binary shader key") };
+        assert_eq!(format!("{value:016x}"), hash);
+
+        for legacy in ["bad-key", "+123456789abcde0", "0123456789abcdef0123456789abcdeg"] {
+            assert_eq!(ShaderKey::parse(legacy), CompactKey::Other(legacy.into()));
+            assert_eq!(PipelineKey::parse(legacy), CompactKey::Other(legacy.into()));
+        }
+    }
+
+    #[test]
     fn commit_headroom_saturates_at_zero() {
         let commit = SystemCommit { used: 60 << 30, limit: 64 << 30 };
         assert_eq!(commit.headroom(), 4 << 30);
         let over_limit = SystemCommit { used: 65 << 30, ..commit };
         assert_eq!(over_limit.headroom(), 0);
+    }
+
+    #[test]
+    fn only_unrequested_unasked_background_warmups_may_wait_for_the_blob_writer() {
+        assert!(!can_wait_for_blob_writer(false));
+        assert!(!can_wait_for_blob_writer(true));
+        for responsive in [false, true] {
+            for worker in 0..4 {
+                assert!(!blob_writer_wait_allowed(responsive, worker, true, false));
+                assert!(!blob_writer_wait_allowed(responsive, worker, false, true));
+                assert!(!blob_writer_wait_allowed(responsive, worker, true, true));
+            }
+        }
+        for worker in 0..4 {
+            assert!(blob_writer_wait_allowed(false, worker, false, false));
+            assert_eq!(blob_writer_wait_allowed(true, worker, false, false), worker >= 2);
+        }
+    }
+
+    #[test]
+    fn a_requested_pipeline_never_waits_on_a_full_stalled_blob_writer() {
+        use larp_pipeline::{PackfileOptions, PackfileStore, WriterHook};
+        use std::sync::{Condvar, Mutex};
+        use std::time::{Duration, Instant};
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blob-wait-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = Arc::clone(&gate);
+        let options = PackfileOptions {
+            max_queue_bytes: 1 << 20,
+            before_batch: Some(WriterHook(Arc::new(move || {
+                let (open, turned) = &*held;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = turned.wait(open).unwrap();
+                }
+            }))),
+            ..PackfileOptions::default()
+        };
+        let store = Arc::new(PackfileStore::open_with_options(&dir, "blobs", [7; 32], options).unwrap());
+        struct Release(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                self.0.1.notify_all();
+            }
+        }
+        let release = Release(Arc::clone(&gate));
+        let blob = |b: u8| Arc::<[u8]>::from(vec![b; 768 << 10]);
+        assert!(store.try_put([1; 32], blob(1), true));
+
+        let patience = Duration::from_secs(5);
+        let requested = Arc::new(Pending::new(Vec::new(), None));
+        let asked = Arc::new(Pending::new(Vec::new(), None));
+        asked.asked.store(1, Ordering::Relaxed);
+        for (pipeline, from_requested_lane) in [(&requested, true), (&asked, false)] {
+            for responsive in [false, true] {
+                let _blob = BlobBackground::enter(3, pipeline, from_requested_lane);
+                let began = Instant::now();
+                assert!(!store.put_waiting([2; 32], blob(2), true, patience, || can_wait_for_blob_writer(responsive)));
+                assert!(began.elapsed() < Duration::from_secs(1));
+            }
+        }
+
+        let background = Arc::new(Pending::new(Vec::new(), None));
+        let waiting = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                let _blob = BlobBackground::enter(0, &background, false);
+                store.put_waiting([3; 32], blob(3), true, patience, || can_wait_for_blob_writer(false))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished());
+        drop(release);
+        assert!(waiting.join().unwrap());
+        store.flush().unwrap();
+        drop(Arc::into_inner(store).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_draw_asking_for_a_pipeline_mid_wait_frees_its_blob_put_at_once() {
+        use larp_pipeline::{PackfileOptions, PackfileStore, WriterHook};
+        use std::time::{Duration, Instant};
+
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("larp-blob-ask-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = Arc::clone(&gate);
+        let options = PackfileOptions {
+            max_queue_bytes: 1 << 20,
+            room_poll: Duration::from_secs(30),
+            before_batch: Some(WriterHook(Arc::new(move || {
+                let (open, turned) = &*held;
+                let mut open = open.lock().unwrap();
+                while !*open {
+                    open = turned.wait(open).unwrap();
+                }
+            }))),
+            ..PackfileOptions::default()
+        };
+        let store = Arc::new(PackfileStore::open_with_options(&dir, "blobs", [8; 32], options).unwrap());
+        let blob = |b: u8| Arc::<[u8]>::from(vec![b; 768 << 10]);
+        assert!(store.try_put([1; 32], blob(1), true));
+
+        let background = Arc::new(Pending::new(Vec::new(), None));
+        let waiting = {
+            let (store, background) = (Arc::clone(&store), Arc::clone(&background));
+            std::thread::spawn(move || {
+                let _blob = BlobBackground::enter(0, &background, false);
+                store.put_waiting([3; 32], blob(3), true, Duration::from_secs(60), || can_wait_for_blob_writer(false))
+            })
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let parked = !waiting.is_finished();
+        let asked = Instant::now();
+        let first = first_ask(&background, 7);
+        let put = waiting.join().unwrap();
+        let freed_in = asked.elapsed();
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+
+        assert!(parked);
+        assert!(first);
+        assert!(!put);
+        assert!(freed_in < Duration::from_secs(2), "{freed_in:?}");
+        assert!(!first_ask(&background, 8));
+        assert_eq!(background.asked.load(Ordering::Relaxed), 7);
+        store.flush().unwrap();
+        drop(Arc::into_inner(store).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_warmup_pipeline_whose_blob_was_refused_stays_resident() {
+        use super::super::blobs::Warmed;
+        assert!(releases_after_warmup(true, Warmed { passed: false, kept: 1, refused: 0 }));
+        assert!(!releases_after_warmup(true, Warmed { passed: false, kept: 0, refused: 0 }));
+        assert!(!releases_after_warmup(true, Warmed { passed: false, kept: 0, refused: 1 }));
+        assert!(!releases_after_warmup(true, Warmed { passed: false, kept: 1, refused: 1 }));
+        assert!(!releases_after_warmup(false, Warmed::default()));
+    }
+
+    #[test]
+    fn a_warmup_left_unmade_is_not_marked_warmed_and_can_be_queued_again() {
+        let unasked = Pending::new(Vec::new(), None);
+        unasked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(unasked.leave_unmade());
+        assert!(!unasked.warmed.load(Ordering::Relaxed));
+        assert_eq!(unasked.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+
+        let asked = Pending::new(Vec::new(), None);
+        asked.asked.store(1, Ordering::Relaxed);
+        asked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(!asked.leave_unmade());
+        assert_eq!(asked.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
     #[test]
@@ -3065,7 +3615,9 @@ mod tests {
     #[test]
     fn default_workers_match_three_quarters_of_logical_threads() {
         assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(16, Some(15)), 4);
+        assert_eq!(default_workers_for(16, Some(15)), 8);
+        assert_eq!(default_workers_for(22, Some(15)), 8);
+        assert_eq!(default_workers_for(22, Some(23)), 12);
         assert_eq!(default_workers_for(24, Some(31)), 18);
         assert_eq!(default_workers_for(32, Some(63)), 24);
         assert_eq!(default_workers_for(64, Some(255)), 24);
@@ -3075,8 +3627,8 @@ mod tests {
 
     #[test]
     fn low_ram_caps_steady_hold_and_launcher_override() {
-        for (ram, cap) in [(Some(11), 3), (Some(12), 3), (Some(15), 4), (Some(16), 4),
-            (Some(17), 6), (Some(23), 6), (Some(24), 6), (Some(31), usize::MAX),
+        for (ram, cap) in [(Some(11), 4), (Some(12), 4), (Some(15), 8), (Some(16), 8),
+            (Some(17), 12), (Some(23), 12), (Some(24), 12), (Some(31), usize::MAX),
             (Some(63), usize::MAX), (None, usize::MAX)] {
             for logical in [1_usize, 2, 12, 22, 32] {
                 let steady = (logical * 3 / 4).clamp(2, 24);
@@ -3102,7 +3654,7 @@ mod tests {
         }
         impl CompileMemory for LowCommit {
             fn sample(&self) -> Headroom {
-                Headroom { commit: Some(3 << 30), phys: 8 << 30 }
+                Headroom { commit: Some(1 << 30), phys: 8 << 30 }
             }
             fn trim(&self) -> Option<u64> { panic!("commit pressure must not unlock DXCache") }
             fn report_trim(&self, _: u64, _: Headroom, _: Headroom) { unreachable!() }
@@ -3126,9 +3678,9 @@ mod tests {
             let extra_queue = queue.clone();
             let extra = std::thread::spawn(move || {
                 let memory = LowCommit { parked, resume: resume_rx, building: AtomicBool::new(true) };
-                let (p, _) = extra_queue.next(2, eligible, true, || (4, true), || {
+                let (p, _) = extra_queue.next(2, eligible, true, || (4, true), || 0, || {
                     hold_for_headroom(2, &AtomicU64::new(0), &memory);
-                });
+                }, None);
                 extra_done.send(p).unwrap();
             });
             let deadline = Duration::from_secs(2);
@@ -3142,7 +3694,7 @@ mod tests {
                     let (p, _) = queue.next(worker, eligible, demand, || {
                         ready.send(()).unwrap();
                         (eligible, queue.at_phases())
-                    }, || panic!("a reserved worker must never park for memory"));
+                    }, || 0, || panic!("a reserved worker must never park for memory"), None);
                     // Exercise the same completion notification as a driver refusal,
                     // with no machine-dependent driver or shader work here.
                     p.finish_with(None);
@@ -3329,7 +3881,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             fn pause_started(&self, room: Headroom, kept: u64) {
-                assert!(room.commit.unwrap() < DRAWN_LOW_COMMIT_HEADROOM_BYTES);
+                assert!(room.commit.unwrap() < COMPILE_LOW_COMMIT_HEADROOM_BYTES);
                 assert_eq!(kept, 2);
                 self.parked.send(()).unwrap();
             }
@@ -3340,7 +3892,7 @@ mod tests {
             &device, &[crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
         ).unwrap();
         let ballast = cap.map(|cap| {
-            let reserve = cap.checked_sub(job_commit() + (3 << 30)).expect("job can leave 3 GiB headroom");
+            let reserve = cap.checked_sub(job_commit() + (1536 << 20)).expect("job can leave 1.5 GiB headroom");
             // SAFETY: reserve and commit pages owned only by this fixture.
             let memory = unsafe {
                 VirtualAlloc(std::ptr::null(), reserve as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)
@@ -3357,9 +3909,9 @@ mod tests {
         let active = (0..workers).map(|worker| {
             let (queue, device, root, memory, short) = (queue.clone(), device.clone(), root.clone(), memory.clone(), short.clone());
             std::thread::spawn(move || loop {
-                    let (p, _) = queue.next(worker, 2, true, || (workers, memory.building()), || {
+                    let (p, _) = queue.next(worker, 2, true, || (workers, memory.building()), || 0, || {
                         hold_for_headroom(worker as u64, &short, &*memory);
-                    });
+                    }, None);
                     if p.shaders[0].hash == "job-finished" {
                         break;
                     }
@@ -3405,7 +3957,7 @@ mod tests {
         let wait_us = BLOCKED_US.load(Ordering::Relaxed);
         assert!(wait_us < 45_000_000);
         if cap.is_some() {
-            assert!(memory.sample().commit.unwrap() < DRAWN_LOW_COMMIT_HEADROOM_BYTES);
+            assert!(memory.sample().commit.unwrap() < COMPILE_LOW_COMMIT_HEADROOM_BYTES);
             assert_eq!(short.load(Ordering::Relaxed), (workers - 2) as u64);
         }
         eprintln!("compiled {} D3D12 compute pipelines, PipelineWait {wait_us} us, job cap {cap:?}", pipelines.len());
@@ -3439,17 +3991,260 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_tier_is_full_unless_set_to_essential() {
+    fn compile_workers_move_between_tiers_only_when_bulk_building_changes() {
+        use larp_core::thread_policy::HybridTier::{TierB, TierC};
+        let mut placed = None;
+        let mut applied = Vec::new();
+        for bulk in [true, true, true, false, false, true, false, false] {
+            move_to(&mut placed, worker_tier(bulk), |tier| {
+                applied.push(tier);
+                true
+            });
+        }
+        assert_eq!(applied, vec![TierB, TierC, TierB, TierC]);
+        assert_eq!(placed, Some(TierC));
+    }
+
+    #[test]
+    fn a_placement_that_has_to_be_retried_is_attempted_again_on_the_next_job() {
+        use larp_core::thread_policy::HybridTier::{TierB, TierC};
+        use larp_core::thread_policy::PlacementOutcome::{Applied, ApiError, TemporarilyIneligible, Unsupported};
+        assert!(placement_settled(Applied));
+        assert!(placement_settled(Unsupported));
+        assert!(!placement_settled(TemporarilyIneligible));
+        assert!(!placement_settled(ApiError));
+        let mut placed = None;
+        let mut attempts = Vec::new();
+        let mut outcomes = [TemporarilyIneligible, ApiError, Applied, Applied].into_iter();
+        for bulk in [true, true, true, true, false] {
+            move_to(&mut placed, worker_tier(bulk), |tier| {
+                attempts.push(tier);
+                placement_settled(outcomes.next().unwrap())
+            });
+        }
+        assert_eq!(attempts, vec![TierB, TierB, TierB, TierC]);
+        assert_eq!(placed, Some(TierC));
+    }
+
+    #[test]
+    fn blob_writers_change_priority_only_when_raised_changes() {
+        let mut raised = None;
+        let mut applied = Vec::new();
+        for want in [true, true, false, false, false, true] {
+            move_to(&mut raised, want, |normal| {
+                applied.push(normal);
+                true
+            });
+        }
+        assert_eq!(applied, vec![true, false, true]);
+        let mut gameplay = None;
+        let mut first = Vec::new();
+        move_to(&mut gameplay, false, |normal| {
+            first.push(normal);
+            true
+        });
+        assert_eq!(first, vec![false]);
+    }
+
+    #[test]
+    fn the_deferred_drain_is_on_unless_set_to_0() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes")] {
+            assert!(parse_deferred_drain(on), "{on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("off"), Some("FALSE"), Some("no")] {
+            assert!(!parse_deferred_drain(off), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn the_drain_leaves_one_active_worker_for_demand_uses_at_most_two_and_waits_for_nothing_waiting() {
+        let drainers = |workers: usize| (0..8).filter(|&w| drains_deferred(w, workers, 8, 0, false, false)).count();
+        assert_eq!([1, 2, 3, 4, 8].map(drainers), [0, 1, 2, 2, 2]);
+        for worker in 0..4 {
+            for workers in 1..4 {
+                let drains = worker < (workers - 1).min(2);
+                assert_eq!(drains_deferred(worker, workers, 8, 0, false, false), drains, "{worker} of {workers}");
+                assert!(!drains_deferred(worker, workers, 8, 1, false, false));
+                assert!(!drains_deferred(worker, workers, 8, 0, true, false));
+                assert!(!drains_deferred(worker, workers, 8, 0, false, true));
+            }
+        }
+    }
+
+    #[test]
+    fn the_drain_never_holds_every_worker_the_in_play_cap_will_leave() {
+        let steady: usize = 6;
+        for play_cap in 1..=steady {
+            let budget = play_cap.saturating_sub(1).min(DRAIN_WORKERS);
+            for presented in [0, IN_PLAY_AFTER_PRESENTS - 1, IN_PLAY_AFTER_PRESENTS] {
+                let workers = active_workers(steady, steady, play_cap, presented, false, false);
+                let drainers: Vec<_> =
+                    (0..steady).filter(|&w| drains_deferred(w, workers, play_cap, 0, false, false)).collect();
+                assert_eq!(drainers, (0..budget).collect::<Vec<_>>(), "cap {play_cap} at {presented} presents");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drainer_rechecks_the_cap_and_bulk_mode_after_sampling_headroom() {
+        let deferred = pending("mesh", "deferred-recheck");
+        for (worker, mode) in [(1, [(4, false), (4, false)]), (0, [(4, false), (4, true)]), (0, [(4, false), (1, false)])] {
+            let queue = Arc::new(CompileQueue::new());
+            queue.defer(&deferred);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let popped = {
+                let (queue, calls) = (queue.clone(), calls.clone());
+                std::thread::spawn(move || {
+                    queue.next(worker, 2, false, || mode[calls.fetch_add(1, Ordering::Relaxed).min(1)], || 0, || {}, None).1
+                })
+            };
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!popped.is_finished(), "worker {worker} under {mode:?} took the deferred pipeline");
+            {
+                let mut queued = queue.lock();
+                queued.push(&pending("mesh", "demanded-recheck"), REQUESTED);
+                queue.wake_all();
+            }
+            assert_eq!(popped.join().unwrap(), Lane::Requested);
+            assert_eq!(queue.lock().deferred.len(), 1);
+        }
+
+        let queue = Arc::new(CompileQueue::new());
+        queue.defer(&deferred);
+        let (drained, lane) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let queue = queue.clone();
+            move || drained.send(queue.next(0, 2, false, || (4, false), || 0, || {}, None).1)
+        });
+        assert_eq!(lane.recv_timeout(Duration::from_secs(20)).unwrap(), Lane::Deferred);
+    }
+
+    #[test]
+    fn deferred_pipelines_never_reach_the_hold_lanes_and_drain_only_while_untouched() {
+        let mut queue = Queue::new();
+        let untouched = pending("mesh", "untouched");
+        let asked = pending("mesh", "asked");
+        let warmed = pending("mesh", "warmed");
+        warmed.warmed.store(true, Ordering::Relaxed);
+        let queued = pending("compute", "queued");
+        for p in [&asked, &warmed, &queued, &untouched] {
+            queue.deferred.push_back(p.clone());
+        }
+        assert!(queue.pop(0, 4, false).is_none());
+        queue.push(&queued, QUEUED);
+        queue.push(&asked, REQUESTED);
+        let popped: Vec<String> = std::iter::from_fn(|| {
+            queue.done(0);
+            queue.pop(0, 4, false)
+        })
+        .map(|p| p.shaders[0].hash.clone())
+        .collect();
+        assert_eq!(popped, vec!["asked", "queued"]);
+        queue.done(0);
+        let drained = queue.pop_deferred(1).expect("the untouched pipeline drains");
+        assert!(Arc::ptr_eq(&drained, &untouched));
+        assert_eq!(drained.queue_state.load(Ordering::Relaxed), MAKING);
+        assert_eq!(drained.maker.load(Ordering::Relaxed), worker_id(1));
+        assert!(queue.deferred.is_empty());
+        assert!(queue.pop_deferred(1).is_none());
+        assert_eq!(queue.push(&drained, REQUESTED), None);
+    }
+
+    #[test]
+    fn one_deferred_pop_scans_a_bounded_stale_prefix_and_the_next_pop_resumes() {
+        let mut queue = Queue::new();
+        let stale: Vec<_> = (0..DEFERRED_SCAN + 8)
+            .map(|i| {
+                let p = pending("mesh", &format!("stale-{i}"));
+                p.warmed.store(true, Ordering::Relaxed);
+                p
+            })
+            .collect();
+        let untouched = pending("mesh", "untouched");
+        queue.deferred.extend(stale.iter().cloned());
+        queue.deferred.push_back(untouched.clone());
+        assert!(queue.pop_deferred(0).is_none());
+        assert_eq!(queue.deferred.len(), 9);
+        let drained = queue.pop_deferred(0).expect("the next scan reaches the untouched pipeline");
+        assert!(Arc::ptr_eq(&drained, &untouched));
+        assert!(queue.deferred.is_empty());
+    }
+
+    #[test]
+    fn a_blob_writer_priority_the_os_refused_is_retried() {
+        let mut current = None;
+        let mut asked = Vec::new();
+        follow_priority(&mut current, true, |raised| {
+            asked.push(raised);
+            false
+        });
+        assert_eq!(current, None);
+        follow_priority(&mut current, true, |raised| {
+            asked.push(raised);
+            true
+        });
+        assert_eq!(current, Some(true));
+        follow_priority(&mut current, true, |_| unreachable!("an applied priority is not set again"));
+        assert_eq!(asked, vec![true, true]);
+    }
+
+    #[test]
+    fn prewarm_tier_is_full_unless_set_to_essential_or_fast() {
         for full in [None, Some(""), Some("full"), Some("FULL"), Some("lazy"), Some("0")] {
             assert_eq!(parse_prewarm_tier(full), PrewarmTier::Full, "{full:?}");
         }
         for essential in [Some("essential"), Some(" Essential ")] {
             assert_eq!(parse_prewarm_tier(essential), PrewarmTier::Essential, "{essential:?}");
         }
+        for fast in [Some("fast"), Some(" FAST ")] {
+            assert_eq!(parse_prewarm_tier(fast), PrewarmTier::Fast, "{fast:?}");
+        }
     }
 
     #[test]
-    fn the_essential_tier_keeps_compute_culling_shadow_bake_and_drawn_pipelines() {
+    fn the_fast_tier_prewarms_dispatched_compute_culling_bake_and_drawn_and_falls_back_to_essential() {
+        let culling = Arc::new(Shader {
+            stage: "vertex",
+            hash: "cv".to_owned(),
+            cull: true,
+            shadow: false,
+            container: Default::default(),
+            translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
+            quad: OnceLock::new(),
+        });
+        let pair = |vertex: Arc<Shader>, pixel: Arc<Shader>| Arc::new(Pending::new(vec![vertex, pixel], None));
+        let asked = pair(shader("vertex", "asked"), shader("pixel", "asked"));
+        let never = pair(shader("vertex", "never"), shader("pixel", "never"));
+        let dispatched_once = pending("compute", "c0");
+        let never_dispatched = pending("compute", "c1");
+        let drawn: std::collections::HashSet<String> = [asked.key.clone()].into();
+        let dispatched: std::collections::HashSet<String> = [dispatched_once.key.clone()].into();
+        let keeps = [
+            dispatched_once.clone(),
+            pair(culling, shader("pixel", "cp")),
+            pair(shader("vertex", "bv"), shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])),
+            asked.clone(),
+            Arc::new(Pending::quad_of(&asked)),
+        ];
+        for p in &keeps {
+            assert!(fast_or_essential(p, true, &dispatched, &drawn), "{}", p.key);
+        }
+        for p in [never_dispatched.clone(), never.clone(), Arc::new(Pending::quad_of(&never))] {
+            assert!(!fast_or_essential(&p, true, &dispatched, &drawn), "{}", p.key);
+        }
+        let none = std::collections::HashSet::new();
+        for (syncs, listed) in [(false, &dispatched), (true, &none), (false, &none)] {
+            assert!(fast_or_essential(&never_dispatched, syncs, listed, &drawn));
+            assert!(!fast_or_essential(&never, syncs, listed, &drawn));
+            for p in &keeps {
+                assert_eq!(fast_or_essential(p, syncs, listed, &drawn), essential(p, &drawn), "{}", p.key);
+            }
+        }
+    }
+
+    #[test]
+    fn the_essential_tier_keeps_compute_culling_bake_and_drawn_pipelines_but_not_undrawn_shadow() {
         let marked = |stage, name: &str, cull, shadow| {
             Arc::new(Shader {
                 stage,
@@ -3468,19 +4263,21 @@ mod tests {
         let plain = |name: &str| drawn_with(shader("vertex", name), shader("pixel", name));
         let asked = plain("asked");
         let never = plain("never");
-        let drawn: std::collections::HashSet<String> = [asked.key.clone()].into();
+        let drawn_shadow = drawn_with(shader("vertex", "dsv"), marked("pixel", "dsp", false, true));
+        let undrawn_shadow = drawn_with(shader("vertex", "sv"), marked("pixel", "sp", false, true));
+        let drawn: std::collections::HashSet<String> = [asked.key.clone(), drawn_shadow.key.clone()].into();
         let keeps = [
             pending("compute", "c0"),
             drawn_with(marked("vertex", "cv", true, false), shader("pixel", "cp")),
-            drawn_with(shader("vertex", "sv"), marked("pixel", "sp", false, true)),
             drawn_with(shader("vertex", "bv"), shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])),
+            drawn_shadow,
             asked.clone(),
             Arc::new(Pending::quad_of(&asked)),
         ];
         for p in &keeps {
             assert!(essential(p, &drawn), "{}", p.key);
         }
-        for p in [never.clone(), Arc::new(Pending::quad_of(&never))] {
+        for p in [never.clone(), Arc::new(Pending::quad_of(&never)), undrawn_shadow] {
             assert!(!essential(&p, &drawn), "{}", p.key);
         }
     }
@@ -3676,7 +4473,8 @@ mod tests {
                 let mut stages = Vec::new();
                 for (stage, len) in ["mesh", "pixel"].into_iter().zip(lengths) {
                     let mut s = shader(stage, name);
-                    Arc::get_mut(&mut s).unwrap().container.resize(len, 0);
+                    Arc::get_mut(&mut s).unwrap().container =
+                        super::super::catalog::ContainerBytes::Owned(vec![0; len].into());
                     stages.push(s);
                 }
                 Queue::enqueue_background(&mut lane, &Arc::new(Pending::new(stages, None)), hold);
@@ -3723,7 +4521,9 @@ mod tests {
                     entered.send(bulk).unwrap();
                     (active_workers(12, 12, 2, 120, false, bulk), bulk)
                 },
+                || 0,
                 || {},
+                None,
             );
             claimed.send(p).unwrap();
         });
@@ -3831,6 +4631,8 @@ mod tests {
                 .arg("--exact")
                 .arg(format!("pipeline::make::tests::{name}"))
                 .env("LARP_PIPELINE_IN_PLAY_BOOST", flag)
+                .env("LARP_PIPELINE_WAIT_MS", "1")
+                .env("LARP_PRELOAD_THREADS", "1")
                 .env(CHILD, flag);
             if donate {
                 command.env_remove("LARP_PIPELINE_DONATE_BOOST");
@@ -3849,8 +4651,10 @@ mod tests {
         assert_eq!(in_play_boost(), in_play);
         assert_eq!(donate_boost(), donate);
         assert!(!holding_input() && !QUEUE.at_phases());
-        register_worker(0);
-        let (lock, mark) = (&PRIORITY_LOCKS[0], &BOOSTED[0]);
+        // Slot 0 is reserved for the real worker launched by ready() below.
+        let i = 1;
+        register_worker(i);
+        let (lock, mark) = (&PRIORITY_LOCKS[i], &BOOSTED[i]);
         let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
         assert!(set_own_thread_priority(false));
         for lane in [QUEUED, REQUESTED] {
@@ -3860,7 +4664,7 @@ mod tests {
                 p.asked.store(1, Ordering::Relaxed);
             }
             queue.push(&p, lane);
-            let (p, requested) = queue.pop_job(0, 1, false).unwrap();
+            let (p, requested) = queue.pop_job(i, 2, false).unwrap();
             assert_eq!(requested, lane == REQUESTED);
             let raised = boost_on_pop(lock, mark, &p, requested, || set_own_thread_priority(true));
             assert_eq!(raised, lane == REQUESTED && (donate || in_play));
@@ -3889,6 +4693,73 @@ mod tests {
             });
             assert_eq!(priority(), THREAD_PRIORITY_BELOW_NORMAL);
         }
+
+        // A background worker already owns this PSO and the shared budget
+        // has advanced past this frame. ready() cannot rely on until_made.
+        let p = pending("mesh", "in-flight");
+        let mut queue = Queue::new();
+        queue.push(&p, QUEUED);
+        let (_, requested) = queue.pop_job(i, 2, false).unwrap();
+        assert!(!requested);
+        p.asked.store(1, Ordering::Relaxed);
+        wait_budgeted(&pending("mesh", "prior"), crate::frame::current() + 1, Duration::from_millis(1));
+        assert!(ready(&p).is_none());
+        lower_all_workers_below_normal();
+        assert_eq!(priority(), if donate || in_play { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
+    }
+
+    #[test]
+    fn blocking_graphics_hydrate_blobs_unless_disabled_or_low_on_commit() {
+        const CHILD: &str = "LARP_TEST_LASTING_RESIDENCY";
+        let Ok(mode) = std::env::var(CHILD) else {
+            for mode in ["default", "off", "no-shadow-or-cull", "preload"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.arg("--exact")
+                    .arg("pipeline::make::tests::blocking_graphics_hydrate_blobs_unless_disabled_or_low_on_commit")
+                    .env(CHILD, mode)
+                    .env("LARP_KEEP_DRAWN_PIPELINES", "0")
+                    .env("LARP_PRELOAD", if mode == "preload" { "1" } else { "0 " })
+                    .env_remove("LARP_KEEP_LASTING_PIPELINES")
+                    .env_remove("LARP_SHADOW_WAIT")
+                    .env_remove("LARP_CULL_FIRST");
+                if mode == "off" {
+                    cmd.env("LARP_KEEP_LASTING_PIPELINES", "0");
+                } else if mode == "no-shadow-or-cull" {
+                    cmd.env("LARP_SHADOW_WAIT", "0").env("LARP_CULL_FIRST", "0");
+                }
+                let out = cmd.output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let marked = |name: &str, shadow, cull| {
+            let mut pixel = shader("pixel", name);
+            Arc::get_mut(&mut pixel).unwrap().shadow = shadow;
+            Arc::get_mut(&mut pixel).unwrap().cull = cull;
+            Pending::new(vec![shader("vertex", "vs"), pixel], None)
+        };
+        let bake = marked(crate::draw::BAKE_PIXEL_SHADERS[0], false, false);
+        let shadow = marked("shadow", true, false);
+        let cull = marked("cull", false, true);
+        let plain = marked("plain", false, false);
+        assert!(!essential(&shadow, &std::collections::HashSet::new()));
+        // Initialize the production guard before feeding known samples.
+        assert!(!plain.keep_for_draws());
+        for (gib, low) in [(7, false), (3, true), (5, true), (6, false)] {
+            apply_drawn_commit_guard(&SystemCommit { used: 0, limit: gib << 30 });
+            for (p, expected) in [
+                (&plain, false),
+                (&bake, matches!(mode.as_str(), "default" | "no-shadow-or-cull")),
+                (&shadow, mode == "default"),
+                (&cull, mode == "default"),
+            ] {
+                let keep = p.keep_for_draws();
+                assert_eq!(keep, expected && !low, "{} at {gib} GiB", p.key);
+                assert_eq!(p.needs_blob_only(keep), !keep);
+                assert_eq!(p.release_if_unasked(keep), !keep);
+            }
+        }
     }
 
     #[test]
@@ -3908,39 +4779,42 @@ mod tests {
     }
 
     #[test]
-    fn below_8_gib_of_commit_headroom_the_compile_throttle_pauses_exactly_as_before() {
+    fn lasting_retention_uses_the_launcher_ram_boundary_and_explicit_overrides() {
+        for ram in [None, Some(0), Some(32_607), Some(32_768)] {
+            assert!(!keep_lasting_pipelines(None, || ram));
+        }
+        assert!(keep_lasting_pipelines(None, || Some(32_769)));
+        assert!(keep_lasting_pipelines(Some("1"), || panic!("explicit on skips RAM detection")));
+        assert!(!keep_lasting_pipelines(Some("0"), || panic!("explicit off skips RAM detection")));
+    }
+
+    #[test]
+    fn the_compile_throttle_pauses_only_past_the_kept_workers_and_only_when_short() {
         const GIB: u64 = 1 << 30;
-        let levels = [
-            0,
-            GIB,
-            2 * GIB - 1,
-            2 * GIB,
-            3 * GIB - 1,
-            3 * GIB,
-            4 * GIB - 1,
-            4 * GIB,
-            6 * GIB - 1,
-            6 * GIB,
-            8 * GIB - 1,
-        ];
+        let levels = [0, GIB, 2 * GIB - 1, 2 * GIB, 3 * GIB - 1, 3 * GIB, 4 * GIB - 1, 4 * GIB, 6 * GIB, 8 * GIB];
         let phys_levels =
-            [0, 440 << 20, 2 * GIB - 1, 2 * GIB, 3 * GIB - 1, 3 * GIB, 64 * GIB, u64::MAX];
+            [0, 440 << 20, GIB - 1, GIB, (1536 << 20) - 1, 1536 << 20, 3 * GIB, 64 * GIB, u64::MAX];
         for commit in levels.map(Some).into_iter().chain([None]) {
             for phys in phys_levels {
                 for throttled in [false, true] {
                     for workers in 0..=16u64 {
                         for worker in 0..16u64 {
                             let sampled = commit.unwrap_or(u64::MAX);
-                            let before = worker >= 2
-                                && if throttled {
-                                    sampled < 6 * GIB || phys < 3 * GIB
-                                } else {
-                                    sampled < 4 * GIB || phys < 2 * GIB
-                                };
+                            let short = if throttled {
+                                sampled < 3 * GIB || phys < 1536 << 20
+                            } else {
+                                sampled < 2 * GIB || phys < GIB
+                            };
+                            let kept = match commit {
+                                Some(c) if c >= 4 * GIB => (workers / 2).max(4),
+                                Some(c) if c >= 2 * GIB => workers.clamp(2, 4),
+                                _ => 2,
+                            };
                             let room = Headroom { commit, phys };
+                            assert_eq!(room.kept_workers(workers), kept, "{commit:?} {workers}");
                             assert_eq!(
                                 room.pauses(worker, workers, throttled),
-                                before,
+                                short && worker >= kept,
                                 "{commit:?} {phys} {throttled} {workers} {worker}"
                             );
                         }
@@ -3951,19 +4825,40 @@ mod tests {
     }
 
     #[test]
-    fn with_8_gib_of_commit_headroom_short_physical_memory_keeps_half_the_workers() {
+    fn a_16_gib_machine_keeps_four_of_eight_workers_until_commit_falls_under_2_gib() {
+        const GIB: u64 = 1 << 30;
+        let tight_phys = Headroom { commit: Some(5 * GIB), phys: 800 << 20 };
+        assert_eq!(tight_phys.kept_workers(8), 4);
+        assert!(!tight_phys.pauses(3, 8, false));
+        assert!(tight_phys.pauses(4, 8, false));
+        let band = Headroom { commit: Some(3 * GIB), phys: 800 << 20 };
+        assert_eq!(band.kept_workers(8), 4);
+        assert!(!band.pauses(3, 8, false));
+        let low = Headroom { commit: Some(2 * GIB - 1), phys: 8 * GIB };
+        assert_eq!(low.kept_workers(8), 2);
+        assert!(low.pauses(2, 8, false));
+        assert!(!low.pauses(1, 8, false));
+        let healthy = Headroom { commit: Some(3 * GIB), phys: 1536 << 20 };
+        assert!(!healthy.short(true));
+        assert!(!Headroom { commit: Some(2 * GIB), phys: GIB }.short(false));
+    }
+
+    #[test]
+    fn with_4_gib_of_commit_headroom_short_physical_memory_keeps_half_the_workers() {
         const GIB: u64 = 1 << 30;
         let room = Headroom { commit: Some(51 * GIB), phys: 440 << 20 };
         assert_eq!(room.kept_workers(12), 6);
         assert!(!room.pauses(5, 12, false));
         assert!(room.pauses(6, 12, false));
         assert!(room.pauses(6, 12, true));
-        assert_eq!(room.kept_workers(3), 2);
-        assert!(room.pauses(2, 3, false));
-        let edge = Headroom { commit: Some(8 * GIB), phys: 0 };
+        assert_eq!(room.kept_workers(3), 4);
+        assert!(!room.pauses(2, 3, false));
+        let edge = Headroom { commit: Some(4 * GIB), phys: 0 };
         assert_eq!(edge.kept_workers(12), 6);
-        let under = Headroom { commit: Some(8 * GIB - 1), phys: 0 };
-        assert_eq!(under.kept_workers(12), 2);
+        let under = Headroom { commit: Some(4 * GIB - 1), phys: 0 };
+        assert_eq!(under.kept_workers(12), 4);
+        let critical = Headroom { commit: Some(2 * GIB - 1), phys: 0 };
+        assert_eq!(critical.kept_workers(12), 2);
         let fine = Headroom { commit: Some(51 * GIB), phys: 3 * GIB };
         assert!(!fine.pauses(11, 12, true));
         let unknown = Headroom { commit: None, phys: 440 << 20 };
@@ -4043,7 +4938,7 @@ mod tests {
     }
 
     #[test]
-    fn the_driver_cache_is_trimmed_only_when_physical_memory_alone_is_short_and_then_resampled() {
+    fn the_driver_cache_is_trimmed_whenever_physical_memory_is_short_and_then_resampled() {
         const GIB: u64 = 1 << 30;
         const BYTES: u64 = 18 << 30;
         let trimmed = |first: Headroom, then: Headroom, throttled: bool, freed: Option<u64>| {
@@ -4054,25 +4949,26 @@ mod tests {
             let trims = script.trims.borrow().len();
             (room, trims, script.reports.take(), script.sampled.get())
         };
-        let short = Headroom { commit: Some(51 * GIB), phys: 440 << 20 };
         let after = Headroom { commit: Some(51 * GIB), phys: 19 * GIB };
-        let reported = vec![(BYTES, short, after)];
-        assert_eq!(trimmed(short, after, false, Some(BYTES)), (after, 1, reported, 1));
-        assert_eq!(trimmed(short, after, false, None), (after, 1, vec![], 1));
+        for short in [
+            Headroom { commit: Some(51 * GIB), phys: 440 << 20 },
+            Headroom { commit: Some(GIB), phys: 440 << 20 },
+            Headroom { commit: None, phys: 440 << 20 },
+            Headroom { commit: Some(2 * GIB), phys: GIB - 1 },
+        ] {
+            let reported = vec![(BYTES, short, after)];
+            assert_eq!(trimmed(short, after, false, Some(BYTES)), (after, 1, reported, 1), "{short:?}");
+            assert_eq!(trimmed(short, after, false, None), (after, 1, vec![], 1), "{short:?}");
+        }
 
-        let commit_short = Headroom { commit: Some(4 * GIB - 1), phys: 440 << 20 };
-        assert_eq!(trimmed(commit_short, after, false, Some(BYTES)), (commit_short, 0, vec![], 0));
-        let unknown = Headroom { commit: None, phys: 440 << 20 };
-        assert_eq!(trimmed(unknown, after, false, Some(BYTES)), (unknown, 0, vec![], 0));
-        let enough = Headroom { commit: Some(51 * GIB), phys: 2 * GIB };
+        let commit_only = Headroom { commit: Some(GIB), phys: 8 * GIB };
+        assert_eq!(trimmed(commit_only, after, true, Some(BYTES)), (commit_only, 0, vec![], 0));
+        let enough = Headroom { commit: Some(51 * GIB), phys: 1280 << 20 };
         assert_eq!(trimmed(enough, after, false, Some(BYTES)), (enough, 0, vec![], 0));
         let reported = vec![(BYTES, enough, after)];
         assert_eq!(trimmed(enough, after, true, Some(BYTES)), (after, 1, reported, 1));
-        let resumed = Headroom { commit: Some(4 * GIB), phys: 3 * GIB };
+        let resumed = Headroom { commit: Some(4 * GIB), phys: 1536 << 20 };
         assert_eq!(trimmed(resumed, after, true, Some(BYTES)), (resumed, 0, vec![], 0));
-        let commit_edge = Headroom { commit: Some(4 * GIB), phys: 440 << 20 };
-        let reported = vec![(BYTES, commit_edge, after)];
-        assert_eq!(trimmed(commit_edge, after, false, Some(BYTES)), (after, 1, reported, 1));
     }
 
     #[test]
@@ -4104,16 +5000,16 @@ mod tests {
     #[test]
     fn while_another_worker_is_short_a_running_worker_uses_the_resume_thresholds() {
         let short = AtomicU64::new(1);
-        let rooms = [gib(7, 2560), gib(7, 2560), gib(7, 3584)];
+        let rooms = [gib(7, 1280), gib(7, 1280), gib(7, 1600)];
         let script = Script::new(&rooms, &short);
-        hold_for_headroom(3, &short, &script);
+        hold_for_headroom(7, &short, &script);
         assert_eq!(*script.trims.borrow(), vec![2]);
         assert_eq!(*script.naps.borrow(), vec![2]);
         assert_eq!(short.load(Ordering::Relaxed), 1);
 
         let alone = AtomicU64::new(0);
         let script = Script::new(&rooms, &alone);
-        hold_for_headroom(3, &alone, &script);
+        hold_for_headroom(7, &alone, &script);
         assert!(script.trims.borrow().is_empty() && script.naps.borrow().is_empty());
         assert_eq!(script.sampled.get(), 1);
     }
@@ -4145,7 +5041,7 @@ mod tests {
     #[test]
     fn a_successful_trim_decides_from_the_fresh_sample_at_the_entry_thresholds() {
         let short = AtomicU64::new(0);
-        let rooms = [gib(51, 440), gib(51, 2560)];
+        let rooms = [gib(51, 440), gib(51, 1280)];
         let script = Script { freed: Some(1 << 30), ..Script::new(&rooms, &short) };
         hold_for_headroom(8, &short, &script);
         assert!(script.naps.borrow().is_empty());
@@ -4155,15 +5051,17 @@ mod tests {
     }
 
     #[test]
-    fn below_8_gib_of_commit_headroom_a_paused_worker_waits_for_the_old_resume_point() {
+    fn a_paused_worker_waits_for_3_gib_of_commit_headroom_before_it_resumes() {
         let short = AtomicU64::new(0);
-        let first = gib(7, 1024);
-        let mid = gib(7, 2560);
-        let rooms = [first, first, mid, mid, gib(5, 3072), gib(6, 3072)];
+        let first = gib(1, 512);
+        let mid = gib(2, 2048);
+        assert!(!mid.short(false) && mid.pauses(4, 12, true));
+        let rooms = [first, first, mid, mid, gib(3, 2048)];
         let script = Script::new(&rooms, &short);
-        hold_for_headroom(2, &short, &script);
-        assert_eq!((script.naps.borrow().len(), script.sampled.get()), (3, 6));
-        assert_eq!(script.warned.get(), Some((gib(7, 1024), 2)));
+        hold_for_headroom(4, &short, &script);
+        assert_eq!((script.naps.borrow().len(), script.sampled.get()), (3, 5));
+        assert_eq!(*script.trims.borrow(), vec![1]);
+        assert_eq!(script.warned.get(), Some((first, 2)));
         assert_eq!(short.load(Ordering::Relaxed), 0);
     }
 

@@ -1,6 +1,6 @@
 //! Post-warmup working-set trim for mapped NVIDIA shader-cache views
 //! (`%LOCALAPPDATA%\NVIDIA\DXCache\*.nvph`, `NV_Cache`), gated behind
-//! `LARP_DXCACHE_WS_TRIM` (**default OFF** when unset).
+//! `LARP_DXCACHE_WS_TRIM` (defaults to `once`).
 //!
 //! With `DXCache` set to Unlimited, NVIDIA maps multi-gigabyte `.nvph` files as
 //! `MEM_MAPPED` views (including `PAGE_READWRITE` mappings missed by read-only
@@ -10,8 +10,8 @@
 //! on 32 GB systems.
 //!
 //! Modes:
-//! - Unset / `0` / `off` / `false` / `no`: disabled (no trimmer thread spawned).
-//! - `1` / `on` / `true` / `yes` / `once`: **one-shot safe mode** — waits until
+//! - `0` / `off` / `false` / `no`: disabled (no trimmer thread spawned).
+//! - Unset / `1` / `on` / `true` / `yes` / `once`: **one-shot safe mode** — waits until
 //!   `!pipeline::make::busy()` (per-look defer counter, never cumulative), trims
 //!   populated NVIDIA `\DXCache\`/`\NV_Cache\` views once before
 //!   `LARP_DXCACHE_MAX_AGE_S` (default `95s`), then exits the trimmer thread
@@ -72,11 +72,11 @@ fn parse_max_age_secs(raw: Option<&str>, default_cutoff: Option<f64>) -> Option<
     }
 }
 
-/// Parses `LARP_DXCACHE_WS_TRIM`: **OFF (`None`) when unset**; `1`/`on`/`true`/
-/// `yes`/`once` enables one-shot safe mode; an integer `>= 5` enables periodic
+/// Parses `LARP_DXCACHE_WS_TRIM`: unset or `1`/`on`/`true`/`yes`/`once`
+/// enables one-shot safe mode; an integer `>= 5` enables periodic
 /// mode with interval clamped to `5..=300` seconds.
 fn parse_interval(raw: Option<&str>) -> Option<(TrimMode, u64)> {
-    let v = raw?.trim();
+    let v = raw.unwrap_or("once").trim();
     if v.is_empty()
         || v == "0"
         || v.eq_ignore_ascii_case("off")
@@ -345,7 +345,7 @@ pub(crate) fn second() {
         let Some(cfg) = config() else {
             tracing::info!(
                 enabled = false,
-                "driver shader cache: working-set trim disabled (LARP_DXCACHE_WS_TRIM unset/off)"
+                "driver shader cache: working-set trim disabled (LARP_DXCACHE_WS_TRIM)"
             );
             return;
         };
@@ -682,8 +682,8 @@ mod tests {
     }
 
     #[test]
-    fn env_toggle_defaults_off_and_parses_once_and_periodic() {
-        assert_eq!(parse_interval(None), None);
+    fn env_toggle_defaults_once_and_parses_off_and_periodic() {
+        assert_eq!(parse_interval(None), Some((TrimMode::Once, DEFAULT_ONCE_POLL_SECS)));
         for off in [Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
             assert_eq!(parse_interval(off), None, "{off:?}");
         }
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(parse_max_age_secs(Some(" 42.5 "), None), Some(42.5));
         // Periodic mode does not inherit the 95s Once-mode cutoff unless explicitly set.
         assert_eq!(parse_config(Some("120"), None).unwrap().max_age_secs, None);
-        assert_eq!(parse_config(Some("1"), None).unwrap().max_age_secs, Some(95.0));
+        assert_eq!(parse_config(None, None).unwrap().max_age_secs, Some(95.0));
     }
 
     #[test]

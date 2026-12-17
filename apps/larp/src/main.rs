@@ -21,6 +21,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod precompile;
 mod rage_opt;
 mod run;
 mod shader;
@@ -188,6 +189,8 @@ enum Command {
         #[command(subcommand)]
         action: CatalogAction,
     },
+    /// Precompile cached pipelines ahead of launch.
+    Precompile(precompile::Args),
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -359,6 +362,7 @@ fn main() -> Result<()> {
         Command::Catalog { action: CatalogAction::Merge { out, inputs } } => {
             larp_pipeline::catalog::merge(&inputs, &out).map(|stats| println!("{stats}"))
         }
+        Command::Precompile(args) => precompile::run(&args),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes, settings } => {
             let own = std::env::current_exe()

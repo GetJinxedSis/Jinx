@@ -51,11 +51,18 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 
 #[cfg(test)]
 #[path = "blobs/hardware_test.rs"]
 mod hardware_test;
+#[path = "blobs_pack.rs"]
+mod blobs_pack;
+pub(crate) use blobs_pack::{
+    close_shard_sink, current_scope_dir, made_marker, none_marker, open_scope, open_shard_sink, recorded, scope_dir,
+    sink_mark,
+};
 #[cfg(test)]
 #[path = "blobs/tests.rs"]
 mod tests;
@@ -105,22 +112,23 @@ struct Retained {
 }
 
 impl Retained {
-    fn insert(&mut self, name: &str, blob: Arc<[u8]>, cap: usize) {
+    fn insert(&mut self, name: &str, bytes: &[u8], cap: usize) -> bool {
         // Supersede the old entry even when its replacement cannot be retained.
         if let Some(previous) = self.blobs.remove(name) {
             self.bytes -= previous.len();
             self.order.retain(|key| key != name);
         }
-        if cap == 0 || blob.len() > cap {
-            return;
+        if cap == 0 || bytes.len() > cap {
+            return false;
         }
-        while self.bytes > cap - blob.len() {
+        while self.bytes > cap - bytes.len() {
             let oldest = self.order.pop_front().expect("retained byte accounting");
             self.bytes -= self.blobs.remove(&oldest).expect("retained insertion order").len();
         }
-        self.bytes += blob.len();
+        self.bytes += bytes.len();
         self.order.push_back(name.to_owned());
-        self.blobs.insert(name.to_owned(), blob);
+        self.blobs.insert(name.to_owned(), Arc::from(bytes));
+        true
     }
 }
 
@@ -136,17 +144,33 @@ fn retention_cap() -> usize {
 
 struct Store {
     entries: Option<PathBuf>,
+    /// Optional 2-file append-only packfile (`blobs.data` + `blobs.index`) when `LARP_PACKFILE_CACHE` is on.
+    pack: Option<Arc<blobs_pack::BlobsPack>>,
     /// Entries awaiting the disk writer.
     pending: Arc<Pending>,
     /// Process-only cache when the native device identity is unavailable.
     retained: Mutex<Retained>,
+    memory_cap: usize,
     /// Sharded in-memory index of files present in `entries`, scanned once in
     /// parallel on first lookup so warmup avoids per-entry `stat` syscalls.
     index: Arc<OnceLock<DiskIndex>>,
 }
 
 impl Store {
+    fn persists(&self) -> bool {
+        self.pack.as_ref().is_none_or(|pack| pack_persists(pack.read_only(), pack.failed()))
+    }
+
+    fn open(root: &Path, scope: Scope<'_>) -> Self {
+        Self::new_with_packfile(root, scope, blobs_pack::enabled())
+    }
+
+    #[cfg(test)]
     fn new(root: &Path, scope: Scope<'_>) -> Self {
+        Self::new_with_packfile(root, scope, false)
+    }
+
+    fn new_with_packfile(root: &Path, scope: Scope<'_>, use_packfile: bool) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -158,7 +182,19 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), index: Arc::default() }
+        let pack = if use_packfile {
+            entries.as_deref().and_then(|dir| blobs_pack::BlobsPack::open(dir, queue_bytes_cap()))
+        } else {
+            None
+        };
+        Self {
+            entries,
+            pack,
+            pending: Arc::default(),
+            retained: Mutex::default(),
+            memory_cap: retention_cap(),
+            index: Arc::default(),
+        }
     }
 
     fn disk_index(&self, dir: &Path) -> &DiskIndex {
@@ -166,6 +202,9 @@ impl Store {
     }
 
     fn invalidate_indexed(&self, name: &str) {
+        if let Some(pack) = &self.pack {
+            pack.invalidate(name);
+        }
         if let (Some(index), Some(key)) = (self.index.get(), parse_hex(name)) {
             index.remove(&key);
         }
@@ -173,6 +212,9 @@ impl Store {
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.pack.as_ref().is_some_and(|pack| pack.contains(name)) {
             return true;
         }
         let Some(dir) = &self.entries else {
@@ -201,7 +243,7 @@ fn store() -> Option<&'static Store> {
                 Scope::Wine { pix, vkd3d }
             }
         };
-        let store = Store::new(dir, scope);
+        let store = Store::open(dir, scope);
         if let Some(entries) = &store.entries {
             tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
         } else {
@@ -467,14 +509,23 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// A pipeline's name on disk: the hash of what its host
-/// description holds, salted when the HDR tonemap layer is bound.
+/// description holds, salted when the HDR layer is bound.
+#[cfg(test)]
 pub(crate) fn name_with_hdr(kind: &str, root: &[u8], code: &[&[u8]], state: &str, hdr_layer: bool) -> String {
+    name_with_hdr_mode(kind, root, code, state, hdr_layer, None)
+}
+
+pub(crate) fn name_with_hdr_mode(
+    kind: &str, root: &[u8], code: &[&[u8]], state: &str, hdr_layer: bool, mode: Option<u64>,
+) -> String {
+    let mode = mode.map(u64::to_le_bytes);
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root]
         .into_iter()
         .chain(code.iter().copied())
         .chain([state.as_bytes()])
         .chain(hdr_layer.then_some(b"hdr".as_slice()))
+        .chain(mode.as_ref().map(|tag| tag.as_slice()))
     {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
@@ -611,13 +662,44 @@ impl DiskIndex {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CacheOnly {
+    remaining: usize,
+    idle: fn() -> bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Warmed {
+    pub(crate) passed: bool,
+    pub(crate) kept: u32,
+    pub(crate) refused: u32,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static WARMING: std::cell::Cell<(bool, Warmed)> = const {
+        std::cell::Cell::new((false, Warmed { passed: false, kept: 0, refused: 0 }))
+    };
+    static CACHE_ONLY: std::cell::Cell<Option<CacheOnly>> = const { std::cell::Cell::new(None) };
     /// This thread is making a pipeline a title thread waited for
     /// ([`in_play`]).
     static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BLOB_LOG: RefCell<Option<Vec<(String, bool)>>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn logging_blobs<T>(make: impl FnOnce() -> T) -> (T, Vec<(String, bool)>) {
+    BLOB_LOG.with(|log| log.replace(Some(Vec::new())));
+    let made = make();
+    (made, BLOB_LOG.with(|log| log.take()).unwrap_or_default())
+}
+
+fn log_blob(name: &str, kept: bool) {
+    BLOB_LOG.with_borrow_mut(|log| {
+        if let Some(log) = log {
+            log.push((name.to_owned(), kept));
+        }
+    });
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -626,24 +708,60 @@ thread_local! {
 /// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
-pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, Warmed) {
+    WARMING.set((warming, Warmed::default()));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
-    (made, passed)
+    let (_, warmed) = WARMING.replace((false, Warmed::default()));
+    (made, warmed)
+}
+
+/// Try a disk entry without falling back to uncached driver compilation.
+pub(super) fn cached_only<T>(limit: &mut usize, idle: fn() -> bool, make: impl FnOnce() -> T) -> T {
+    CACHE_ONLY.set(Some(CacheOnly { remaining: *limit, idle }));
+    let (made, _) = unless_on_disk(false, make);
+    *limit = CACHE_ONLY.replace(None).unwrap().remaining;
+    made
+}
+
+pub(super) fn is_cached_only() -> bool {
+    CACHE_ONLY.get().is_some()
+}
+
+fn defer_cached<T>() -> windows::core::Result<T> {
+    WARMING.set((false, Warmed { passed: true, ..Warmed::default() }));
+    Err(windows::Win32::Foundation::E_ABORT.into())
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
 /// this thread ([`unless_on_disk`]): not a failure, and not to be tried
 /// another way.
 pub(crate) fn passed_over() -> bool {
-    WARMING.get().1
+    WARMING.get().1.passed
+}
+
+fn note_kept(kept: bool) {
+    let (warming, mut warmed) = WARMING.get();
+    if kept {
+        warmed.kept += 1;
+    } else {
+        warmed.refused += 1;
+    }
+    WARMING.set((warming, warmed));
+}
+
+pub(crate) fn can_keep_blobs() -> bool {
+    store().is_some_and(Store::persists)
+}
+
+fn pack_persists(read_only: bool, failed: bool) -> bool {
+    !read_only && !failed
 }
 
 /// Keep disk reads in their original allocation through pipeline creation.
 /// The writer's pending blobs are already shared with the read path.
 enum CachedBlob {
     Disk(Vec<u8>),
+    Pack(Vec<u8>),
     Pending(Arc<[u8]>),
 }
 
@@ -651,6 +769,7 @@ impl CachedBlob {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Disk(entry) => &entry[HEADER..],
+            Self::Pack(blob) => blob,
             Self::Pending(blob) => blob,
         }
     }
@@ -707,20 +826,53 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
-        Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            if validated_payload(&bytes).is_some() {
-                Found::Blob(CachedBlob::Disk(bytes))
-            } else {
-                Found::Damaged
+    if let Some(pack) = &store.pack {
+        match pack.read(name) {
+            larp_pipeline::ReadOutcome::Hit(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(CachedBlob::Pack(bytes));
             }
+            larp_pipeline::ReadOutcome::Corrupt => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            larp_pipeline::ReadOutcome::Miss => {}
         }
-    };
+    }
+    let found = validate_disk_read(std::fs::read(path_of(dir, name)));
     COUNTS.read.add(began.elapsed());
     found
+}
+
+fn validate_disk_read(bytes: std::io::Result<Vec<u8>>) -> Found {
+    match bytes {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+        Err(_) => Found::Damaged,
+        Ok(bytes) if validated_payload(&bytes).is_some() => Found::Blob(CachedBlob::Disk(bytes)),
+        Ok(_) => Found::Damaged,
+    }
+}
+
+/// Only look at persisted entries, leaving repairs and cold creation to demand.
+fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<CachedBlob> {
+    use std::io::Read;
+
+    let dir = store.entries.as_ref()?;
+    if let Some(pack) = &store.pack {
+        match pack.read_persisted(name, max_payload)? {
+            larp_pipeline::ReadOutcome::Hit(bytes) => return Some(CachedBlob::Pack(bytes)),
+            larp_pipeline::ReadOutcome::Corrupt => return None,
+            larp_pipeline::ReadOutcome::Miss => {}
+        }
+    }
+    let max_len = max_payload + HEADER;
+    let file = std::fs::File::open(path_of(dir, name)).ok()?;
+    let mut bytes = Vec::new();
+    file.take((max_len + 1) as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > max_len || validated_payload(&bytes).is_none() {
+        return None;
+    }
+    Some(CachedBlob::Disk(bytes))
 }
 
 /// A time measured many times: how many, the total and the longest, in
@@ -757,6 +909,35 @@ const SLOW_FROM_BLOB: Duration = Duration::from_millis(100);
 
 fn slow_from_blob(driver: Duration) -> bool {
     driver > SLOW_FROM_BLOB
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DriverProbe {
+    page_faults: u64,
+    user_cpu_100ns: u64,
+}
+
+impl DriverProbe {
+    fn now() -> Self {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetThreadTimes};
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user) };
+        Self {
+            page_faults: u64::from(counters.PageFaultCount),
+            user_cpu_100ns: (u64::from(user.dwHighDateTime) << 32) | u64::from(user.dwLowDateTime),
+        }
+    }
+
+    fn since(self, before: Self) -> (u64, f64) {
+        let faults = self.page_faults.saturating_sub(before.page_faults);
+        let user_ms = self.user_cpu_100ns.saturating_sub(before.user_cpu_100ns) as f64 / 1e4;
+        (faults, user_ms)
+    }
 }
 
 struct Counts {
@@ -976,7 +1157,7 @@ pub(crate) fn pipeline(
             keys.push(name.to_owned());
         }
     });
-    pipeline_in(
+    pipeline_with_blob(
         store(),
         name,
         kind,
@@ -984,7 +1165,7 @@ pub(crate) fn pipeline(
             let mode = if blob.is_some() { "load" } else { "make" };
             invoke_create(name, kind, mode, || create(blob))
         },
-        cached_blob,
+        driver_blob,
     )
 }
 
@@ -1000,6 +1181,7 @@ pub(super) fn test_pipeline_keys(create: impl FnOnce()) -> Vec<String> {
     TEST_KEYS.with(|slot| slot.take().unwrap())
 }
 
+#[cfg(test)]
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -1007,15 +1189,56 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
+    pipeline_with_blob(store, name, kind, create, cached_blob)
+}
+
+fn pipeline_with_blob<T, B: AsRef<[u8]>>(
+    store: Option<&Store>,
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<B>,
+) -> windows::core::Result<T> {
     if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+        WARMING.set((true, Warmed { passed: true, ..WARMING.get().1 }));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
+    // Idle work accepts actual disk entries only. Bound the read before
+    // allocating, and leave index maintenance and cold fallbacks to demand.
+    if let Some(mut pass) = CACHE_ONLY.get() {
+        // Cap a single allocation as well as total bytes offered to the driver.
+        let left = pass.remaining.min(16 << 20);
+        if left == 0 || !(pass.idle)() {
+            return defer_cached();
+        }
+        let Some(blob) = store.and_then(|store| read_for_hydration(store, name, left)) else {
+            return defer_cached();
+        };
+        let payload = blob.bytes();
+        if !(pass.idle)() {
+            return defer_cached();
+        }
+        pass.remaining -= payload.len();
+        CACHE_ONLY.set(Some(pass));
+        let started = Instant::now();
+        let made = {
+            let _call = call("hydrate", name);
+            create(Some(payload))
+        };
+        if made.is_ok() {
+            COUNTS.with_blob[kind].add(started.elapsed());
+            COUNTS.blob_bytes[kind].fetch_add(payload.len() as u64, Relaxed);
+            LOADED.fetch_add(1, Relaxed);
+            return made;
+        }
+        return defer_cached();
+    }
     let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
+            let probe = DriverProbe::now();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
@@ -1025,8 +1248,11 @@ fn pipeline_in<T>(
                 Ok(pso) => {
                     let driver = created.elapsed();
                     if slow_from_blob(driver) {
+                        let (page_faults_delta, user_cpu_ms) = DriverProbe::now().since(probe);
                         tracing::warn!(
                             driver_ms = driver.as_secs_f64() * 1e3,
+                            page_faults_delta,
+                            user_cpu_ms,
                             blob_bytes = blob.bytes().len(),
                             kind = KINDS[kind],
                             key = name,
@@ -1038,6 +1264,8 @@ fn pipeline_in<T>(
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.bytes().len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    log_blob(name, true);
+                    note_kept(true);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -1100,18 +1328,30 @@ fn pipeline_in<T>(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    let Some(store) = store else { return Ok(pso) };
+    let Some(store) = store else {
+        log_blob(name, false);
+        note_kept(false);
+        return Ok(pso);
+    };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     let blob = cached_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
+        Ok(blob) if !blob.as_ref().is_empty() => {
+            let kept = keep(store, name, blob.as_ref(), replace);
+            log_blob(name, kept);
+            note_kept(kept);
+        }
         Ok(_) => {
+            log_blob(name, false);
+            note_kept(false);
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
         Err(e) => {
+            log_blob(name, false);
+            note_kept(false);
             if COUNTS.blob_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, "pipeline blobs: the host gave none for a pipeline, it is compiled again by the next run");
             }
@@ -1120,16 +1360,27 @@ fn pipeline_in<T>(
     Ok(pso)
 }
 
-fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
-    // SAFETY: a live pipeline; the blob is copied out before it is released.
-    let blob = unsafe { pso.GetCachedBlob()? };
-    let size = unsafe { blob.GetBufferSize() };
-    if size == 0 {
-        return Ok(Arc::from([]));
+struct DriverBlob(ID3DBlob);
+
+impl AsRef<[u8]> for DriverBlob {
+    fn as_ref(&self) -> &[u8] {
+        // SAFETY: this blob owns the bytes for the lifetime of the borrow.
+        let size = unsafe { self.0.GetBufferSize() };
+        if size == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(self.0.GetBufferPointer().cast::<u8>(), size) }
     }
-    // SAFETY: the nonempty blob owns these bytes until it is released.
-    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
-    Ok(Arc::from(bytes))
+}
+
+fn driver_blob(pso: &ID3D12PipelineState) -> windows::core::Result<DriverBlob> {
+    // SAFETY: the pipeline remains live through GetCachedBlob.
+    unsafe { pso.GetCachedBlob().map(DriverBlob) }
+}
+
+#[cfg(test)]
+fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+    driver_blob(pso).map(|blob| Arc::from(blob.as_ref()))
 }
 
 /// What the writer is given.
@@ -1183,18 +1434,23 @@ fn ensure_parent_dir(parent: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Bounds the bytes held in the async blob-writer queue (`PR #153` / `#129`):
+/// Bounds the jobs and bytes held in the async blob-writer queue (`PR #153` / `#129`):
 /// compiling workers wait on `room` when queued bytes exceed
 /// `min(256 MiB, commit_headroom / 8)`. The low-RAM fast path can use
 /// up to one extra queue's worth of room without waiting for the writer.
-struct ByteGate {
-    bytes: Mutex<u64>,
+struct WriteGate {
+    queued: Mutex<QueueUsage>,
     room: Condvar,
 }
 
-impl ByteGate {
+struct QueueUsage {
+    bytes: u64,
+    jobs: usize,
+}
+
+impl WriteGate {
     const fn new() -> Self {
-        Self { bytes: Mutex::new(0), room: Condvar::new() }
+        Self { queued: Mutex::new(QueueUsage { bytes: 0, jobs: 0 }), room: Condvar::new() }
     }
 
     fn acquire(&self, len: u64, cap: u64, patience: Duration, responsive: bool, wait: impl Fn() -> bool) -> bool {
@@ -1203,16 +1459,19 @@ impl ByteGate {
             return false;
         }
         let deadline = Instant::now() + patience;
-        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if *bytes == 0 || bytes.saturating_add(len) <= cap {
-                *bytes += len;
+            let total = queued.bytes.saturating_add(len);
+            let has_slot = queued.jobs < MAX_QUEUED_JOBS;
+            if has_slot && (queued.jobs == 0 || total <= cap) {
+                queued.bytes = total;
+                queued.jobs += 1;
                 return true;
             }
             if !wait() {
-                let total = bytes.saturating_add(len);
-                if responsive && total <= overflow_cap {
-                    *bytes = total;
+                if has_slot && responsive && total <= overflow_cap {
+                    queued.bytes = total;
+                    queued.jobs += 1;
                     return true;
                 }
                 return false;
@@ -1222,14 +1481,16 @@ impl ByteGate {
             };
             // Poll for a draw asking for a pipeline while the writer is stuck.
             let poll = if responsive { left.min(Duration::from_millis(10)) } else { left };
-            let (next, _) = self.room.wait_timeout(bytes, poll).unwrap_or_else(|e| e.into_inner());
-            bytes = next;
+            let (next, _) = self.room.wait_timeout(queued, poll).unwrap_or_else(|e| e.into_inner());
+            queued = next;
         }
     }
 
     fn release(&self, len: u64) {
-        let mut bytes = self.bytes.lock().unwrap_or_else(|e| e.into_inner());
-        *bytes = bytes.saturating_sub(len);
+        let mut queued = self.queued.lock().unwrap_or_else(|e| e.into_inner());
+        debug_assert!(queued.bytes >= len && queued.jobs > 0, "blob write released without a reservation");
+        queued.bytes = queued.bytes.saturating_sub(len);
+        queued.jobs = queued.jobs.saturating_sub(1);
         self.room.notify_all();
     }
 }
@@ -1237,7 +1498,8 @@ impl ByteGate {
 const QUEUE_BYTES_CAP: u64 = 256 << 20;
 const QUEUE_BYTES_FLOOR: u64 = 16 << 20;
 const ROOM_PATIENCE: Duration = Duration::from_secs(30);
-static QUEUED_BYTES: ByteGate = ByteGate::new();
+const MAX_QUEUED_JOBS: usize = 16_384;
+static WRITE_GATE: WriteGate = WriteGate::new();
 
 fn queue_bytes_cap() -> u64 {
     super::make::commit_headroom()
@@ -1245,20 +1507,37 @@ fn queue_bytes_cap() -> u64 {
 }
 
 /// Publishes the blob for this process and, when scoped, for later runs.
-fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let Some(dir) = &store.entries else {
-        store.retained.lock().unwrap_or_else(|e| e.into_inner()).insert(name, blob, retention_cap());
-        return;
-    };
-    let len = blob.len() as u64;
-    let cap = queue_bytes_cap();
+fn keep(store: &Store, name: &str, bytes: &[u8], replace: bool) -> bool {
+    if let Some(written) = blobs_pack::sink_put(name, bytes) {
+        return written;
+    }
     let responsive = super::make::total_ram_gib().is_some_and(|ram| ram <= 24);
-    if !QUEUED_BYTES.acquire(len, cap, ROOM_PATIENCE, responsive, || {
+    if let Some(pack) = &store.pack {
+        let len = bytes.len() as u64;
+        let accepted = pack.write(name, bytes, replace, ROOM_PATIENCE, || {
+            super::make::can_wait_for_blob_writer(responsive)
+        });
+        if accepted {
+            COUNTS.written.fetch_add(1, Relaxed);
+            COUNTS.written_bytes.fetch_add(len, Relaxed);
+        } else {
+            COUNTS.queue_dropped.fetch_add(1, Relaxed);
+        }
+        return accepted;
+    }
+    let Some(dir) = &store.entries else {
+        return store.retained.lock().unwrap_or_else(|e| e.into_inner()).insert(name, bytes, store.memory_cap);
+    };
+    let len = bytes.len() as u64;
+    let cap = queue_bytes_cap();
+    if !WRITE_GATE.acquire(len, cap, ROOM_PATIENCE, responsive, || {
         super::make::can_wait_for_blob_writer(responsive)
     }) {
         COUNTS.queue_dropped.fetch_add(1, Relaxed);
-        return;
+        return false;
     }
+    // Reserve both budgets before duplicating bytes from the driver's blob.
+    let blob = Arc::<[u8]>::from(bytes);
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), Arc::clone(&blob));
     COUNTS
@@ -1278,6 +1557,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         COUNTS.queue_dropped.fetch_add(1, Relaxed);
         forget(&store.pending, name, &blob);
     }
+    sent
 }
 
 /// The entries given to the writer and not written yet.
@@ -1293,7 +1573,7 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
             pending.remove(name);
         }
     }
-    QUEUED_BYTES.release(blob.len() as u64);
+    WRITE_GATE.release(blob.len() as u64);
     if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
         let (lock, done) = &FLUSH;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1311,13 +1591,9 @@ fn send(job: Job) -> bool {
         for i in 0..count {
             let (sender, jobs) = channel();
             let worker = std::thread::Builder::new().name(format!("larp-pipeline-blobs-{i}")).spawn(move || {
-                // Below the title's threads and ours that it waits for.
-                // SAFETY: a plain call on our own thread.
-                unsafe {
-                    use windows::Win32::System::Threading::*;
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                let mut raised = None;
                 for job in jobs {
+                    super::make::follow_blob_writer_priority(&mut raised);
                     match job {
                         Job::Entry { dir, pending, index, name, blob, replace } => {
                             let idx = index.get_or_init(|| DiskIndex::scan(&dir));
@@ -1439,9 +1715,15 @@ pub(crate) fn save_soon() {
     send(Job::Created);
 }
 
+/// Flushes the scoped pack writer within the caller's remaining budget.
+pub(super) fn flush_pack(timeout: Duration) -> bool {
+    store().and_then(|s| s.pack.as_ref()).is_none_or(|pack| pack.flush(timeout))
+}
+
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    flush_pack(Duration::from_secs(2));
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
@@ -1546,13 +1828,18 @@ mod vkd3d_config_tests {
 
 #[cfg(test)]
 mod hdr_cache_key_tests {
-    use super::name_with_hdr;
+    use super::{name_with_hdr, name_with_hdr_mode};
 
     #[test]
     fn hdr_layer_cache_keys_never_collide_and_sdr_matches_baseline() {
         let sdr = name_with_hdr("graphics", b"root", &[b"dxil"], "state", false);
         let hdr = name_with_hdr("graphics", b"root", &[b"dxil"], "state", true);
         assert_ne!(sdr, hdr);
+        let joined = name_with_hdr_mode("graphics", b"root", &[b"dxil"], "state", true, Some(41));
+        let vignette = name_with_hdr_mode("graphics", b"root", &[b"dxil"], "state", true, Some(43));
+        for (i, key) in [&sdr, &hdr, &joined, &vignette].iter().enumerate() {
+            assert!(![&sdr, &hdr, &joined, &vignette][..i].contains(key));
+        }
         let mut baseline = blake3::Hasher::new();
         for part in [b"graphics".as_slice(), b"root", b"dxil", b"state"] {
             baseline.update(&(part.len() as u64).to_le_bytes());
@@ -1568,7 +1855,7 @@ mod retention_tests {
 
     #[test]
     fn saturated_writer_reserves_bounded_room_for_requested_pipelines() {
-        let gate = ByteGate::new();
+        let gate = WriteGate::new();
         let no_wait = || false;
         assert!(!gate.acquire(17, 8, ROOM_PATIENCE, true, no_wait));
         assert!(gate.acquire(17, 8, ROOM_PATIENCE, false, no_wait));
@@ -1586,15 +1873,29 @@ mod retention_tests {
         }));
         assert!(!gate.acquire(1, 8, ROOM_PATIENCE, true, no_wait));
         assert!(started.elapsed() < Duration::from_secs(1));
-        gate.release(16);
+        for len in [8, 2, 6] {
+            gate.release(len);
+        }
         assert!(gate.acquire(8, 8, Duration::ZERO, false, no_wait));
+    }
+
+    #[test]
+    fn tiny_blobs_hit_the_job_ceiling_before_the_byte_cap() {
+        let gate = WriteGate::new();
+        for _ in 0..MAX_QUEUED_JOBS {
+            assert!(gate.acquire(1, QUEUE_BYTES_CAP, Duration::ZERO, false, || false));
+        }
+        assert!(!gate.acquire(1, QUEUE_BYTES_CAP, Duration::ZERO, true, || false));
+        assert!(!gate.acquire(1, QUEUE_BYTES_CAP, Duration::ZERO, false, || true));
+        gate.release(1);
+        assert!(gate.acquire(1, QUEUE_BYTES_CAP, Duration::ZERO, true, || false));
     }
 
     #[test]
     fn zero_and_oversized_blobs_are_not_retained() {
         let mut cache = Retained::default();
-        cache.insert("zero", Arc::from(&b"x"[..]), 0);
-        cache.insert("big", Arc::from(&b"abc"[..]), 2);
+        assert!(!cache.insert("zero", &b"x"[..], 0));
+        assert!(!cache.insert("big", &b"abc"[..], 2));
         assert!(cache.blobs.is_empty());
         assert_eq!(cache.bytes, 0);
     }
@@ -1602,14 +1903,14 @@ mod retention_tests {
     #[test]
     fn replacing_a_key_updates_its_age_and_size() {
         let mut cache = Retained::default();
-        cache.insert("a", Arc::from(&b"a"[..]), 4);
-        cache.insert("b", Arc::from(&b"b"[..]), 4);
-        cache.insert("a", Arc::from(&b"aa"[..]), 4);
-        cache.insert("c", Arc::from(&b"cc"[..]), 4);
+        assert!(cache.insert("a", &b"a"[..], 4));
+        cache.insert("b", &b"b"[..], 4);
+        cache.insert("a", &b"aa"[..], 4);
+        cache.insert("c", &b"cc"[..], 4);
         assert!(!cache.blobs.contains_key("b"));
         assert_eq!(cache.bytes, 4);
         assert_eq!(&*cache.blobs["a"], b"aa");
-        cache.insert("a", Arc::from(&b"oversized"[..]), 4);
+        assert!(!cache.insert("a", &b"oversized"[..], 4));
         assert!(!cache.blobs.contains_key("a"));
         assert_eq!(cache.bytes, 2);
     }
@@ -1617,7 +1918,7 @@ mod retention_tests {
     #[test]
     fn an_evicted_blob_survives_in_a_concurrent_reader() {
         let store = Store::new(Path::new("unused"), Scope::NativeWindows(None));
-        store.retained.lock().unwrap().insert("old", Arc::from(&b"first"[..]), 5);
+        store.retained.lock().unwrap().insert("old", &b"first"[..], 5);
         let (claimed, claimed_rx) = channel();
         let (evicted, evicted_rx) = channel();
         std::thread::scope(|scope| {
@@ -1629,9 +1930,36 @@ mod retention_tests {
                 assert_eq!(blob.bytes(), b"first");
             });
             claimed_rx.recv().unwrap();
-            store.retained.lock().unwrap().insert("new", Arc::from(&b"last"[..]), 5);
+            store.retained.lock().unwrap().insert("new", &b"last"[..], 5);
             assert!(!store.on_disk("old"));
             evicted.send(()).unwrap();
         });
+    }
+}
+
+#[cfg(test)]
+mod driver_probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_creation_reports_the_page_faults_and_user_time_it_took() {
+        let before = DriverProbe { page_faults: 1_000, user_cpu_100ns: 20_000 };
+        let after = DriverProbe { page_faults: 1_250, user_cpu_100ns: 1_270_000 };
+        assert_eq!(after.since(before), (250, 125.0));
+        assert_eq!(before.since(after), (0, 0.0));
+        assert_eq!(before.since(before), (0, 0.0));
+    }
+
+    #[test]
+    fn the_live_probe_counts_this_threads_user_time() {
+        let before = DriverProbe::now();
+        let mut spun = 0u64;
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(40) {
+            spun = std::hint::black_box(spun.wrapping_add(1));
+        }
+        let after = DriverProbe::now();
+        assert!(after.page_faults >= before.page_faults, "{before:?} {after:?}");
+        assert!(after.user_cpu_100ns > before.user_cpu_100ns, "{before:?} {after:?}");
     }
 }

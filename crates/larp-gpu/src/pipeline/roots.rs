@@ -11,20 +11,20 @@
 //! what it meets new.
 
 use std::collections::HashMap;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12RootSignature};
 
-const FILE: &str = "root-signatures.bin";
-const TAG: &[u8; 8] = b"VICROOT1";
+pub(super) const FILE: &str = "root-signatures.bin";
+pub(super) const LOCK: &str = "root-signatures.lock";
+pub(super) const TAG: &[u8; 8] = b"VICROOT1";
 
 struct Roots {
     /// By serialized description.
     made: HashMap<Vec<u8>, ID3D12RootSignature>,
-    /// The list's file, open at its end for what this run adds; `None`
-    /// without a cache folder, and once it could not be written.
-    file: Option<std::fs::File>,
+    dir: Option<PathBuf>,
 }
 
 static ROOTS: Mutex<Option<Roots>> = Mutex::new(None);
@@ -41,18 +41,75 @@ pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<
     // SAFETY: a serialized root signature, whole.
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes) }?;
     roots.made.insert(bytes.to_vec(), root.clone());
-    if let Some(file) = roots.file.as_mut() {
-        let mut record = (bytes.len() as u32).to_le_bytes().to_vec();
-        record.extend_from_slice(bytes);
-        if let Err(e) = file.write_all(&record) {
-            tracing::warn!(
-                error = %e,
-                "host root signatures: the list is not written, the next run makes those of this one in another order"
-            );
-            roots.file = None;
-        }
+    if let Some(dir) = roots.dir.as_deref()
+        && let Err(e) = append(dir, bytes)
+    {
+        tracing::warn!(
+            error = %e,
+            "host root signatures: the list is not written, the next run makes those of this one in another order"
+        );
+        roots.dir = None;
     }
     Ok(root)
+}
+
+pub(super) fn with_list_lock<T>(dir: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(LOCK))?;
+    lock.lock()?;
+    f()
+}
+
+pub(super) fn parse(bytes: &[u8]) -> (Vec<&[u8]>, usize) {
+    let Some(mut rest) = bytes.strip_prefix(TAG) else {
+        return (Vec::new(), 0);
+    };
+    let (mut list, mut whole) = (Vec::new(), TAG.len());
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let Some((root, after)) = after.split_at_checked(u32::from_le_bytes(*len) as usize) else {
+            break;
+        };
+        list.push(root);
+        whole += 4 + root.len();
+        rest = after;
+    }
+    (list, whole)
+}
+
+fn append(dir: &Path, root: &[u8]) -> std::io::Result<()> {
+    with_list_lock(dir, || {
+        let mut file = open_cut(&dir.join(FILE), |listed| listed.contains(&root))?;
+        if let Some(file) = file.as_mut() {
+            let mut record = (root.len() as u32).to_le_bytes().to_vec();
+            record.extend_from_slice(root);
+            file.write_all(&record)?;
+        }
+        Ok(())
+    })
+}
+
+fn open_cut(path: &Path, has: impl FnOnce(&[&[u8]]) -> bool) -> std::io::Result<Option<std::fs::File>> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let (listed, whole) = parse(&bytes);
+    if has(&listed) {
+        return Ok(None);
+    }
+    file.set_len(whole as u64)?;
+    file.seek(SeekFrom::Start(whole as u64))?;
+    if whole == 0 {
+        file.write_all(TAG)?;
+    }
+    Ok(Some(file))
 }
 
 /// The listed root signatures, made in the list's order, and the list's
@@ -60,18 +117,14 @@ pub(crate) fn get(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<
 /// open at its end.
 fn listed(device: &ID3D12Device) -> Roots {
     let mut made = HashMap::new();
-    let Some(path) = super::blobs::dir().map(|dir| dir.join(FILE)) else {
-        return Roots { made, file: None };
+    let Some(dir) = super::blobs::dir() else {
+        return Roots { made, dir: None };
     };
-    let bytes = std::fs::read(&path).unwrap_or_default();
-    let (mut whole, mut refused) = (0usize, 0u32);
-    if let Some(mut rest) = bytes.strip_prefix(TAG) {
-        whole = TAG.len();
-        while let Some((len, after)) = rest.split_first_chunk::<4>() {
-            let len = u32::from_le_bytes(*len) as usize;
-            let Some((root, after)) = after.split_at_checked(len) else { break };
-            whole += 4 + len;
-            rest = after;
+    let path = dir.join(FILE);
+    let mut refused = 0u32;
+    let cut = with_list_lock(dir, || {
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        for root in parse(&bytes).0 {
             // SAFETY: a serialized root signature a run wrote whole.
             let again: windows::core::Result<ID3D12RootSignature> = unsafe { device.CreateRootSignature(0, root) };
             match again {
@@ -81,17 +134,9 @@ fn listed(device: &ID3D12Device) -> Roots {
                 Err(_) => refused += 1,
             }
         }
-    }
-    let file = (|| -> std::io::Result<std::fs::File> {
-        let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path)?;
-        file.set_len(whole as u64)?;
-        file.seek(SeekFrom::End(0))?;
-        if whole == 0 {
-            file.write_all(TAG)?;
-        }
-        Ok(file)
-    })();
-    if let Err(e) = &file {
+        open_cut(&path, |_| false).map(drop)
+    });
+    if let Err(e) = &cut {
         tracing::warn!(
             error = %e,
             path = %path.display(),
@@ -104,5 +149,71 @@ fn listed(device: &ID3D12Device) -> Roots {
         "host root signatures: those of earlier runs are made again, in the order they were first made (the driver's \
          shader cache has a pipeline by them); the run keeps each and lists what it meets new"
     );
-    Roots { made, file: file.ok() }
+    Roots { made, dir: cut.ok().map(|()| dir.clone()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn list(roots: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = TAG.to_vec();
+        for root in roots {
+            out.extend_from_slice(&(root.len() as u32).to_le_bytes());
+            out.extend_from_slice(root);
+        }
+        out
+    }
+
+    #[test]
+    fn runtime_appends_racing_precompile_merges_keep_every_root_signature_once() {
+        let base = std::env::temp_dir().join(format!("larp-roots-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main = base.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let theirs: Vec<Vec<Vec<u8>>> = (0..4u8)
+            .map(|w| (0..4u8).map(|j| vec![b'w', w, j]).collect())
+            .collect();
+        let privates: Vec<PathBuf> = theirs
+            .iter()
+            .enumerate()
+            .map(|(w, roots)| {
+                let private = base.join(format!("w{w}"));
+                std::fs::create_dir_all(&private).unwrap();
+                std::fs::write(private.join(FILE), list(roots)).unwrap();
+                private
+            })
+            .collect();
+        let ours: Vec<Vec<u8>> = (0..4u8)
+            .flat_map(|t| (0..8u8).map(move |i| vec![b'g', t, i]))
+            .collect();
+        let expected: HashSet<Vec<u8>> = ours.iter().chain(theirs.iter().flatten()).cloned().collect();
+        for _ in 0..20 {
+            let _ = std::fs::remove_file(main.join(FILE));
+            std::thread::scope(|s| {
+                for chunk in ours.chunks(8) {
+                    let main = &main;
+                    s.spawn(move || {
+                        for root in chunk {
+                            append(main, root).unwrap();
+                            append(main, root).unwrap();
+                        }
+                    });
+                }
+                for private in &privates {
+                    let main = &main;
+                    s.spawn(move || super::super::precompile::merge_roots(private, main).unwrap());
+                }
+            });
+            let bytes = std::fs::read(main.join(FILE)).unwrap();
+            let (listed, whole) = parse(&bytes);
+            assert_eq!(whole, bytes.len());
+            assert_eq!(listed.len(), expected.len());
+            let listed: HashSet<Vec<u8>> = listed.into_iter().map(<[u8]>::to_vec).collect();
+            assert_eq!(listed, expected);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

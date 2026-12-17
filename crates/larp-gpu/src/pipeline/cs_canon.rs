@@ -786,6 +786,7 @@ mod tests {
                 slot: 0,
                 root: RootType::Constants,
                 dword: 0,
+                sparse: ud_dwords - 1,
             });
         }
         let promo_cbvs = (0..promo_count)
@@ -806,6 +807,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: root_srvs.to_vec(),
             root_uavs: root_uavs.to_vec(),
+            store_provenance: Default::default(),
             root_indexed_views: Vec::new(),
             half_views: Vec::new(),
             half_accesses: 0,
