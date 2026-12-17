@@ -132,8 +132,42 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// buffer holds. On `< 7 GiB` (`TINY_CARD`) and `7..10 GiB` GPUs, finer
+/// chunks (`512 KiB` / `1 MiB`) drastically reduce internal hole pinning in
+/// `Pool::Geometry` while packing evenly into `4 MiB` `Kind::CardTiles` heaps.
 const CHUNK: u64 = 4 << 20;
+pub(crate) const TINY_CARD_CHUNK: u64 = 512 << 10;
+pub(crate) const SMALL_CARD_CHUNK: u64 = 1 << 20;
+const TINY_CARD: u64 = 7 << 30;
+const TILE: u64 = 64 << 10;
+
+fn chunk_for(dedicated: u64, override_kb: Option<&str>) -> u64 {
+    if let Some(kb) = override_kb.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&k| k > 0) {
+        return (kb << 10).clamp(TILE, CHUNK).next_multiple_of(TILE);
+    }
+    if dedicated != 0 && dedicated < TINY_CARD {
+        TINY_CARD_CHUNK
+    } else if crate::heaps::low_end(dedicated) {
+        SMALL_CARD_CHUNK
+    } else {
+        CHUNK
+    }
+}
+
+pub(crate) fn sparse_chunk() -> u64 {
+    static CHOSEN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CHOSEN.get_or_init(|| {
+        let dedicated = crate::heaps::dedicated();
+        let override_kb = std::env::var("LARP_PIECES_CHUNK_KB").ok();
+        let bytes = chunk_for(dedicated, override_kb.as_deref());
+        tracing::info!(
+            chunk_kb = bytes >> 10,
+            vram_mb = dedicated >> 20,
+            "pieces: sparse geometry chunk size (LARP_PIECES_CHUNK_KB)"
+        );
+        bytes
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -438,7 +472,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                sparse_chunk(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -1603,6 +1637,31 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{CHUNK, LARGE, SMALL_CARD_CHUNK, TILE, TINY_CARD_CHUNK, chunk_for};
+
+    #[test]
+    fn sparse_chunk_scales_by_vram_tier_and_respects_override() {
+        assert_eq!(chunk_for(0, None), CHUNK);
+        assert_eq!(chunk_for(4 << 30, None), TINY_CARD_CHUNK);
+        assert_eq!(chunk_for(6 << 30, None), TINY_CARD_CHUNK);
+        assert_eq!(chunk_for(8 << 30, None), SMALL_CARD_CHUNK);
+        assert_eq!(chunk_for(10 << 30, None), CHUNK);
+        assert_eq!(chunk_for(16 << 30, None), CHUNK);
+        assert_eq!(chunk_for(6 << 30, Some("256")), 256 << 10);
+        assert_eq!(chunk_for(6 << 30, Some("100")), 128 << 10);
+        assert_eq!(chunk_for(6 << 30, Some("16")), TILE);
+        assert_eq!(chunk_for(6 << 30, Some("8192")), CHUNK);
+        assert_eq!(chunk_for(6 << 30, Some("bad")), TINY_CARD_CHUNK);
+        for c in [TINY_CARD_CHUNK, SMALL_CARD_CHUNK, CHUNK] {
+            assert_eq!(c % TILE, 0);
+            assert_eq!(LARGE % c, 0);
+            assert_eq!((4 << 20) % c, 0);
         }
     }
 }
