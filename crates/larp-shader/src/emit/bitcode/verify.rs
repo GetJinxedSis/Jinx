@@ -240,7 +240,7 @@ impl Module {
             Op::Extract(a, idx) => {
                 let field = match self.ty_def(of(*a)) {
                     TypeDef::Struct(_, fields) => fields.get(*idx as usize).copied(),
-                    TypeDef::Array(n, t) if idx < n => Some(*t),
+                    TypeDef::Array(n, t) | TypeDef::Vector(n, t) if idx < n => Some(*t),
                     _ => None,
                 };
                 need(field == Some(ty), "extract index or type mismatch")

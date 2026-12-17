@@ -17,6 +17,10 @@ fn switch_on(value: Option<&str>) -> bool {
     value.map(str::trim).is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
+pub(super) fn verifying() -> bool {
+    Instrument::from_env().verify
+}
+
 impl Instrument {
     pub(crate) fn parse(
         verify: Option<&str>,

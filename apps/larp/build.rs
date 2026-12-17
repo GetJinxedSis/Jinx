@@ -44,8 +44,8 @@ fn main() {
         // not while Windows starts the process: mods that read the host's
         // name then see `LARP_HOST_NAME` (`src/host_name.rs`).
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winmm.dll");
-        // Choose the XInput module before its first call. The Kerosene proxy
-        // would otherwise start ViceHook from DllMain before title startup.
+        // Choose the XInput module before its first call so a third-party XInput proxy
+        // does not bootstrap a plugin host from DllMain before title startup.
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:xinput1_4.dll");
         // Windows reads `D3D12SDKVersion` when `d3d12.dll` is loaded: on
         // its first use, after `agility::choose` set it in `main`.
@@ -53,6 +53,28 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    source_commit();
+}
+
+fn source_commit() {
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
+    for name in ["HEAD", "packed-refs"].into_iter().chain(branch.as_deref()) {
+        if let Some(path) = git(&["rev-parse", "--git-path", name]).filter(|p| Path::new(p).exists()) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=LARP_SOURCE_COMMIT={commit}");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -207,10 +229,13 @@ fn parallel_jobs() -> usize {
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
+    let sources = std::env::var_os("LARP_SHADERS_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| shaders.join("replace"));
     let out = repo.join("target").join("shader-replace");
-    println!("cargo:rerun-if-changed={}", shaders.display());
-    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-changed={}", sources.display());
+    println!("cargo:rerun-if-env-changed=LARP_SHADERS_DIR");
     println!("cargo:rerun-if-env-changed=DXC");
     println!("cargo:rerun-if-env-changed=DXC_6_10");
     println!("cargo:rerun-if-env-changed=LARP_DXC_JOBS");
@@ -219,6 +244,16 @@ fn replacements() {
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
+    let has_sources = files.iter().any(|path| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|kind| matches!(kind, "hlsl" | "views" | "interface"))
+    });
+    if !has_sources {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);

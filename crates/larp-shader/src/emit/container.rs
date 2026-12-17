@@ -172,9 +172,11 @@ pub(crate) struct Psv<'a> {
     pub wave_size: Option<u32>,
     /// Optional exact `dx.viewIdState` dependency bitmasks (`ni * no.div_ceil(32)` words).
     pub view_id_table: Option<&'a [u32]>,
+    /// SM 6.10 uses PSV runtime info v4, including the entry name and group-shared size.
+    pub group_shared_bytes: Option<u32>,
 }
 
-/// `PSV0` with runtime info version 2 (validator 1.6).
+/// `PSV0` with runtime info version 2 or 4, according to the emitted shader model.
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
@@ -190,8 +192,17 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             out.extend(v.to_le_bytes());
         }
     };
-    u32s(&mut out, &[48]);
-    let mut info = [0u8; 48];
+    let mut strings = vec![0u8];
+    let mut info = [0u8; 60];
+    let info_size = if let Some(bytes) = p.group_shared_bytes {
+        info[48..52].copy_from_slice(&1u32.to_le_bytes()); // Offset of the entry name.
+        info[52..56].copy_from_slice(&bytes.to_le_bytes());
+        strings.extend(b"main\0");
+        60
+    } else {
+        48
+    };
+    u32s(&mut out, &[info_size]);
     info[0] = u8::from(p.flag);
     if p.stage == 0 {
         // PSInfo.SampleFrequency: an input interpolated per sample, or the
@@ -230,7 +241,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         info[12] = u8::from(p.flag);
         info[26..28].copy_from_slice(&(max_vertices as u16).to_le_bytes());
     }
-    out.extend(info);
+    out.extend(&info[..info_size as usize]);
     u32s(&mut out, &[p.bindings.len() as u32]);
     if !p.bindings.is_empty() {
         u32s(&mut out, &[24]);
@@ -242,7 +253,6 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     // Names of arbitrary semantics (system values use ""), then indices.
-    let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {

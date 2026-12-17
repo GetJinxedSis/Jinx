@@ -331,6 +331,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                store_provenance: l.store_provenance,
                 root_indexed_views: res.root_indexed_views.clone(),
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,

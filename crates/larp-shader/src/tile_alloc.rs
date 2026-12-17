@@ -8,7 +8,7 @@
 //! this rewrites both allocations so each active lane adds 1 and uses its own
 //! atomic return value as its slot.
 //!
-//! DelusionFix's wave32 tile-list allocation patch, as CNF's larp (2026-12-06e) carries it.
+//! Wave32 tile-list allocation patch (GPL-3.0-or-later).
 
 use crate::HwStage;
 use crate::gfx10::{Fields, Instruction, Operand};

@@ -1,8 +1,10 @@
 //! Per-shader Blackwell `sm_120` pass-vector tuning table (`Cache: PARTIAL`).
 //!
 //! Each entry in [`ShaderTuneVec`] overrides a subset of the compiler pass knobs for a single
-//! shader hash (exact 16-hex `u64` or 8-hex prefix). Entries are loaded from the compiled-in
-//! [`STATIC_TUNE_TABLE`] and optionally overridden at runtime via `LARP_SHADER_TUNE_JSON=<path>`.
+//! shader hash (exact 16-hex `u64` or 8-hex prefix). Entries default to the compiled-in
+//! [`STATIC_TUNE_TABLE`] (yielding to explicit off switches) and may be overridden via a
+//! `shader_tune_table.json` next to `larp.exe` or `LARP_SHADER_TUNE_JSON=<path>`. Passing
+//! `LARP_SHADER_TUNE_JSON=0`/`off`/`false`/`no` disables all tuning, including [`STATIC_TUNE_TABLE`].
 //!
 //! Changing or adding an entry for hash `H` ONLY updates `by_hash::rules_for(c)` for `H`,
 //! leaving every other shader's cache key bit-identical (`Cache: PARTIAL`).
@@ -271,6 +273,23 @@ pub(crate) struct ShaderTuneVec {
 }
 
 impl ShaderTuneVec {
+    const EMPTY: Self = Self {
+        wave_mode: None,
+        mesh_fold: None,
+        licm_mode: None,
+        d2_deschoist: None,
+        sink_lca: None,
+        demand_sink: None,
+        native_f16: None,
+        f16_narrow: None,
+        load_vec_span: None,
+        promo_cap: None,
+        sm120_latency_gprs: None,
+        pressure_hoist: None,
+        byte_loop: None,
+        early_counts: None,
+    };
+
     fn yielding_to(mut self, explicitly_off: impl Fn(&str) -> bool) -> Self {
         if explicitly_off("LARP_E3_DEMAND_SINK") && self.demand_sink == Some(DemandSinkMode::ExitLoadsOnly) {
             self.demand_sink = None;
@@ -324,13 +343,139 @@ impl ShaderTuneVec {
     }
 }
 
-/// Verified compiled-in tune entries (populated once overnight sweep clears `PixMT6_Calib.exe`).
-const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[];
+const TUNE_NO_HOIST_SHORT_F16: ShaderTuneVec = ShaderTuneVec {
+    licm_mode: Some(LicmMode::Off),
+    d2_deschoist: Some(D2DeschoistMode::Off),
+    sink_lca: Some(SinkLcaMode::Off),
+    f16_narrow: Some(F16NarrowMode::ShortExact),
+    load_vec_span: Some(0),
+    ..ShaderTuneVec::EMPTY
+};
+
+const TUNE_DEMAND_SINK_192: ShaderTuneVec = ShaderTuneVec {
+    licm_mode: Some(LicmMode::GuaranteedReads),
+    demand_sink: Some(DemandSinkMode::ExitLoadsOnly),
+    load_vec_span: Some(192),
+    ..ShaderTuneVec::EMPTY
+};
+
+const TUNE_NO_PRESSURE_HOIST: ShaderTuneVec = ShaderTuneVec {
+    pressure_hoist: Some(false),
+    ..ShaderTuneVec::EMPTY
+};
+
+const TUNE_WAVE_DEFAULT: ShaderTuneVec = ShaderTuneVec {
+    wave_mode: Some(WaveMode::Default),
+    ..ShaderTuneVec::EMPTY
+};
+
+const TUNE_MESH_BYTE_EARLY: ShaderTuneVec = ShaderTuneVec {
+    byte_loop: Some(true),
+    early_counts: Some(true),
+    ..ShaderTuneVec::EMPTY
+};
+
+/// Verified compiled-in tune entries baked from `packaging/shader_tune_table.json` (verified 1:1 by unit test).
+const STATIC_TUNE_TABLE: &[(u64, ShaderTuneVec)] = &[
+    (0x5e19_7ce9_5da2_d6ad, TUNE_NO_HOIST_SHORT_F16),
+    (0x6697_dff1_5287_e544, TUNE_NO_HOIST_SHORT_F16),
+    (0x9938_c251_a313_fe28, TUNE_DEMAND_SINK_192),
+    (0x8bbc_bda6_008e_aa37, TUNE_NO_PRESSURE_HOIST),
+    (0xb375_6505_5f2f_7d3b, TUNE_NO_PRESSURE_HOIST),
+    (0x4cde_9067_81d9_b043, TUNE_NO_PRESSURE_HOIST),
+    (0xc5d4_ff74_b695_d1f2, TUNE_NO_PRESSURE_HOIST),
+    (0x5277_115a_95ef_db8d, TUNE_NO_PRESSURE_HOIST),
+    (0x5392_b014_66c6_d1cf, TUNE_NO_PRESSURE_HOIST),
+    (0x11bf_217a_d13e_dd7c, TUNE_NO_PRESSURE_HOIST),
+    (0xcc6d_ef90_58a4_bc0a, TUNE_NO_PRESSURE_HOIST),
+    (0x5630_e9f8_8a7b_f24d, TUNE_NO_PRESSURE_HOIST),
+    (0xa29e_f015_ff98_409c, TUNE_NO_PRESSURE_HOIST),
+    (0x922e_1d0e_e1e1_9a85, TUNE_WAVE_DEFAULT),
+    (0x090e_fc0c_ef5e_b988, TUNE_MESH_BYTE_EARLY),
+    (0x0b15_0579_54f1_321e, TUNE_MESH_BYTE_EARLY),
+    (0x0f50_af1b_e363_3c5d, TUNE_MESH_BYTE_EARLY),
+    (0x14c0_0e88_8b4d_f658, TUNE_MESH_BYTE_EARLY),
+    (0x1645_1b58_7a42_9a6b, TUNE_MESH_BYTE_EARLY),
+    (0x1c0f_661c_9c0e_ea75, TUNE_MESH_BYTE_EARLY),
+    (0x1da5_c483_6082_6443, TUNE_MESH_BYTE_EARLY),
+    (0x1fa9_3fce_a486_9fa8, TUNE_MESH_BYTE_EARLY),
+    (0x21bd_0083_6e1d_fae5, TUNE_MESH_BYTE_EARLY),
+    (0x26d1_6674_15d4_754b, TUNE_MESH_BYTE_EARLY),
+    (0x2ace_cda8_040b_3e85, TUNE_MESH_BYTE_EARLY),
+    (0x2ee0_26ab_4e20_bbd5, TUNE_MESH_BYTE_EARLY),
+    (0x2f1e_044d_7a49_d13f, TUNE_MESH_BYTE_EARLY),
+    (0x38d7_a05a_71b6_88dd, TUNE_MESH_BYTE_EARLY),
+    (0x3a08_7a87_f2a2_ad3c, TUNE_MESH_BYTE_EARLY),
+    (0x3ce1_5f2b_d17b_699c, TUNE_MESH_BYTE_EARLY),
+    (0x4174_6154_e104_5330, TUNE_MESH_BYTE_EARLY),
+    (0x45f0_8139_6c2c_59ba, TUNE_MESH_BYTE_EARLY),
+    (0x5515_7e53_6826_fe12, TUNE_MESH_BYTE_EARLY),
+    (0x5611_868d_9668_1884, TUNE_MESH_BYTE_EARLY),
+    (0x5f76_8f03_3823_d36b, TUNE_MESH_BYTE_EARLY),
+    (0x656f_dcac_1e85_f2ea, TUNE_MESH_BYTE_EARLY),
+    (0x6651_6eaa_ae26_1850, TUNE_MESH_BYTE_EARLY),
+    (0x6841_73d6_c107_fe4f, TUNE_MESH_BYTE_EARLY),
+    (0x69f8_0c99_0358_862a, TUNE_MESH_BYTE_EARLY),
+    (0x6b21_ace6_e559_fae0, TUNE_MESH_BYTE_EARLY),
+    (0x719b_0891_b412_3ed6, TUNE_MESH_BYTE_EARLY),
+    (0x736b_337d_48bc_0c57, TUNE_MESH_BYTE_EARLY),
+    (0x7df9_3cf7_3545_c643, TUNE_MESH_BYTE_EARLY),
+    (0x7f7b_42a2_1c8e_68e3, TUNE_MESH_BYTE_EARLY),
+    (0x8228_bad3_c320_157c, TUNE_MESH_BYTE_EARLY),
+    (0x8258_5ef9_bcdc_4f9f, TUNE_MESH_BYTE_EARLY),
+    (0x8973_6274_90ff_e1a2, TUNE_MESH_BYTE_EARLY),
+    (0x8977_1a8c_9b01_b095, TUNE_MESH_BYTE_EARLY),
+    (0x899b_c578_934b_c5be, TUNE_MESH_BYTE_EARLY),
+    (0x89a6_2261_7919_c92a, TUNE_MESH_BYTE_EARLY),
+    (0x8c0c_0024_c3c5_57dc, TUNE_MESH_BYTE_EARLY),
+    (0x8ded_0d53_f8c5_1e1f, TUNE_MESH_BYTE_EARLY),
+    (0x8f69_0b0f_5dbb_ce02, TUNE_MESH_BYTE_EARLY),
+    (0x9037_76ba_469c_8bac, TUNE_MESH_BYTE_EARLY),
+    (0x9214_ed39_1b7f_8483, TUNE_MESH_BYTE_EARLY),
+    (0x93b7_1eca_ee34_1239, TUNE_MESH_BYTE_EARLY),
+    (0x98f8_0c44_e029_ee25, TUNE_MESH_BYTE_EARLY),
+    (0x9aff_566c_a0fa_7c98, TUNE_MESH_BYTE_EARLY),
+    (0x9b33_0a4c_15bc_3e97, TUNE_MESH_BYTE_EARLY),
+    (0x9bfc_2a16_c35c_b95b, TUNE_MESH_BYTE_EARLY),
+    (0x9dba_6712_6e05_1d99, TUNE_MESH_BYTE_EARLY),
+    (0x9e35_84ab_cc81_9e6c, TUNE_MESH_BYTE_EARLY),
+    (0x9fac_e328_4b08_13a6, TUNE_MESH_BYTE_EARLY),
+    (0xa6a6_702e_5c2a_8ba9, TUNE_MESH_BYTE_EARLY),
+    (0xa8e5_e4f0_2080_1f78, TUNE_MESH_BYTE_EARLY),
+    (0xaa01_7fca_6b1f_eb21, TUNE_MESH_BYTE_EARLY),
+    (0xab56_a3ca_a428_829c, TUNE_MESH_BYTE_EARLY),
+    (0xab86_c58d_fc01_72fa, TUNE_MESH_BYTE_EARLY),
+    (0xadc5_c689_b055_2cc2, TUNE_MESH_BYTE_EARLY),
+    (0xbad2_9c92_addf_a881, TUNE_MESH_BYTE_EARLY),
+    (0xc0f0_db84_d228_f441, TUNE_MESH_BYTE_EARLY),
+    (0xc18c_d310_64bf_3032, TUNE_MESH_BYTE_EARLY),
+    (0xc5ff_a556_ab92_6155, TUNE_MESH_BYTE_EARLY),
+    (0xc82b_7a0b_51f8_f8a9, TUNE_MESH_BYTE_EARLY),
+    (0xc881_e543_ae1c_b529, TUNE_MESH_BYTE_EARLY),
+    (0xc894_89af_d89e_e7f0, TUNE_MESH_BYTE_EARLY),
+    (0xcbb0_b60f_b1cb_40a9, TUNE_MESH_BYTE_EARLY),
+    (0xd62b_c405_f614_313a, TUNE_MESH_BYTE_EARLY),
+    (0xd70d_71e1_01ff_8672, TUNE_MESH_BYTE_EARLY),
+    (0xd9b6_b034_9db3_f236, TUNE_MESH_BYTE_EARLY),
+    (0xdb48_35a3_6444_9a45, TUNE_MESH_BYTE_EARLY),
+    (0xdf4b_2c77_98c1_4c90, TUNE_MESH_BYTE_EARLY),
+    (0xe8ac_ddeb_40f1_4cdf, TUNE_MESH_BYTE_EARLY),
+    (0xeea2_1ef2_9543_7d8e, TUNE_MESH_BYTE_EARLY),
+    (0xf2d1_a68d_d857_8797, TUNE_MESH_BYTE_EARLY),
+    (0xf34f_6567_3310_ac88, TUNE_MESH_BYTE_EARLY),
+    (0xf580_4c93_b00e_a73e, TUNE_MESH_BYTE_EARLY),
+    (0xf607_be37_ee4f_ba77, TUNE_MESH_BYTE_EARLY),
+    (0xf9c7_9a2d_484b_d75a, TUNE_MESH_BYTE_EARLY),
+    (0xf9fd_1dbc_92f3_28cf, TUNE_MESH_BYTE_EARLY),
+    (0xfe66_0f2d_6d57_de76, TUNE_MESH_BYTE_EARLY),
+    (0xff2a_fa5e_9a46_0ff0, TUNE_MESH_BYTE_EARLY),
+];
 
 #[derive(Default)]
 struct LoadedTable {
     exact: HashMap<u64, ShaderTuneVec>,
     prefix32: HashMap<u32, ShaderTuneVec>,
+    static_fallback: HashMap<u64, ShaderTuneVec>,
 }
 
 impl LoadedTable {
@@ -343,18 +488,23 @@ impl LoadedTable {
         self
     }
 
+    fn with_static_fallback(mut self, explicitly_off: impl Fn(&str) -> bool) -> Self {
+        self.static_fallback.reserve(STATIC_TUNE_TABLE.len());
+        for &(hash, tv) in STATIC_TUNE_TABLE {
+            let tv = tv.yielding_to(&explicitly_off);
+            if !tv.is_empty() {
+                self.static_fallback.insert(hash, tv);
+            }
+        }
+        self
+    }
+
     fn lookup(&self, hash: u64) -> Option<ShaderTuneVec> {
-        if let Some(&tv) = self.exact.get(&hash) {
-            return Some(tv);
-        }
-        let hi = (hash >> 32) as u32;
-        if let Some(&tv) = self.prefix32.get(&hi) {
-            return Some(tv);
-        }
-        STATIC_TUNE_TABLE
-            .iter()
-            .find(|(h, _)| *h == hash)
-            .map(|(_, tv)| *tv)
+        self.exact
+            .get(&hash)
+            .or_else(|| self.static_fallback.get(&hash))
+            .or_else(|| self.prefix32.get(&((hash >> 32) as u32)))
+            .copied()
     }
 }
 
@@ -368,11 +518,17 @@ struct TuneJson {
     next_to_exe: bool,
 }
 
+fn tune_json_disabled(raw: Option<&OsStr>) -> bool {
+    turned_off(raw.and_then(OsStr::to_str))
+}
+
 fn tune_json(raw: Option<&OsStr>, exe: Option<&Path>) -> Option<TuneJson> {
+    if tune_json_disabled(raw) {
+        return None;
+    }
     let named = |path: PathBuf| Some(TuneJson { path, next_to_exe: false });
     match raw.map(|v| v.to_str().map(str::trim).ok_or(v)) {
         Some(Err(not_unicode)) => named(PathBuf::from(not_unicode)),
-        Some(Ok(v)) if v == "0" || v.eq_ignore_ascii_case("off") => None,
         Some(Ok(v)) if !v.is_empty() => named(PathBuf::from(v)),
         _ => exe
             .and_then(Path::parent)
@@ -395,29 +551,45 @@ fn env_explicitly_off(var: &str) -> bool {
 
 fn table_from(json: &TuneJson, text: &str, explicitly_off: impl Fn(&str) -> bool) -> Result<LoadedTable, String> {
     let table = parse_tune_json(text)?;
-    Ok(if json.next_to_exe { table.yielding_to(explicitly_off) } else { table })
+    let table = if json.next_to_exe { table.yielding_to(&explicitly_off) } else { table };
+    Ok(table.with_static_fallback(explicitly_off))
+}
+
+fn load_table(raw: Option<&OsStr>, exe: Option<&Path>, explicitly_off: impl Fn(&str) -> bool) -> LoadedTable {
+    if tune_json_disabled(raw) {
+        return LoadedTable::default();
+    }
+    let Some(json) = tune_json(raw, exe) else {
+        return LoadedTable::default().with_static_fallback(explicitly_off);
+    };
+    let shown = json.path.display();
+    match std::fs::read_to_string(&json.path) {
+        Ok(txt) => match table_from(&json, &txt, &explicitly_off) {
+            Ok(tbl) => tbl,
+            Err(err) => {
+                eprintln!(
+                    "larp-shader: failed to parse the shader tune table ({shown}): {err}; falling back to compiled-in table"
+                );
+                LoadedTable::default().with_static_fallback(explicitly_off)
+            }
+        },
+        Err(err) => {
+            eprintln!(
+                "larp-shader: failed to read the shader tune table ({shown}): {err}; falling back to compiled-in table"
+            );
+            LoadedTable::default().with_static_fallback(explicitly_off)
+        }
+    }
 }
 
 fn loaded_table() -> &'static LoadedTable {
     LOADED.get_or_init(|| {
         let exe = std::env::current_exe().ok();
-        let Some(json) = tune_json(std::env::var_os("LARP_SHADER_TUNE_JSON").as_deref(), exe.as_deref()) else {
-            return LoadedTable::default();
-        };
-        let shown = json.path.display();
-        match std::fs::read_to_string(&json.path) {
-            Ok(txt) => match table_from(&json, &txt, env_explicitly_off) {
-                Ok(tbl) => tbl,
-                Err(err) => {
-                    eprintln!("larp-shader: failed to parse the shader tune table ({shown}): {err}");
-                    LoadedTable::default()
-                }
-            },
-            Err(err) => {
-                eprintln!("larp-shader: failed to read the shader tune table ({shown}): {err}");
-                LoadedTable::default()
-            }
-        }
+        load_table(
+            std::env::var_os("LARP_SHADER_TUNE_JSON").as_deref(),
+            exe.as_deref(),
+            env_explicitly_off,
+        )
     })
 }
 
@@ -426,7 +598,45 @@ pub(crate) fn tune_for(hash: u64) -> Option<ShaderTuneVec> {
     if hash == 0 {
         return None;
     }
-    loaded_table().lookup(hash).filter(|tv| !tv.is_empty())
+    override_for(hash).or_else(|| loaded_table().lookup(hash).filter(|tv| !tv.is_empty()))
+}
+
+const OVERRIDES_NEXT_TO_EXE: &str = "shader_overrides";
+
+static OVERRIDES: OnceLock<Vec<(u64, ShaderTuneVec)>> = OnceLock::new();
+
+fn overrides_in(dir: &Path, explicitly_off: impl Fn(&str) -> bool) -> Vec<(u64, ShaderTuneVec)> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")))
+        .collect();
+    files.sort();
+    let mut merged = std::collections::BTreeMap::new();
+    for path in files {
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse_tune_json(&t)) {
+            Ok(table) => merged.extend(table.exact.into_iter().map(|(h, tv)| (h, tv.yielding_to(&explicitly_off)))),
+            Err(err) => eprintln!("larp-shader: ignoring shader override pack {}: {err}", path.display()),
+        }
+    }
+    merged.into_iter().filter(|(h, tv)| *h != 0 && !tv.is_empty()).collect()
+}
+
+fn overrides() -> &'static [(u64, ShaderTuneVec)] {
+    OVERRIDES.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join(OVERRIDES_NEXT_TO_EXE)))
+            .map(|dir| overrides_in(&dir, env_explicitly_off))
+            .unwrap_or_default()
+    })
+}
+
+pub(crate) fn override_for(hash: u64) -> Option<ShaderTuneVec> {
+    let table = overrides();
+    table.binary_search_by_key(&hash, |e| e.0).ok().map(|i| table[i].1)
 }
 
 /// Look up the tuning vector for the shader currently being translated on this thread.
@@ -783,6 +993,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn override_packs_merge_by_file_order_and_skip_what_does_not_parse() {
+        let dir = std::env::temp_dir().join(format!("larp-overrides-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.json"), r#"{"1111111122222222":{"wave_mode":"LanePairs"},"3333333344444444":{"licm_mode":"PureOnly"}}"#).unwrap();
+        std::fs::write(dir.join("b.json"), r#"{"1111111122222222":{"wave_mode":"WaveWide"},"55555555":{"licm_mode":"PureOnly"}}"#).unwrap();
+        std::fs::write(dir.join("c.json"), "{not json").unwrap();
+        std::fs::write(dir.join("d.txt"), r#"{"6666666677777777":{"licm_mode":"PureOnly"}}"#).unwrap();
+        let got = overrides_in(&dir, |_| false);
+        let _ = std::fs::remove_dir_all(&dir);
+        let hashes: Vec<u64> = got.iter().map(|e| e.0).collect();
+        assert_eq!(hashes, [0x1111111122222222, 0x3333333344444444]);
+        assert_eq!(got[0].1.wave_mode, Some(WaveMode::WaveWide));
+        assert_eq!(got[1].1.licm_mode, Some(LicmMode::PureOnly));
+        assert!(overrides_in(Path::new("/nonexistent/larp/overrides"), |_| false).is_empty());
+    }
+
+    #[test]
     fn blackwell_profiles_require_exact_keys_and_fit_in_one_byte() {
         let sample = r#"{"base_commit":"1111111111111111111111111111111111111111","shaders":{
             "1111111122222222":{"knobs":{"sm120_latency_gprs":134,"licm_mode":"PureOnly"},
@@ -1108,5 +1336,246 @@ mod tests {
         assert_ne!(d_none, d_true);
         assert_ne!(d_none, d_false);
         assert_ne!(d_true, d_false);
+    }
+
+    #[test]
+    fn static_tune_table_matches_packaging_json_1_to_1() {
+        let packaging_raw = include_str!("../../../../../packaging/shader_tune_table.json");
+        let crate_raw = include_str!("../../../shader_tune_table_w4.json");
+        assert_eq!(packaging_raw, crate_raw, "packaging and crate tune tables must stay identical");
+
+        let parsed = parse_tune_json(packaging_raw).expect("packaging shader_tune_table.json must parse");
+        assert!(parsed.prefix32.is_empty());
+        assert_eq!(STATIC_TUNE_TABLE.len(), 92);
+        assert_eq!(parsed.exact.len(), STATIC_TUNE_TABLE.len());
+
+        let mut seen = HashMap::default();
+        for &(hash, tv) in STATIC_TUNE_TABLE {
+            assert!(
+                seen.insert(hash, tv).is_none(),
+                "duplicate hash {hash:016x} in STATIC_TUNE_TABLE"
+            );
+            assert!(!tv.is_empty(), "empty tune vector for {hash:016x}");
+            assert_eq!(
+                parsed.exact.get(&hash).copied(),
+                Some(tv),
+                "mismatch for hash {hash:016x}"
+            );
+        }
+        assert_eq!(seen.len(), parsed.exact.len());
+    }
+
+    #[test]
+    fn three_entry_next_to_exe_json_falls_back_to_all_92_static_entries_with_yielding() {
+        let scratch = FreshDir::new();
+        let exe = scratch.0.join("larp.exe");
+        let next_to = scratch.0.join(TUNE_JSON_NEXT_TO_EXE);
+        let legacy_3 = r#"{
+            "schema": "larp.shader_tune_table.v1",
+            "version": 1,
+            "shaders": {
+                "5e197ce95da2d6ad": {
+                    "knobs": {
+                        "licm_mode": "Off",
+                        "d2_deschoist": "Off",
+                        "sink_lca": "Off",
+                        "f16_narrow": "ShortExact",
+                        "load_vec_span": 0
+                    }
+                },
+                "6697dff15287e544": {
+                    "knobs": {
+                        "licm_mode": "Off",
+                        "d2_deschoist": "Off",
+                        "sink_lca": "Off",
+                        "f16_narrow": "ShortExact",
+                        "load_vec_span": 0
+                    }
+                },
+                "9938c251a313fe28": {
+                    "knobs": {
+                        "licm_mode": "GuaranteedReads",
+                        "demand_sink": "ExitLoadsOnly",
+                        "load_vec_span": 192
+                    }
+                }
+            }
+        }"#;
+        std::fs::write(&next_to, legacy_3).unwrap();
+
+        let full = load_table(None, Some(&exe), |_| false);
+        assert_eq!(full.exact.len(), 3);
+        for &(hash, expected) in STATIC_TUNE_TABLE {
+            assert_eq!(full.lookup(hash), Some(expected), "hash {hash:016x}");
+        }
+        assert_eq!(full.lookup(0x1111_2222_3333_4444), None);
+
+        // Absent JSON next to exe also resolves all 92 static entries and applies yielding_to.
+        let absent_exe = scratch.0.join("empty_dir").join("larp.exe");
+        let static_only_yielded = load_table(None, Some(&absent_exe), |var| var == "LARP_E3_DEMAND_SINK");
+        assert!(static_only_yielded.exact.is_empty());
+        let expected_9938_yielded = ShaderTuneVec {
+            licm_mode: Some(LicmMode::GuaranteedReads),
+            demand_sink: None,
+            load_vec_span: Some(192),
+            ..ShaderTuneVec::EMPTY
+        };
+        assert_eq!(static_only_yielded.lookup(0x9938_c251_a313_fe28), Some(expected_9938_yielded));
+
+        // 3-entry JSON next to exe with LARP_E3_DEMAND_SINK=0 yields both JSON and static fallback.
+        let legacy_yielded = load_table(None, Some(&exe), |var| var == "LARP_E3_DEMAND_SINK");
+        assert_eq!(legacy_yielded.lookup(0x9938_c251_a313_fe28), Some(expected_9938_yielded));
+        for &(hash, expected) in STATIC_TUNE_TABLE {
+            let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
+            assert_eq!(legacy_yielded.lookup(hash), Some(want), "yielded hash {hash:016x}");
+        }
+
+        // Next-to-exe JSON override beats static for its hash while still yielding to env switches.
+        std::fs::write(
+            &next_to,
+            r#"{"shaders":{"5e197ce95da2d6ad":{"demand_sink":"ExitLoadsOnly","load_vec_span":64}}}"#,
+        )
+        .unwrap();
+        let next_override = load_table(None, Some(&exe), |var| var == "LARP_E3_DEMAND_SINK");
+        assert_eq!(
+            next_override.lookup(0x5e19_7ce9_5da2_d6ad),
+            Some(ShaderTuneVec { load_vec_span: Some(64), ..ShaderTuneVec::EMPTY })
+        );
+        assert_eq!(next_override.lookup(0x9938_c251_a313_fe28), Some(expected_9938_yielded));
+    }
+
+    #[test]
+    fn named_json_overrides_exact_static_exact_beats_prefix_and_errors_fall_back() {
+        let scratch = FreshDir::new();
+        let named_path = scratch.0.join("override.json");
+        let named_json = r#"{
+            "shaders": {
+                "9938c251a313fe28": {
+                    "demand_sink": "ExitLoadsOnly",
+                    "load_vec_span": 64
+                },
+                "89771a8c": {
+                    "licm_mode": "Off"
+                }
+            }
+        }"#;
+        std::fs::write(&named_path, named_json).unwrap();
+
+        let tbl = load_table(Some(named_path.as_os_str()), None, |var| var == "LARP_E3_DEMAND_SINK");
+        // Named exact entry is used as written (not yielded to env off switches) and overrides static.
+        assert_eq!(
+            tbl.lookup(0x9938_c251_a313_fe28),
+            Some(ShaderTuneVec {
+                demand_sink: Some(DemandSinkMode::ExitLoadsOnly),
+                load_vec_span: Some(64),
+                ..ShaderTuneVec::EMPTY
+            })
+        );
+        // Static exact entry (89771a8c9b01b095) beats JSON prefix32 ("89771a8c") just like full JSON.
+        assert_eq!(tbl.lookup(0x8977_1a8c_9b01_b095), Some(TUNE_MESH_BYTE_EARLY));
+        // Unlisted hash sharing the prefix hits the JSON prefix32 entry.
+        assert_eq!(
+            tbl.lookup(0x8977_1a8c_0000_0001),
+            Some(ShaderTuneVec { licm_mode: Some(LicmMode::Off), ..ShaderTuneVec::EMPTY })
+        );
+        // Remaining 91 static hashes fall back cleanly.
+        for &(hash, expected) in STATIC_TUNE_TABLE {
+            if hash == 0x9938_c251_a313_fe28 {
+                continue;
+            }
+            assert_eq!(tbl.lookup(hash), Some(expected), "hash {hash:016x}");
+        }
+
+        // Missing or corrupt named file falls back to all 92 static entries (yielded).
+        let missing_path = scratch.0.join("does_not_exist.json");
+        let corrupt_path = scratch.0.join("corrupt.json");
+        std::fs::write(&corrupt_path, "{").unwrap();
+        for bad_path in [&missing_path, &corrupt_path] {
+            let fallback = load_table(Some(bad_path.as_os_str()), None, |var| var == "LARP_E3_DEMAND_SINK");
+            for &(hash, expected) in STATIC_TUNE_TABLE {
+                let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
+                assert_eq!(fallback.lookup(hash), Some(want), "bad_path={bad_path:?} hash {hash:016x}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_zero_or_off_disables_all_92_static_entries() {
+        let scratch = FreshDir::new();
+        let exe = scratch.0.join("larp.exe");
+        std::fs::write(
+            scratch.0.join(TUNE_JSON_NEXT_TO_EXE),
+            include_str!("../../../../../packaging/shader_tune_table.json"),
+        )
+        .unwrap();
+
+        for off in ["0", "off", "OFF", " OFF ", " 0 ", "false", "no"] {
+            let tbl = load_table(Some(OsStr::new(off)), Some(&exe), |_| false);
+            for &(hash, _) in STATIC_TUNE_TABLE {
+                assert_eq!(tbl.lookup(hash), None, "off={off:?} must disable {hash:016x}");
+            }
+        }
+    }
+
+    #[test]
+    fn tune_for_subprocess_respects_env_disable_and_default_static_table() {
+        if let Ok(mode) = std::env::var("LARP_TEST_STATIC_TUNE_MODE") {
+            match mode.as_str() {
+                "off" => {
+                    for &(hash, _) in STATIC_TUNE_TABLE {
+                        assert_eq!(tune_for(hash), None, "expected None for {hash:016x}");
+                    }
+                }
+                "default" => {
+                    for &(hash, expected) in STATIC_TUNE_TABLE {
+                        assert_eq!(tune_for(hash), Some(expected), "expected static for {hash:016x}");
+                    }
+                    assert_eq!(tune_for(0x1111_2222_3333_4444), None);
+                }
+                "demand_sink_off" => {
+                    for &(hash, expected) in STATIC_TUNE_TABLE {
+                        let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
+                        assert_eq!(tune_for(hash), Some(want), "expected yielded static for {hash:016x}");
+                    }
+                }
+                other => panic!("unexpected mode {other}"),
+            }
+            return;
+        }
+
+        let (_, here) = module_path!().split_once("::").unwrap();
+        let inner = format!("{here}::tune_for_subprocess_respects_env_disable_and_default_static_table");
+        let cases: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("off", Some("0"), None),
+            ("off", Some("off"), None),
+            ("off", Some(" OFF "), None),
+            ("off", Some("false"), None),
+            ("off", Some("no"), None),
+            ("default", None, None),
+            ("demand_sink_off", None, Some("0")),
+        ];
+        for &(mode, tune_env, demand_sink_env) in cases {
+            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            run.args([inner.as_str(), "--exact", "--test-threads=1"]);
+            run.env("LARP_TEST_STATIC_TUNE_MODE", mode);
+            for var in ["LARP_SHADER_SINK_LCA", "LARP_E3_MESH_FOLD_DYN", "LARP_E3_NATIVE_F16_EXT"] {
+                run.env_remove(var);
+            }
+            match tune_env {
+                Some(v) => run.env("LARP_SHADER_TUNE_JSON", v),
+                None => run.env_remove("LARP_SHADER_TUNE_JSON"),
+            };
+            match demand_sink_env {
+                Some(v) => run.env("LARP_E3_DEMAND_SINK", v),
+                None => run.env_remove("LARP_E3_DEMAND_SINK"),
+            };
+            let out = run.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "mode={mode} tune_env={tune_env:?} demand_sink_env={demand_sink_env:?}: stdout={stdout} stderr={stderr}"
+            );
+        }
     }
 }

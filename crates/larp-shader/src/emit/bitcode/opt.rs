@@ -52,7 +52,7 @@ mod pressure;
 mod trial;
 mod guarded_facts;
 mod half_lanes;
-mod vodka_passes;
+mod bitcode_passes;
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V,
@@ -1038,6 +1038,16 @@ impl Module {
         self.funcs.iter().map(effect).collect()
     }
 
+    pub(super) fn placed(&self) -> Vec<bool> {
+        let mut placed = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                placed[i as usize] = true;
+            }
+        }
+        placed
+    }
+
     /// The blocks reached from the entry.
     pub(super) fn reached(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];
@@ -1616,7 +1626,7 @@ impl Module {
             }
             Op::Bin(Bin::URem, a, b, _) => {
                 let rem_max = if let Some((_, k)) = self.int_k(*b) {
-                    (k > 0).then_some((k as u32) - 1)
+                    (k > 0).then(|| (k as u32) - 1)
                 } else {
                     self.u32_max_bound(*b, next).and_then(|bb| bb.checked_sub(1))
                 };
@@ -2414,7 +2424,7 @@ impl Module {
                         }
                     }
                 }
-                // Exact float magnitude bound (ReVIctory PR #300): if `x` is finite with
+                // Exact float magnitude bound: if `x` is finite with
                 // `|x| <= 2^e < |k|` (`k != 0`), fold float comparisons against `k`
                 // (e.g. `v_cvt_i32_f32`/`v_cvt_u32_f32` overflow checks).
                 if matches!(p, 1..=14) {
@@ -2782,7 +2792,7 @@ impl Module {
                     if a == b && self.bounded(a, 12).is_some() {
                         return Some(a);
                     }
-                    // Exact range-redundant FMax/FMin elimination (ReVIctory PR #300):
+                    // Exact range-redundant FMax/FMin elimination:
                     // - `FMax(x, k)` with finite `k < 0` and `|x| <= 2^e < |k|` -> `x`
                     // - `FMin(x, k)` with finite `k > 0` and `|x| <= 2^e < k` -> `x`
                     for (var, kv) in [(a, b), (b, a)] {
@@ -4053,7 +4063,7 @@ impl Module {
     ///
     /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
     /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
-    /// LarpCity `#1723`).
+    /// upstream `#1723`).
     fn heap_index_kinds(&self) -> Vec<u8> {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
@@ -4133,7 +4143,12 @@ impl Module {
                                 Some(_) => same = false,
                             }
                         }
-                        if let (true, Some(v)) = (same, one) {
+                        if let (true, Some(v)) = (same, one)
+                            && !kinds_apart(&index_kinds, p, v)
+                        {
+                            if let V::Inst(f) = v {
+                                index_kinds[f as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -5092,16 +5107,16 @@ impl Module {
         ) {
             return false;
         }
-        let effects = self.effects();
-        let global_uni = self.wave_uniform_set();
-        let raw_srv_handles = self.raw_srv_heap_handles();
         let mut tree = self.dominator_tree();
-        let fixed_every = (passes & FIXED != 0).then(|| !self.stores_to_buffers(&tree.order));
-        let fixed_tex = (passes & FIXED != 0).then(|| !self.stores_to_textures(&tree.order));
         let mut loops = self.natural_loops(&tree);
         if loops.is_empty() {
             return false;
         }
+        let effects = self.effects();
+        let global_uni = self.wave_uniform_set();
+        let raw_srv_handles = self.raw_srv_heap_handles();
+        let fixed_every = (passes & FIXED != 0).then(|| !self.stores_to_buffers(&tree.order));
+        let fixed_tex = (passes & FIXED != 0).then(|| !self.stores_to_textures(&tree.order));
 
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for &b in &tree.order {
@@ -5856,8 +5871,6 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
-        let effects = self.effects();
-        let global_uni = self.wave_uniform_set();
         let mut headers: HashMap<usize, Vec<usize>> = HashMap::default();
         for &h in &tree.order {
             for &p in &tree.preds[h] {
@@ -5869,6 +5882,8 @@ impl Module {
         if headers.is_empty() {
             return false;
         }
+        let effects = self.effects();
+        let global_uni = self.wave_uniform_set();
         let mut def_block = vec![usize::MAX; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
             for &p in &blk.phis {
@@ -5976,6 +5991,10 @@ impl Module {
 
     /// Computes which SSA values are guaranteed wave-uniform across all active lanes.
     fn wave_uniform_set(&self) -> Vec<bool> {
+        self.wave_uniformity(Scope::plain(), Self::wave_uniform_set_from).1
+    }
+
+    fn wave_uniform_set_from(&self, unified: &UniformAnalysis) -> Vec<bool> {
         let mut uni = vec![false; self.insts.len()];
         let tree = (!self.blocks.is_empty()).then(|| self.dominator_tree());
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -6169,18 +6188,19 @@ impl Module {
                 _ => false,
             }
         };
-        let unified = UniformAnalysis::new(self, Scope::plain());
         for id in 0..self.insts.len() as u32 {
-            if matches!(
-                self.insts[id as usize].op,
-                Op::Bin(..)
-                    | Op::Cmp(..)
-                    | Op::Cast(..)
-                    | Op::Extract(..)
-                    | Op::Select(..)
-                    | Op::Phi(..)
-                    | Op::Call(..)
-            ) && (!unified.reached(V::Inst(id)) || unified.level(V::Inst(id)) <= Level::Wave)
+            if def_block[id as usize] != usize::MAX
+                && matches!(
+                    self.insts[id as usize].op,
+                    Op::Bin(..)
+                        | Op::Cmp(..)
+                        | Op::Cast(..)
+                        | Op::Extract(..)
+                        | Op::Select(..)
+                        | Op::Phi(..)
+                        | Op::Call(..)
+                )
+                && (!unified.reached(V::Inst(id)) || unified.level(V::Inst(id)) <= Level::Wave)
             {
                 uni[id as usize] = true;
             }
@@ -6210,10 +6230,9 @@ impl Module {
     /// and clears `nonUniformIndex` on `dx.op.createHandleFromHeap` when its index is
     /// provably wave-uniform. Wave-intrinsic uniformity is tracked strictly block-locally
     /// (and cleared on `dx.op.discard`) so uniformity inside a divergent loop cannot leak
-    /// across loop exits (ReVIctory `0a66c95`).
+    /// across loop exits.
     fn fold_uniform_wave_reads(&mut self) -> bool {
-        let uni = self.wave_uniform_set();
-        let unified = UniformAnalysis::new(self, Scope::plain());
+        let (unified, uni) = self.wave_uniformity(Scope::plain(), Self::wave_uniform_set_from);
         let admit = |local: &mut crate::det::HashSet<u32>, id: u32| {
             if !unified.reached(V::Inst(id)) || unified.defined_level(V::Inst(id)) <= Level::Wave {
                 local.insert(id);
@@ -6596,22 +6615,7 @@ impl Module {
         }
     }
 
-    /// [`FOLD`]: collapses single-block `dx.op.waveReadLaneFirst` waterfall
-    /// self-loops whose match payload is loop-invariant (pure ALU / reads) and
-    /// whose match condition compares `waveReadLaneFirst`-scalarized tuple words
-    /// against the lane's own pre-loop tuple over `>= 64` iterations.
-    fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
-        let n_blocks = self.blocks.len();
-        if n_blocks < 3 {
-            return false;
-        }
-        let effects = self.effects();
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
-        for (b, blk) in self.blocks.iter().enumerate() {
-            for &s in successors(blk.term).iter() {
-                preds[s].push(b);
-            }
-        }
+    fn operand_use_counts(&self) -> Vec<u32> {
         let mut uses = vec![0u32; self.insts.len()];
         for blk in &self.blocks {
             for &id in blk.phis.iter().chain(&blk.body) {
@@ -6625,6 +6629,34 @@ impl Module {
                 uses[c as usize] += 1;
             }
         }
+        uses
+    }
+
+    /// [`FOLD`]: collapses single-block `dx.op.waveReadLaneFirst` waterfall
+    /// self-loops whose match payload is loop-invariant (pure ALU / reads) and
+    /// whose match condition compares `waveReadLaneFirst`-scalarized tuple words
+    /// against the lane's own pre-loop tuple over `>= 64` iterations.
+    fn collapse_invariant_wave_waterfalls(&mut self) -> bool {
+        let n_blocks = self.blocks.len();
+        if n_blocks < 3 {
+            return false;
+        }
+        let has_self_loop_header = self.blocks.iter().enumerate().skip(1).any(|(b, blk)| {
+            !blk.phis.is_empty()
+                && matches!(blk.term, Some(Term::CondBr(_, t, f)) if (t == b) != (f == b))
+        });
+        if !has_self_loop_header {
+            return false;
+        }
+        let effects = self.effects();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &s in successors(blk.term).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut entry_uses: Option<Vec<u32>> = None;
+        let mut global_uni: Option<Vec<bool>> = None;
 
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut any = false;
@@ -6866,6 +6898,7 @@ impl Module {
 
             // Counter and accumulator PHIs must stay internal to `hdr`:
             // `i_phi` used only by `i_next`, `acc_m` used only by `upd_m`.
+            let uses = entry_uses.get_or_insert_with(|| self.operand_use_counts());
             if uses[i_phi as usize] != 1 || acc_phis.iter().any(|&(acc, _)| uses[acc as usize] != 1)
             {
                 continue;
@@ -6925,7 +6958,6 @@ impl Module {
 
             // Traverse operands inside `hdr` backwards from `roots`: none may
             // depend on any PHI of `hdr` or on any `Effect::Writes`/`Lanes`.
-            let global_uni = self.wave_uniform_set();
             let mut hoist_mark = vec![false; self.insts.len()];
             let mut stack = roots;
             let mut payload_ok = true;
@@ -6941,7 +6973,9 @@ impl Module {
                             && args.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
                             && !args.get(1).is_some_and(|&idx| match idx {
                                 V::Const(_) | V::Global(_) | V::Func(_) => true,
-                                V::Inst(u) => global_uni[u as usize],
+                                V::Inst(u) => {
+                                    global_uni.get_or_insert_with(|| self.wave_uniform_set())[u as usize]
+                                }
                             })
                 );
                 if matches!(self.insts[id as usize].op, Op::Phi(..))
@@ -6993,6 +7027,7 @@ impl Module {
             preds[hdr].clear();
             preds[exit_b].retain(|&p| p != hdr);
             preds[exit_b].push(pre);
+            global_uni = None;
             any = true;
         }
 
@@ -7019,10 +7054,10 @@ impl Module {
         {
             return false;
         }
-        let uni = self.wave_uniform_set();
+        let uni = std::cell::OnceCell::new();
         let is_u = |v: V| match v {
             V::Const(_) | V::Global(_) | V::Func(_) => true,
-            V::Inst(i) => uni[i as usize],
+            V::Inst(i) => uni.get_or_init(|| self.wave_uniform_set())[i as usize],
         };
         let tree = self.dominator_tree();
         let n = self.blocks.len();
@@ -9584,6 +9619,14 @@ impl Module {
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
     fn drop_unused_functions(&mut self) {
+        let placed = self.placed();
+        for (i, inst) in self.insts.iter_mut().enumerate() {
+            if !placed[i]
+                && let Op::Call(f, _) = &mut inst.op
+            {
+                *f = u32::MAX;
+            }
+        }
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -9615,9 +9658,6 @@ impl Module {
             .enumerate()
             .map(|(i, f)| (f.name.clone(), i as u32))
             .collect();
-        // Instructions that left their block keep a stale number: nothing
-        // reads them again; only remap calls still live in blocks so a later
-        // drop pass never indexes past the shortened `used` vector.
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 if let Op::Call(f, _) = &mut self.insts[i as usize].op {
@@ -9694,10 +9734,12 @@ impl Module {
                         if strip_bitcast(insts, *rhs) == strip_bitcast(insts, current)
                 )
         };
+        let placed = self.placed();
         let mut weights = crate::det::HashSet::default();
         let mut fmax_pairs: Vec<(V, V, V)> = Vec::new();
         for (i, inst) in self.insts.iter().enumerate() {
-            if let Op::Call(f, args) = &inst.op
+            if placed[i]
+                && let Op::Call(f, args) = &inst.op
                 && *f == bin_f32
                 && args.len() == 3
                 && is_i32(&self.consts, args[0], 35)
@@ -9742,7 +9784,7 @@ impl Module {
         loop {
             let before = weights.len();
             for (i, inst) in self.insts.iter().enumerate() {
-                let propagate = match &inst.op {
+                let propagate = placed[i] && match &inst.op {
                     Op::Cast(Cast::Bitcast, x) => weights.contains(x),
                     Op::Select(cond, a, b) => {
                         (weights.contains(a) && weights.contains(b))
@@ -9788,7 +9830,9 @@ impl Module {
             let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
             let mut replaced = 0usize;
             for (i, inst) in self.insts.iter().enumerate() {
-                if let Some((_, _, current)) = match_lerp_fmad(&self.insts, &self.types, &self.consts, &inst.op) {
+                if placed[i]
+                    && let Some((_, _, current)) = match_lerp_fmad(&self.insts, &self.types, &self.consts, &inst.op)
+                {
                     repl[i] = Some(current);
                     replaced += 1;
                 }
@@ -9938,6 +9982,76 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shader_with_calls_dropped_by_dead_code_elimination() -> (crate::emit::shader::Shader, [u32; 2]) {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let end = s.m.i32(4);
+        let fone = s.m.f32(1.0f32.to_bits());
+        let V::Inst(bits) = s.op(entry, "unaryBits.i32", Attr::ReadNone, s.t.i32, 31, &[one]) else { unreachable!() };
+        let V::Inst(sqrt) = s.op(entry, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[fone]) else { unreachable!() };
+        s.m.terminate(entry, Term::Br(header));
+        let iv = s.m.phi(header, s.t.i32);
+        let next = s.m.bin(header, Bin::Add, iv, one);
+        s.m.set_phi(iv, vec![(zero, entry), (next, header)]);
+        let more = s.m.cmp(header, pred::IULT, next, end);
+        s.m.terminate(header, Term::CondBr(more, header, exit));
+        s.m.terminate(exit, Term::Ret);
+        s.m.drop_dead();
+        for dead in [bits, sqrt] {
+            assert!(!s.m.placed()[dead as usize]);
+            assert!(matches!(s.m.insts[dead as usize].op, Op::Call(f, _) if f as usize >= s.m.funcs.len()));
+        }
+        (s, [bits, sqrt])
+    }
+
+    #[test]
+    fn wave_uniform_set_skips_calls_dropped_by_dead_code_elimination() {
+        let (s, dead) = shader_with_calls_dropped_by_dead_code_elimination();
+        let uni = s.m.wave_uniform_set();
+        assert_eq!(uni.len(), s.m.insts.len());
+        for id in dead {
+            assert!(!uni[id as usize]);
+        }
+        let placed = s.m.placed();
+        assert!(placed.iter().zip(&uni).any(|(&p, &u)| p && u));
+    }
+
+    #[test]
+    fn cap_rt_temporal_resolve_counts_only_lerps_still_in_a_block() {
+        use crate::emit::shader::Shader;
+        let build = || {
+            let mut s = Shader::new(false);
+            let b0 = s.entry;
+            let x = s.m.f32(1.5f32.to_bits());
+            let quarter = s.m.f32(0.25f32.to_bits());
+            let hist = s.m.f32(3.0f32.to_bits());
+            let curr = s.m.f32(2.0f32.to_bits());
+            let weight = s.op(b0, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[x, quarter]);
+            let diff = s.m.bin(b0, Bin::Sub, hist, curr);
+            let lerp = s.op(b0, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[diff, weight, curr]);
+            let V::Inst(user) = s.m.bin(b0, Bin::Add, lerp, x) else { unreachable!() };
+            s.m.terminate(b0, Term::Ret);
+            let V::Inst(lerp) = lerp else { unreachable!() };
+            (s, lerp, user, curr, x)
+        };
+        let reads_current = |s: &crate::emit::shader::Shader, user: u32, curr: V, x: V| {
+            matches!(s.m.insts[user as usize].op, Op::Bin(Bin::Add, a, b, _) if a == curr && b == x)
+        };
+        let (mut placed_only, _, user, curr, x) = build();
+        assert_eq!(placed_only.m.cap_rt_temporal_resolve(0.0), 1);
+        assert!(reads_current(&placed_only, user, curr, x));
+        let (mut with_unplaced, lerp, user, curr, x) = build();
+        let copy = with_unplaced.m.insts[lerp as usize].clone();
+        with_unplaced.m.insts.push(copy);
+        assert_eq!(with_unplaced.m.cap_rt_temporal_resolve(0.0), 1);
+        assert!(reads_current(&with_unplaced, user, curr, x));
+    }
 
     /// `main` with one block and a function of each kind of effect.
     struct Kit {

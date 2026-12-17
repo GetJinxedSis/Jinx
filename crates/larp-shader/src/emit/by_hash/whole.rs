@@ -1,5 +1,4 @@
-// Epoch 2 cliff-free set-union of OURS (36 rules incl. #2586 shadow & RT local-shadow)
-// + LC2 safe LanePairs/WaveWide (57 union minus 6 255-GPR cliff hashes = 51 rules).
+// Epoch 2 union of the original and LC2 rules, with subsequent per-shader fixes.
 // Excluded 255-GPR cliffs: f133e35efed2a48a, fa0bd10a35bfef3c, ce79e9eba7ae0348,
 // be6ce5d849d51127, 20b78ee12ecdb57d, 922e1d0ee1e19a85.
 &[
@@ -32,6 +31,8 @@
     (0xb4b0427232707598, Rule::LanePairs),
     (0xbad01f53f53248e5, Rule::LanePairs),
     (0xd7db57731ada919b, Rule::LanePairs),
+    // CSVegetationPtFxOBBGpuSpawn. One console wave, with no group memory.
+    (0xe75ab410050ae3e0, Rule::LanePairs),
     (0xf0c91b4d2578f5bf, Rule::LanePairs),
     (0xfd46520032208bed, Rule::LanePairs),
     (0x1aa247ed3653b616, Rule::LocalWaves),
@@ -52,7 +53,15 @@
     (0x294e7cdd91ebd1f1, Rule::WaveWideMade),
     (0x40bc5fd052acfdf4, Rule::WaveWideMade),
     (0x55d2bce91ec9abcc, Rule::WaveWideMade),
+    // Submerged volume transmission pass (8 x 8 x 1, one console wave per group): wave-wide
+    // reductions and march-exit tests stay whole-wave while scalar-derived march bounds are
+    // recomputed per half without LDS exchanges.
+    (0x926c46bab3b86bd6, Rule::WaveWideMade),
     (0xb7953a05b189dfc1, Rule::WaveWideMade),
+    // ptfx_CS_PreRenderSprite. The rank and allocation use the whole wave.
+    (0xc9da71da40af2e28, Rule::WaveWideMade),
     (0xd3e5b737ea7cc150, Rule::WaveWideMade),
+    // CS_Emit_Static_Cylinder. Keep the lane-zero allocation and LDS guards.
+    (0xdf3cf10a274e26ca, Rule::WaveWideMade),
     (0xf8f712930c606707, Rule::WaveWideMade),
 ]

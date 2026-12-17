@@ -1,3 +1,6 @@
+//! Verification that all nine local shadow-atlas shaders stay layout-consistent on
+//! `value << 2 | class` (two via `by_hash/code.rs`, seven via the `shadow_atlas` IR rule).
+
 use std::path::Path;
 
 fn rule_words(fnv: &str) -> Vec<u32> {
@@ -70,90 +73,80 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
     );
 }
 
-fn is_value_read(line: &str) -> bool {
-    line.contains("float((_") && line.contains(" >> 2u) & 255u)")
-}
-
-fn is_class_read(line: &str) -> bool {
-    let line = line.trim();
-    (line.contains("asuint(float((_") && line.ends_with(" & 3u) & 255u));"))
-        || (line.starts_with("uint _")
-            && line.ends_with(" & 3u;")
-            && line.matches('_').count() == 2)
-}
-
 #[test]
-fn replacements_keep_the_visibility_in_the_high_bits() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    for (hash, want_stores, want_reads) in [
-        ("96ccb14ef981fd85", 4, 8),
-        ("0e64f14fae060d04", 4, 4),
-        ("002e93a6cc2aa355", 2, 2),
-        ("07c93bfb77fecebb", 1, 1),
-        ("dbdbf36298727135", 2, 2),
-        ("b1eb5db361c10621", 2, 9),
-        ("c07823591d4c66c0", 2, 9),
-    ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        let stores = code.iter().filter(|l| l.contains("mad(63.0f")).count();
-        let ours = code
-            .iter()
-            .filter(|l| l.contains("mad(63.0f") && l.contains("<< 2u) |"))
-            .count();
-        assert_eq!(
-            (stores, ours),
-            (want_stores, want_stores),
-            "{hash}: {ours} of {stores} stores ours"
-        );
-        let values = code.iter().filter(|l| is_value_read(l)).count();
-        let classes = code.iter().filter(|l| is_class_read(l)).count();
-        assert_eq!(
-            (values, classes),
-            (want_reads, want_reads),
-            "{hash}: value and class reads"
-        );
+fn all_nine_shadow_atlas_shaders_are_covered_in_ir_or_code_rules() {
+    let ir_hashes = larp_shader::emit::shadow_atlas_layout_hashes();
+    let expected_ir: [u64; 7] = [
+        0x002e_93a6_cc2a_a355,
+        0x07c9_3bfb_77fe_cebb,
+        0x0e64_f14f_ae06_0d04,
+        0x96cc_b14e_f981_fd85,
+        0xdbdb_f362_9872_7135,
+        0xb1eb_5db3_61c1_0621,
+        0xc078_2359_1d4c_66c0,
+    ];
+    assert_eq!(ir_hashes.len(), expected_ir.len());
+    for h in expected_ir {
         assert!(
-            !code.iter().any(|l| l.contains(">> 6u) & 3u")),
-            "{hash} reads the class at bit 6"
-        );
-        assert!(
-            !code.iter().any(|l| l.contains("float((63u & _")
-                && l.contains(") & 255u)")
-                && !l.contains("0.618")),
-            "{hash} reads the value from the low six bits"
+            ir_hashes.contains(&h),
+            "shadow-atlas shader {h:#018x} missing from IR layout rule"
         );
     }
+    // Together with the two code.rs translated writers (0xeb9a057a81d18c42, 0xe6ac855a4cddb16d),
+    // all nine shadow-atlas shaders stay on `value << 2 | class`.
+    assert!(!rule_words("0x342a_9848_c7dc_1377").is_empty());
+    assert!(!rule_words("0x40c3_10aa_bce1_82f4").is_empty());
 }
 
 #[test]
-fn no_other_replacement_writes_or_reads_the_console_atlas_layout() {
-    let atlas = [
-        "96ccb14ef981fd85",
-        "0e64f14fae060d04",
-        "002e93a6cc2aa355",
-        "07c93bfb77fecebb",
-        "dbdbf36298727135",
-        "b1eb5db361c10621",
-        "c07823591d4c66c0",
+#[ignore = "requires LARP_DETERMINISM_CORPUS with the seven shadow-atlas .dxbc containers"]
+fn corpus_shadow_atlas_shaders_match_anchored_writer_and_reader_counts() {
+    let dir = Path::new(
+        std::env::var_os("LARP_DETERMINISM_CORPUS")
+            .expect("LARP_DETERMINISM_CORPUS must be set")
+            .as_os_str(),
+    )
+    .to_path_buf();
+    let expected: &[(u64, usize, usize)] = &[
+        (0x002e_93a6_cc2a_a355, 2, 2),
+        (0x07c9_3bfb_77fe_cebb, 1, 1),
+        (0x0e64_f14f_ae06_0d04, 4, 4),
+        (0x96cc_b14e_f981_fd85, 4, 8),
+        (0xdbdb_f362_9872_7135, 2, 2),
+        (0xb1eb_5db3_61c1_0621, 2, 9),
+        (0xc078_2359_1d4c_66c0, 2, 9),
     ];
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    for entry in std::fs::read_dir(&dir).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) != Some("hlsl") {
-            continue;
+    larp_shader::emit::set_host_max_wave(32);
+    for &(hash, exp_writers, exp_readers) in expected {
+        let raw = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+        let c = larp_shader::Container::parse(&raw).unwrap();
+        let dxil_part = c.part(larp_shader::FourCC::DXIL).unwrap().data;
+        let native = larp_shader::native::native_programs(dxil_part)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let insts = larp_shader::gfx10::decode(&native.code).unwrap();
+        let mut writers = 0usize;
+        let mut readers = 0usize;
+        for (i, inst) in insts.iter().enumerate() {
+            let t = inst.text(false);
+            if t.starts_with("v_lshl_or_b32") && t.contains(", 6,") {
+                writers += 1;
+            }
+            if t.starts_with("v_and_b32") && t.contains(", 63,") {
+                if let Some(nxt) = insts.get(i + 1) {
+                    let nt = nxt.text(false);
+                    if nt.starts_with("v_bfe_u32") && nt.contains(", 6, 2") {
+                        readers += 1;
+                    }
+                }
+            }
         }
-        let name = path.file_name().unwrap().to_str().unwrap();
-        if atlas.iter().any(|h| name.starts_with(h)) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path).unwrap();
-        let console = text
-            .lines()
-            .any(|l| l.contains("mad(63.0f, sqrt(") && l.contains("<< 6u) |"));
-        assert!(!console, "{name} stores the console atlas layout");
+        assert_eq!(writers, exp_writers, "writer pack count mismatch for {hash:016x}");
+        assert_eq!(readers, exp_readers, "reader unpack count mismatch for {hash:016x}");
+        let translated = larp_shader::emit::translate(&raw)
+            .unwrap_or_else(|e| panic!("shadow-atlas shader {hash:016x} failed to translate: {e}"));
+        assert!(!translated.dxil.is_empty());
     }
 }

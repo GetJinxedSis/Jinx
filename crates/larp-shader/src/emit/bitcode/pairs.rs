@@ -68,6 +68,18 @@ const BALLOT_USE: Why = "lane pairs: a ballot read other than by its dwords";
 const REDUCTION: Why = "lane pairs: a wave reduction the pairing does not combine";
 const MALFORMED: Why = "lane pairs: the paired module is not well formed";
 
+struct SharedSplit {
+    head: usize,
+    region: usize,
+    join: usize,
+    cuts: Vec<usize>,
+    carried: Vec<u32>,
+}
+
+fn rematerialized(op: &Op) -> bool {
+    matches!(op, Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Gep(..))
+}
+
 /// Immediate dominators of the graph `succ` from `root` (Cooper, Harvey and Kennedy;
 /// `usize::MAX` for nodes not reached).
 fn idoms(succ: &[Vec<usize>], root: usize) -> Vec<usize> {
@@ -362,7 +374,16 @@ impl Module {
                 }
             }
         }
-        self.memory_checked(&rpo, &head)?;
+        let unordered = self.memory_checked(&rpo, &head)?;
+        if !unordered.is_empty() {
+            let splits: Option<Vec<SharedSplit>> =
+                unordered.iter().map(|&h| self.straight_shared_region(h, join[&h], &head)).collect();
+            let Some(splits) = splits else { return Err(SHARED_IN_REGION) };
+            for split in splits {
+                self.split_at_shared_accesses(split);
+            }
+            return self.pair_lanes(counter);
+        }
 
         // The thread's two lanes and their console thread indices, at the top of the entry
         // block.
@@ -487,7 +508,7 @@ impl Module {
     /// allows `GROUP_SHARED` (addrspace 3) reads/writes/atomics outside per-lane regions, and
     /// inside per-lane regions allows reads-only, single-write, disjoint constant-place writes,
     /// or commutative no-live-reader atomic updates.
-    fn memory_checked(&self, rpo: &[usize], head: &[Option<usize>]) -> Result<(), Why> {
+    fn memory_checked(&self, rpo: &[usize], head: &[Option<usize>]) -> Result<Vec<usize>, Why> {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Access {
             Read,
@@ -650,10 +671,148 @@ impl Module {
                 }
             }
         }
-        if tallies.values().any(|t| !t.in_order()) {
-            return Err(SHARED_IN_REGION);
+        let mut unordered: Vec<usize> = tallies.iter().filter(|(_, t)| !t.in_order()).map(|(&h, _)| h).collect();
+        unordered.sort_unstable();
+        Ok(unordered)
+    }
+
+    fn shared_access(&self, i: u32) -> bool {
+        let ptr = match self.insts[i as usize].op {
+            Op::Load(p) | Op::Store(p, _) | Op::AtomicRmw(_, p, _) | Op::CmpXchg(p, ..) => p,
+            _ => return false,
+        };
+        matches!(self.types[self.type_of(ptr).0 as usize], TypeDef::Ptr(_, GROUP_SHARED))
+    }
+
+    fn straight_shared_region(&self, h: usize, j: usize, head: &[Option<usize>]) -> Option<SharedSplit> {
+        let Some(Term::CondBr(_, t, f)) = self.blocks[h].term else { return None };
+        let x = match (t == j, f == j) {
+            (true, false) => f,
+            (false, true) => t,
+            _ => return None,
+        };
+        let block = &self.blocks[x];
+        let alone = head.iter().filter(|&&o| o == Some(h)).count() == 1;
+        let straight = matches!(block.term, Some(Term::Br(to)) if to == j) && block.phis.is_empty();
+        if !alone || head[x] != Some(h) || !straight {
+            return None;
         }
-        Ok(())
+        let mut cuts = Vec::new();
+        let mut segment: HashMap<u32, usize> = HashMap::default();
+        let mut opened = false;
+        for (k, &i) in block.body.iter().enumerate() {
+            if self.shared_access(i) {
+                if opened {
+                    cuts.push(k);
+                }
+                opened = true;
+            }
+            segment.insert(i, cuts.len());
+        }
+        if cuts.is_empty() {
+            return None;
+        }
+        let before = |v: V, s: usize| match v {
+            V::Inst(d) if segment.get(&d).is_some_and(|&at| at < s) => Some(d),
+            _ => None,
+        };
+        let mut work = Vec::new();
+        for &i in &block.body {
+            for_each_operand(&self.insts[i as usize].op, |v| work.extend(before(v, segment[&i])));
+        }
+        for &p in &self.blocks[j].phis {
+            if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                work.extend(incoming.iter().filter(|&&(_, from)| from == x).filter_map(|&(v, _)| before(v, cuts.len())));
+            }
+        }
+        let mut needed: HashSet<u32> = HashSet::default();
+        while let Some(d) = work.pop() {
+            if !needed.insert(d) {
+                continue;
+            }
+            let inst = &self.insts[d as usize];
+            if rematerialized(&inst.op) {
+                for_each_operand(&inst.op, |v| work.extend(before(v, segment[&d] + 1)));
+            } else if matches!(
+                self.types[inst.ty.0 as usize],
+                TypeDef::Ptr(..) | TypeDef::Struct(..) | TypeDef::Array(..) | TypeDef::Void
+            ) {
+                return None;
+            }
+        }
+        let carried = block.body.iter().copied().filter(|i| needed.contains(i)).collect();
+        Some(SharedSplit { head: h, region: x, join: j, cuts, carried })
+    }
+
+    fn split_at_shared_accesses(&mut self, split: SharedSplit) {
+        let SharedSplit { head: h, region: x, join: j, cuts, carried } = split;
+        let Some(Term::CondBr(c, t, _)) = self.blocks[h].term else { unreachable!() };
+        let branch = |on: usize, off: usize| if t == x { Term::CondBr(c, on, off) } else { Term::CondBr(c, off, on) };
+        let mut parts = vec![x];
+        for &at in cuts.iter().rev() {
+            let rest = self.split_tail(x, at);
+            self.blocks[x].term = Some(Term::Br(rest));
+            parts.insert(1, rest);
+        }
+        let segment: HashMap<u32, usize> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(k, &part)| self.blocks[part].body.iter().map(move |&i| (i, k)))
+            .collect();
+        let last = parts.len() - 1;
+        let tail = parts[last];
+        let mut moved: HashMap<u32, V> = HashMap::default();
+        let mut skipped_from = h;
+        for (k, &part) in parts[..last].iter().enumerate() {
+            let merge = self.new_block();
+            self.blocks[part].term = Some(Term::Br(merge));
+            self.blocks[skipped_from].term = Some(branch(part, merge));
+            for &d in carried.iter().filter(|d| segment[d] == k) {
+                let ty = self.insts[d as usize].ty;
+                let value = if rematerialized(&self.insts[d as usize].op) {
+                    let mut op = self.insts[d as usize].op.clone();
+                    map_operands(&mut op, |v| {
+                        if let V::Inst(o) = *v
+                            && let Some(&m) = moved.get(&o)
+                        {
+                            *v = m;
+                        }
+                    });
+                    self.push(merge, ty, op)
+                } else {
+                    let undef = self.undef(ty);
+                    let phi = self.phi(merge, ty);
+                    self.set_phi(phi, vec![(V::Inst(d), part), (undef, skipped_from)]);
+                    phi
+                };
+                moved.insert(d, value);
+            }
+            skipped_from = merge;
+        }
+        let from_before = |v: &mut V, s: usize| {
+            if let V::Inst(o) = *v
+                && segment.get(&o).is_some_and(|&at| at < s)
+            {
+                *v = moved[&o];
+            }
+        };
+        for (k, &part) in parts.iter().enumerate().skip(1) {
+            for &i in &self.blocks[part].body {
+                map_operands(&mut self.insts[i as usize].op, |v| from_before(v, k));
+            }
+        }
+        self.blocks[skipped_from].term = Some(branch(tail, j));
+        for &id in &self.blocks[j].phis {
+            if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
+                for (v, from) in incoming.iter_mut() {
+                    if *from == tail {
+                        from_before(v, last);
+                    } else if *from == h {
+                        *from = skipped_from;
+                    }
+                }
+            }
+        }
     }
 
     fn folded_int(&self, v: V, known: Option<(V, bool)>, depth: u32) -> Option<i64> {
@@ -1177,6 +1336,7 @@ mod tests {
                 }
             }
             Op::Cmp(p, a, b) if p == pred::EQ => Some(i64::from(at_lane(m, a, lane)? == at_lane(m, b, lane)?)),
+            Op::Cmp(p, a, b) if p == pred::IULT => Some(i64::from(at_lane(m, a, lane)? < at_lane(m, b, lane)?)),
             _ => None,
         }
     }
@@ -1266,17 +1426,53 @@ mod tests {
     }
 
     #[test]
-    fn dead_lds_updates_of_different_kinds_on_one_dword_stay_refused() {
-        assert_eq!(dead_lds_updates_in_a_per_lane_branch(Rmw::UMax, 2), Err(SHARED_IN_REGION));
+    fn dead_lds_updates_of_different_kinds_on_one_dword_pair_one_update_at_a_time() {
+        assert_eq!(dead_lds_updates_in_a_per_lane_branch(Rmw::UMax, 2), Ok(()));
         assert_eq!(dead_lds_updates_in_a_per_lane_branch(Rmw::Add, 2), Ok(()), "updates of one kind commute");
         assert_eq!(dead_lds_updates_in_a_per_lane_branch(Rmw::UMax, 3), Ok(()), "updates on distinct dwords");
     }
 
     #[test]
-    fn two_returning_lds_atomics_in_one_per_lane_branch_stay_refused() {
+    fn two_returning_lds_atomics_in_one_per_lane_branch_pair_one_atomic_at_a_time() {
         let mut b = console_wave();
-        let (end, _) = guarded_counter(&mut b, 0, 2, true, false);
+        let (end, first) = guarded_counter(&mut b, 0, 2, true, false);
         b.m.terminate(end, Term::Ret);
+
+        b.m.pair_lanes(None).expect("a straight per-lane branch of two returning atomics pairs");
+
+        let atomics = in_order(&b.m, |op| matches!(op, Op::AtomicRmw(..)));
+        assert_eq!(atomics.len(), 4, "each console atomic runs once per lane of the thread");
+        assert_eq!(V::Inst(atomics[0].0), first, "the first lanes take the first atomic before anything else");
+        let blocks: HashSet<usize> = atomics.iter().map(|&(_, block)| block).collect();
+        assert_eq!(blocks.len(), 4, "every lane runs every atomic under its own branch");
+        for (k, lane_a) in [(0, true), (1, false), (2, true), (3, false)] {
+            assert_eq!(entered_at(&b.m, atomics[k].1, 0), Some(lane_a), "atomic {k} belongs to the lane in its turn");
+        }
+        for (second, own, other) in [(2, 0, 1), (3, 1, 0)] {
+            let Op::AtomicRmw(_, _, value) = b.m.insts[atomics[second].0 as usize].op else { unreachable!() };
+            let own = V::Inst(atomics[own].0);
+            assert!(value == own || reads(&b.m, value, own), "atomic {second} adds what its own lane's first atomic gave");
+            assert!(!reads(&b.m, value, V::Inst(atomics[other].0)), "atomic {second} does not add the other lane's");
+        }
+    }
+
+    #[test]
+    fn two_stores_in_a_branching_per_lane_region_stay_refused() {
+        let mut b = console_wave();
+        let m = &mut b.m;
+        let (outer, inner, join) = (m.new_block(), m.new_block(), m.new_block());
+        let (zero, k16, k8) = (m.i32(0), m.i32(16), m.i32(8));
+        let some = m.cmp(0, pred::IULT, b.lane, k16);
+        m.terminate(0, Term::CondBr(some, outer, join));
+        let ptr = m.element(outer, b.lds, b.lane);
+        m.store(outer, ptr, zero);
+        let fewer = m.cmp(outer, pred::IULT, b.lane, k8);
+        m.terminate(outer, Term::CondBr(fewer, inner, join));
+        let at = m.bin(inner, Bin::Add, b.lane, k8);
+        let ptr = m.element(inner, b.lds, at);
+        m.store(inner, ptr, zero);
+        m.terminate(inner, Term::Br(join));
+        m.terminate(join, Term::Ret);
         assert_eq!(b.m.pair_lanes(None), Err(SHARED_IN_REGION));
     }
 
@@ -1321,7 +1517,70 @@ mod tests {
     }
 
     #[test]
-    fn stores_at_places_the_branch_condition_leaves_open_stay_refused() {
-        assert_eq!(two_stores_behind_first_lane(false), Err(SHARED_IN_REGION));
+    fn stores_at_places_the_branch_condition_leaves_open_pair_one_store_at_a_time() {
+        let mut b = console_wave();
+        let m = &mut b.m;
+        let (region, join) = (m.new_block(), m.new_block());
+        let (zero, k2) = (m.i32(0), m.i32(2));
+        let first = m.cmp(0, pred::EQ, b.lane, zero);
+        let byte = m.select(0, first, b.lane, zero);
+        m.terminate(0, Term::CondBr(first, region, join));
+        let mut console = Vec::new();
+        for offset in [16, 20] {
+            let offset = m.i32(offset);
+            let at = m.bin(region, Bin::Add, byte, offset);
+            let dword = m.bin(region, Bin::LShr, at, k2);
+            let ptr = m.element(region, b.lds, dword);
+            m.store(region, ptr, zero);
+            console.push(*m.blocks[region].body.last().unwrap());
+        }
+        m.terminate(region, Term::Br(join));
+        m.terminate(join, Term::Ret);
+
+        b.m.pair_lanes(None).expect("two stores at open places in a straight per-lane branch pair");
+
+        let stores = in_order(&b.m, |op| matches!(op, Op::Store(..)));
+        assert_eq!(stores.len(), 4, "each console store runs once per lane of the thread");
+        assert_eq!([stores[0].0, stores[2].0], [console[0], console[1]], "the first lanes store in console order");
+        let blocks: HashSet<usize> = stores.iter().map(|&(_, block)| block).collect();
+        assert_eq!(blocks.len(), 4, "every lane runs every store under its own branch");
+        for (k, lane_a) in [(0, true), (1, false), (2, true), (3, false)] {
+            assert_eq!(entered_at(&b.m, stores[k].1, 0), Some(lane_a), "store {k} belongs to the lane in its turn");
+        }
+    }
+
+    #[test]
+    fn a_place_made_before_the_first_access_is_made_again_for_the_next_one_not_joined() {
+        let mut b = console_wave();
+        let m = &mut b.m;
+        let (region, join) = (m.new_block(), m.new_block());
+        let (one, k16) = (m.i32(1), m.i32(16));
+        let some = m.cmp(0, pred::IULT, b.lane, k16);
+        m.terminate(0, Term::CondBr(some, region, join));
+        let first = m.element(region, b.lds, b.lane);
+        let second = m.element(region, b.lds, k16);
+        let old = m.atomic(region, Rmw::Add, first, one);
+        m.store(region, second, old);
+        m.terminate(region, Term::Br(join));
+        m.terminate(join, Term::Ret);
+
+        b.m.pair_lanes(None).expect("a straight per-lane branch of an atomic and a store pairs");
+
+        let pointer_phis = in_order(&b.m, |op| matches!(op, Op::Phi(..)))
+            .into_iter()
+            .filter(|&(i, _)| matches!(b.m.types[b.m.insts[i as usize].ty.0 as usize], TypeDef::Ptr(..)));
+        assert_eq!(pointer_phis.count(), 0, "a group memory place is never joined from a lane that skipped it");
+        let stores = in_order(&b.m, |op| matches!(op, Op::Store(..)));
+        assert_eq!(stores.len(), 2, "each lane stores what its own atomic returned");
+        let atomics = in_order(&b.m, |op| matches!(op, Op::AtomicRmw(..)));
+        for (k, &(store, _)) in stores.iter().enumerate() {
+            let Op::Store(_, value) = b.m.insts[store as usize].op else { unreachable!() };
+            assert!(reads(&b.m, value, V::Inst(atomics[k].0)), "store {k} writes its own lane's count");
+        }
+        let accesses: Vec<bool> = in_order(&b.m, |op| matches!(op, Op::AtomicRmw(..) | Op::Store(..)))
+            .iter()
+            .map(|&(i, _)| matches!(b.m.insts[i as usize].op, Op::Store(..)))
+            .collect();
+        assert_eq!(accesses, [false, false, true, true], "both lanes count before either stores, as the console wave does");
     }
 }

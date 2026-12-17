@@ -2311,6 +2311,7 @@ pub(crate) fn host() -> Option<&'static Host> {
             Some(host)
         }
         Err(e) => {
+            larp_shader::emit::sites::set_host_rt(false, false, false);
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
             None
         }
@@ -2571,6 +2572,16 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
         let vendor_id = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+        let queries = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut rt).cast(), size_of_val(&rt) as u32)
+            .is_ok()
+            && rt.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+        larp_shader::emit::sites::set_host_rt(
+            queries,
+            crate::shader_replace::triangle_positions(),
+            native && vendor_id == Some(0x8086),
+        );
         // NVIDIA graphics stages add `USER_ZERO` to user-data rows to avoid stale root constants (#2811).
         larp_shader::emit::set_host_nvidia(vendor_id == Some(0x10de));
         // Pass the actual adapter capability through to the shader compiler.

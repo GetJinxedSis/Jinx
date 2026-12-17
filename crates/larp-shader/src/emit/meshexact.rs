@@ -102,10 +102,7 @@ pub(super) fn forced() -> bool {
 /// Runs `f` with lowerings on this thread in mode `m` (verify's second,
 /// exact lowering).
 pub(super) fn with_mode<R>(m: MeshExact, f: impl FnOnce() -> R) -> R {
-    let was = FORCE.replace(Some(m));
-    let r = f();
-    FORCE.set(was);
-    r
+    crate::with_translation_setting(&FORCE, Some(m), f)
 }
 
 /// Where the counts are and where the call goes.
@@ -355,5 +352,25 @@ mod tests {
         let (mode, unknown) = parse(Some("yes"));
         assert_eq!(mode, MeshExact::Off);
         assert_eq!(unknown.as_deref(), Some("yes"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn with_mode_restores_on_unwind() {
+        assert!(!forced());
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            with_mode(MeshExact::Live, || {
+                assert!(forced());
+                assert_eq!(mesh_exact(), MeshExact::Live);
+                panic!("meshexact unwind");
+            })
+        }));
+        assert!(r.is_err());
+        assert!(!forced());
     }
 }
