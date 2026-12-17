@@ -288,11 +288,8 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Wher
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
-    let found = match place(address, &buffer_desc(size))? {
-        Where::Placed(heap, offset) => Some((heap, offset)),
-        Where::Tiled(..) => None,
-    };
+pub(crate) fn buffer(address: usize, size: u64) -> Option<Where> {
+    let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
     }
@@ -650,8 +647,14 @@ fn ranges(tiles: &[u32]) -> TileRanges {
 
 pub(crate) fn map(resource: &ID3D12Resource, heap: &ID3D12Heap, tiles: &TileMap) -> bool {
     let Some(host) = crate::host::host() else { return false };
-    let mut count = 0u32;
-    unsafe { host.device.GetResourceTiling(resource, Some(&mut count), None, None, None, 0, std::ptr::null_mut()) };
+    let desc = unsafe { resource.GetDesc() };
+    let count = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        u32::try_from(desc.Width.div_ceil(PAGE as u64)).unwrap_or(0)
+    } else {
+        let mut c = 0u32;
+        unsafe { host.device.GetResourceTiling(resource, Some(&mut c), None, None, None, 0, std::ptr::null_mut()) };
+        c
+    };
     if !tiles.takes(count) || !hold(resource, heap) {
         COUNT[MORE_TILES].fetch_add(1, Relaxed);
         return false;
@@ -700,8 +703,22 @@ fn tiled_gate(one_heap: bool, share_pool: bool, tier: i32, amd: bool, wine: bool
     one_heap && share_pool && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !amd && !wine
 }
 
+fn alias_tiled_buffers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_TILED_BUFFERS")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: tiled buffers in shared tile heap (LARP_ALIAS_TILED_BUFFERS)");
+        on
+    })
+}
+
 fn whole_in_tiles(desc: &D3D12_RESOURCE_DESC, tier: i32) -> bool {
-    desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+    whole_in_tiles_with(desc, tier, alias_tiled_buffers())
+}
+
+fn whole_in_tiles_with(desc: &D3D12_RESOURCE_DESC, tier: i32, tiled_buffers: bool) -> bool {
+    (!tiled_buffers && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         || (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
         || (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
 }
@@ -1176,6 +1193,20 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             .map(|(_, o)| o.size)
             .sum::<u64>()
             >> 20;
+        let wholes_buf_mb: u64 = ones
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| tile_maps[i].is_none() && o.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            .map(|(_, o)| o.size)
+            .sum::<u64>()
+            >> 20;
+        let wholes_ds_mb: u64 = ones
+            .iter()
+            .enumerate()
+            .filter(|&(i, o)| tile_maps[i].is_none() && (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0)
+            .map(|(_, o)| o.size)
+            .sum::<u64>()
+            >> 20;
         let overflow_tiles: u64 = ones
             .iter()
             .enumerate()
@@ -1185,10 +1216,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         tracing::info!(
             held_mb = held >> 20,
             wholes_mb,
+            wholes_buf_mb,
+            wholes_ds_mb,
             overflow_tiles,
             overflow_mb = (overflow_tiles * PAGE as u64) >> 20,
             isolated,
             pairwise_hdr = alias_hdr_pairwise(),
+            tiled_buffers = alias_tiled_buffers(),
             "vram_audit: alias pool tiled layout breakdown"
         );
     }
@@ -1658,11 +1692,12 @@ mod tiled_tests {
         };
         let depth = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, ..color };
         let volume = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..color };
-        assert!(!whole_in_tiles(&color, tier2));
-        assert!(whole_in_tiles(&buffer_desc(1 << 20), tier3));
-        assert!(whole_in_tiles(&depth, tier3));
-        assert!(whole_in_tiles(&volume, tier2));
-        assert!(!whole_in_tiles(&volume, tier3));
+        assert!(!whole_in_tiles_with(&color, tier2, false));
+        assert!(whole_in_tiles_with(&buffer_desc(1 << 20), tier3, false));
+        assert!(!whole_in_tiles_with(&buffer_desc(1 << 20), tier3, true));
+        assert!(whole_in_tiles_with(&depth, tier3, true));
+        assert!(whole_in_tiles_with(&volume, tier2, true));
+        assert!(!whole_in_tiles_with(&volume, tier3, true));
     }
 
     #[test]

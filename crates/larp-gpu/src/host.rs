@@ -21370,7 +21370,7 @@ impl Host {
     pub(crate) fn owned_title_buffer(
         &self,
         size: u64,
-        placement: Option<(&ID3D12Heap, u64)>,
+        placement: Option<&crate::poolheap::Where>,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
@@ -21387,8 +21387,11 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: a plain buffer, with a live heap for a placed allocation.
         let made = unsafe {
-            if let Some((heap, offset)) = placement {
-                device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            if let Some(crate::poolheap::Where::Placed(heap, offset)) = placement {
+                device.CreatePlacedResource2(heap, *offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
+            } else if let Some(crate::poolheap::Where::Tiled(..)) = placement {
+                let reserved = crate::poolheap::reserved_desc(&crate::poolheap::buffer_desc(size));
+                device.CreateReservedResource2(&reserved, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None::<&ID3D12ProtectedResourceSession>, None, &mut buffer)
             } else {
                 crate::made::at("card buffer", size);
                 MADE[4].fetch_add(1, Ordering::Relaxed);
