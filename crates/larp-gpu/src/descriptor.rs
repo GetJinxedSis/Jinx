@@ -2514,11 +2514,13 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     staged_from_u32(read_record::<8>(handle))
 }
 
+#[inline]
 pub(crate) fn staged_from_words(words: [u64; 4]) -> Option<Record> {
     // SAFETY: both arrays are 32 bytes with every bit pattern valid.
     staged_from_u32(unsafe { std::mem::transmute::<[u64; 4], [u32; 8]>(words) })
 }
 
+#[inline]
 fn staged_from_u32([tag, i, generation, a, b, c, d, e]: [u32; 8]) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
