@@ -290,9 +290,10 @@ pub(super) fn idle_lds_reads(c: &Container) -> bool {
 }
 
 /// Opaque RT reflection denoiser shaders (`LARP_RR_RT_BLEND`, rickestrickster/larp v1.3.0-rr-release).
-pub const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = 0x7188_3e40_620a_567a;
-pub const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = 0x6338_1c32_50b2_87fa;
-pub const RT_OPAQUE_SPATIAL_FILTER: u64 = 0xff6f_df23_ce0b_9048;
+const RT_OPAQUE: [u64; 3] = include!("by_hash/rt_opaque.rs");
+pub const RT_OPAQUE_TEMPORAL_RESOLVE: u64 = RT_OPAQUE[0];
+pub const RT_OPAQUE_SPATIAL_FILTER_STD: u64 = RT_OPAQUE[1];
+pub const RT_OPAQUE_SPATIAL_FILTER: u64 = RT_OPAQUE[2];
 
 /// Parses `LARP_RR_RT_BLEND`:
 /// - `"0"` / `"raw"` / `"bypass"` -> `Some(0.0)` (1-frame raw temporal resolve + spatial filter bypass)
@@ -380,15 +381,36 @@ fn rt_spatial_filter_bypass_of(h: u64) -> bool {
 /// IR-level denoiser bypass runs instead of any pre-baked non-bypassed replacement `.dxil`.
 pub fn rr_rt_blend_excluded_hashes_for(cap: Option<f32>) -> &'static [&'static str] {
     match cap {
-        Some(c) if c <= 0.0 => &[
-            "71883e40620a567a",
-            "63381c3250b287fa",
-            "ff6fdf23ce0b9048",
-        ],
-        Some(_) => &["71883e40620a567a"],
+        Some(c) if c <= 0.0 => &RT_OPAQUE_HEX,
+        Some(_) => &RT_OPAQUE_HEX[..1],
         None => &[],
     }
 }
+
+const fn hex16(h: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        let nibble = ((h >> (60 - 4 * i)) & 0xf) as u8;
+        out[i] = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+        i += 1;
+    }
+    out
+}
+
+const fn ascii(bytes: &'static [u8; 16]) -> &'static str {
+    match core::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(_) => panic!("hex digits are ascii"),
+    }
+}
+
+static RT_OPAQUE_HEX_BYTES: [[u8; 16]; 3] = [hex16(RT_OPAQUE[0]), hex16(RT_OPAQUE[1]), hex16(RT_OPAQUE[2])];
+static RT_OPAQUE_HEX: [&str; 3] = [
+    ascii(&RT_OPAQUE_HEX_BYTES[0]),
+    ascii(&RT_OPAQUE_HEX_BYTES[1]),
+    ascii(&RT_OPAQUE_HEX_BYTES[2]),
+];
 
 /// Active `shader-replace/` exclusions for the current `LARP_RR_RT_BLEND` setting.
 pub fn rr_rt_blend_excluded_hashes() -> &'static [&'static str] {
@@ -400,14 +422,14 @@ fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
     if h == RT_OPAQUE_TEMPORAL_RESOLVE
         && let Some(c) = cap
     {
-        f.u64(0x5252_5f42_4c45_4e44);
+        f.u64(RR_TEMPORAL_TAG);
         f.u32(c.to_bits());
         any = true;
     }
     if matches!(h, RT_OPAQUE_SPATIAL_FILTER_STD | RT_OPAQUE_SPATIAL_FILTER)
         && cap.is_some_and(|c| c <= 0.0)
     {
-        f.u64(0x5252_5f53_5041_5449);
+        f.u64(RR_SPATIAL_TAG);
         any = true;
     }
     any
@@ -415,68 +437,7 @@ fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
 
 /// The programs whose legacy multiplies are translated soundly ([`super::with_sound_legacy_muls`]):
 /// the ray traced reflection and lighting denoisers and the bloom and corona passes.
-const SOUND_LEGACY_MULS: &[u64] = &[
-    0x488b12f581b37bfc,
-    0xdf5831eb7400953d,
-    0x53f242cb822600f4,
-    0xefb3e6d88a347c60,
-    0xca51795af843817e,
-    0x3e55d5ea47dbcfb1,
-    0xc256ba4a5ae07ebe,
-    0x58eaf4a171102e0a,
-    0x773e5dd5d74eba77,
-    0xe57ca0144ecd8f70,
-    0xb8b848e6fed7f700,
-    0xd101b70715dbf2ce,
-    0xdce085c07b9414b6,
-    0x2d16a9b30ad8b6bb,
-    0xb92705a8d54e0bdc,
-    0x349b369241a4a2c0,
-    0x6fad2980c2774c90,
-    0xff6fdf23ce0b9048,
-    0x63381c3250b287fa,
-    0x6547aeeef562cc81,
-    0x34992f2b65a789a5,
-    0x71883e40620a567a,
-    0x9a33a94e28209a2f,
-    0x81c535cf85fd9fd5,
-    0x4031c6c05fa7ec48,
-    0x1069ceb574bc92ca,
-    0x441c0b3940ddfa2d,
-    0x5964b734c70b91eb,
-    0xac0a990d1e4100f9,
-    0x16a299aaa23d8bfb,
-    0x2f0101814913d7df,
-    0x03546d9c50d82518,
-    0x559fb027c6d5b1db,
-    0x2c3592e9bbad543f,
-    0x5053352ac4370ca1,
-    0x2fc5d11ece80c884,
-    0x8cb27ccf2d50c606,
-    0x51b2cf55e244b3f5,
-    0x24da8a76ee9d2bda,
-    0xa1f08b8b7d514a39,
-    0xaa234683ca380edb,
-    // Additional bloom, spatial-filter and screen-probe passes with
-    // loaded zero factors and potentially infinite HDR operands.
-    0x93cbd0fbe56c13e3,
-    0x78f54f95839e3adf,
-    0x84cab312955c0693,
-    0x0b922bb75dab88ed,
-    0x17e736204a05a105,
-    0x2da4beb386509b77,
-    // Shadow-mask generation, shadow-mask denoising, and RT spatial/temporal
-    // filter passes whose legacy zero products must stay guarded under FLM3.
-    0x0a5ecfee6b79e13b, // CS_GenerateShadowMasks_HairOnly
-    0x0ea6fac38d096770, // CS_DenoiseShadowMaskLDSPacked
-    0x27eda70a9b51b1b7, // CS_Primary_SpatialFilter
-    0x34fb51b8a0312e82, // CS_ScreenProbes_TemporalResolve_ReflectiveCaustics
-    0x5cf00dc39042edaf, // CS_GenerateShadowMasks_Checkerboard_NoHair
-    0xc89f7bd38af4f529, // CS_SceneColorTemporalResolveDualOutputDOFAware
-    // Global illumination final gather passes.
-    0x2dc364df5d3278b8, // FinalGather_0_1_1_0
-    0x940c2635dc1312f4, // FinalGather_1_1_1_0
-];
+const SOUND_LEGACY_MULS: &[u64] = include!("by_hash/sound_legacy_muls.rs");
 
 /// Whether the program in `c` is one of [`SOUND_LEGACY_MULS`].
 pub(super) fn sound_legacy_muls(c: &Container) -> bool {
@@ -487,8 +448,8 @@ fn sound_legacy_muls_of(h: u64) -> bool {
     SOUND_LEGACY_MULS.contains(&h)
 }
 
-fn feed_sound_legacy_muls(h: u64, f: &mut Feed) -> bool {
-    let on = sound_legacy_muls_of(h);
+fn feed_sound_legacy_muls(table: &[u64], h: u64, f: &mut Feed) -> bool {
+    let on = table.contains(&h);
     if on {
         f.u64(14);
     }
@@ -585,6 +546,47 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// bounds and D3D12 gives zero past it, as the console's range check does.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs of one console wave per group whose waterfall loops read a lane of a value by each
+/// lane's own index (`lower::snapshot_reads`): every thread stores the value to a snapshot in
+/// LDS where every lane runs, the group meets, and each read is a load of the snapshot at the
+/// lane read.
+const SNAPSHOT_LANE_READS: &[u64] = include!("by_hash/snapshot_lane_reads.rs");
+
+/// Newly-translated local shadow-atlas shaders whose byte layout is rewritten in IR from
+/// `class << 6 | value` to `value << 2 | class` so all nine shadow-atlas shaders stay
+/// layout-consistent with the two `code.rs` translated writers (0xeb9a057a81d18c42,
+/// 0xe6ac855a4cddb16d).
+const SHADOW_ATLAS_LAYOUT: &[u64] = &[
+    0x002e_93a6_cc2a_a355,
+    0x07c9_3bfb_77fe_cebb,
+    0x0e64_f14f_ae06_0d04,
+    0x96cc_b14e_f981_fd85,
+    0xdbdb_f362_9872_7135,
+    0xb1eb_5db3_61c1_0621,
+    0xc078_2359_1d4c_66c0,
+];
+
+/// Submerged volume transmission compute pass that partitions 3D volume XY columns by dispatch
+/// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
+const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
+
+/// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
+/// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
+const DECAL_FINITE_MATH: &[(u64, u8)] = &[
+    (0xb968_8048_2a17_f632, 1),
+    (0xc418_3d3c_bee2_8e8e, 2),
+];
+
+/// The seven shadow-atlas hashes rewritten in IR (`value << 2 | class`).
+pub fn shadow_atlas_layout_hashes() -> &'static [u64] {
+    SHADOW_ATLAS_LAYOUT
+}
+
+/// The submerged volume transmission hash whose 3D stores are partitioned per dispatch group.
+pub fn submerged_volume_columns_hash() -> u64 {
+    SUBMERGED_VOLUME_COLUMNS
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -610,6 +612,14 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`SNAPSHOT_LANE_READS`].
+    pub snapshots: bool,
+    /// [`SHADOW_ATLAS_LAYOUT`]: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
+    pub shadow_atlas: bool,
+    /// [`SUBMERGED_VOLUME_COLUMNS`]: partition 3D volume XY columns by dispatch group.
+    pub submerged_volume_columns: bool,
+    /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
+    pub decal_finite_math: u8,
 }
 
 /// The lowering details of the program in `c`.
@@ -630,8 +640,15 @@ fn lowering_of(h: u64) -> Lowering {
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        uint_buffer: matches!(
+            h,
+            0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272 | 0xeae3498e6553afa8 | 0xb8f3f7979d6bbc50
+        )
             .then_some((4, 480)),
+        snapshots: SNAPSHOT_LANE_READS.contains(&h),
+        shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
+        submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
+        decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
     }
 }
 
@@ -650,6 +667,10 @@ thread_local! {
             rounded_points: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            snapshots: false,
+            shadow_atlas: false,
+            submerged_volume_columns: false,
+            decal_finite_math: 0,
         }) };
 }
 
@@ -693,36 +714,20 @@ pub(super) fn stripped_gone(c: &Container) -> bool {
 /// Programs of [`STRIPPED_GONE`] whose stripped forms can leave out the cautious half of the
 /// stall guard (`ir::loops_open`) when opted in via `LARP_TILED_SHADOWS_OPEN=1`: all 10 tiled
 /// shadow programs (including `CS_ShadowRenderTiledCascades`, larp-rt-ultra 2.0).
-pub(super) const LOOPS_OPEN: &[u64] = &[
-    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    0xf133e35efed2a48a, // CS_ShadowRenderTiledCascadesAlphaCBPPPC
-    0x20b78ee12ecdb57d, // CS_ShadowRenderTiledCascadesCBPPPC
-    0xce79e9eba7ae0348, // CS_ShadowRenderTiledCascadesPPPC
-    0xfa0bd10a35bfef3c, // CS_ShadowRenderTiledMiscAlphaPPPC
-    0x922e1d0ee1e19a85, // CS_ShadowRenderTiledCascadesAlphaCB
-    0xbe6ce5d849d51127, // CS_ShadowRenderTiledCascadesCB
-    0x191ecaed66eea3b1, // CS_ShadowRenderTiledCascades (larp-rt-ultra 2.0)
-];
+pub(super) const LOOPS_OPEN: &[u64] = include!("by_hash/loops_open.rs");
 
-/// The four tiled hair shadow programs (`LARP_HAIR_SHADOWS=stripped|guarded|pairs|larpcity`).
-const HAIR_SHADOWS: &[u64] = &[
-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
-    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
-];
+/// The four tiled hair shadow programs (`LARP_HAIR_SHADOWS=stripped|guarded|pairs`).
+const HAIR_SHADOWS: &[u64] = include!("by_hash/hair_shadows.rs");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HairShadows {
-    /// Follow the default tiled-shadow policy (stripped or larpcity on NVIDIA Windows).
+    /// Follow the default tiled-shadow policy (stripped or lane-pairs on NVIDIA Windows).
     Default,
     /// `stripped`: force stripped form (respecting `LARP_TILED_SHADOWS_OPEN`).
     Stripped,
     /// `guarded`: stripped with the full stall guard kept.
     Guarded,
-    /// `pairs` / `larpcity`: two console lanes per host thread (whole console wave).
+    /// `pairs`: two console lanes per host thread (whole console wave).
     Pairs,
 }
 
@@ -735,7 +740,7 @@ fn hair_shadows() -> HairShadows {
         {
             Ok("stripped") => HairShadows::Stripped,
             Ok("guarded") => HairShadows::Guarded,
-            Ok("pairs" | "larpcity") => HairShadows::Pairs,
+            Ok("pairs") => HairShadows::Pairs,
             _ => HairShadows::Default,
         }
     })
@@ -764,7 +769,7 @@ fn stripped_gone_of(h: u64) -> bool {
             HairShadows::Default => {}
         }
     }
-    if tiled_shadow_larpcity() && TILED_SHADOW_LARPCITY.contains(&h) {
+    if tiled_shadow_pairs() && TILED_SHADOW_PAIRS.contains(&h) {
         return false;
     }
     STRIPPED_GONE.contains(&h)
@@ -779,9 +784,9 @@ pub fn set_host_nvidia_windows(on: bool) {
     HOST_NVIDIA_WINDOWS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// `LARP_TILED_SHADOWS` (read once): unset or `default` takes `larpcity` on an NVIDIA card on
+/// `LARP_TILED_SHADOWS` (read once): unset or `default` selects lane-pair mode on an NVIDIA card on
 /// native Windows (clears 16x16 shadow stair-stepping on RTX 40/50 without affecting Wine/AMD),
-/// `stripped` forces the stripped forms anywhere, and `larpcity` enables them anywhere.
+/// `stripped` forces the stripped forms anywhere, and lane-pair mode enables them anywhere.
 fn tiled_shadows_mode() -> &'static str {
     static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     MODE.get_or_init(|| {
@@ -797,32 +802,20 @@ fn tiled_shadows_mode() -> &'static str {
 
 fn tiled_shadows_mode_for(asked: String, nvidia_windows: bool) -> String {
     match asked.as_str() {
-        "" | "default" if nvidia_windows => "larpcity".to_owned(),
+        "" | "default" if nvidia_windows => "pairs".to_owned(),
         "" | "default" => String::new(),
         _ => asked,
     }
 }
 
-fn tiled_shadow_larpcity() -> bool {
-    matches!(tiled_shadows_mode(), "larpcity" | "all" | "pairs")
+fn tiled_shadow_pairs() -> bool {
+    matches!(tiled_shadows_mode(), "all" | "pairs")
 }
 
 /// Tiled shadow programs (no LDS, no `s_barrier`, no cross-lane value moves) whose stripped forms
 /// leave 16x16 stair-step blocks on native Windows NVIDIA cards (RTX 40/50); running them as lane
-/// pairs removes the blocks (`R16 b89833a` / LarpCity #2586).
-const TILED_SHADOW_LARPCITY: &[u64] = &[
-    0x65de113e23fa4fdd, // CS_ShadowRenderTiledMisc
-    0x466ec41d3f9d24c0, // CS_ShadowRenderTiledMiscPPPC
-    0x56f3bf2d9388e5a7, // CS_ShadowRenderTiledMiscCBPPPC
-    0x31d703207b51549a, // CS_ShadowRenderTiledMiscAlpha
-    0x240cb516c1af0bc3, // CS_ShadowRenderTiledMiscHair
-    0x1d44a723bdebbf27, // CS_ShadowRenderTiledMiscHairAlpha
-    0xb4b0427232707598, // CS_ShadowRenderTiledMiscHairPPPC
-    0xabd7a22106898c66, // CS_ShadowRenderTiledMiscHairAlphaPPPC
-    0xab5455fc6abb804f, // CS_ShadowRenderTiledCascadesAlpha
-    0xd7db57731ada919b, // CS_ShadowRenderTiledCascadesAlphaPPPC
-    0x804b342cb4b9d1e9, // CS_ShadowRenderTiledMiscCB
-];
+/// pairs removes the blocks.
+const TILED_SHADOW_PAIRS: &[u64] = include!("by_hash/tiled_shadow_pairs.rs");
 
 /// The hash `c` is known by, as a number (its 16 hex digits).
 pub(super) fn hash(c: &Container) -> u64 {
@@ -846,7 +839,7 @@ fn nvidia_pairs(nvidia: bool, tiled_shadows: &str) -> bool {
     nvidia && tiled_shadows != "stripped"
 }
 
-const CASCADES_ALPHA_CB: u64 = 0x922e_1d0e_e1e1_9a85;
+const CASCADES_ALPHA_CB: u64 = include!("by_hash/cascades_alpha_cb.rs");
 
 fn rule_for_host(h: u64, nvidia_pairs: bool) -> Option<Rule> {
     if h == CASCADES_ALPHA_CB && nvidia_pairs {
@@ -859,10 +852,75 @@ fn rule_for_host(h: u64, nvidia_pairs: bool) -> Option<Rule> {
             HairShadows::Default => {}
         }
     }
-    if tiled_shadow_larpcity() && TILED_SHADOW_LARPCITY.contains(&h) {
+    if tiled_shadow_pairs() && TILED_SHADOW_PAIRS.contains(&h) {
         return Some(Rule::LanePairs);
     }
+    if tiled_shadows_mode() == "stripped" && stripped_tiled_shadow(h) {
+        return None;
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
+}
+
+const SHADOW_RENDER_TILED_CASCADES: u64 = 0x191e_caed_66ee_a3b1;
+
+fn stripped_tiled_shadow(h: u64) -> bool {
+    h == SHADOW_RENDER_TILED_CASCADES || TILED_SHADOW_PAIRS.contains(&h)
+}
+
+// CS_TemporalResolve2_Water. Adapted from upstream community
+// shader-translator contributors (GPL-3.0-or-later). The two five-tap
+// fallback searches omit the depth-guided taps' ray-ID check. These are
+// byte offsets in this exact program.
+const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
+const WATER_FALLBACK_LOADS: &[usize] = &[
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
+    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+];
+// (root table slot, dword in the table), as returned by Lower::table_place.
+const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
+const WATER_RAY_ID: (u8, u32) = (1, 6 * 8);
+// The center and all 85 guided neighbors mask bit 29 before accepting
+// radiance (first v_and_b32 at 0x5f8). The no-ray sentinel also sets it.
+pub(super) const WATER_REJECT_BIT: u32 = 1 << 29;
+const WATER_FALLBACK_TAG: u64 = 15;
+
+pub(super) fn water_ray_load(hash: u64, place: Option<(u8, u32)>) -> bool {
+    hash == WATER_RESOLVE && place == Some(WATER_RAY_ID)
+}
+
+pub(super) fn water_fallback_load(hash: u64, offset: usize) -> bool {
+    hash == WATER_RESOLVE && WATER_FALLBACK_LOADS.contains(&offset)
+}
+
+/// Reuse the ray ID only if the same table already supplies its texture SRV.
+pub(super) fn water_ray_view(
+    radiance: Option<(u8, u32)>,
+    user_data: u8,
+    used: &[crate::UsedResource],
+) -> Option<(u8, u32)> {
+    (radiance == Some(WATER_RADIANCE)
+        && used.iter().any(|u| {
+            u.root == crate::RootType::Table
+                && u.kind == crate::ResourceType::Srv
+                && u.user_data == user_data
+                && (u.slot, u.table_offset_dwords) == WATER_RAY_ID
+                && u.dwords == 8
+        }))
+    .then_some(WATER_RAY_ID)
+}
+
+fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
+    if hash != WATER_RESOLVE {
+        return false;
+    }
+    f.u64(WATER_FALLBACK_TAG);
+    f.u32(WATER_REJECT_BIT);
+    for (slot, dword) in [WATER_RADIANCE, WATER_RAY_ID] {
+        f.u8(slot);
+        f.u32(dword);
+    }
+    f.list(WATER_FALLBACK_LOADS, |f, &offset| f.usize(offset));
+    true
 }
 
 /// [`rules_for`] of a program no table names.
@@ -870,7 +928,7 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 
 /// The rules by hash that apply to the program in `container`, as one digest of their values
 /// (not of their source text, so that a comment or the order of a table's entries changes
-/// nothing): what each lookup above gives for it, the same lookups [`super::translate`]
+/// nothing): the scoped root and descriptor overrides, what each lookup above gives for it, the same lookups [`super::translate`]
 /// consults, and the [`super::sites`] entry ([`super::sites::feed`]), each in a canonical
 /// encoding behind a tag of its own; [`NO_RULES`] when none applies. The shader cache keys
 /// each translation on it (`larp-gpu` `shader_cache`), and the tables' data files
@@ -878,6 +936,110 @@ pub const NO_RULES: [u8; 32] = [0; 32];
 /// entry edited, added or removed changes the key of the programs it applies to and of no
 /// other. What an entry's fields mean is this file's and the lowering's code, which are.
 pub fn rules_for(container: &[u8]) -> [u8; 32] {
+    rules_for_in(container, SOUND_LEGACY_MULS)
+}
+
+const WIDE_JOINS_TAG: u64 = 40;
+const RR_TEMPORAL_TAG: u64 = 0x5252_5f42_4c45_4e44;
+const RR_SPATIAL_TAG: u64 = 0x5252_5f53_5041_5449;
+const RT_PROCEDURAL_TAG: u64 = 44;
+const RT_POSITIONS_6_10_TAG: u64 = 45;
+const RT_COMMITTED_GUARD_TAG: u64 = 46;
+const SCOPED_TAG: u64 = 0x7363_6f70_6564_7631;
+const OVERRIDE_TAG: u64 = 0x6f76_6572_7269_6431;
+const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
+const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
+/// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
+#[cfg(test)]
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21];
+
+#[cfg(test)]
+const TOP_LEVEL_TAGS: &[u64] = &[
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    11,
+    12,
+    13,
+    14,
+    41,
+    42,
+    43,
+    WATER_FALLBACK_TAG,
+    30,
+    WIDE_JOINS_TAG,
+    RR_TEMPORAL_TAG,
+    RR_SPATIAL_TAG,
+    RT_PROCEDURAL_TAG,
+    RT_POSITIONS_6_10_TAG,
+    RT_COMMITTED_GUARD_TAG,
+    SCOPED_TAG,
+    OVERRIDE_TAG,
+];
+
+fn scoped_gates(
+    program: Option<&crate::NativeProgram>,
+    features: crate::gfx10::Features,
+    h: u64,
+    sited: bool,
+) -> [(&'static str, bool); 11] {
+    let all = program.is_none() || sited;
+    let ms = program.is_none_or(|p| p.stage == crate::HwStage::Ms || matches!(p.io, crate::native::StageIo::Ms(_)));
+    let cs64 = program.is_none_or(|p| matches!(p.io, crate::native::StageIo::Cs(_)) && p.wave64);
+    let wave32_cs64 = cs64 && (super::lower::host_max_wave() == 0 || super::lower::host_uses_wave32());
+    [
+        ("emit/hdr_join.rs", all || super::hdr_join::needs_layer_constants(h) || super::hdr_join::finite_composite(h)),
+        ("emit/join.rs", all || super::hdr_join::cache_tag(h) == Some(41)),
+        ("emit/alike.rs", all || lowering_of(h).alike),
+        ("emit/bitcode/mesh_fold.rs", all || ms),
+        ("emit/bitcode/opt/mesh_fold_v2.rs", all || ms),
+        ("emit/exchanges.rs", all || wave32_cs64),
+        ("emit/intersect.rs", all || features.bvh),
+        ("emit/lower/perm.rs", all || features.perm_or_movrel),
+        ("emit/own_bits.rs", all || cs64),
+        ("emit/rayquery.rs", all),
+        ("emit/sites.rs", all),
+    ]
+}
+
+fn scoped_digest(name: &str) -> [u8; 32] {
+    crate::SCOPED_DIGESTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or([0xff; 32], |(_, d)| *d)
+}
+
+fn feed_scoped(gates: &[(&'static str, bool)], f: &mut Feed) -> bool {
+    let open: Vec<&str> = gates.iter().filter(|(_, on)| *on).map(|(n, _)| *n).collect();
+    if open.is_empty() {
+        return false;
+    }
+    f.u64(SCOPED_TAG);
+    f.bytes(SCOPED_DOMAIN);
+    f.list(&open, |f, name| {
+        f.bytes(name.as_bytes());
+        f.bytes(&scoped_digest(name));
+    });
+    true
+}
+
+fn feed_override(tv: Option<tune_table::ShaderTuneVec>, f: &mut Feed) -> bool {
+    let Some(tv) = tv else {
+        return false;
+    };
+    f.u64(OVERRIDE_TAG);
+    f.bytes(OVERRIDE_DOMAIN);
+    tv.feed(f);
+    true
+}
+
+fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
     let Ok(c) = Container::parse(container) else {
         return NO_RULES;
     };
@@ -945,6 +1107,10 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             rounded_points,
             bounded_scalar_reads,
             uint_buffer,
+            snapshots,
+            shadow_atlas,
+            submerged_volume_columns,
+            decal_finite_math,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -971,6 +1137,22 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(10);
         }
+        if snapshots {
+            f.u64(18);
+        }
+        if shadow_atlas {
+            f.u64(19);
+            f.u32(0);
+        }
+        if submerged_volume_columns {
+            f.u64(20);
+            f.u32(0);
+        }
+        if decal_finite_math != 0 {
+            f.u64(21);
+            f.u32(1);
+            f.u8(decal_finite_math);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -989,11 +1171,31 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         f.u64(13);
         any = true;
     }
-    any |= feed_sound_legacy_muls(h, &mut f);
+    any |= feed_sound_legacy_muls(sound_legacy_muls, h, &mut f);
+    any |= feed_water_fallback(&mut f, h);
     // (tag 7)
-    any |= super::sites::feed(h, &mut f);
+    let sited = super::sites::feed(h, &mut f);
+    if sited {
+        f.u64(RT_PROCEDURAL_TAG);
+        f.bool(super::sites::skip_procedural());
+        if super::sites::triangle_positions_6_10() && super::sites::has_extended_fields(h) {
+            f.u64(RT_POSITIONS_6_10_TAG);
+        }
+        if super::sites::committed_guard() {
+            f.u64(RT_COMMITTED_GUARD_TAG);
+        }
+    }
+    any |= sited;
     if let Some(p) = program.as_ref() {
         any |= feed_translator_toggles(&c, p, &mut f);
+    }
+    let root_overrides = super::root_translation_overrides();
+    if root_overrides.iter().any(Option::is_some) {
+        f.u64(30);
+        for value in root_overrides {
+            f.u64(value.map_or(0, |on| if on { 2 } else { 1 }));
+        }
+        any = true;
     }
     // (tag 12: Cache: PARTIAL per-hash ShaderTuneVec)
     if let Some(tv) = tune_table::tune_for(h) {
@@ -1001,6 +1203,26 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_rr_rt_blend(h, rr_rt_blend(), &mut f);
+    if super::lower::wide_joins_switch() == 1 && super::lower::WIDE_JOIN_PROGRAMS.contains(&h) {
+        f.u64(WIDE_JOINS_TAG);
+        any = true;
+    }
+    let features = program.as_ref().map_or(crate::gfx10::Features::ALL, |p| {
+        let (code, patched) = (crate::gfx10::scan_features(&p.code), crate::gfx10::scan_features(&p.patched_code()));
+        crate::gfx10::Features {
+            bvh: code.bvh || patched.bvh,
+            perm_or_movrel: code.perm_or_movrel || patched.perm_or_movrel,
+        }
+    });
+    any |= feed_scoped(&scoped_gates(program.as_ref(), features, h, sited), &mut f);
+    any |= feed_override(tune_table::override_for(h), &mut f);
+    if let Some(tag) = super::hdr_join::cache_tag(h) {
+        f.u64(tag);
+        if tag == 41 {
+            f.list(super::hdr_join::digest(), |f, &b| f.u64(u64::from(b)));
+        }
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -1210,6 +1432,11 @@ impl Feed {
         self.u64(u64::from(v));
     }
 
+    pub(super) fn bytes(&mut self, v: &[u8]) {
+        self.usize(v.len());
+        self.0.update(v);
+    }
+
     pub(super) fn reg(&mut self, r: Reg) {
         match r {
             Reg::S(n) => {
@@ -1259,8 +1486,8 @@ mod tests {
                 "stripped"
             );
             assert_eq!(
-                tiled_shadows_mode_for("larpcity".to_owned(), nvidia_windows),
-                "larpcity"
+                tiled_shadows_mode_for("pairs".to_owned(), nvidia_windows),
+                "pairs"
             );
             assert_eq!(
                 tiled_shadows_mode_for(String::new(), nvidia_windows).is_empty(),
@@ -1269,13 +1496,106 @@ mod tests {
         }
         assert_eq!(
             tiled_shadows_mode_for("default".to_owned(), true),
-            "larpcity"
+            "pairs"
         );
         assert!(tiled_shadows_mode_for("default".to_owned(), false).is_empty());
         assert!(!nvidia_pairs(true, "stripped"));
         assert!(nvidia_pairs(true, ""));
-        assert!(nvidia_pairs(true, "larpcity"));
+        assert!(nvidia_pairs(true, "pairs"));
         assert!(!nvidia_pairs(false, ""));
+    }
+
+    const TILED_SHADOW_RULES_CHILD: &str = "LARP_TILED_SHADOW_RULES_CHILD";
+
+    fn stripped_tiled_shadows() -> impl Iterator<Item = u64> {
+        TILED_SHADOW_PAIRS
+            .iter()
+            .copied()
+            .chain([SHADOW_RENDER_TILED_CASCADES])
+    }
+
+    #[test]
+    fn stripped_tiled_shadows_keep_their_whole_lane_pairs_entries() {
+        assert_eq!(stripped_tiled_shadows().count(), 12);
+        assert!(!TILED_SHADOW_PAIRS.contains(&SHADOW_RENDER_TILED_CASCADES));
+        for h in stripped_tiled_shadows() {
+            assert!(stripped_tiled_shadow(h), "{h:016x}");
+            assert_eq!(
+                WHOLE.iter().find(|e| e.0 == h).map(|e| e.1),
+                Some(Rule::LanePairs),
+                "{h:016x}"
+            );
+            assert!(STRIPPED_GONE.contains(&h), "{h:016x}");
+            assert!(tune_table::tune_for(h).is_none(), "{h:016x}");
+        }
+        assert!(HAIR_SHADOWS.iter().all(|&h| stripped_tiled_shadow(h)));
+        assert!(!stripped_tiled_shadow(CASCADES_ALPHA_CB));
+    }
+
+    fn check_tiled_shadow_rules(case: &str) {
+        let parts: Vec<&str> = case.split(',').collect();
+        let [host, tiled, hair] = <[&str; 3]>::try_from(parts).expect(case);
+        set_host_nvidia_windows(host == "nvw");
+        for h in stripped_tiled_shadows() {
+            let hair_program = HAIR_SHADOWS.contains(&h);
+            let pairs = if hair_program { hair } else { tiled } == "1";
+            assert_eq!(
+                rule_of(h),
+                pairs.then_some(Rule::LanePairs),
+                "{case}: {h:016x}"
+            );
+            if !pairs {
+                assert!(stripped_gone_of(h), "{case}: {h:016x}");
+            }
+        }
+        assert!(stripped_gone_of(SHADOW_RENDER_TILED_CASCADES), "{case}");
+    }
+
+    #[test]
+    fn tiled_shadow_rules_follow_their_switches() {
+        if let Ok(case) = std::env::var(TILED_SHADOW_RULES_CHILD) {
+            check_tiled_shadow_rules(&case);
+            return;
+        }
+        let name = concat!(module_path!(), "::tiled_shadow_rules_follow_their_switches");
+        let name = name.split_once("::").map_or(name, |(_, rest)| rest);
+        let cases: [(&str, Option<&str>, Option<&str>, &str); 12] = [
+            ("nvw", None, None, "1,1"),
+            ("nvw", Some("default"), None, "1,1"),
+            ("nvw", Some("pairs"), None, "1,1"),
+            ("nvw", Some("stripped"), None, "0,0"),
+            ("nvw", Some(" Stripped "), None, "0,0"),
+            ("other", None, None, "1,1"),
+            ("other", Some("default"), None, "1,1"),
+            ("other", Some("pairs"), None, "1,1"),
+            ("other", Some("all"), None, "1,1"),
+            ("other", Some("stripped"), None, "0,0"),
+            ("other", Some("stripped"), Some("pairs"), "0,1"),
+            ("nvw", Some("stripped"), Some("pairs"), "0,1"),
+        ];
+        for (host, tiled, hair, expect) in cases {
+            let case = format!("{host},{expect}");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args([name, "--exact", "--test-threads=1"])
+                .env(TILED_SHADOW_RULES_CHILD, &case)
+                .env_remove("LARP_TILED_SHADOWS")
+                .env_remove("LARP_HAIR_SHADOWS")
+                .env_remove("LARP_TILED_SHADOWS_OPEN");
+            if let Some(v) = tiled {
+                child.env("LARP_TILED_SHADOWS", v);
+            }
+            if let Some(v) = hair {
+                child.env("LARP_HAIR_SHADOWS", v);
+            }
+            let out = child.output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("test result: ok. 1 passed"),
+                "{case} LARP_TILED_SHADOWS={tiled:?} LARP_HAIR_SHADOWS={hair:?}\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
@@ -1350,6 +1670,35 @@ mod tests {
     }
 
     #[test]
+    fn shader_keys_distinguish_root_budget_and_replacement_translation() {
+        use crate::emit::{
+            CsBank0, with_cs_bank0, with_cs_single_root, with_flat_table_uldc, with_promo_cbv_uldc,
+        };
+
+        let container = compute_container();
+        let digest = || rules_for(&container);
+        let normal = digest();
+        let promo_only_retry = with_promo_cbv_uldc(false, digest);
+        let flat_and_promo_retry = with_flat_table_uldc(false, || {
+            with_promo_cbv_uldc(false, digest)
+        });
+        let replacement = with_cs_bank0(CsBank0::default(), || {
+            with_cs_single_root(false, || {
+                with_flat_table_uldc(false, || with_promo_cbv_uldc(false, digest))
+            })
+        });
+        let unique = std::collections::BTreeSet::from([
+            normal,
+            promo_only_retry,
+            flat_and_promo_retry,
+            replacement,
+            with_flat_table_uldc(true, digest),
+        ]);
+        assert_eq!(unique.len(), 5);
+        assert_eq!(digest(), normal);
+    }
+
+    #[test]
     fn w32_scoped_switches_reach_the_rules_digest() {
         use crate::emit::{with_w32_cbv_remat, with_w32_pressure_hoist};
         let container = compute_container();
@@ -1368,7 +1717,7 @@ mod tests {
     fn sound_legacy_muls_key_only_the_listed_programs() {
         let digest = |h: u64| {
             let mut f = Feed(blake3::Hasher::new());
-            feed_sound_legacy_muls(h, &mut f).then(|| *f.0.finalize().as_bytes())
+            feed_sound_legacy_muls(SOUND_LEGACY_MULS, h, &mut f).then(|| *f.0.finalize().as_bytes())
         };
         for &h in SOUND_LEGACY_MULS {
             assert!(digest(h).is_some(), "{h:016x}");
@@ -1385,7 +1734,7 @@ mod tests {
         tag.u64(14);
         let guarded = tag.0.finalize();
         let unchanged = blake3::hash(&[]);
-        assert_eq!(SOUND_LEGACY_MULS.len(), 55);
+        assert_eq!(SOUND_LEGACY_MULS.len(), 57);
         for hash in [
             0x93cbd0fbe56c13e3,
             0x78f54f95839e3adf,
@@ -1403,10 +1752,10 @@ mod tests {
             0x940c2635dc1312f4,
         ] {
             let mut feed = Feed(blake3::Hasher::new());
-            assert!(feed_sound_legacy_muls(hash, &mut feed), "{hash:016x}");
+            assert!(feed_sound_legacy_muls(SOUND_LEGACY_MULS, hash, &mut feed), "{hash:016x}");
             assert_eq!(feed.0.finalize(), guarded);
             let mut other = Feed(blake3::Hasher::new());
-            assert!(!feed_sound_legacy_muls(hash ^ 1, &mut other));
+            assert!(!feed_sound_legacy_muls(SOUND_LEGACY_MULS, hash ^ 1, &mut other));
             assert_eq!(other.0.finalize(), unchanged);
         }
     }
@@ -1562,5 +1911,351 @@ mod rr_blend_cache_tests {
         assert_eq!(rt_spatial_filter_bypass_of(RT_OPAQUE_SPATIAL_FILTER), cap.is_some_and(|c| c <= 0.0));
         assert_eq!(rr_rt_blend_excluded_hashes(), rr_rt_blend_excluded_hashes_for(cap));
         assert_eq!(digest_for(RT_OPAQUE_TEMPORAL_RESOLVE, cap) != NO_RULES, cap.is_some());
+    }
+
+    #[test]
+    fn the_replacement_exclusions_follow_the_rt_opaque_table() {
+        let table: Vec<String> = RT_OPAQUE.iter().map(|h| format!("{h:016x}")).collect();
+        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.0)), table);
+        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(-1.0)), table);
+        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.5)), [format!("{RT_OPAQUE_TEMPORAL_RESOLVE:016x}")]);
+        assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
+        assert_eq!(table, ["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]);
+    }
+}
+
+#[cfg(test)]
+mod scoped_cache_tests {
+    use super::*;
+    use crate::gfx10::Features;
+
+    fn container(vgprs: u16) -> Vec<u8> {
+        super::page_boundary_input::boundary_container(&[0xBF81_0000], vgprs, 0, [64, 1, 1])
+    }
+
+    fn digest(feed: impl FnOnce(&mut Feed) -> bool) -> Option<[u8; 32]> {
+        let mut f = Feed(blake3::Hasher::new());
+        feed(&mut f).then(|| *f.0.finalize().as_bytes())
+    }
+
+    #[test]
+    fn adding_a_sound_legacy_muls_hash_rekeys_only_that_program() {
+        let containers: Vec<Vec<u8>> = (4..9).map(container).collect();
+        let target = &containers[0];
+        let h = hash(&Container::parse(target).unwrap());
+        assert!(!SOUND_LEGACY_MULS.contains(&h));
+        let grown: Vec<u64> = SOUND_LEGACY_MULS.iter().copied().chain([h]).collect();
+        assert_eq!(rules_for(target), rules_for_in(target, SOUND_LEGACY_MULS));
+        assert_ne!(rules_for_in(target, SOUND_LEGACY_MULS), rules_for_in(target, &grown));
+        for other in &containers[1..] {
+            assert_eq!(rules_for_in(other, SOUND_LEGACY_MULS), rules_for_in(other, &grown));
+        }
+    }
+
+    #[test]
+    fn scoped_gates_cover_every_scoped_source_and_open_all_when_unsure() {
+        let names: Vec<&str> = scoped_gates(None, Features::default(), 0, false).iter().map(|g| g.0).collect();
+        assert_eq!(names, crate::scoped_sources());
+        assert!(scoped_gates(None, Features::default(), 0, false).iter().all(|g| g.1));
+        for name in crate::scoped_sources() {
+            assert_ne!(scoped_digest(name), [0xff; 32], "{name}");
+        }
+        let c = container(4);
+        let parsed = Container::parse(&c).unwrap();
+        let p = super::super::translated_program(&parsed).unwrap();
+        let h = hash(&parsed);
+        assert!(scoped_gates(Some(&p), Features::default(), h, true).iter().all(|g| g.1));
+        let gate = |features: Features, name: &str| {
+            scoped_gates(Some(&p), features, h, false).iter().find(|g| g.0 == name).unwrap().1
+        };
+        let plain = Features::default();
+        assert!(!gate(plain, "emit/rayquery.rs"));
+        assert!(!gate(plain, "emit/intersect.rs"));
+        assert!(!gate(plain, "emit/lower/perm.rs"));
+        assert!(!gate(plain, "emit/bitcode/mesh_fold.rs"));
+        assert!(gate(Features { bvh: true, perm_or_movrel: false }, "emit/intersect.rs"));
+        assert!(gate(Features { bvh: false, perm_or_movrel: true }, "emit/lower/perm.rs"));
+        let closed = scoped_gates(Some(&p), plain, h, false);
+        let bvh = scoped_gates(Some(&p), Features { bvh: true, perm_or_movrel: false }, h, false);
+        let none = closed.map(|(n, _)| (n, false));
+        assert_eq!(digest(|f| feed_scoped(&none, f)), None);
+        assert_ne!(digest(|f| feed_scoped(&closed, f)), digest(|f| feed_scoped(&bvh, f)));
+    }
+
+    #[test]
+    fn top_level_tags_and_domains_are_unique() {
+        let tags: std::collections::BTreeSet<u64> = TOP_LEVEL_TAGS.iter().copied().collect();
+        assert_eq!(tags.len(), TOP_LEVEL_TAGS.len(), "duplicate top-level rule tag");
+        let sub_tags: std::collections::BTreeSet<u64> = LOWERING_SUB_TAGS.iter().copied().collect();
+        assert_eq!(sub_tags.len(), LOWERING_SUB_TAGS.len(), "duplicate lowering sub-tag");
+        assert_ne!(SCOPED_DOMAIN, OVERRIDE_DOMAIN);
+    }
+
+    #[test]
+    fn nonrt_lowering_rules_cover_expected_hashes_and_key_distinctly() {
+        assert_eq!(SHADOW_ATLAS_LAYOUT.len(), 7);
+        for &h in SHADOW_ATLAS_LAYOUT {
+            assert!(lowering_of(h).shadow_atlas, "{h:#018x} missing shadow_atlas");
+        }
+        assert!(lowering_of(SUBMERGED_VOLUME_COLUMNS).submerged_volume_columns);
+        assert_eq!(lowering_of(0xb968_8048_2a17_f632).decal_finite_math, 1);
+        assert_eq!(lowering_of(0xc418_3d3c_bee2_8e8e).decal_finite_math, 2);
+        assert!(SOUND_LEGACY_MULS.contains(&0xb968_8048_2a17_f632));
+        assert!(SOUND_LEGACY_MULS.contains(&0xc418_3d3c_bee2_8e8e));
+        assert!(SNAPSHOT_LANE_READS.contains(&0xb1eb_5db3_61c1_0621));
+        assert!(SNAPSHOT_LANE_READS.contains(&0xc078_2359_1d4c_66c0));
+    }
+
+    #[test]
+    fn an_override_is_keyed_apart_from_the_same_tune_entry() {
+        assert_eq!(digest(|f| feed_override(None, f)), None);
+        let tv = tune_table::ShaderTuneVec { wave_mode: Some(tune_table::WaveMode::LanePairs), ..Default::default() };
+        let other = tune_table::ShaderTuneVec { wave_mode: Some(tune_table::WaveMode::WaveWide), ..Default::default() };
+        let tuned = digest(|f| {
+            tv.feed(f);
+            true
+        });
+        assert_ne!(digest(|f| feed_override(Some(tv), f)), tuned);
+        assert_ne!(digest(|f| feed_override(Some(tv), f)), digest(|f| feed_override(Some(other), f)));
+    }
+}
+
+#[cfg(test)]
+mod water_fallback_tests {
+    use super::*;
+    use crate::{ResourceType, RootType, UsedResource};
+
+    #[test]
+    fn only_two_five_tap_searches_are_guarded_and_keyed() {
+        let mut expected = Feed(blake3::Hasher::new());
+        expected.u64(WATER_FALLBACK_TAG);
+        expected.u32(0x2000_0000);
+        for dword in [104, 48] {
+            expected.u8(1);
+            expected.u32(dword);
+        }
+        expected.usize(10);
+        for base in [0x12244, 0x1246c] {
+            for delta in [0, 0x50, 0x8c, 0xd0, 0x128] {
+                let offset = base + delta;
+                assert!(water_fallback_load(0x9a33_a94e_2820_9a2f, offset));
+                assert!(!water_fallback_load(WATER_RESOLVE ^ 1, offset));
+                expected.usize(offset);
+            }
+        }
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x112bc)); // depth-guided tap
+        assert!(!water_fallback_load(WATER_RESOLVE, 0x127b8)); // history input
+        let mut actual = Feed(blake3::Hasher::new());
+        assert!(!feed_water_fallback(&mut actual, WATER_RESOLVE ^ 1));
+        assert!(feed_water_fallback(&mut actual, WATER_RESOLVE));
+        assert_eq!(actual.0.finalize(), expected.0.finalize());
+    }
+
+    #[test]
+    fn ray_id_requires_the_matching_table_and_texture_view() {
+        let id = UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 48,
+            lower_bound: 6,
+            stride: 0,
+            dwords: 8,
+            user_data: 4,
+            slot: 1,
+        };
+        let color = Some((1, 104));
+        assert!(water_ray_load(WATER_RESOLVE, Some((1, 48))));
+        assert!(!water_ray_load(WATER_RESOLVE ^ 1, Some((1, 48))));
+        for wrong in [None, Some((2, 48)), Some((1, 40)), color] {
+            assert!(!water_ray_load(WATER_RESOLVE, wrong));
+        }
+        assert_eq!(water_ray_view(color, 4, &[id]), Some((1, 48)));
+        for wrong in [None, Some((2, 104)), Some((1, 96))] {
+            assert_eq!(water_ray_view(wrong, 4, &[id]), None);
+        }
+        assert_eq!(water_ray_view(color, 4, &[]), None);
+        for wrong in [
+            UsedResource { slot: 2, ..id },
+            UsedResource { user_data: 5, ..id },
+            UsedResource { table_offset_dwords: 56, ..id },
+            UsedResource { root: RootType::Descriptor, ..id },
+            UsedResource { kind: ResourceType::Uav, ..id },
+            UsedResource { dwords: 4, ..id },
+        ] {
+            assert_eq!(water_ray_view(color, 4, &[wrong]), None);
+        }
+    }
+
+    #[test]
+    fn water_code_patches_match_only_water_resolve_and_do_not_overlap() {
+        const WATER_LEN: usize = 78528;
+        const WATER_FNV: u64 = 0x50dd_1599_dd20_8467;
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.len == WATER_LEN && r.fnv == WATER_FNV)
+            .collect();
+        assert_eq!(rules.len(), 5);
+        let mut occupied = vec![false; WATER_LEN];
+        for r in &rules {
+            assert!(r.every_host);
+            assert_eq!((r.from % 4, r.to % 4), (0, 0));
+            let padding = match r.from {
+                0x88 => 16,
+                0x11e8c => 1,
+                _ => 0,
+            };
+            assert_eq!(r.to, r.from + 4 * (r.words.len() + padding));
+            assert!(!occupied[r.from..r.to].contains(&true));
+            occupied[r.from..r.to].fill(true);
+        }
+        // None of the 10 fallback image_load offsets are overwritten or shifted.
+        for &offset in WATER_FALLBACK_LOADS {
+            assert!(!occupied[offset], "fallback load at {offset:#x} overlaps patch");
+        }
+        // Unrelated code of the same length is left untouched.
+        let mut unrelated = vec![0u8; WATER_LEN];
+        replace_code(&mut unrelated);
+        assert!(unrelated.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn trace_shadow_rays_full_res_has_idle_lds_guard_and_unshifted_offsets() {
+        const FULL_RES: u64 = 0xeb9a057a81d18c42;
+        const FULL_RES_FNV: u64 = 0x40c3_10aa_bce1_82f4;
+        assert!(idle_lds_reads_of(FULL_RES));
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.fnv == FULL_RES_FNV)
+            .collect();
+        assert_eq!(rules.len(), 2);
+        // Both code.rs patches replace exact-length ranges before 0x631c / 0x6324,
+        // so the EXEC restore at 0x6318, v1=0 at 0x631c, and LDS[0] read at 0x6324
+        // remain at their exact offsets.
+        for r in rules {
+            assert_eq!(r.to - r.from, 4 * r.words.len());
+            assert!(r.to <= 0x631c);
+        }
+    }
+}
+
+#[cfg(test)]
+mod shadow_classifier_tests {
+    use super::*;
+
+    struct Classifier {
+        hash: u64,
+        len: usize,
+        fnv: u64,
+        endpgm: usize,
+        wave_end: usize,
+        clear_done: usize,
+        sums_skip: usize,
+        counts: bool,
+    }
+
+    const CLASSIFIERS: [Classifier; 4] = [
+        Classifier {
+            hash: 0xeae3498e6553afa8,
+            len: 4864,
+            fnv: 0x42c4_d6d2_d42c_eca5,
+            endpgm: 0x1240,
+            wave_end: 0x138,
+            clear_done: 0xf30,
+            sums_skip: 0x1240,
+            counts: true,
+        },
+        Classifier {
+            hash: 0x67353810417f6c19,
+            len: 4800,
+            fnv: 0xf674_d57a_15df_1e2c,
+            endpgm: 0x1230,
+            wave_end: 0x138,
+            clear_done: 0xf20,
+            sums_skip: 0x1230,
+            counts: true,
+        },
+        Classifier {
+            hash: 0xb8f3f7979d6bbc50,
+            len: 4544,
+            fnv: 0xd906_e19b_df67_973c,
+            endpgm: 0x1110,
+            wave_end: 0x134,
+            clear_done: 0xf2c,
+            sums_skip: 0x1054,
+            counts: false,
+        },
+        Classifier {
+            hash: 0x4e9b58cc637d9272,
+            len: 4544,
+            fnv: 0x4fdb_e2f0_c8d3_ea21,
+            endpgm: 0x1100,
+            wave_end: 0x134,
+            clear_done: 0xf1c,
+            sums_skip: 0x1044,
+            counts: false,
+        },
+    ];
+
+    fn patched_text(c: &Classifier) -> Vec<(usize, String)> {
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4).flatten().collect();
+        code[c.endpgm..c.endpgm + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
+        let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+        assert!(!rules.is_empty(), "{:016x}", c.hash);
+        for rule in rules {
+            assert!(rule.every_host, "{:016x}", c.hash);
+            assert!(rule.to <= c.endpgm && 4 * rule.words.len() <= rule.to - rule.from);
+            let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
+            for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        crate::gfx10::decode(&code).unwrap().iter().map(|i| (i.offset, i.text(true))).collect()
+    }
+
+    fn has_run(text: &[(usize, String)], run: &[&str]) -> bool {
+        text.windows(run.len()).any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
+    }
+
+    #[test]
+    fn shadow_classifiers_read_tile_flags_through_u32_views() {
+        for c in &CLASSIFIERS {
+            assert_eq!(lowering_of(c.hash).uint_buffer, Some((4, 480)), "{:016x}", c.hash);
+        }
+        assert_eq!(lowering_of(0x6d7fe7745ab9c6d8).uint_buffer, None);
+    }
+
+    #[test]
+    fn shadow_classifier_thread_zero_is_chosen_from_every_lane_and_dead_waves_stay() {
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let at = |o: usize| text.iter().find(|(off, _)| *off == o).map(|(_, t)| t.as_str());
+            assert_eq!(at(c.wave_end), Some("s_nop 0x0000"), "{:016x}", c.hash);
+            let clear = format!("s_cbranch_execz label_{:04X}", c.clear_done);
+            let select = ["s_or_saveexec_b64 s[0:1], -1", "v_cmp_eq_u32 vcc, 0, v0", "s_mov_b64 exec, vcc", &clear];
+            assert!(has_run(&text, &select), "{:016x}", c.hash);
+            let sums = format!("s_cbranch_execz label_{:04X}", c.sums_skip);
+            let saved = if c.counts { "s_mov_b64 s[0:1], exec" } else { "s_mov_b64 s[4:5], exec" };
+            assert!(has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]), "{:016x}", c.hash);
+            let masks = text.iter().filter(|(_, t)| t.contains("_saveexec_b64")).count();
+            assert_eq!(masks, 1, "{:016x}", c.hash);
+        }
+    }
+
+    #[test]
+    fn shadow_count_kernels_store_only_for_groups_with_a_live_lane() {
+        const FLAG: u32 = 784;
+        assert!((0..25u32).all(|c| (0..16u32).all(|w| c * 32 + w != FLAG)) && FLAG < 800);
+        assert_eq!((64 + 3072, 96 + 3040), (FLAG * 4, FLAG * 4));
+        for c in &CLASSIFIERS {
+            let text = patched_text(c);
+            let end = format!("s_cbranch_execz label_{:04X}", c.endpgm);
+            let mark = text.iter().any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
+                && text.iter().any(|(_, t)| t == "v_mov_b32 v4, 64");
+            let gate = has_run(
+                &text,
+                &["ds_read_b32 v0, v1 offset:3040", "s_waitcnt lgkmcnt(0)", "v_cmpx_ne_u32 exec, 0, v0", &end],
+            );
+            assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
+        }
     }
 }

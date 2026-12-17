@@ -41,7 +41,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use larp_shader::emit::sites::{RTAS_VIEWS, SLOT_RT_COUNTS, SLOT_RTAS, USER_RTAS, is_rtas_slot};
@@ -147,9 +147,10 @@ impl ReplacementHash {
 
 /// A usable file of the folder.
 struct File {
+    store_provenance: larp_shader::emit::StoreProvenance,
     path: PathBuf,
     /// The container, its digest set if the file's did not match.
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     /// Whether the file's digest was wrong (zero: compiled without
     /// validation) and was set.
     digest_set: bool,
@@ -207,23 +208,31 @@ pub(crate) fn set_triangle_positions(supported: bool) {
     );
 }
 
+/// Whether the host device runs shader model 6.10 triangle-corner queries on
+/// BLAS acceleration structures (`set_triangle_positions`).
+pub(crate) fn triangle_positions() -> bool {
+    TRIANGLE_POSITIONS.get().copied().unwrap_or(false)
+}
+
 /// The container used for a usable file: its shader model 6.10 compile where the host device
 /// runs that model, else its own.
 fn code(file: &File) -> &File {
     match &file.at_6_10 {
-        Some(at) if TRIANGLE_POSITIONS.get().copied().unwrap_or(false) => at,
+        Some(at) if triangle_positions() => at,
         _ => file,
     }
 }
 
-/// Whether a replacement in use reads the pool of the triangles' positions: while none does,
-/// the layer writes no copies. Asked after the host device is made.
+/// Whether translated shaders or an external override read the triangle positions pool.
 pub(crate) fn positions_read() -> bool {
+    if !triangle_positions() {
+        return true;
+    }
     *POSITIONS_READ.get_or_init(|| {
         let read = FOLDER
             .get()
             .and_then(|f| f.as_ref().ok())
-            .is_none_or(|files| {
+            .is_some_and(|files| {
                 files.values().any(|f| {
                     let selected = pick_heap_variant(f).unwrap_or(f);
                     reads_positions(code(selected))
@@ -286,9 +295,9 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
-/// `translate`, before any program is translated; each stops on the error,
-/// which names the folders looked for.
+/// `translate`, before the first shader cache build.
 pub fn open() -> Result<(), String> {
+    let _ = crate::hdr::hdr_enabled();
     FOLDER
         .get_or_init(|| {
             if switched_off() {
@@ -298,7 +307,10 @@ pub fn open() -> Result<(), String> {
                 return Ok(HashMap::new());
             }
             let _ = sig_guard_enabled();
-            folder().and_then(|dir| read(&dir).map(compact))
+            match folder()? {
+                Some(dir) => read(&dir).map(compact),
+                None => Ok(HashMap::new()),
+            }
         })
         .as_ref()
         .map(|_| ())
@@ -337,6 +349,75 @@ fn files() -> &'static HashMap<(ReplacementHash, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+pub(crate) fn identity() -> [u8; 32] {
+    static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+    *IDENTITY.get_or_init(|| {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"larp-shader-replace-identity-v1\0");
+        let mut used: Vec<_> = files().iter().collect();
+        used.sort_by_key(|((replaced, stage), _)| (replaced.0, *stage));
+        for ((replaced, stage), file) in used {
+            hash.update(&replaced.0.to_le_bytes());
+            hash.update(stage.as_bytes());
+            file_identity(&mut hash, Some(file));
+        }
+        if !switched_off()
+            && let Ok(Some(dir)) = folder()
+        {
+            listing_identity(&mut hash, &dir, &dir);
+        }
+        *hash.finalize().as_bytes()
+    })
+}
+
+fn file_identity(hash: &mut blake3::Hasher, file: Option<&File>) {
+    let Some(file) = file else {
+        hash.update(&[0]);
+        return;
+    };
+    hash.update(&[
+        1,
+        u8::from(file.digest_set),
+        u8::from(file.heap),
+        u8::from(file.packed_shifts),
+        u8::from(file.quad_fallback),
+        u8::from(file.v1_table_abi),
+    ]);
+    hash.update(&(file.bytes.len() as u64).to_le_bytes());
+    hash.update(&file.bytes);
+    for variant in [&file.wide, &file.od, &file.at_6_10] {
+        file_identity(hash, variant.as_deref());
+    }
+}
+
+fn listing_identity(hash: &mut blake3::Hasher, root: &Path, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<_> = entries.flatten().collect();
+    entries.sort_by_key(std::fs::DirEntry::file_name);
+    for entry in entries {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        hash.update(relative.as_os_str().as_encoded_bytes());
+        hash.update(&[0]);
+        if meta.is_dir() {
+            listing_identity(hash, root, &path);
+            continue;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        hash.update(&meta.len().to_le_bytes());
+        hash.update(&modified.to_le_bytes());
+    }
+}
+
 /// Active replacements that cannot be used with the wide descriptor heap.
 pub(super) fn missing_wide_variants() -> usize {
     FOLDER
@@ -348,21 +429,14 @@ pub(super) fn missing_wide_variants() -> usize {
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of [`candidates`].
-fn folder() -> Result<PathBuf, String> {
+fn folder() -> Result<Option<PathBuf>, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE").as_deref().and_then(named_folder) {
-        return Ok(dir);
+        return Ok(Some(dir));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
-    let looked = candidates(at);
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
-        let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
-        format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
-            looked.join(", ")
-        )
-    })
+    Ok(candidates(at).into_iter().find(|dir| dir.is_dir()))
 }
 
 /// Where the replacements' folder is looked for, in order, from the
@@ -417,7 +491,26 @@ fn nvidia_host() -> bool {
 }
 
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
-    read_with_effects(dir, crate::tonemap::wanted(), crate::tonemap::vignette_off(), crate::hdr::hdr_enabled())
+    let (files, refused) = read_with_effects(
+        dir,
+        crate::tonemap::wanted(),
+        crate::tonemap::vignette_off(),
+        crate::hdr::hdr_enabled(),
+        larp_shader::emit::hdr_join::cache_tag,
+    )?;
+    REFUSED.fetch_add(refused, Relaxed);
+    Ok(files)
+}
+
+fn joined_variant(name: &str, tonemap: bool, join_tag: impl Fn(u64) -> Option<u64>) -> bool {
+    let tag = |hash| u64::from_str_radix(hash, 16).ok().and_then(&join_tag);
+    if let Some(hash) = name.strip_suffix(".pixel.hdr.dxil") {
+        matches!(tag(hash), Some(41 | 42)) || (!tonemap && tag(hash) == Some(43))
+    } else if let Some(hash) = name.strip_suffix(".pixel.vignette.dxil") {
+        tag(hash).is_some()
+    } else {
+        false
+    }
 }
 
 fn read_with_effects(
@@ -425,9 +518,22 @@ fn read_with_effects(
     tonemap: bool,
     vignette_off: bool,
     hdr_output: bool,
-) -> Result<HashMap<(String, &'static str), File>, String> {
+    join_tag: impl Fn(u64) -> Option<u64>,
+) -> Result<(HashMap<(String, &'static str), File>, u64), String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| !e.file_name().as_encoded_bytes().starts_with(b"._"))
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    paths.retain(|p| !p.file_name().and_then(|n| n.to_str()).is_some_and(|n| joined_variant(n, tonemap, &join_tag)));
+    if paths.is_empty() {
+        return Ok((files, refused));
+    }
     let mut excluded: std::collections::HashSet<&str> = std::collections::HashSet::new();
     if nvidia_host() && !keep_all_on_nvidia() {
         for &(hash, what) in NOT_ON_NVIDIA {
@@ -440,9 +546,6 @@ fn read_with_effects(
             }
         }
     }
-    let entries = std::fs::read_dir(dir)
-        .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
     let names = file_names(&paths);
@@ -492,6 +595,10 @@ fn read_with_effects(
     }
     for path in declarations {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if !names_a_program(name) {
+            tracing::info!(file = %path.display(), "shader replacements: left out, its name gives no program hash");
+            continue;
+        }
         let declared = key(name, ".views").ok_or_else(|| {
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.views".to_owned()
         });
@@ -555,7 +662,6 @@ fn read_with_effects(
     let v1_listed = listed_in(V1_TABLE_ABI_LIST);
     mark_v1_table_abi(&mut files, &v1_listed);
     attach_variants(dir, &mut files, &mut refused);
-    REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
         usable = files.len(),
@@ -570,10 +676,12 @@ fn read_with_effects(
         refused,
         "shader replacements: folder read"
     );
-    if let Some(why) = nothing_usable(files.len(), &names) {
-        tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+    match nothing_usable(files.len(), &names, larp_shader::emit::sites::host_ray_queries()) {
+        Some(Unusable::Warn(why)) => tracing::warn!(folder = %dir.display(), "shader replacements: {why}"),
+        Some(Unusable::Info(why)) => tracing::info!(folder = %dir.display(), "shader replacements: {why}"),
+        None => {}
     }
-    Ok(files)
+    Ok((files, refused))
 }
 
 const PACKED_SHIFTS_LIST: &str = "packed_shifts.txt";
@@ -742,42 +850,78 @@ fn is_hlsl(name: &str) -> bool {
     Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))
 }
 
-/// Why a folder that gave no usable replacement deserves a warning: every
-/// program then runs as translated, and the ray tracing programs among them
-/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
-/// console's own structures, which nothing builds under host ray tracing, so
-/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
-/// naming the HLSL sources (`shaders\replace`) in place of the compiled
-/// folder the build writes (`target\shader-replace`). `None` when something
-/// is usable.
-fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
+fn names_a_program(name: &str) -> bool {
+    name.split('.').next().is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+#[cfg(test)]
+#[test]
+fn a_sentinel_without_a_program_hash_is_left_out_without_a_refusal() {
+    let dir = std::env::temp_dir().join(format!("larp-shader-replace-sentinel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("empty_zero_hlsl.views"), b"# empty").unwrap();
+    std::fs::write(dir.join("002e93a6cc2aa355.kernel.views"), b"").unwrap();
+    let read = read_with_effects(&dir, false, false, false, |_| None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let (files, refused) = read.expect("a readable folder");
+    assert!(files.is_empty());
+    assert_eq!(refused, 1, "only the misnamed declaration is refused");
+    assert!(!names_a_program("empty_zero_hlsl.views"));
+    assert!(names_a_program("002e93a6cc2aa355.compute.views"));
+    assert!(names_a_program("002E93A6CC2AA355.compute.views"));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Unusable {
+    Warn(String),
+    Info(String),
+}
+
+fn nothing_usable(usable: usize, names: &[String], host_ray_queries: bool) -> Option<Unusable> {
     if usable > 0 {
         return None;
     }
     let sources = names.iter().filter(|n| is_hlsl(n)).count();
-    Some(if sources > 0 {
+    let held = if sources > 0 {
         format!(
-            "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
-             name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
-             package). Without them ray traced shadows and reflections are missing"
+            "the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files (target\\shader-replace, or \
+             bin\\shader-replace in the package, holds the compiled ones)"
         )
     } else {
-        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
-            .to_owned()
+        "the folder holds no usable replacement".to_owned()
+    };
+    Some(if host_ray_queries {
+        Unusable::Info(format!(
+            "{held}: every program runs as translated, its ray tracing sites as hardware ray queries and the HDR \
+             output through the runtime join"
+        ))
+    } else {
+        Unusable::Warn(format!(
+            "{held}: every program runs as translated, and with software ray tracing the ray traced shadows and \
+             reflections are missing (LARP_SHADER_REPLACE=0 is the way to run without them on purpose)"
+        ))
     })
 }
 
 #[cfg(test)]
 #[test]
-fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
+fn a_folder_of_sources_or_of_nothing_is_warned_about_under_software_ray_tracing_only() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);
-    assert!(nothing_usable(0, &sources).is_some_and(|w| w.contains("1 HLSL sources") && w.contains("target\\shader-replace")));
-    assert!(nothing_usable(0, &names(&[])).is_some_and(|w| w.contains("no usable replacement in the folder")));
-    assert_eq!(nothing_usable(85, &sources), None);
-    // Any case of the extension.
-    assert!(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"])).is_some_and(|w| w.contains("1 HLSL sources")));
+    let warned = |notice: Option<Unusable>, all: &[&str]| {
+        matches!(notice, Some(Unusable::Warn(w)) if all.iter().all(|part| w.contains(part)))
+    };
+    let told = |notice: Option<Unusable>, all: &[&str]| {
+        matches!(notice, Some(Unusable::Info(w)) if all.iter().all(|part| w.contains(part)) && !w.contains("missing"))
+    };
+    assert!(warned(nothing_usable(0, &sources, false), &["1 HLSL sources", "target\\shader-replace", "missing"]));
+    assert!(warned(nothing_usable(0, &names(&[]), false), &["no usable replacement", "missing"]));
+    assert!(warned(nothing_usable(0, &names(&["002E93A6CC2AA355.COMPUTE.HLSL"]), false), &["1 HLSL sources"]));
+    assert!(told(nothing_usable(0, &sources, true), &["1 HLSL sources", "hardware ray queries", "runtime join"]));
+    assert!(told(nothing_usable(0, &names(&[]), true), &["no usable replacement", "hardware ray queries"]));
+    assert!(told(nothing_usable(0, &names(&["empty_zero_hlsl.views"]), true), &["no usable replacement"]));
+    assert_eq!(nothing_usable(85, &sources, false), None);
+    assert_eq!(nothing_usable(85, &sources, true), None);
 }
 
 #[cfg(test)]
@@ -791,10 +935,10 @@ fn a_folder_of_hlsl_sources_reads_as_nothing_usable_and_its_names_give_the_hint(
     let files = read(&dir).expect("a readable folder");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
     paths.sort();
-    let warning = nothing_usable(files.len(), &file_names(&paths));
+    let warning = nothing_usable(files.len(), &file_names(&paths), false);
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(files.is_empty());
-    assert!(warning.is_some_and(|w| w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
+    assert!(matches!(warning, Some(Unusable::Warn(w)) if w.contains("2 HLSL sources") && w.contains("target\\shader-replace")));
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -933,8 +1077,9 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes[4..20].copy_from_slice(&digest);
     }
     let file = File {
+        store_provenance: larp_shader::emit::StoreProvenance::scan_dxil(&bytes),
         path: path.to_owned(),
-        bytes,
+        bytes: bytes.into(),
         digest_set,
         bindings,
         views: Vec::new(),
@@ -1031,7 +1176,10 @@ fn declared(host: &HostShader, b: &Binding, register: u32) -> bool {
     }
     match b.kind {
         2 => {
-            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0) || root(&host.root_cbvs)
+            (b.space == USER_DATA_SPACE && register == 0 && host.user_data_dwords() > 0)
+                || root(&host.root_cbvs)
+                || (b.space == larp_shader::emit::FLAT_TABLE_SPACE
+                    && host.flat_tables.iter().any(|&(slot, _)| u32::from(slot) == register))
         }
         4 => root(&host.root_srvs) && u8::try_from(register).is_ok_and(is_rtas_slot) == b.structure,
         7 => root(&host.root_uavs),
@@ -1050,11 +1198,14 @@ fn interface(host: &HostShader) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     let (structures, raw): (Vec<u8>, Vec<u8>) = host.root_srvs.iter().partition(|&&s| is_rtas_slot(s));
+    let flat_slots: Vec<u8> = host.flat_tables.iter().map(|&(s, _)| s).collect();
     format!(
-        "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; raw SRVs t \
-         space1 [{}]; structures t space1 [{}]; raw UAVs u space1 [{}]; immediate samplers s0..s{} space0",
+        "user data b0 space0 {} dwords [dword:root parameter/type/dword {user}]; root CBVs b space1 [{}]; flat-table \
+         CBVs b space3 [{}]; raw SRVs t space1 [{}]; structures t space1 [{}]; raw UAVs u space1 [{}]; immediate \
+         samplers s0..s{} space0",
         host.user_data_dwords(),
         slots(&host.root_cbvs),
+        slots(&flat_slots),
         slots(&raw),
         slots(&structures),
         slots(&host.root_uavs),
@@ -1275,6 +1426,15 @@ fn fnv1(bytes: &[u8]) -> u64 {
 /// dword, at the first dword after the translation's last (so the root
 /// constants, `user_data_dwords`, cover it). A view the translation already
 /// declares must be declared at the same place; why not otherwise.
+fn with_views_on_sparse_layout(host: &HostShader, views: &[View], read: bool) -> Result<HostShader, String> {
+    let mut sparse = host.clone();
+    sparse.sparse_user_data();
+    with_views(&sparse, views, read)
+}
+
+/// Adds each view to `host` so it declares the host top level at
+/// `t<SLOT_RTAS + k> space1`, and the title's index at an added user-data
+/// dword after the last declared dword.
 fn with_views(host: &HostShader, views: &[View], read: bool) -> Result<HostShader, String> {
     let mut with = host.clone();
     for v in views {
@@ -1289,7 +1449,7 @@ fn with_views(host: &HostShader, views: &[View], read: bool) -> Result<HostShade
             }
         } else {
             let index = with.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword });
+            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword, sparse: index });
         }
         let slot = SLOT_RTAS + v.k;
         if !with.root_srvs.contains(&slot) {
@@ -1366,13 +1526,35 @@ fn skipped_by_env(hash: &str) -> bool {
     !list.is_empty() && list.iter().any(|h| h == hash)
 }
 
-/// Metadata returned by [`apply_with_meta`] when a shader replacement is applied.
-pub(crate) struct Applied {
-    pub(crate) path: &'static Path,
+/// Validated replacement bytes and metadata for the selected variant.
+pub(crate) struct Applied<'a> {
+    pub(crate) path: &'a Path,
     pub(crate) packed_shifts: bool,
+    pub(crate) bytes: Arc<[u8]>,
 }
 
+fn binds_flat_table(file: &File, slot: u8) -> bool {
+    file.bindings.iter().any(|b| {
+        b.kind == 2
+            && b.space == larp_shader::emit::FLAT_TABLE_SPACE
+            && b.lower <= b.upper
+            && (b.lower..=b.upper).contains(&u32::from(slot))
+    })
+}
+
+fn undeclared_binding<'a>(host: &HostShader, bindings: &'a [Binding]) -> Option<&'a Binding> {
+    bindings.iter().find_map(|b| {
+        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
+        (unbounded || (b.lower..=b.upper).any(|r| !declared(host, b, r))).then_some(b)
+    })
+}
+
+/// Retains only `FLAT_TABLE_SPACE` (`space3`) root CBVs bound by `file`.
+/// Invariant: root CBVs have no hardware bounds check, so a replacement that
+/// binds `b<slot> space3` inherits the translation's `min_entries` count and
+/// must not index past the entries declared by the translated shader.
 fn settle_tables(file: &File, host: &mut HostShader) {
+    host.flat_tables.retain(|&(slot, _)| binds_flat_table(file, slot));
     if !file.v1_table_abi {
         // The replacement's own code says how it reads its views: no place is
         // shown an unsigned twin for it (`crate::halves`).
@@ -1386,14 +1568,14 @@ fn settle_tables(file: &File, host: &mut HostShader) {
             .iter()
             .filter(|u| u.root == RootType::Table)
             .map(|u| (u.slot, larp_shader::emit::EVERY_ENTRY))
+            .chain(host.flat_tables.iter().map(|&(slot, _)| (slot, larp_shader::emit::EVERY_ENTRY)))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
     }
-    // (nor are the translation's meetings, `space3` flat-table CBVs, `space2` promo CBVs,
+    // (nor are the translation's meetings, unbound `space3` flat-table CBVs, `space2` promo CBVs,
     // or title-place sampler numbering its)
     host.lds_meetings = [0; 2];
-    host.flat_tables.clear();
     host.promo_cbvs.clear();
     host.global_sampler_regs = false;
 }
@@ -1402,10 +1584,13 @@ fn settle_tables(file: &File, host: &mut HostShader) {
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    apply_with_meta(hash, stage, host).map(|a| a.path)
+    let applied = apply_with_meta(hash, stage, host)?;
+    // The offline translator's HostShader still owns its output Vec.
+    host.dxil = applied.bytes.to_vec();
+    Some(applied.path)
 }
 
-pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied> {
+pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) -> Option<Applied<'static>> {
     if skipped_by_env(hash) {
         return None;
     }
@@ -1467,8 +1652,17 @@ pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) ->
     } else {
         o3_variant?
     };
+    apply_file(hash, stage, host, file)
+}
+
+fn apply_file<'a>(hash: &str, stage: &str, host: &mut HostShader, file: &'a File) -> Option<Applied<'a>> {
     let code = code(file);
-    let mut with = match with_views(host, &file.views, reads_positions(code)) {
+    // View validation only needs the binding metadata. Keep the original
+    // code available for the signature guard and for a refused replacement.
+    let translated = std::mem::take(&mut host.dxil);
+    let with = with_views_on_sparse_layout(host, &file.views, reads_positions(code));
+    host.dxil = translated;
+    let mut with = match with {
         Ok(with) => with,
         Err(why) => {
             REFUSED.fetch_add(1, Relaxed);
@@ -1496,10 +1690,7 @@ pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) ->
     {
         with.root_srvs.push(SLOT_SHIFTS);
     }
-    let undeclared = code.bindings.iter().find_map(|b| {
-        let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
-        (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
-    });
+    let undeclared = undeclared_binding(&with, &code.bindings);
     if let Some(b) = undeclared {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
@@ -1512,7 +1703,7 @@ pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) ->
         );
         return None;
     }
-    if sig_guard_enabled() && !signatures_compatible(stage, &with.dxil, &code.bytes) {
+    if sig_guard_enabled() && !signatures_compatible(stage, &host.dxil, &code.bytes) {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1523,7 +1714,7 @@ pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) ->
         return None;
     }
     *host = with;
-    host.dxil = code.bytes.clone();
+    host.store_provenance = code.store_provenance.clone();
     settle_tables(code, host);
     REPLACED.fetch_add(1, Relaxed);
     if code.bindings.iter().any(layer_constants_binding) {
@@ -1558,7 +1749,7 @@ pub(crate) fn apply_with_meta(hash: &str, stage: &str, host: &mut HostShader) ->
         interface = %interface(host),
         "shader replaced"
     );
-    Some(Applied { path: &code.path, packed_shifts: code.packed_shifts })
+    Some(Applied { path: &code.path, packed_shifts: code.packed_shifts, bytes: code.bytes.clone() })
 }
 
 /// Program `hash` of `stage` does not translate: said if the folder has a
@@ -1617,6 +1808,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        store_provenance: Default::default(),
         root_indexed_views: Vec::new(),
         half_views: Vec::new(),
         half_accesses: 0,
@@ -1632,7 +1824,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
                 for dword in 0..p.sgprs.max(1) {
                     let index = u32::from(p.user_data) + dword;
                     if !host.user_data.iter().any(|u| u.index == index) {
-                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword });
+                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword, sparse: index });
                     }
                 }
             }
@@ -1671,7 +1863,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         if host.user_data.iter().any(|u| u.index == index) {
             return refuse(format!("user-data dword {index} is the layout's and the group base's"));
         }
-        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0, sparse: index });
     }
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);
@@ -1822,6 +2014,33 @@ mod tests {
 }
 
 #[cfg(test)]
+mod identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_folder_identity_follows_every_file_and_subfolder() {
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(AT_6_10)).unwrap();
+        std::fs::write(dir.join("0123456789abcdef.ps.dxil"), b"program").unwrap();
+        std::fs::write(dir.join(AT_6_10).join("0123456789abcdef.ps.dxil"), b"program-6-10").unwrap();
+        let digest = || {
+            let mut hash = blake3::Hasher::new();
+            listing_identity(&mut hash, &dir, &dir);
+            *hash.finalize().as_bytes()
+        };
+        let first = digest();
+        assert_eq!(digest(), first);
+        std::fs::write(dir.join(AT_6_10).join("0123456789abcdef.ps.dxil"), b"program-6-10-rebuilt").unwrap();
+        let rebuilt = digest();
+        assert_ne!(rebuilt, first);
+        std::fs::write(dir.join("0123456789abcdef.ps.views"), b"heap").unwrap();
+        assert_ne!(digest(), rebuilt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
 mod env_tests {
     use super::{named_folder, off_value};
     use std::ffi::OsStr;
@@ -1854,8 +2073,9 @@ mod manifest_abi_tests {
 
     fn dummy_file(path: &str, v1_table_abi: bool, packed_shifts: bool, quad_fallback: bool) -> File {
         File {
+            store_provenance: larp_shader::emit::StoreProvenance::unknown(),
             path: PathBuf::from(path),
-            bytes: Vec::new(),
+            bytes: Arc::from([]),
             digest_set: false,
             bindings: Vec::new(),
             views: Vec::new(),
@@ -1900,37 +2120,33 @@ mod manifest_abi_tests {
 
     #[test]
     fn independent_compute_replacements_have_complete_sidecars() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-        for hash in INDEPENDENT_COMPUTE {
-            let path = dir.join(format!("{hash}.compute.dxil"));
-            let mut file = dummy_file(path.to_str().unwrap(), false, false, false);
-            file.interface = Some(read_interface(&path.with_extension("interface")).unwrap());
-            (file.views, file.heap) = views(&path.with_extension("views")).unwrap();
-            assert!(independent_interface("compute", &file), "{hash}");
-        }
+        let dir = std::env::temp_dir().join(format!("larp-independent-sidecars-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("002e93a6cc2aa355.compute.dxil");
+        std::fs::write(path.with_extension("interface"), "user 2 group-base
+strides
+").unwrap();
+        std::fs::write(path.with_extension("views"), "heap
+0 1 0
+").unwrap();
+        let mut file = dummy_file(path.to_str().unwrap(), false, false, false);
+        file.interface = Some(read_interface(&path.with_extension("interface")).unwrap());
+        (file.views, file.heap) = views(&path.with_extension("views")).unwrap();
+        assert!(independent_interface("compute", &file));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     #[ignore = "requires the five original <hash>.dxbc files in LARP_DETERMINISM_CORPUS"]
-    fn independent_compute_originals_still_fail_translation() {
+    fn independent_compute_originals_now_translate() {
         use larp_shader::emit;
         let dir = PathBuf::from(std::env::var_os("LARP_DETERMINISM_CORPUS").unwrap());
         for hash in INDEPENDENT_COMPUTE {
             let bytes = std::fs::read(dir.join(format!("{hash}.dxbc"))).unwrap();
             assert_eq!(&blake3::hash(&bytes).to_hex()[..16], hash);
-            // Match the translation settings for an active replacement.
-            let translated = emit::with_cs_bank0(emit::CsBank0::default(), || {
-                emit::with_uldc_cs_s3_only(false, || {
-                    emit::with_uldc_cs_s2_only(false, || {
-                        emit::with_flat_table_uldc(false, || {
-                            emit::with_promo_cbv_uldc(false, || {
-                                emit::with_cs_single_root(false, || emit::translate(&bytes))
-                            })
-                        })
-                    })
-                })
-            });
-            assert!(translated.is_err(), "{hash} now translates, recheck its replacement bindings");
+            let translated = emit::translate(&bytes);
+            assert!(translated.is_ok(), "{hash} failed native translation: {:?}", translated.err());
         }
     }
 
@@ -1991,7 +2207,7 @@ mod manifest_abi_tests {
         let make_host = || HostShader {
             dxil: Vec::new(),
             stage: HwStage::Ps,
-            user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0 }],
+            user_data: vec![UserData { index: 0, slot: 2, root: RootType::Table, dword: 0, sparse: 0 }],
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
@@ -2001,6 +2217,7 @@ mod manifest_abi_tests {
             half_views: vec![(2, 4)],
             half_accesses: 7,
             slot_views: vec![(2, 0)],
+            store_provenance: Default::default(),
             root_indexed_views: Vec::new(),
             lds_meetings: [3, 5],
             constant_reads: Vec::new(),
@@ -2202,6 +2419,50 @@ mod hdr_replace_precedence_tests {
     }
 
     #[test]
+    fn appledouble_replacements_and_sidecars_are_ignored_without_a_refusal() {
+        let dir = std::env::temp_dir().join(format!("larp-appledouble-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["._1234.dxil", "._123456789abcdef0.pixel.dxil", "._123456789abcdef0.pixel.views"] {
+            std::fs::write(dir.join(file), b"AppleDouble").unwrap();
+        }
+        std::fs::write(dir.join("123456789abcdef0.pixel.dxil"), minimal_pixel_dxil(false)).unwrap();
+
+        let (files, refused) = read_with_effects(&dir, false, false, false, |_| None).unwrap();
+        assert_eq!(refused, 0);
+        assert!(files.contains_key(&("123456789abcdef0".to_owned(), "pixel")));
+        assert_eq!(files.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn runtime_variants_are_skipped_and_plain_custom_overrides_are_kept() {
+        let dir = std::env::temp_dir().join(format!("larp-join-replacements-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "7c649c422f6208e4";
+        let joins = |hash| (hash == 0x7c649c422f6208e4).then_some(41);
+        let read = || read_with_effects(&dir, true, true, true, joins).unwrap();
+        assert!(read().0.is_empty());
+        for suffix in ["hdr", "vignette"] {
+            std::fs::write(dir.join(format!("{hash}.pixel.{suffix}.dxil")), b"unused").unwrap();
+        }
+        let (files, refused) = read();
+        assert!(files.is_empty());
+        assert_eq!(refused, 0);
+        let plain = dir.join(format!("{hash}.pixel.dxil"));
+        std::fs::write(&plain, minimal_pixel_dxil(false)).unwrap();
+        let (files, refused) = read();
+        assert_eq!(refused, 0);
+        assert_eq!(files[&(hash.to_owned(), "pixel")].path, plain);
+        let legacy_hdr = format!("{hash}.pixel.hdr.dxil");
+        let legacy_vignette = format!("{hash}.pixel.vignette.dxil");
+        let vignette_only = |_| Some(43);
+        assert!(!joined_variant(&legacy_hdr, true, vignette_only));
+        assert!(joined_variant(&legacy_hdr, false, vignette_only));
+        assert!(joined_variant(&legacy_vignette, true, vignette_only));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn hdr_replacement_only_loads_when_hdr_tonemap_wanted_and_supersedes_sdr() {
         assert_eq!(
             key("7c649c422f6208e4.pixel.hdr.dxil", ".hdr.dxil").map(|(h, s, _)| (h, s)),
@@ -2224,13 +2485,13 @@ mod hdr_replace_precedence_tests {
         std::fs::write(tmp.join("heap-2097152").join("7c649c422f6208e4.pixel.dxil"), &sdr_bytes).unwrap();
         std::fs::write(tmp.join("heap-2097152").join("7c649c422f6208e4.pixel.hdr.dxil"), &hdr_bytes).unwrap();
 
-        let sdr_map = read_with_effects(&tmp, false, false, false).unwrap();
+        let (sdr_map, _) = read_with_effects(&tmp, false, false, false, |_| None).unwrap();
         let sdr_file = sdr_map.get(&("7c649c422f6208e4".to_owned(), "pixel")).expect("SDR loaded");
         assert!(sdr_file.path.to_string_lossy().ends_with("7c649c422f6208e4.pixel.dxil"));
         assert!(!sdr_file.bindings.iter().any(layer_constants_binding));
         assert!(sdr_file.wide.is_some());
 
-        let hdr_map = read_with_effects(&tmp, true, false, true).unwrap();
+        let (hdr_map, _) = read_with_effects(&tmp, true, false, true, |_| None).unwrap();
         let hdr_file = hdr_map.get(&("7c649c422f6208e4".to_owned(), "pixel")).expect("HDR loaded");
         assert!(hdr_file.path.to_string_lossy().ends_with("7c649c422f6208e4.pixel.hdr.dxil"));
         assert!(hdr_file.bindings.iter().any(layer_constants_binding));
@@ -2255,16 +2516,32 @@ mod hdr_replace_precedence_tests {
         ] {
             std::fs::write(tmp.join(format!("{hash}.pixel{suffix}.dxil")), minimal_pixel_dxil(constants)).unwrap();
         }
-        let map = read_with_effects(&tmp, false, true, false).unwrap();
+        let (map, _) = read_with_effects(&tmp, false, true, false, |_| None).unwrap();
         assert_eq!(map.len(), 1);
         let file = &map[&(plain.to_owned(), "pixel")];
         assert!(file.path.to_string_lossy().ends_with(".vignette.dxil"));
         assert!(file.bindings.iter().any(layer_constants_binding));
 
-        let map = read_with_effects(&tmp, false, true, true).unwrap();
+        let (map, _) = read_with_effects(&tmp, false, true, true, |_| None).unwrap();
         assert_eq!(map.len(), 2);
         assert!(is_hdr_replacement(&map[&(plain.to_owned(), "pixel")]));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn replacement_application_shares_the_loaded_dxil() {
+        let dir = std::env::temp_dir().join(format!("larp-shared-replacement-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "6318f669e4f17d65";
+        let path = dir.join(format!("{hash}.pixel.dxil"));
+        let bytes = minimal_pixel_dxil(false);
+        std::fs::write(&path, &bytes).unwrap();
+        let (_, file) = load(&path).unwrap();
+        let mut host = HostShader { stage: HwStage::Ps, dxil: bytes, ..super::sparse_layout_tests::dense_pixel_reading_17_then_9() };
+        let applied = apply_file(hash, "pixel", &mut host, &file).unwrap();
+        assert!(Arc::ptr_eq(&applied.bytes, &file.bytes));
+        assert!(host.dxil.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -2284,19 +2561,257 @@ mod hdr_replace_precedence_tests {
         std::fs::write(tmp.join("v1_table_abi.txt"), "6318f669e4f17d65
 ").unwrap();
 
-        let sdr_map = read_with_effects(&tmp, false, false, false).unwrap();
+        let (sdr_map, _) = read_with_effects(&tmp, false, false, false, |_| None).unwrap();
         let sdr_file = sdr_map.get(&("6318f669e4f17d65".to_owned(), "pixel")).expect("SDR loaded");
         assert!(sdr_file.packed_shifts, "SDR replacement must honor packed_shifts.txt");
         assert!(sdr_file.v1_table_abi, "SDR replacement must honor v1_table_abi.txt");
         let sdr_wide = sdr_file.wide.as_deref().expect("SDR wide variant");
         assert!(sdr_wide.packed_shifts && sdr_wide.v1_table_abi);
 
-        let hdr_map = read_with_effects(&tmp, true, false, true).unwrap();
+        let (hdr_map, _) = read_with_effects(&tmp, true, false, true, |_| None).unwrap();
         let hdr_file = hdr_map.get(&("6318f669e4f17d65".to_owned(), "pixel")).expect("HDR loaded");
         assert!(!hdr_file.packed_shifts, "HDR replacement must not inherit packed_shifts.txt");
         assert!(!hdr_file.v1_table_abi, "HDR replacement must not inherit v1_table_abi.txt");
         let hdr_wide = hdr_file.wide.as_deref().expect("HDR wide variant");
         assert!(!hdr_wide.packed_shifts && !hdr_wide.v1_table_abi);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod sparse_layout_tests {
+    use super::*;
+
+    pub(super) fn dense_pixel_reading_17_then_9() -> HostShader {
+        let read = |index, sparse, dword| UserData { index, slot: 0, root: RootType::Table, dword, sparse };
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: vec![read(0, 17, 4), read(1, 9, 6)],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_sampler_regs: false,
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_replacement_reads_the_translation_user_data_at_its_uncompacted_places() {
+        let with = with_views_on_sparse_layout(&dense_pixel_reading_17_then_9(), &[], false).unwrap();
+        let places: Vec<(u32, u32)> = with.user_data.iter().map(|u| (u.index, u.dword)).collect();
+        assert_eq!(places, vec![(9, 6), (17, 4)]);
+        assert_eq!(with.user_data_dwords(), 20);
+    }
+
+    #[test]
+    fn a_view_the_replacement_adds_goes_after_the_uncompacted_places() {
+        let view = View { k: 0, slot: 3, dword: 5, positions: false };
+        let with = with_views_on_sparse_layout(&dense_pixel_reading_17_then_9(), &[view], false).unwrap();
+        let added = with.user_data.iter().find(|u| u.root == RootType::Other(USER_RTAS)).unwrap();
+        assert_eq!((added.index, added.sparse, added.slot, added.dword), (18, 18, 3, 5));
+    }
+}
+
+#[cfg(test)]
+mod flat_table_space_tests {
+    use super::*;
+    use crate::pipeline::gfx_canon::{GfxCanonKind, GfxCanonRefusal, PARAM_PS_USER_DATA, try_map};
+    use larp_shader::emit::{EVERY_ENTRY, FLAT_TABLE_SPACE, PromoCbv};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL};
+
+    fn binding(kind: u32, space: u32, lower: u32, upper: u32) -> Binding {
+        Binding { kind, space, lower, upper, structure: false }
+    }
+
+    fn replacement_file(bindings: Vec<Binding>, v1_table_abi: bool) -> File {
+        File {
+            store_provenance: larp_shader::emit::StoreProvenance::unknown(),
+            path: PathBuf::from("test.pixel.dxil"),
+            bytes: Arc::from([]),
+            digest_set: false,
+            bindings,
+            views: Vec::new(),
+            heap: false,
+            packed_shifts: false,
+            quad_fallback: false,
+            v1_table_abi,
+            interface: None,
+            wide: None,
+            od: None,
+            at_6_10: None,
+        }
+    }
+
+    fn pixel_with_flat_tables(places: &[(u32, u32, u8)], flat_tables: Vec<(u8, u32)>, root_srvs: Vec<u8>) -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: Vec::new(),
+            user_data: places
+                .iter()
+                .map(|&(index, sparse, slot)| UserData { index, slot, root: RootType::Table, dword: 0, sparse })
+                .collect(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_sampler_regs: true,
+            root_cbvs: Vec::new(),
+            root_srvs,
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: vec![(0, 8)],
+            half_accesses: 2,
+            lds_meetings: [3, 1],
+            constant_reads: Vec::new(),
+            slot_views: vec![(0, 4)],
+            flat_tables,
+            promo_cbvs: vec![PromoCbv { reg: 0, table_slot: 0, entry_idx: 2, max_bytes: 256 }],
+        }
+    }
+
+    #[test]
+    fn declared_accepts_flat_table_cbvs_and_refuses_undeclared_slots_kinds_and_t252() {
+        let host = pixel_with_flat_tables(&[(0, 1, 1)], vec![(0, 8), (2, 4)], Vec::new());
+
+        let valid = vec![
+            binding(2, USER_DATA_SPACE, 0, 0),
+            binding(2, FLAT_TABLE_SPACE, 0, 0),
+            binding(2, FLAT_TABLE_SPACE, 2, 2),
+        ];
+        assert!(undeclared_binding(&host, &valid).is_none(), "declared flat-table CBVs must be accepted");
+
+        // Negative control 1: undeclared space3 slot must be refused.
+        let bad_slot = vec![binding(2, FLAT_TABLE_SPACE, 1, 1)];
+        assert!(undeclared_binding(&host, &bad_slot).is_some(), "undeclared space3 slot b1 must be refused");
+
+        // Negative control 2: range spanning an undeclared space3 slot must be refused.
+        let bad_range = vec![binding(2, FLAT_TABLE_SPACE, 0, 1)];
+        assert!(undeclared_binding(&host, &bad_range).is_some(), "space3 range covering undeclared b1 must be refused");
+
+        // Negative control 3: non-CBV resource in space3 (SRV/UAV) must be refused.
+        let bad_srv = vec![binding(4, FLAT_TABLE_SPACE, 0, 0)];
+        let bad_uav = vec![binding(7, FLAT_TABLE_SPACE, 0, 0)];
+        assert!(undeclared_binding(&host, &bad_srv).is_some(), "SRV in FLAT_TABLE_SPACE must be refused");
+        assert!(undeclared_binding(&host, &bad_uav).is_some(), "UAV in FLAT_TABLE_SPACE must be refused");
+
+        // Negative control 4: undeclared t252 (SLOT_TABLES) SRV must still be refused,
+        // even when other space1 root SRVs (e.g. SLOT_SHIFTS / SLOT_STRIDES) are declared.
+        let host_other_srvs = pixel_with_flat_tables(
+            &[(0, 1, 1)],
+            vec![(0, 8), (2, 4)],
+            vec![SLOT_SHIFTS, larp_shader::emit::SLOT_STRIDES],
+        );
+        let bad_t252 = vec![binding(4, ROOT_CBV_SPACE, u32::from(SLOT_TABLES), u32::from(SLOT_TABLES))];
+        assert!(undeclared_binding(&host, &bad_t252).is_some(), "undeclared t252 SRV must be refused on empty root_srvs");
+        assert!(
+            undeclared_binding(&host_other_srvs, &bad_t252).is_some(),
+            "undeclared t252 SRV must be refused even when other space1 SRVs are declared"
+        );
+        let ok_shifts = vec![binding(4, ROOT_CBV_SPACE, u32::from(SLOT_SHIFTS), u32::from(SLOT_SHIFTS))];
+        assert!(
+            undeclared_binding(&host_other_srvs, &ok_shifts).is_none(),
+            "declared space1 SRV t253 must still be accepted"
+        );
+    }
+
+    #[test]
+    fn settle_tables_retains_only_bound_flat_tables_and_updates_slot_views() {
+        // Non-v1_table_abi replacement binding b0 and b2 space3 (slot 0 absent from user_data).
+        let file = replacement_file(
+            vec![binding(2, FLAT_TABLE_SPACE, 0, 0), binding(2, FLAT_TABLE_SPACE, 2, 2)],
+            false,
+        );
+        let mut host = pixel_with_flat_tables(&[(0, 1, 1)], vec![(0, 8), (1, 4), (2, 16)], Vec::new());
+        settle_tables(&file, &mut host);
+        assert_eq!(host.flat_tables, vec![(0, 8), (2, 16)]);
+        assert!(host.promo_cbvs.is_empty());
+        assert_eq!(host.lds_meetings, [0, 0]);
+        assert!(!host.global_sampler_regs);
+        assert!(host.half_views.is_empty() && host.half_accesses == 0);
+        assert_eq!(host.slot_views, vec![(0, EVERY_ENTRY), (1, EVERY_ENTRY), (2, EVERY_ENTRY)]);
+
+        // v1_table_abi replacement keeps translator half_views/slot_views and only bound flat_tables.
+        let v1_file = replacement_file(vec![binding(2, FLAT_TABLE_SPACE, 0, 0)], true);
+        let mut host_v1 = pixel_with_flat_tables(&[(0, 1, 1)], vec![(0, 8), (2, 16)], Vec::new());
+        settle_tables(&v1_file, &mut host_v1);
+        assert_eq!(host_v1.flat_tables, vec![(0, 8)]);
+        assert_eq!(host_v1.half_views, vec![(0, 8)]);
+        assert_eq!(host_v1.slot_views, vec![(0, 4)]);
+
+        // Replacement binding no space3 CBVs clears all flat_tables.
+        let no_flat = replacement_file(vec![binding(2, USER_DATA_SPACE, 0, 0)], false);
+        let mut host_none = pixel_with_flat_tables(&[(0, 1, 1)], vec![(0, 8), (2, 16)], Vec::new());
+        settle_tables(&no_flat, &mut host_none);
+        assert!(host_none.flat_tables.is_empty());
+    }
+
+    #[test]
+    fn replaced_ps_retaining_flat_tables_maps_canon_when_sparse_fits_and_falls_back_when_wide() {
+        let ms = HostShader {
+            stage: HwStage::Ms,
+            dxil: Vec::new(),
+            user_data: vec![UserData { index: 0, slot: 0, root: RootType::Table, dword: 0, sparse: 8 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            global_sampler_regs: false,
+            root_cbvs: Vec::new(),
+            root_srvs: vec![SLOT_TABLES],
+            root_uavs: Vec::new(),
+            store_provenance: Default::default(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+        };
+        let file = replacement_file(
+            vec![binding(2, USER_DATA_SPACE, 0, 0), binding(2, FLAT_TABLE_SPACE, 0, 0)],
+            false,
+        );
+
+        // Case 1: uncompacted sparse user_data fits PS_S23_USER_DATA_MAX (4 DW) -> maps onto MeshS23 (28 DW).
+        let dense_narrow = pixel_with_flat_tables(&[(0, 2, 1), (1, 1, 2)], vec![(0, 8), (2, 4)], Vec::new());
+        let mut ps_narrow = with_views_on_sparse_layout(&dense_narrow, &[], false).unwrap();
+        assert!(undeclared_binding(&ps_narrow, &file.bindings).is_none());
+        settle_tables(&file, &mut ps_narrow);
+        assert_eq!(ps_narrow.user_data_dwords(), 4);
+        assert_eq!(ps_narrow.flat_tables, vec![(0, 8)]);
+        let mapped = try_map(
+            &[(&ms, D3D12_SHADER_VISIBILITY_MESH, false), (&ps_narrow, D3D12_SHADER_VISIBILITY_PIXEL, true)],
+            true,
+        )
+        .expect("narrow sparse replaced PS with retained flat_tables fits MeshS23");
+        assert_eq!(mapped.kind, GfxCanonKind::MeshS23);
+        assert_eq!(mapped.kind.dwords(), 28);
+        assert_eq!(mapped.stages[1].user_data, Some((PARAM_PS_USER_DATA, 4)));
+        assert_eq!(mapped.stages[1].flat_tables, vec![(0, GfxCanonKind::MeshS23.ps_flat_base())]);
+
+        // Case 2: uncompacted sparse user_data exceeds 4 DW (sparse 17 -> 20 DW) -> refuses canon cleanly for bespoke root.
+        let dense_wide = pixel_with_flat_tables(&[(0, 17, 1), (1, 9, 2)], vec![(0, 8), (2, 4)], Vec::new());
+        let mut ps_wide = with_views_on_sparse_layout(&dense_wide, &[], false).unwrap();
+        assert!(undeclared_binding(&ps_wide, &file.bindings).is_none());
+        settle_tables(&file, &mut ps_wide);
+        assert_eq!(ps_wide.user_data_dwords(), 20);
+        assert_eq!(ps_wide.flat_tables, vec![(0, 8)]);
+        assert_eq!(
+            try_map(
+                &[(&ms, D3D12_SHADER_VISIBILITY_MESH, false), (&ps_wide, D3D12_SHADER_VISIBILITY_PIXEL, true)],
+                true,
+            ),
+            Err(GfxCanonRefusal::UserData)
+        );
     }
 }

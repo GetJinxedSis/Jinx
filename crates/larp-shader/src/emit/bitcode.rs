@@ -39,6 +39,7 @@ enum TypeDef {
     Ptr(Ty, u32),
     Struct(Option<String>, Vec<Ty>),
     Array(u32, Ty),
+    Vector(u32, Ty),
     Func(Ty, Vec<Ty>),
 }
 
@@ -260,6 +261,7 @@ pub(crate) struct Module {
     funcs: Vec<Func>,
     func_ids: FxHashMap<String, u32>,
     insts: Vec<Inst>,
+    store_handles: FxHashMap<V, super::StoreProvenance>,
     blocks: Vec<Block>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
@@ -288,9 +290,85 @@ pub(crate) struct Module {
     pub(crate) lane_pairs: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
+    uniform_solutions: uniform_analysis::UniformityCache,
 }
 
 impl Module {
+    pub(super) fn note_store_handle(&mut self, handle: V, stores: super::StoreProvenance) {
+        let entry = self.store_handles.entry(handle).or_insert_with(super::StoreProvenance::no_stores);
+        if *entry != stores {
+            entry.merge(&stores);
+        }
+    }
+
+    /// Visit the assembled module, including host-injected and optimizer-generated writes.
+    /// A rewritten handle with no trace falls back to its annotated domain.
+    pub(super) fn store_provenance(&self) -> super::StoreProvenance {
+        use super::{StoreKind, StoreProvenance as Stores};
+        let mut out = Stores::no_stores();
+        for &i in self.blocks.iter().flat_map(|block| &block.body) {
+            let (handle, kind, atomic) = match &self.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let base = name.strip_prefix("dx.op.").unwrap_or(name);
+                    let class = base.split('.').next().unwrap_or(base);
+                    let handle = args.get(1).copied();
+                    let (kind, atomic) = match class {
+                        "annotateHandle" | "createHandle" | "createHandleFromBinding"
+                        | "createHandleFromHeap" | "createHandleForLib" => {
+                            out.accesses_resources = true;
+                            continue;
+                        }
+                        "rawBufferStore" | "rawBufferVectorStore" | "bufferStore" | "bufferUpdateCounter" =>
+                            (Some(StoreKind::Buffer), class == "bufferUpdateCounter"),
+                        "textureStore" | "textureStoreSample" => (Some(StoreKind::Image), false),
+                        "atomicBinOp" | "atomicCompareExchange" => (None, true),
+                        class if super::store_provenance::known_no_store(class) => continue,
+                        _ => {
+                            out.merge(&Stores::unknown());
+                            continue;
+                        }
+                    };
+                    (handle, kind, atomic)
+                }
+                Op::Store(ptr, _) | Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _)
+                    if !self.is_lds_ptr(*ptr) => {
+                        out.merge(&Stores::unknown());
+                        continue;
+                    }
+                _ => continue,
+            };
+            out.accesses_resources = true;
+            if atomic {
+                out.store_flags |= Stores::HAS_ATOMICS;
+            }
+            if let Some(stores) = handle.and_then(|h| self.store_handles.get(&h)) {
+                out.merge(stores);
+                continue;
+            }
+            let kind = kind.or_else(|| {
+                let (props, _) = self.handle_annotation(handle?)?;
+                match props & 0xff {
+                    1..=9 | 17..=19 => Some(StoreKind::Image),
+                    10..=12 => Some(StoreKind::Buffer),
+                    _ => None,
+                }
+            });
+            if let Some(kind) = kind {
+                out.note_dynamic(kind);
+                // An untracked buffer handle could be a root or an address-based write.
+                if kind == StoreKind::Buffer {
+                    out.store_flags |= Stores::STORES_ROOT_UAV | Stores::STORES_RAW_MEMORY_ADDR;
+                }
+            } else {
+                out.merge(&Stores::unknown());
+            }
+        }
+        out.written_table_uavs.sort_unstable();
+        out.written_table_uavs.dedup();
+        out
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -354,6 +432,10 @@ impl Module {
     pub fn ptr_in(&mut self, to: Ty, space: u32) -> Ty {
         self.ty(TypeDef::Ptr(to, space))
     }
+    pub fn vector(&mut self, n: u32, of: Ty) -> Ty {
+        self.ty(TypeDef::Vector(n, of))
+    }
+
     pub fn array(&mut self, n: u32, of: Ty) -> Ty {
         self.ty(TypeDef::Array(n, of))
     }
@@ -628,6 +710,17 @@ impl Module {
         V::Global(self.globals.len() as u32 - 1)
     }
 
+    /// Byte size of all group-shared allocations as serialized in the module.
+    pub(crate) fn group_shared_bytes(&self) -> u32 {
+        self.globals.iter().filter(|g| g.space == 3).map(|g| {
+            let TypeDef::Array(n, elem) = self.types[g.ty.0 as usize] else {
+                unreachable!("group shared memory is emitted as a dword array");
+            };
+            assert_eq!(self.types[elem.0 as usize], TypeDef::Int(32));
+            n * 4
+        }).sum()
+    }
+
     pub(crate) fn resolve_lds_state(&self) -> LdsState {
         let mut found: Option<(u32, u32)> = None;
         for (idx, g) in self.globals.iter().enumerate() {
@@ -845,8 +938,13 @@ impl Module {
     pub fn extract(&mut self, block: usize, agg: V, index: u32) -> V {
         let ty = match &self.types[self.type_of(agg).0 as usize] {
             TypeDef::Struct(_, f) => f[index as usize],
-            TypeDef::Array(_, t) => *t,
-            t => panic!("extractvalue from {t:?}"),
+            TypeDef::Array(n, t) if index < *n => *t,
+            TypeDef::Vector(n, t) if index < *n => {
+                let elem = *t;
+                self.i32(index);
+                elem
+            }
+            t => panic!("invalid extraction of element {index} from {t:?}"),
         };
         self.push(block, ty, Op::Extract(agg, index))
     }
@@ -1263,6 +1361,7 @@ impl Module {
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
+                TypeDef::Vector(n, e) => w.record(12, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
                     r.push(0);
@@ -1526,7 +1625,14 @@ impl Module {
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
-                    Op::Extract(a, idx) => w.record(26, &[rel(*a), u64::from(*idx)]),
+                    Op::Extract(a, idx) => {
+                        if matches!(self.types[self.type_of(*a).0 as usize], TypeDef::Vector(..)) {
+                            let index = self.const_ids[&(self.ty_i32.unwrap(), Const::Int(i64::from(*idx)))];
+                            w.record(6, &[rel(*a), rel(V::Const(index))]);
+                        } else {
+                            w.record(26, &[rel(*a), u64::from(*idx)]);
+                        }
+                    }
                     Op::Call(f, args) => {
                         r.clear();
                         r.extend([0, 1 << 15, u64::from(self.funcs[*f as usize].ty.0)]);

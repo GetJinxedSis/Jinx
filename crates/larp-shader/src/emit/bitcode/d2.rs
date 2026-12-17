@@ -58,7 +58,7 @@ const MAX_HOIST_PER_LOOP: usize = 16;
 
 impl Module {
     fn dx_name(&self, f: u32) -> &str {
-        let name = self.funcs[f as usize].name.as_str();
+        let name = self.funcs.get(f as usize).map_or("", |func| func.name.as_str());
         name.strip_prefix("dx.op.").unwrap_or(name)
     }
 
@@ -67,12 +67,12 @@ impl Module {
     }
 
     /// Returns `(kind, components)` from `dx.op.annotateHandle`, if `h` is one.
-    fn handle_annotation(&self, h: V) -> Option<(i64, i64)> {
+    pub(super) fn handle_annotation(&self, h: V) -> Option<(i64, i64)> {
         let V::Inst(a) = h else { return None };
         let Op::Call(f, args) = &self.insts[a as usize].op else {
             return None;
         };
-        if self.funcs[*f as usize].name != "dx.op.annotateHandle" {
+        if self.funcs.get(*f as usize).is_none_or(|func| func.name != "dx.op.annotateHandle") {
             return None;
         }
         let V::Const(props) = *args.get(2)? else {
@@ -115,7 +115,7 @@ impl Module {
         None
     }
 
-    fn is_lds_ptr(&self, ptr: V) -> bool {
+    pub(super) fn is_lds_ptr(&self, ptr: V) -> bool {
         self.base_global(ptr).is_some_and(|g| {
             let gl = &self.globals[g as usize];
             gl.space == 3 && gl.init.is_none()
@@ -399,6 +399,10 @@ impl Module {
 
     /// Conservative uniformity analysis for SSA values and basic blocks.
     fn uniformity(&self, tree: &Tree, ctx: &OptContext) -> Uniformity {
+        self.uniformity_from(tree, ctx, &self.uniform_analysis(Scope::of_context(ctx)))
+    }
+
+    fn uniformity_from(&self, tree: &Tree, ctx: &OptContext, unified: &UniformAnalysis) -> Uniformity {
         let n_blocks = self.blocks.len();
         let n_insts = self.insts.len();
         let reached = self.reached();
@@ -415,7 +419,6 @@ impl Module {
         let single_wave_group =
             ctx.is_compute && threads_total > 0 && threads_total <= guaranteed_wave;
 
-        let unified = UniformAnalysis::new(self, Scope::of_context(ctx));
         let proven = |i: u32, level: Level| !unified.reached(V::Inst(i)) || unified.level(V::Inst(i)) <= level;
         let mut val_group = vec![false; n_insts];
         let mut val_wave = vec![false; n_insts];
@@ -622,7 +625,7 @@ impl Module {
         let Op::Call(fa, a_args) = &self.insts[a as usize].op else {
             return false;
         };
-        if self.funcs[*fa as usize].name != "dx.op.annotateHandle" {
+        if self.funcs.get(*fa as usize).is_none_or(|func| func.name != "dx.op.annotateHandle") {
             return false;
         }
         let Some(&V::Inst(b)) = a_args.get(1) else {
@@ -631,7 +634,7 @@ impl Module {
         let Op::Call(fb, b_args) = &self.insts[b as usize].op else {
             return false;
         };
-        if self.funcs[*fb as usize].name != "dx.op.createHandleFromBinding" {
+        if self.funcs.get(*fb as usize).is_none_or(|func| func.name != "dx.op.createHandleFromBinding") {
             return false;
         }
         let Some(&V::Const(bind)) = b_args.get(1) else {
@@ -713,7 +716,7 @@ impl Module {
                         || name == "makeDouble.f64"
                         || name == "splitDouble.f64"
                         || name.starts_with("isSpecialFloat"))
-                        && self.funcs[*f as usize].attr == Some(super::Attr::ReadNone))
+                        && self.funcs.get(*f as usize).is_some_and(|func| func.attr == Some(super::Attr::ReadNone)))
                 {
                     (all_g(op), all_w(op))
                 } else if name.starts_with("rawBufferLoad")
@@ -776,6 +779,13 @@ impl Module {
     // =========================================================================
     pub(super) fn pass_barrier(&mut self, ctx: &OptContext) -> bool {
         if (!ctx.is_compute && !ctx.is_mesh) || self.blocks.is_empty() {
+            return false;
+        }
+        let has_barrier = self
+            .blocks
+            .iter()
+            .any(|blk| blk.body.iter().any(|&i| self.barrier_mode(i).is_some()));
+        if !has_barrier {
             return false;
         }
         let effects = self.effects();
@@ -1495,8 +1505,8 @@ impl Module {
             return false;
         }
         let tree = self.dominator_tree();
-        let unif = self.uniformity(&tree, ctx);
-        let unified = UniformAnalysis::new(self, Scope::of_context(ctx));
+        let unified = self.uniform_analysis(Scope::of_context(ctx));
+        let unif = self.uniformity_from(&tree, ctx, &unified);
         let n_insts = self.insts.len();
         let mut repl: Vec<Option<V>> = vec![None; n_insts];
         let mut substituted: Vec<u32> = Vec::new();
@@ -1907,7 +1917,7 @@ impl Module {
         let Op::Call(fa, a_args) = &self.insts[a as usize].op else {
             return false;
         };
-        if self.funcs[*fa as usize].name != "dx.op.annotateHandle" {
+        if self.funcs.get(*fa as usize).is_none_or(|func| func.name != "dx.op.annotateHandle") {
             return false;
         }
         let Some(&V::Inst(b)) = a_args.get(1) else {
@@ -1916,7 +1926,7 @@ impl Module {
         let Op::Call(fb, b_args) = &self.insts[b as usize].op else {
             return false;
         };
-        if self.funcs[*fb as usize].name != "dx.op.createHandleFromBinding" {
+        if self.funcs.get(*fb as usize).is_none_or(|func| func.name != "dx.op.createHandleFromBinding") {
             return false;
         }
         let Some(&V::Const(bind)) = b_args.get(1) else {
@@ -2103,13 +2113,13 @@ impl Module {
     }
 
     fn deschoist_loops(&mut self, ctx: &OptContext, pressure_v2: bool) -> bool {
-        let effects = self.effects();
         let tree = self.dominator_tree();
-        let unif = self.uniformity(&tree, ctx);
         let loops = self.d2_natural_loops(&tree);
         if loops.is_empty() {
             return false;
         }
+        let effects = self.effects();
+        let unif = self.uniformity(&tree, ctx);
 
         // Map each instruction to its defining block.
         let mut def_block = vec![usize::MAX; self.insts.len()];
@@ -3189,6 +3199,96 @@ mod tests {
     use crate::emit::bitcode::{Attr, Rmw};
 
     const BASE_OPTS: u32 = DEAD | FOLD | crate::emit::bitcode::opt::REUSE | crate::emit::bitcode::opt::FACTS | crate::emit::bitcode::opt::LOADS | crate::emit::bitcode::opt::FIRST;
+
+    fn module_with_a_call_dropped_by_dead_code_elimination() -> (crate::emit::shader::Shader, u32) {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let end = s.m.i32(4);
+        let V::Inst(dead) = s.op(entry, "unaryBits.i32", Attr::ReadNone, s.t.i32, 31, &[one]) else { unreachable!() };
+        s.m.terminate(entry, Term::Br(header));
+        let iv = s.m.phi(header, s.t.i32);
+        let next = s.m.bin(header, Bin::Add, iv, one);
+        s.m.set_phi(iv, vec![(zero, entry), (next, header)]);
+        let more = s.m.cmp(header, pred::IULT, next, end);
+        s.m.terminate(header, Term::CondBr(more, header, exit));
+        s.m.terminate(exit, Term::Ret);
+        s.m.drop_dead();
+        assert!(!s.m.blocks[entry].body.contains(&dead));
+        assert!(matches!(s.m.insts[dead as usize].op, Op::Call(f, _) if f as usize >= s.m.funcs.len()));
+        (s, dead)
+    }
+
+    #[test]
+    fn deschoist_ignores_calls_removed_by_dead_code_elimination() {
+        let (mut s, _) = module_with_a_call_dropped_by_dead_code_elimination();
+        let ctx = compute_ctx([64, 1, 1], Some(32), 32);
+        s.m.deschoist_loops(&ctx, false);
+        assert!(s.m.well_formed().is_ok());
+    }
+
+    #[test]
+    fn handle_helpers_read_calls_dropped_by_dead_code_elimination_as_unknown() {
+        let (s, dead) = module_with_a_call_dropped_by_dead_code_elimination();
+        let Op::Call(f, _) = s.m.insts[dead as usize].op else { unreachable!() };
+        assert_eq!(s.m.dx_name(f), "");
+        assert_eq!(s.m.handle_annotation(V::Inst(dead)), None);
+        assert!(!s.m.is_host_table_handle(V::Inst(dead)));
+        assert!(!s.m.is_slot_shifts_handle(V::Inst(dead)));
+        let n = s.m.insts.len();
+        assert_eq!(s.m.inst_uniformity(dead, &vec![true; n], &vec![true; n], false), (false, false));
+    }
+
+    fn module_with_a_dead_call_and_a_live_call(live: &str, live_opcode: u32) -> (crate::emit::shader::Shader, u32, u32) {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let header = s.m.new_block();
+        let exit = s.m.new_block();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let V::Inst(dead) = s.op(entry, "unaryBits.i32", Attr::ReadNone, s.t.i32, 31, &[one]) else { unreachable!() };
+        let live_args: &[V] = if live_opcode == 31 { &[one] } else { &[] };
+        let end = s.op(entry, live, Attr::ReadNone, s.t.i32, live_opcode, live_args);
+        s.m.terminate(entry, Term::Br(header));
+        let iv = s.m.phi(header, s.t.i32);
+        let next = s.m.bin(header, Bin::Add, iv, one);
+        s.m.set_phi(iv, vec![(zero, entry), (next, header)]);
+        let more = s.m.cmp(header, pred::IULT, next, end);
+        s.m.terminate(header, Term::CondBr(more, header, exit));
+        s.m.terminate(exit, Term::Ret);
+        s.m.drop_dead();
+        assert!(!s.m.placed()[dead as usize]);
+        assert!(s.m.well_formed().is_ok());
+        let V::Inst(live) = end else { unreachable!() };
+        (s, dead, live)
+    }
+
+    fn reads_as_unknown(s: &crate::emit::shader::Shader, dead: u32) -> bool {
+        let Op::Call(f, _) = s.m.insts[dead as usize].op else { unreachable!() };
+        let n = s.m.insts.len();
+        s.m.dx_name(f).is_empty() && s.m.inst_uniformity(dead, &vec![true; n], &vec![true; n], false) == (false, false)
+    }
+
+    #[test]
+    fn dead_call_reads_as_unknown_when_its_old_id_now_names_a_live_function() {
+        let (s, dead, live) = module_with_a_dead_call_and_a_live_call("waveGetLaneCount", 112);
+        let Op::Call(f, _) = s.m.insts[live as usize].op else { unreachable!() };
+        assert_eq!(s.m.dx_name(f), "waveGetLaneCount");
+        assert!(reads_as_unknown(&s, dead));
+    }
+
+    #[test]
+    fn dead_call_reads_as_unknown_when_no_function_is_dropped() {
+        let (s, dead, live) = module_with_a_dead_call_and_a_live_call("unaryBits.i32", 31);
+        let Op::Call(f, _) = s.m.insts[live as usize].op else { unreachable!() };
+        assert_eq!(s.m.dx_name(f), "unaryBits.i32");
+        assert!(reads_as_unknown(&s, dead));
+    }
 
     fn compute_ctx(threads: [u32; 3], wave_size: Option<u32>, host_wave: u32) -> OptContext {
         OptContext {

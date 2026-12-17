@@ -1,9 +1,12 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::cell::RefCell;
+use std::sync::Arc;
+
 use crate::det::HashMap;
 
 use super::opt::{OptContext, Tree, resolve};
-use super::{Module, Op, Term, TypeDef, V, for_each_operand, successors};
+use super::{Const, Module, Op, Term, TypeDef, V, for_each_operand, successors};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Level {
@@ -46,6 +49,226 @@ impl Scope {
     }
 }
 
+#[derive(Default)]
+pub(super) struct UniformityCache(RefCell<Solutions>);
+
+#[derive(Default)]
+struct Solutions {
+    image: Vec<u64>,
+    probe: Vec<u64>,
+    solved: Vec<Solved>,
+}
+
+struct Solved {
+    scope: Scope,
+    analysis: Arc<UniformAnalysis>,
+    wave: Option<Vec<bool>>,
+}
+
+impl Solutions {
+    fn sync(&mut self, m: &Module) {
+        let mut probe = std::mem::take(&mut self.probe);
+        m.image(&mut probe);
+        if probe != self.image {
+            self.solved.clear();
+            std::mem::swap(&mut self.image, &mut probe);
+        }
+        self.probe = probe;
+    }
+}
+
+fn value_word(v: V) -> u64 {
+    match v {
+        V::Global(i) => u64::from(i),
+        V::Func(i) => 1 << 32 | u64::from(i),
+        V::Const(i) => 2 << 32 | u64::from(i),
+        V::Inst(i) => 3 << 32 | u64::from(i),
+    }
+}
+
+fn push_text(out: &mut Vec<u64>, text: &str) {
+    out.push(text.len() as u64);
+    for chunk in text.as_bytes().chunks(8) {
+        let mut word = [0u8; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        out.push(u64::from_le_bytes(word));
+    }
+}
+
+fn push_values(out: &mut Vec<u64>, values: &[V]) {
+    out.push(values.len() as u64);
+    out.extend(values.iter().map(|&v| value_word(v)));
+}
+
+impl Module {
+    fn image(&self, out: &mut Vec<u64>) {
+        out.clear();
+        out.push(self.types.len() as u64);
+        for def in &self.types {
+            match def {
+                TypeDef::Void => out.push(0),
+                TypeDef::Int(bits) => out.extend([1, u64::from(*bits)]),
+                TypeDef::Float => out.push(2),
+                TypeDef::Double => out.push(3),
+                TypeDef::Half => out.push(4),
+                TypeDef::Ptr(to, space) => out.extend([5, u64::from(to.0), u64::from(*space)]),
+                TypeDef::Struct(name, fields) => {
+                    out.push(6);
+                    match name {
+                        Some(name) => {
+                            out.push(1);
+                            push_text(out, name);
+                        }
+                        None => out.push(0),
+                    }
+                    out.push(fields.len() as u64);
+                    out.extend(fields.iter().map(|t| u64::from(t.0)));
+                }
+                TypeDef::Array(len, of) => out.extend([7, u64::from(*len), u64::from(of.0)]),
+                TypeDef::Vector(len, of) => out.extend([9, u64::from(*len), u64::from(of.0)]),
+                TypeDef::Func(ret, params) => {
+                    out.extend([8, u64::from(ret.0), params.len() as u64]);
+                    out.extend(params.iter().map(|t| u64::from(t.0)));
+                }
+            }
+        }
+        out.push(self.consts.len() as u64);
+        for (ty, value) in &self.consts {
+            out.push(u64::from(ty.0));
+            match value {
+                Const::Int(x) => out.extend([0, *x as u64]),
+                Const::Half(x) => out.extend([1, u64::from(*x)]),
+                Const::Float(x) => out.extend([2, u64::from(*x)]),
+                Const::Undef => out.push(3),
+                Const::Aggregate(parts) => {
+                    out.extend([4, parts.len() as u64]);
+                    out.extend(parts.iter().map(|&part| u64::from(part)));
+                }
+            }
+        }
+        out.push(self.globals.len() as u64);
+        for global in &self.globals {
+            push_text(out, &global.name);
+            out.extend([
+                u64::from(global.ty.0),
+                u64::from(global.ptr.0),
+                u64::from(global.space),
+                global.init.map_or(0, |init| u64::from(init) + 1),
+            ]);
+        }
+        out.push(self.funcs.len() as u64);
+        for func in &self.funcs {
+            push_text(out, &func.name);
+            out.extend([
+                u64::from(func.ty.0),
+                func.attr.map_or(0, |attr| attr as u64),
+                u64::from(func.body),
+            ]);
+        }
+        out.push(self.insts.len() as u64);
+        for inst in &self.insts {
+            out.push(u64::from(inst.ty.0));
+            match &inst.op {
+                Op::Bin(op, a, b, flags) => {
+                    out.extend([*op as u64 | u64::from(*flags) << 8, value_word(*a), value_word(*b)]);
+                }
+                Op::Cast(op, v) => out.extend([1 << 32 | *op as u64, value_word(*v)]),
+                Op::Cmp(pred, a, b) => {
+                    out.extend([2 << 32 | u64::from(*pred), value_word(*a), value_word(*b)]);
+                }
+                Op::Select(c, t, f) => {
+                    out.extend([3 << 32, value_word(*c), value_word(*t), value_word(*f)]);
+                }
+                Op::Extract(v, field) => out.extend([4 << 32 | u64::from(*field), value_word(*v)]),
+                Op::Call(f, args) => {
+                    out.push(5 << 32 | u64::from(*f));
+                    push_values(out, args);
+                }
+                Op::Phi(incoming) => {
+                    out.extend([6 << 32, incoming.len() as u64]);
+                    for &(v, from) in incoming {
+                        out.extend([value_word(v), from as u64]);
+                    }
+                }
+                Op::Gep(ty, base, indices) => {
+                    out.extend([7 << 32 | u64::from(ty.0), value_word(*base)]);
+                    push_values(out, indices);
+                }
+                Op::Load(p) => out.extend([8 << 32, value_word(*p)]),
+                Op::Store(p, v) => out.extend([9 << 32, value_word(*p), value_word(*v)]),
+                Op::AtomicRmw(op, p, v) => {
+                    out.extend([10 << 32 | *op as u64, value_word(*p), value_word(*v)]);
+                }
+                Op::CmpXchg(p, old, new) => {
+                    out.extend([11 << 32, value_word(*p), value_word(*old), value_word(*new)]);
+                }
+            }
+        }
+        out.push(self.blocks.len() as u64);
+        for block in &self.blocks {
+            out.push(block.phis.len() as u64);
+            out.extend(block.phis.iter().map(|&i| u64::from(i)));
+            out.push(block.body.len() as u64);
+            out.extend(block.body.iter().map(|&i| u64::from(i)));
+            match block.term {
+                None => out.push(0),
+                Some(Term::Br(to)) => out.extend([1, to as u64]),
+                Some(Term::CondBr(c, t, f)) => out.extend([2, value_word(c), t as u64, f as u64]),
+                Some(Term::Ret) => out.push(3),
+            }
+        }
+    }
+
+    pub(super) fn uniform_analysis(&self, scope: Scope) -> Arc<UniformAnalysis> {
+        let mut solutions = self.uniform_solutions.0.borrow_mut();
+        solutions.sync(self);
+        if let Some(hit) = solutions.solved.iter().find(|s| s.scope == scope) {
+            let analysis = Arc::clone(&hit.analysis);
+            drop(solutions);
+            if super::pass::verifying() {
+                assert!(*analysis == UniformAnalysis::new(self, scope), "stale uniformity analysis");
+            }
+            return analysis;
+        }
+        drop(solutions);
+        let analysis = Arc::new(UniformAnalysis::new(self, scope));
+        self.uniform_solutions.0.borrow_mut().solved.push(Solved {
+            scope,
+            analysis: Arc::clone(&analysis),
+            wave: None,
+        });
+        analysis
+    }
+
+    pub(super) fn wave_uniformity(
+        &self,
+        scope: Scope,
+        derive: impl Fn(&Self, &UniformAnalysis) -> Vec<bool>,
+    ) -> (Arc<UniformAnalysis>, Vec<bool>) {
+        let analysis = self.uniform_analysis(scope);
+        let known = self
+            .uniform_solutions
+            .0
+            .borrow()
+            .solved
+            .iter()
+            .find(|s| s.scope == scope)
+            .and_then(|s| s.wave.clone());
+        if let Some(wave) = known {
+            if super::pass::verifying() {
+                assert!(wave == derive(self, &analysis), "stale wave-uniform set");
+            }
+            return (analysis, wave);
+        }
+        let wave = derive(self, &analysis);
+        if let Some(entry) = self.uniform_solutions.0.borrow_mut().solved.iter_mut().find(|s| s.scope == scope) {
+            entry.wave = Some(wave.clone());
+        }
+        (analysis, wave)
+    }
+}
+
+#[derive(PartialEq)]
 struct Cycle {
     header: usize,
     parent: Option<usize>,
@@ -56,7 +279,7 @@ struct Cycle {
     rets: Vec<usize>,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Spread {
     joins: Vec<usize>,
     cycles: Vec<usize>,
@@ -189,6 +412,7 @@ fn find_cycles(m: &Module, tree: &Tree) -> (Vec<Cycle>, Vec<Option<usize>>) {
     (cycles, innermost)
 }
 
+#[derive(PartialEq)]
 pub(super) struct UniformAnalysis {
     scope: Scope,
     store_free: bool,

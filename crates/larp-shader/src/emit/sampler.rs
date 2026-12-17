@@ -163,15 +163,61 @@ impl StaticSampler {
     }
 
     pub fn compares(&self) -> bool {
-        self.filter & 0x80 != 0
+        self.filter & 0x180 == 0x80
     }
 
     /// Decodes the four sampler words for an instruction that compares or not.
     pub fn from_words_for(words: [u32; 4], compares: bool) -> Self {
         let mut sampler = Self::from_words(words);
         if compares {
-            sampler.filter |= 0x80;
+            // Replace the 2-bit reduction type (bits 7..8): a minimum (0x100)
+            // sampler must become comparison (0x80), not maximum (0x180).
+            sampler.filter = (sampler.filter & !0x180) | 0x80;
         }
         sampler
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filters(mag: u32, min: u32, mip: u32) -> u32 {
+        mag << 20 | min << 22 | mip << 26
+    }
+
+    #[test]
+    fn comparison_filter_replaces_reduction_bits_instead_of_setting_maximum() {
+        let trilinear = filters(1, 1, 2);
+        let aniso = filters(2, 2, 2);
+
+        // Standard (0x00) -> comparison (0x80).
+        let std_plain = StaticSampler::from_words_for([0, 0, trilinear, 0], false);
+        let std_cmp = StaticSampler::from_words_for([0, 0, trilinear, 0], true);
+        assert_eq!(std_plain.filter, 0x15);
+        assert!(!std_plain.compares());
+        assert_eq!(std_cmp.filter, 0x95);
+        assert!(std_cmp.compares());
+
+        // Minimum (0x100) -> comparison (0x80), NOT maximum (0x180).
+        let min_plain = StaticSampler::from_words_for([1 << 29, 0, trilinear, 0], false);
+        let min_cmp = StaticSampler::from_words_for([1 << 29, 0, trilinear, 0], true);
+        assert_eq!(min_plain.filter, 0x115);
+        assert!(!min_plain.compares());
+        assert_eq!(min_cmp.filter, 0x95);
+        assert!(min_cmp.compares());
+
+        // Maximum (0x180) must NOT report compares() == true, and converts to 0x80.
+        let max_plain = StaticSampler::from_words_for([2 << 29, 0, trilinear, 0], false);
+        let max_cmp = StaticSampler::from_words_for([2 << 29, 0, trilinear, 0], true);
+        assert_eq!(max_plain.filter, 0x195);
+        assert!(!max_plain.compares());
+        assert_eq!(max_cmp.filter, 0x95);
+        assert!(max_cmp.compares());
+
+        // Anisotropic minimum (0x155) -> anisotropic comparison (0xd5).
+        let aniso_min_cmp = StaticSampler::from_words_for([1 << 29, 0, aniso, 0], true);
+        assert_eq!(aniso_min_cmp.filter, 0xd5);
+        assert!(aniso_min_cmp.compares());
     }
 }

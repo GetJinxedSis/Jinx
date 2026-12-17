@@ -1,4 +1,4 @@
-//! The tiled cascade shadow programs' three cases (our VIctory commit 077f9da, Bruno Magalhães),
+//! The tiled cascade shadow programs' three cases (tiled cascade shadow test cases),
 //! as small programs of GFX10 words: an early-out through a far jump, scalar phis that only pass
 //! one value on, and a scalar pair parked in lanes that hold other scalars elsewhere.
 
@@ -482,4 +482,51 @@ fn an_entry_skip_over_a_group_barrier_meets_there_before_testing_exec_again() {
     assert_eq!(met.blocks[reader].insts[0].name(), "v_mov_b32");
     assert!(reconverge_entry_barrier(&program(&[0xBF8A_0000, 0xBF8A_0000])).is_none());
     assert!(reconverge_entry_barrier(&program(&[0xBEFE_0414, 0xBF8A_0000])).is_none());
+}
+
+
+#[test]
+fn valu_accumulator_ops_include_dst_in_operand_reads() {
+    // VOP3 encodings of VOP2 ops (0x100 + vop2_op) writing v3..v10 with scalar sources s0, s1.
+    let vop3_vop2 = |vop2_op: u32, vdst: u32| -> [u32; 2] {
+        [0xD400_0000 | ((0x100 + vop2_op) << 16) | vdst, 1 << 9]
+    };
+    let mut words = Vec::new();
+    let cases: &[(u32, u8, &str, bool)] = &[
+        (0x2B, 3, "v_fmac_f32", true),
+        (0x1F, 4, "v_mac_f32", true),
+        (0x06, 5, "v_mac_legacy_f32", true),
+        (0x36, 6, "v_fmac_f16", true),
+        (0x3C, 7, "v_pk_fmac_f16", true),
+        (0x02, 8, "v_dot2c_f32_f16", true),
+        (0x0D, 9, "v_dot4c_i32_i8", true),
+        (0x32, 10, "v_add_f16", true),
+        (0x03, 11, "v_add_f32", false),
+    ];
+    for &(op, vdst, _, _) in cases {
+        words.extend_from_slice(&vop3_vop2(op, u32::from(vdst)));
+    }
+    // v_cvt_f16_f32 v12, s0 (VOP1 0x00a) and v_fma_mixlo_f16 v13, s0, s1, s2 (VOP3P 0x021)
+    words.push(0x7E00_0000 | (12 << 17) | (0x00A << 9));
+    words.extend_from_slice(&[0xCC21_000D, (1 << 9) | (2 << 18)]);
+    let p = built(&words);
+    for (idx, &(_, vdst, name, expects_dst)) in cases.iter().enumerate() {
+        let inst = &p.blocks[0].insts[idx];
+        assert_eq!(inst.name(), name);
+        let ops = operand_reads(&p, inst);
+        assert_eq!(
+            ops.contains(&Reg::V(vdst)),
+            expects_dst,
+            "{name}: operand_reads = {ops:?}"
+        );
+    }
+    let cvt = &p.blocks[0].insts[cases.len()];
+    assert_eq!(cvt.name(), "v_cvt_f16_f32");
+    assert!(operand_reads(&p, cvt).contains(&Reg::V(12)));
+    let mix = &p.blocks[0].insts[cases.len() + 1];
+    assert_eq!(mix.name(), "v_fma_mixlo_f16");
+    assert!(operand_reads(&p, mix).contains(&Reg::V(13)));
+    assert!(keeps_dst_bits("v_fmac_legacy_f32"));
+    assert!(!keeps_dst_bits("v_cvt_f32_f16"));
+    assert!(!keeps_dst_bits("v_cmp_lt_f16"));
 }

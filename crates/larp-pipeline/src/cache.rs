@@ -6,6 +6,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use anyhow::{Context, Result};
 
 use crate::Converter;
+use crate::packfile::{PackfileStore, packfile_cache_enabled};
+
+const SHADERS_PACK_NAME: &str = "shaders";
+const SHADERS_SCOPE_DOMAIN: &[u8] = b"larp-pipeline-shaders-pack-v1";
+
+fn shaders_scope_digest() -> [u8; 32] {
+    *blake3::hash(SHADERS_SCOPE_DOMAIN).as_bytes()
+}
 
 /// Identifies one conversion result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,24 +29,69 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
 }
 
 /// Content-addressed store under the user's cache directory.
+///
+/// When `LARP_PACKFILE_CACHE` is enabled (the default), byte-oriented lookups
+/// and writes use the append-only `shaders.data` + `shaders.index` packfile
+/// store with seamless fallback reads from legacy per-file `xx/rest` entries.
 #[derive(Debug, Clone)]
 pub struct Cache {
     root: PathBuf,
+    packfile: Option<Arc<PackfileStore>>,
 }
 
 impl Cache {
     /// Opens (creating) a cache at `root`. Refuses locations inside the repo.
     pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Self::open_with_packfile(root, packfile_cache_enabled())
+    }
+
+    /// Opens (creating) a cache at `root` with an explicit packfile toggle.
+    pub fn open_with_packfile(root: impl Into<PathBuf>, use_packfile: bool) -> Result<Self> {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
+        Self::open_unchecked(root, use_packfile)
+    }
+
+    fn open_unchecked(root: PathBuf, use_packfile: bool) -> Result<Self> {
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Cache { root })
+        let packfile = if use_packfile {
+            match PackfileStore::open(&root, SHADERS_PACK_NAME, shaders_scope_digest()) {
+                Ok(store) => Some(Arc::new(store)),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        root = %root.display(),
+                        "shader cache: packfile store failed to open, falling back to per-file layout"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Cache { root, packfile })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn packfile_enabled(&self) -> bool {
+        self.packfile.is_some()
+    }
+
+    pub fn packfile(&self) -> Option<&Arc<PackfileStore>> {
+        self.packfile.as_ref()
     }
 
     pub fn path_for(&self, key: &CacheKey) -> PathBuf {
@@ -46,7 +99,109 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
-    /// Returns the cached output for `input`, converting it first if needed.
+    /// Returns true if `key` exists in either the packfile store or legacy per-file layout.
+    pub fn contains(&self, key: &CacheKey) -> bool {
+        if let Some(pack) = &self.packfile
+            && pack.contains(key.as_bytes())
+        {
+            return true;
+        }
+        self.path_for(key).is_file()
+    }
+
+    /// Reads cached bytes for `key` from the packfile store, falling back seamlessly
+    /// to any legacy `xx/rest` file on disk.
+    pub fn get_bytes(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        if let Some(pack) = &self.packfile
+            && let Some(bytes) = pack.get(key.as_bytes())
+        {
+            return Some(bytes);
+        }
+        std::fs::read(self.path_for(key)).ok()
+    }
+
+    fn get_stored(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        match &self.packfile {
+            Some(pack) => pack.get(key.as_bytes()),
+            None => std::fs::read(self.path_for(key)).ok(),
+        }
+    }
+
+    fn get_promoting(&self, key: &CacheKey) -> Option<Vec<u8>> {
+        let Some(pack) = &self.packfile else {
+            return std::fs::read(self.path_for(key)).ok();
+        };
+        if let Some(bytes) = pack.get(key.as_bytes()) {
+            return Some(bytes);
+        }
+        let bytes = std::fs::read(self.path_for(key)).ok()?;
+        if let Err(error) = pack.put(*key.as_bytes(), bytes.clone()) {
+            tracing::debug!(%error, key = %key.to_hex(), "cache: legacy entry not copied into the packfile");
+        }
+        Some(bytes)
+    }
+
+    /// Returns the cached output bytes for `input`, converting and storing in
+    /// `shaders.data` + `shaders.index` (when `LARP_PACKFILE_CACHE` is enabled)
+    /// or legacy per-file layout (when disabled).
+    pub fn get_or_convert_bytes(
+        &self,
+        converter: &dyn Converter,
+        input: &[u8],
+    ) -> Result<Vec<u8>> {
+        let looking = larp_tracy::zone!("cache: look up");
+        let key = CacheKey::new(converter, input);
+        if let Some(bytes) = self.get_stored(&key) {
+            drop(looking);
+            tracing::trace!(converter = converter.id(), key = %key.to_hex(), "cache: hit");
+            return Ok(bytes);
+        }
+        drop(looking);
+
+        let path = self.path_for(&key);
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = self.get_promoting(&key) {
+            return Ok(bytes);
+        }
+
+        let output = converter
+            .convert(input)
+            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let _zone = larp_tracy::zone!("cache: write");
+        let stored = match &self.packfile {
+            Some(pack) => pack.put(*key.as_bytes(), output.clone()),
+            None => write_legacy_file(&path, &output),
+        };
+        if let Err(error) = stored {
+            tracing::warn!(%error, converter = converter.id(), key = %key.to_hex(), "cache: converted output not persisted");
+        }
+        Ok(output)
+    }
+
+    /// Removes `key` from both the packfile store (via tombstone) and legacy layout.
+    pub fn remove(&self, key: &CacheKey) {
+        let path = self.path_for(key);
+        let flight = Flight::new(&path);
+        let _guard = flight.lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(&path);
+        if let Some(pack) = &self.packfile {
+            pack.delete(*key.as_bytes());
+        }
+    }
+
+    /// Flushes any queued packfile writes to disk.
+    pub fn flush(&self) -> Result<()> {
+        if let Some(pack) = &self.packfile {
+            pack.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Returns the cached output path for `input`, converting it first if needed.
+    ///
+    /// Legacy path-returning API retained for callers that read the file path directly;
+    /// prefers the packfile when `get_or_convert_bytes` is used.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let looking = larp_tracy::zone!("cache: look up");
         let key = CacheKey::new(converter, input);
@@ -63,27 +218,41 @@ impl Cache {
         if path.is_file() {
             return Ok(path.clone());
         }
-        let output = converter
-            .convert(input)
-            .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+        let output = if let Some(bytes) = self.packfile.as_ref().and_then(|p| p.get(key.as_bytes()))
+        {
+            bytes
+        } else {
+            let converted = converter
+                .convert(input)
+                .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
+            if let Some(pack) = &self.packfile {
+                let _ = pack.put(*key.as_bytes(), converted.clone());
+            }
+            converted
+        };
         let _zone = larp_tracy::zone!("cache: write");
-        let dir = path.parent().expect("hashed path has a parent");
-        std::fs::create_dir_all(dir)?;
-        // Write-then-rename so readers never see partial output.
-        let tmp = tempfile_in(dir);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        let written = file.write_all(&output);
-        drop(file);
-        let published = written.and_then(|()| std::fs::rename(&tmp, &path));
-        if published.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        published?;
+        write_legacy_file(&path, &output)?;
         Ok(path.clone())
     }
+}
+
+fn write_legacy_file(path: &Path, output: &[u8]) -> Result<()> {
+    let dir = path.parent().expect("hashed path has a parent");
+    std::fs::create_dir_all(dir)?;
+    // Write-then-rename so readers never see partial output.
+    let tmp = tempfile_in(dir);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file.write_all(output);
+    drop(file);
+    let published = written.and_then(|()| std::fs::rename(&tmp, path));
+    if published.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    published?;
+    Ok(())
 }
 
 type FlightMap = HashMap<PathBuf, Arc<Mutex<()>>>;
@@ -149,9 +318,13 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
+            Self::with_packfile(false)
+        }
+
+        fn with_packfile(use_packfile: bool) -> Self {
             let root = tempfile_in(&std::env::temp_dir());
             std::fs::create_dir(&root).unwrap();
-            Self(Cache { root })
+            Self(Cache::open_unchecked(root, use_packfile).unwrap())
         }
     }
 
@@ -241,6 +414,186 @@ mod tests {
         assert!(dir.0.get_or_convert(&converter, b"retry").is_err());
         let path = dir.0.get_or_convert(&converter, b"retry").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"retry");
+        assert!(!flights().lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn a_conversion_whose_packfile_write_fails_still_returns_its_bytes() {
+        let owner = TestDir::with_packfile(true);
+        let reader = Cache::open_unchecked(owner.0.root().to_path_buf(), true).unwrap();
+        assert!(reader.packfile().unwrap().is_read_only());
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.iter().rev().copied().collect())
+        });
+        assert_eq!(reader.get_or_convert_bytes(&converter, b"unsaved").unwrap(), b"devasnu");
+        assert_eq!(reader.get_or_convert_bytes(&converter, b"unsaved").unwrap(), b"devasnu");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(owner.0.get_or_convert_bytes(&converter, b"unsaved").unwrap(), b"devasnu");
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_legacy_entry_is_promoted_into_the_packfile_once_under_concurrent_hits() {
+        const WORKERS: usize = 16;
+        let dir = TestDir::with_packfile(true);
+        let cache = &dir.0;
+        let converter = TestConverter(|_: &[u8]| -> Result<Vec<u8>> { panic!("legacy entry must be served") });
+        let key = CacheKey::new(&converter, b"legacy");
+        write_legacy_file(&cache.path_for(&key), b"from-legacy").unwrap();
+        let start = Barrier::new(WORKERS);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let (start, converter) = (&start, &converter);
+                scope.spawn(move || {
+                    start.wait();
+                    assert_eq!(cache.get_or_convert_bytes(converter, b"legacy").unwrap(), b"from-legacy");
+                });
+            }
+        });
+        cache.flush().unwrap();
+        let pack = cache.packfile().unwrap();
+        assert_eq!(pack.get(key.as_bytes()).unwrap(), b"from-legacy");
+        assert_eq!(pack.written_records(), 1);
+    }
+
+    #[test]
+    fn packfile_get_or_convert_bytes_uses_two_files_and_persists() {
+        let dir = TestDir::with_packfile(true);
+        assert!(dir.0.packfile_enabled());
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok(input.iter().rev().copied().collect())
+        });
+
+        for i in 0..50u32 {
+            let input = format!("shader-{i:03}");
+            let out = dir.0.get_or_convert_bytes(&converter, input.as_bytes()).unwrap();
+            let expected: Vec<u8> = input.as_bytes().iter().rev().copied().collect();
+            assert_eq!(out, expected);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 50);
+        dir.0.flush().unwrap();
+
+        let mut names: Vec<_> = std::fs::read_dir(dir.0.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["shaders.data", "shaders.index", "shaders.lock"]);
+
+        let reopened = Cache::open_unchecked(dir.0.root().to_path_buf(), true).unwrap();
+        for i in 0..50u32 {
+            let input = format!("shader-{i:03}");
+            let out = reopened.get_or_convert_bytes(&converter, input.as_bytes()).unwrap();
+            let expected: Vec<u8> = input.as_bytes().iter().rev().copied().collect();
+            assert_eq!(out, expected);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn packfile_reads_legacy_per_file_fallback_seamlessly() {
+        let dir = TestDir::with_packfile(false);
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok([b"converted:", input].concat())
+        });
+
+        let legacy_path = dir.0.get_or_convert(&converter, b"legacy-shader").unwrap();
+        assert!(legacy_path.is_file());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        let packed = Cache::open_unchecked(dir.0.root().to_path_buf(), true).unwrap();
+        let key = CacheKey::new(&converter, b"legacy-shader");
+        assert!(packed.contains(&key));
+        let got = packed.get_or_convert_bytes(&converter, b"legacy-shader").unwrap();
+        assert_eq!(got, b"converted:legacy-shader");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_legacy_hit_is_copied_into_the_packfile_and_the_legacy_file_stays() {
+        let dir = TestDir::with_packfile(false);
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok([b"converted:", input].concat())
+        });
+        let legacy_path = dir.0.get_or_convert(&converter, b"v052-shader").unwrap();
+        let key = CacheKey::new(&converter, b"v052-shader");
+
+        let packed = Cache::open_unchecked(dir.0.root().to_path_buf(), true).unwrap();
+        assert!(!packed.packfile().unwrap().contains(key.as_bytes()));
+        let got = packed.get_or_convert_bytes(&converter, b"v052-shader").unwrap();
+        assert_eq!(got, b"converted:v052-shader");
+        packed.flush().unwrap();
+        assert_eq!(packed.packfile().unwrap().get(key.as_bytes()).as_deref(), Some(&got[..]));
+        assert!(legacy_path.is_file());
+
+        let copy = tempfile_in(&std::env::temp_dir());
+        std::fs::create_dir(&copy).unwrap();
+        for name in ["shaders.data", "shaders.index"] {
+            std::fs::copy(dir.0.root().join(name), copy.join(name)).unwrap();
+        }
+        let private = Cache::open_unchecked(copy.clone(), true).unwrap();
+        assert_eq!(private.get_or_convert_bytes(&converter, b"v052-shader").unwrap(), got);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        drop(private);
+        std::fs::remove_dir_all(copy).unwrap();
+    }
+
+    #[test]
+    fn packfile_remove_deletes_and_allows_reconversion() {
+        let dir = TestDir::with_packfile(true);
+        let calls = AtomicUsize::new(0);
+        let converter = TestConverter(|input: &[u8]| {
+            let n = calls.fetch_add(1, Ordering::Relaxed);
+            Ok(format!("v{n}:{}", String::from_utf8_lossy(input)).into_bytes())
+        });
+
+        let first = dir.0.get_or_convert_bytes(&converter, b"abc").unwrap();
+        assert_eq!(first, b"v0:abc");
+        let key = CacheKey::new(&converter, b"abc");
+        dir.0.remove(&key);
+        dir.0.flush().unwrap();
+        assert!(!dir.0.contains(&key));
+
+        let second = dir.0.get_or_convert_bytes(&converter, b"abc").unwrap();
+        assert_eq!(second, b"v1:abc");
+    }
+
+    #[test]
+    fn a_remove_waits_for_a_legacy_promotion_in_flight_and_wins_over_it() {
+        let dir = TestDir::with_packfile(true);
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let key = CacheKey::new(&converter, b"raced");
+        let path = cache.path_for(&key);
+        write_legacy_file(&path, b"from-legacy").unwrap();
+        let pack = cache.packfile().unwrap();
+
+        let promoter = Flight::new(&path);
+        let promoting = promoter.lock().lock().unwrap();
+        assert!(pack.get(key.as_bytes()).is_none());
+        let legacy = std::fs::read(&path).unwrap();
+        std::thread::scope(|scope| {
+            let remover = scope.spawn(|| cache.remove(&key));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!remover.is_finished());
+            assert!(path.is_file());
+            pack.put(*key.as_bytes(), legacy).unwrap();
+            drop(promoting);
+            remover.join().unwrap();
+        });
+        drop(promoter);
+        cache.flush().unwrap();
+        assert!(!path.exists());
+        assert!(pack.get(key.as_bytes()).is_none());
+        assert!(!cache.contains(&key));
         assert!(!flights().lock().unwrap().contains_key(&path));
     }
 }

@@ -312,3 +312,99 @@ fn an_entry_skip_over_a_group_barrier_meets_every_thread_at_the_barrier() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires the title particle and vegetation DXBC containers"]
+fn particle_wave32_translation_preserves_the_original_exec_branches() {
+    use super::{by_hash, lane_pairs, translate};
+    use std::path::PathBuf;
+
+    let fixtures = PathBuf::from(
+        std::env::var_os("LARP_TEST_PARTICLE_DXBC_DIR").expect("particle DXBC fixture directory"),
+    );
+    let output = std::env::var_os("LARP_TEST_PARTICLE_DXIL_DIR").map(PathBuf::from);
+    let prior = lower::TEST_HOST_WAVE.get();
+    struct RestoreWave(Option<u32>);
+    impl Drop for RestoreWave {
+        fn drop(&mut self) {
+            lower::TEST_HOST_WAVE.set(self.0);
+        }
+    }
+    let _restore = RestoreWave(prior);
+    for (hash, rule) in [
+        (0xc9da71da40af2e28, by_hash::Rule::WaveWideMade),
+        (0xdf3cf10a274e26ca, by_hash::Rule::WaveWideMade),
+        (0xe75ab410050ae3e0, by_hash::Rule::LanePairs),
+    ] {
+        let bytes = std::fs::read(fixtures.join(format!("{hash:016x}.dxbc"))).unwrap();
+        let c = crate::Container::parse(&bytes).unwrap();
+        assert_eq!(by_hash::hash(&c), hash);
+        assert_eq!(by_hash::rule(&c), Some(rule));
+        let native = super::translated_program(&c).unwrap();
+        let StageIo::Cs(compute) = native.io else {
+            panic!("{hash:016x}: expected a compute shader");
+        };
+        assert!(native.wave64);
+        assert_eq!(compute.threads.iter().product::<u32>(), 64);
+        let original = crate::spill::build(&native).unwrap();
+        assert!(ir::left(&original).is_empty());
+        if rule == by_hash::Rule::LanePairs {
+            assert_eq!(by_hash::lds_bytes(&native.code, &compute), 0);
+            assert!(original.blocks.iter().flat_map(|b| &b.insts).all(|inst| {
+                inst.name() != "s_barrier"
+                    && !matches!(inst.fields, crate::gfx10::Fields::Ds { .. })
+            }));
+        }
+
+        lower::TEST_HOST_WAVE.set(Some(32));
+        WIDENED.set(NOT_WIDENED);
+        let actual = translate(&bytes).unwrap();
+        let production_widened = WIDENED.get();
+        let _rules = by_hash::enter(by_hash::rules(&c));
+        let _hash = by_hash::enter_hash(hash);
+        let _lowering = by_hash::enter_lowering(by_hash::lowering(&c));
+        let structured = structure::structure(&original).unwrap();
+        let io = io::raise(&original, &native).unwrap();
+        let resources =
+            resource::track(&original, &native.layout, native.stage, Some(&structured)).unwrap();
+        let (expected, wave) = if rule == by_hash::Rule::LanePairs {
+            assert_eq!(production_widened, NOT_WIDENED);
+            lane_pairs(&c, &native, &original).unwrap()
+        } else {
+            WIDENED.set(NOT_WIDENED);
+            let (wide, wave) = lower::with_made(|| {
+                super::widen(
+                    &c,
+                    &native,
+                    &original,
+                    false,
+                    Some((&structured, &io, &resources)),
+                )
+            })
+            .unwrap();
+            assert!((1..NOT_WIDENED).contains(&production_widened));
+            assert_eq!(production_widened, WIDENED.get());
+            (wide.shader, wave)
+        };
+        assert_eq!(wave, Some(32));
+        assert!(
+            actual.dxil == expected.dxil,
+            "{hash:016x}: production must emit the original control flow"
+        );
+        if let Some(output) = &output {
+            std::fs::write(output.join(format!("{hash:016x}.dxil")), &actual.dxil).unwrap();
+        }
+
+        lower::TEST_HOST_WAVE.set(Some(64));
+        WIDENED.set(NOT_WIDENED);
+        let actual_wide = translate(&bytes).unwrap();
+        let (expected_wide, wave) =
+            super::emit_program(&c, &native, &original, &structured, &io, &resources).unwrap();
+        assert_eq!(wave, Some(64));
+        assert_eq!(WIDENED.get(), NOT_WIDENED);
+        assert!(
+            actual_wide.dxil == expected_wide.shader.dxil,
+            "{hash:016x}: expected native wave64"
+        );
+    }
+}

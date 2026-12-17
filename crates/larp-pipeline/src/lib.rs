@@ -11,8 +11,14 @@
 
 mod cache;
 pub mod catalog;
+pub mod cert;
+pub mod packfile;
 
 pub use cache::{Cache, CacheKey};
+pub use packfile::{
+    CompactStats, OpenStats, PackfileOptions, PackfileShardWriter, PackfileStore, ReadOutcome,
+    WriterHook, packfile_cache_enabled, packfile_cache_switch,
+};
 
 /// A deterministic transformation of one input into one output.
 pub trait Converter: Send + Sync {

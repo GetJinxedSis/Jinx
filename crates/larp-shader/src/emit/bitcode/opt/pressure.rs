@@ -206,7 +206,7 @@ pub(super) fn weight(m: &Module, ty: Ty) -> usize {
         TypeDef::Float | TypeDef::Int(..) => HALF_REG,
         TypeDef::Struct(Some(name), _) if name == "dx.types.Handle" => HALF_REG,
         TypeDef::Struct(_, fields) => fields.iter().map(|&t| weight(m, t)).sum(),
-        TypeDef::Array(n, element) => *n as usize * weight(m, *element),
+        TypeDef::Array(n, element) | TypeDef::Vector(n, element) => *n as usize * weight(m, *element),
     }
 }
 

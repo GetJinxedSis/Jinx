@@ -281,7 +281,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// mask it is; otherwise its halves come back as two scalars. A lane that holds other
 /// scalars elsewhere (the compiler reuses lanes) has such pairs all the same, one by one: a
 /// save of a pair into two lanes and the restores that read exactly that save, with no write
-/// to the lanes on the way ([`site_pairs`]; ported from our VIctory commit 077f9da, Bruno
+/// to the lanes on the way ([`site_pairs`] (GPL-3.0-or-later;
 /// Magalhães).
 fn unspill(
     list: &mut [gfx10::Instruction],
@@ -1207,11 +1207,9 @@ pub(crate) fn stall_guard_off() -> bool {
 /// Runs `f` with [`stall_guard_off`]; says whether the program was still left at 64 lanes
 /// ([`note_still_wide`]).
 pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (R, bool) {
-    let before = STALL_GUARD_OFF.replace(true);
-    let wide = STILL_WIDE.replace(false);
-    let r = f();
-    STALL_GUARD_OFF.set(before);
-    (r, STILL_WIDE.replace(wide))
+    crate::with_translation_setting(&STALL_GUARD_OFF, true, || {
+        crate::with_translation_setting(&STILL_WIDE, false, || (f(), STILL_WIDE.get()))
+    })
 }
 
 /// The program translated under [`without_stall_guard`] is left at 64 lanes all the same.
@@ -1221,14 +1219,7 @@ pub(crate) fn note_still_wide() {
 
 /// Runs `f` with [`gone_on`] for the program being translated on this thread.
 pub(crate) fn with_gone<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            GONE.set(self.0);
-        }
-    }
-    let _restore = Restore(GONE.replace(on));
-    f()
+    crate::with_translation_setting(&GONE, on, f)
 }
 
 /// Whether [`without_skips`] leaves out the cautious half of its stall guard for the program
@@ -1243,10 +1234,7 @@ thread_local! {
 
 /// Runs `f` with [`loops_open`] for the program being translated on this thread.
 pub(crate) fn with_loops_open<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = LOOPS_OPEN.replace(on);
-    let r = f();
-    LOOPS_OPEN.set(before);
-    r
+    crate::with_translation_setting(&LOOPS_OPEN, on, f)
 }
 
 /// The natural loops of a reducible graph: per header, the blocks of its loop (the header,
@@ -1496,7 +1484,7 @@ fn far_jump_to_end(p: &Program, b: usize) -> bool {
 /// Where the lanes that stay go when block `b` ends in an early-out: `s_cbranch_execz` to a
 /// block that only ends the program, or `s_cbranch_execnz` whose other way is a far jump to
 /// such a block (a program too long for the branch to reach its end). The branch is then
-/// left out and the code goes on there. The far jump form is ported from our VIctory commit
+/// left out and the code goes on there. The far jump form follows upstream commit
 /// 077f9da (Bruno Magalhães).
 fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
     let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
@@ -1586,7 +1574,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
-    // Port of Darner water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
+    // Water mosaic fix (`water_shading:CS_TransmissionVolumetrics_Tiled`):
     // keep `s_cbranch_execz` skips whose skipped region contains a loop that never ends
     // when EXEC is empty (otherwise the watchdog aborts the tile and leaves dark 8x8
     // mosaic slabs on the water surface, Issue #24).
@@ -1973,7 +1961,7 @@ fn single_source(copy: &crate::det::HashMap<Value, Value>, phi: &Phi) -> Option<
 /// Adds to `copy` the scalar phis that pass one value through (a join of branches none of
 /// which changed it, one after the other, as the console's compiler leaves them): such a phi
 /// is a copy of that value. A phi that merges a real change is not. Repeats until no phi is
-/// added, for a phi may pass through the ones before it. Ported from our VIctory commit 077f9da
+/// added, for a phi may pass through the ones before it. Upstream commit 077f9da
 /// (Bruno Magalhães).
 fn copy_through_phis(p: &Program, copy: &mut crate::det::HashMap<Value, Value>) {
     let mut added = true;
@@ -2024,7 +2012,7 @@ fn contains(set: &RegSet, reg: Reg) -> bool {
 }
 
 /// In [`Reg`] order, which is also index order. Ported from slatefield's
-/// sparse register-set walk in VIctory/Darner: most blocks use only a
+/// sparse register-set walk in the IR pass: most blocks use only a
 /// handful of the 513 possible registers.
 fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     let (mut word, mut bits) = (0, set[0]);
@@ -2418,6 +2406,42 @@ pub(crate) fn operand_reads(p: &Program, inst: &Inst) -> Vec<Reg> {
         .map_or_else(Vec::new, |e| e.0)
 }
 
+/// Whether a VALU opcode preserves part of its old destination VGPR
+/// (accumulator ops, `v_fma_mix{lo,hi}_f16`, or 16-bit/8-bit scalar-result
+/// ops that keep untouched bits of the destination register).
+pub(crate) fn keeps_dst_bits(name: &str) -> bool {
+    if matches!(
+        name,
+        "v_fmac_f32"
+            | "v_fmac_legacy_f32"
+            | "v_mac_f32"
+            | "v_mac_legacy_f32"
+            | "v_fmac_f16"
+            | "v_mac_f16"
+            | "v_pk_fmac_f16"
+            | "v_dot2c_f32_f16"
+            | "v_dot4c_i32_i8"
+    ) {
+        return true;
+    }
+    if name.starts_with("v_cmp")
+        || name.starts_with("v_pk_")
+        || name.starts_with("v_cvt_pk")
+    {
+        return false;
+    }
+    if name.contains("mixlo") || name.contains("mixhi") {
+        return true;
+    }
+    name.split('_')
+        .find(|t| {
+            t.len() > 1
+                && t[1..].chars().all(|c| c.is_ascii_digit())
+                && matches!(&t[..1], "f" | "i" | "u" | "b")
+        })
+        .is_some_and(|t| t.ends_with("16") || t.ends_with('8'))
+}
+
 /// Registers an instruction reads and writes, one per dword, or `None` if
 /// the IR drops it.
 fn effects(
@@ -2577,6 +2601,11 @@ fn effects(
                     }
                 }
                 "v_div_fmas_f32" | "v_div_fmas_f64" => r.extend(mask(VCC)),
+                _ if keeps_dst_bits(name) => {
+                    if let Some(d @ Operand::Vector { .. }) = &v.dst {
+                        regs(d, &mut r)?;
+                    }
+                }
                 _ => {}
             }
             if name.starts_with("v_interp_") || src_indexed || dst_indexed {
@@ -2632,6 +2661,9 @@ fn effects(
                 if name.contains("_load_") {
                     if !lds {
                         regs(d, &mut w)?;
+                        if name.ends_with("_d16") || name.ends_with("_d16_hi") {
+                            regs(d, &mut r)?;
+                        }
                     }
                 } else if name.contains("_store_") {
                     regs(d, &mut r)?;

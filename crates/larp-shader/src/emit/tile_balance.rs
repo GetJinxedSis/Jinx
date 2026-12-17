@@ -1,6 +1,6 @@
 //! `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`) with its tile loop
 //! bounded as the console's array bounds it (`LARP_TILE_BALANCE_CLAMP`, on
-//! unless `=0`). (From Darner 4aa5ce6dc5.)
+//! unless `=0`).
 //!
 //! The program (wave64, 8 x 6 threads, no LDS) first fills a 12-entry
 //! register array, `v11..v22`, with slices 1 to 12 of a 3D texture, then reads
@@ -46,10 +46,7 @@ thread_local! {
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn with_clamp<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let before = FORCED.replace(Some(on));
-    let r = f();
-    FORCED.set(before);
-    r
+    crate::with_translation_setting(&FORCED, Some(on), f)
 }
 
 /// `LARP_TILE_BALANCE_CLAMP`: on unless set to `0`.

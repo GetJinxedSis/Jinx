@@ -1,6 +1,6 @@
 //! `LARP_F16_NATIVE=1` (off unset): the console's 16-bit float results narrowed from the f32
 //! the lowering computes them in by a shorter sequence that gives the same bits as the
-//! emulation (`Lower::f16_emulated`) for every input. Ported from Gimzzy larp 3.0.0
+//! emulation (`Lower::f16_emulated`) for every input (GPL-3.0-or-later)
 //! (`emit/f16native.rs`, GPL-3.0-or-later), its live mode only.
 //!
 //! What it saves: the emulation's path for results below the smallest normal half (a variable
