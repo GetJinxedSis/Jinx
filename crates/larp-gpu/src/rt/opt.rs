@@ -187,7 +187,26 @@ impl Memo {
     }
 }
 
-static MEMO: Mutex<Option<Memo>> = Mutex::new(None);
+const MEMO_SHARDS: usize = 32;
+static MEMO: [Mutex<Option<Memo>>; MEMO_SHARDS] = [const { Mutex::new(None) }; MEMO_SHARDS];
+
+fn memo_shard(key: &[u64]) -> (&'static Mutex<Option<Memo>>, usize) {
+    let mut hash = Words::default();
+    for &v in key {
+        hash.write_u64(v);
+    }
+    (&MEMO[(hash.finish() >> 59) as usize], MEMO_MOST / MEMO_SHARDS)
+}
+
+#[test]
+fn memo_shard_is_repeatable_and_bounded() {
+    let (first, cap) = memo_shard(&[1, 2, 3]);
+    assert!(std::ptr::eq(first, memo_shard(&[1, 2, 3]).0));
+    assert_eq!(cap * MEMO_SHARDS, MEMO_MOST);
+    let mut m = Memo::new(cap);
+    m.put(&[1, 2, 3], [7, 8, 9]);
+    assert_eq!(m.get(&[1, 2, 4]), None);
+}
 static MEMO_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 pub(super) fn memo_counts() -> [u64; 3] {
@@ -234,7 +253,7 @@ pub(super) fn prebuild_known(
         if !key_into(&mut k, inputs, geometries) {
             return (None, Pending::Nothing);
         }
-        match MEMO.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get(&k)) {
+        match memo_shard(&k).0.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|m| m.get(&k)) {
             Some(known) => (Some(known), Pending::Nothing),
             None => (None, Pending::Keep),
         }
@@ -257,10 +276,13 @@ pub(super) fn prebuild_asked(info: &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREB
     }
     let misses = MEMO_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
     let evicted = KEY.with(|k| {
-        MEMO.lock()
+        let key = k.borrow();
+        let (shard, capacity) = memo_shard(&key);
+        shard
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| Memo::new(MEMO_MOST))
-            .put(&k.borrow(), info_words(info))
+            .get_or_insert_with(|| Memo::new(capacity))
+            .put(&key, info_words(info))
     });
     if evicted && MEMO_COUNTS[2].fetch_add(1, Ordering::Relaxed) == 0 {
         tracing::info!(
