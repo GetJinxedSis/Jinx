@@ -334,6 +334,15 @@ fn copies_queue() -> std::sync::MutexGuard<'static, CopyQueue> {
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
+/// Lock-free-safe (try_lock) audit snapshot of live streamed geometry pieces:
+/// `(live_piece_count, live_piece_bytes)`. Returns `None` if `STATE` is busy.
+pub(crate) fn audit_live() -> Option<(usize, u64)> {
+    let guard = STATE.try_lock().ok()?;
+    let state = guard.as_ref()?;
+    let bytes: u64 = state.pieces.values().map(|p| p.len).sum();
+    Some((state.pieces.len(), bytes))
+}
+
 fn slot_of(address: u64) -> u32 {
     ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
 }

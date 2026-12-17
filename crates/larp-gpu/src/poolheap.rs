@@ -717,11 +717,31 @@ fn isolate(
     keep_apart(descs, sizes, shares, |i, j| !fully_overlapping(&cover(i), &cover(j)))
 }
 
+fn alias_hdr_pairwise() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_HDR_PAIRWISE")
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
+        tracing::info!(on, "alias pool: pairwise cross-format HDR isolation (LARP_ALIAS_HDR_PAIRWISE)");
+        on
+    })
+}
+
 fn keep_apart(
     descs: &[D3D12_RESOURCE_DESC],
     sizes: &[u64],
     shares: &mut [Vec<bool>],
     partial: impl Fn(usize, usize) -> bool,
+) -> usize {
+    keep_apart_with(descs, sizes, shares, partial, alias_hdr_pairwise())
+}
+
+fn keep_apart_with(
+    descs: &[D3D12_RESOURCE_DESC],
+    sizes: &[u64],
+    shares: &mut [Vec<bool>],
+    partial: impl Fn(usize, usize) -> bool,
+    pairwise: bool,
 ) -> usize {
     let n = descs.len();
     let mut apart = vec![false; n];
@@ -734,8 +754,10 @@ fn keep_apart(
     }
     for i in (0..n).filter(|&i| apart[i]) {
         for j in 0..n {
-            shares[i][j] = false;
-            shares[j][i] = false;
+            if !pairwise || apart[j] || cross_format_hdr(&descs[i], &descs[j]) {
+                shares[i][j] = false;
+                shares[j][i] = false;
+            }
         }
     }
     apart.iter().filter(|&&a| a).count()
@@ -1146,6 +1168,30 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         baseline_held >> 20,
         saved_mb,
     );
+    if crate::hostmem::audit_enabled() && tiled {
+        let wholes_mb: u64 = ones
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| tile_maps[i].is_none())
+            .map(|(_, o)| o.size)
+            .sum::<u64>()
+            >> 20;
+        let overflow_tiles: u64 = ones
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| tile_maps[i].is_some())
+            .map(|(i, o)| (o.size.div_ceil(PAGE as u64)).saturating_sub(pages_of[i].len() as u64))
+            .sum();
+        tracing::info!(
+            held_mb = held >> 20,
+            wholes_mb,
+            overflow_tiles,
+            overflow_mb = (overflow_tiles * PAGE as u64) >> 20,
+            isolated,
+            pairwise_hdr = alias_hdr_pairwise(),
+            "vram_audit: alias pool tiled layout breakdown"
+        );
+    }
     let places = ones
         .iter()
         .zip(tile_maps)
@@ -1965,6 +2011,37 @@ mod tiled_tests {
         let (m0, m1) = (maps[0].clone().expect("map"), maps[1].clone().expect("map"));
         assert!(m0.iter().all(|t| !m1.contains(t)), "{m0:?} {m1:?}");
         assert_eq!(top, 5);
+    }
+
+    #[test]
+    fn pairwise_hdr_isolation_preserves_non_hdr_and_same_format_sharing() {
+        // HDR16 (4 tiles: pages 0..4), HDR11 (2 tiles: pages 2..4, partially overlaps HDR16),
+        // and MASK R8_UNORM (2 tiles: pages 2..4, shares console pages with HDR11).
+        // Pairwise isolation must keep HDR11 disjoint from HDR16 while letting HDR11 share
+        // tiles with non-HDR MASK.
+        let descs = vec![
+            rw_texture(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            rw_texture(DXGI_FORMAT_R11G11B10_FLOAT),
+            texture(DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET),
+        ];
+        let pages = |from: usize, to: usize| (from..to).map(|p| [9, p]).collect::<Vec<_>>();
+        let pages_of = vec![pages(0, 4), pages(2, 4), pages(2, 4)];
+        let sizes = vec![4 * T, 2 * T, 2 * T];
+        let mut shares = shares_of(&pages_of);
+        let cover = |i: usize| Cover { pages: &pages_of[i], covered: &[true; 4][..pages_of[i].len()], host: sizes[i] };
+        let removed = keep_apart_with(&descs, &sizes, &mut shares, |i, j| !fully_overlapping(&cover(i), &cover(j)), true);
+        assert_eq!(removed, 1);
+        assert!(!shares[0][1] && !shares[1][0], "cross-format HDR pair must not share");
+        assert!(shares[1][2] && shares[2][1], "isolated HDR member keeps sharing with non-HDR MASK");
+        let sized: Vec<(u64, u64)> = sizes.iter().map(|&s| (s, T)).collect();
+        let (offsets, maps, top) = layout(&sized, &[false; 3], &pages_of, &shares);
+        let m0 = maps[0].as_ref().unwrap();
+        let m1 = maps[1].as_ref().unwrap();
+        let m2 = maps[2].as_ref().unwrap();
+        assert!(m1.iter().all(|t| !m0.contains(t)), "HDR11 and HDR16 must stay disjoint: {m0:?} vs {m1:?}");
+        assert!(m2.iter().all(|t| m0.contains(t) || m1.contains(t)), "MASK still aliases instead of allocating fresh tiles");
+        assert_eq!(top, 6);
+        assert_tiles_shared_only_by_sharers(&tiles_of_layout(&sized, &[false; 3], &offsets, &maps, top), &shares);
     }
 
     fn series_s_manifest() -> (Vec<(u64, u64)>, Vec<bool>, Vec<Vec<[usize; 2]>>) {
