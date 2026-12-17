@@ -341,7 +341,13 @@ fn check_wddm_spill_guard(figures: Option<Figures>) {
 
 fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
     if let Some(figures) = refreshed {
-        crate::texheap::keep_empty(spare_bytes(figures, crate::texheap::empty_bytes()));
+        let empty = crate::texheap::empty_bytes();
+        let limit = spare_bytes(figures, empty);
+        if crate::heaps::low_end(crate::heaps::dedicated()) {
+            crate::texheap::trim_reserve(limit, empty, figures.map(|f| f.target().saturating_sub(f.used)));
+        } else {
+            crate::texheap::keep_empty(limit);
+        }
         check_wddm_spill_guard(figures);
     }
 }

@@ -349,13 +349,103 @@ pub(crate) fn empty_bytes() -> u64 {
 /// bytes or fewer together, the heap empty the longest first, whichever
 /// pool holds it. The ceiling is `crate::cardmem::spare_bytes`'s, said once
 /// a frame.
+static TRIM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub(crate) fn keep_empty(most: u64) {
+    let _trim = TRIM_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     EMPTY_CEILING.store(most, Ordering::Relaxed);
     let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
         return;
     };
     // SAFETY: the allocator is live for the run.
     unsafe { larp_d3d12ma_keep_empty(allocator.0, most) };
+}
+
+#[derive(Default)]
+struct IdleReserve {
+    previous: Option<u64>,
+    quiet_since: Option<std::time::Instant>,
+    last_release: Option<std::time::Instant>,
+}
+
+impl IdleReserve {
+    fn sample(&mut self, now: std::time::Instant, empty: u64, room: u64, block: u64, floor: u64) -> bool {
+        use std::time::Duration;
+        if self.previous.replace(empty).is_some_and(|n| n > empty) {
+            // Streamer consumed an idle heap; wait for the burst to settle.
+            self.quiet_since = Some(now);
+        }
+        let quiet = now.saturating_duration_since(*self.quiet_since.get_or_insert(now));
+        let extra = if room >= 1024 << 20 { 2 } else if room >= 512 << 20 { 1 } else { 0 };
+        let target = floor + block * extra;
+        empty >= target + block
+            && quiet >= Duration::from_secs(5)
+            && self.last_release.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+    }
+}
+
+/// Gradually returns excess idle empty texture heaps (at most one block per
+/// second after 5 s of streaming quiet) while preserving `spare_least()`.
+pub(crate) fn trim_reserve(limit: u64, empty: u64, room: Option<u64>) {
+    static STATE: std::sync::LazyLock<std::sync::Mutex<IdleReserve>> = std::sync::LazyLock::new(Default::default);
+    let Some(room) = room else {
+        return keep_empty(limit);
+    };
+    let now = std::time::Instant::now();
+    let block = block();
+    let floor = crate::cardmem::spare_least();
+    let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let eligible = state.sample(now, empty, room, block, floor);
+    if empty > limit {
+        drop(state);
+        keep_empty(limit);
+        return;
+    }
+    EMPTY_CEILING.store(limit, Ordering::Relaxed);
+    if !eligible {
+        return;
+    }
+    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else {
+        return;
+    };
+    let _trim = TRIM_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let current = empty_bytes();
+    if current != empty || current < block {
+        return;
+    }
+    // SAFETY: the allocator lives for the process; `keep_empty` only releases
+    // whole empty blocks.
+    unsafe {
+        if larp_d3d12ma_oldest_empty_ms(allocator.0) < 5000 {
+            return;
+        }
+        let cap = current - block;
+        EMPTY_CEILING.store(cap, Ordering::Relaxed);
+        larp_d3d12ma_keep_empty(allocator.0, cap);
+    }
+    state.previous = Some(empty_bytes());
+    state.last_release = Some(now);
+}
+
+#[test]
+fn idle_reserve_respects_floor_quiet_time_and_bursts() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let at = |s| t + Duration::from_secs(s);
+    let b = TINY_CARD_BLOCK;
+    let floor = 2 * b;
+    let mut r = IdleReserve::default();
+    assert!(!r.sample(t, 5 * b, 0, b, floor));
+    assert!(!r.sample(at(4), 5 * b, 0, b, floor));
+    assert!(r.sample(at(5), 5 * b, 0, b, floor));
+    r.last_release = Some(at(5));
+    assert!(!r.sample(at(5), 5 * b, 0, b, floor));
+    assert!(!r.sample(at(6), 4 * b, 0, b, floor));
+    assert!(!r.sample(at(10), 4 * b, 0, b, floor));
+    assert!(!r.sample(at(11), 4 * b, 2 << 30, b, floor));
+    assert!(r.sample(at(11), 4 * b, 768 << 20, b, floor));
+    assert!(!r.sample(at(12), 2 * b, 0, b, floor));
+    assert!(!r.sample(at(20), 2 * b, 0, b, floor));
 }
 
 /// For the budget's line: the most bytes of empty heaps a look found since
