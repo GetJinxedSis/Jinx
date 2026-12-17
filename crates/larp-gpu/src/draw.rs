@@ -1895,6 +1895,7 @@ impl Seen {
     /// Whether slot `n`'s view was made readable for a use of `kind` in
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
+    #[inline]
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
         if texture {
             (kind == ResourceType::Srv && {
@@ -8326,6 +8327,9 @@ impl State {
                     }
                 };
                 let record = input.words();
+                // Reuse the already-read 32-byte record snapshot for `bytes_word`,
+                // `list_entry`, and `view` instead of re-reading guest memory.
+                let input = record.map_or(TableRecord::Missing, TableRecord::Snapshot);
                 if let Some(hash) = &mut memo_probe {
                     hash.update(&(e & SHAPE).to_le_bytes());
                     hash.update(&[u8::from(record.is_some())]);
@@ -8390,7 +8394,10 @@ impl State {
                 match promo_upd {
                     PromoUpdate::Keep => {}
                     PromoUpdate::Clear => {
-                        if let Some(pos) = built.promo_cache.iter().position(|(idx, _)| *idx == slot) {
+                        if !built.promo_cache.is_empty()
+                            && entry_kind(e) == ResourceType::Cbv
+                            && let Some(pos) = built.promo_cache.iter().position(|(idx, _)| *idx == slot)
+                        {
                             built.promo_cache.swap_remove(pos);
                         }
                     }
@@ -8448,10 +8455,17 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for e in &mut built.entries {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
-                if built.bytes.contains(&(k as TableSlot)) {
+                if !built.bytes.is_empty() && built.bytes.contains(&(k as TableSlot)) {
+                    if *e & OWED != 0 {
+                        built.owing[k as usize / 64] |= 1 << (k % 64);
+                        built.owed += 1;
+                    }
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -8460,8 +8474,13 @@ impl State {
                     Own::Place => Some((Own::Place, *word)),
                     own => Some((own, table_word_slot(*word))),
                 };
+                let input = if k < in_heap {
+                    TableRecord::Snapshot(crate::descriptor::record_words(handle(k)))
+                } else {
+                    TableRecord::Missing
+                };
                 let entry =
-                    self.list_entry(list, read_record(k), host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, min_reach(k), ScratchCbvMemo::None);
+                    self.list_entry(list, input, host, heap_key, staged_here, entry_kind(*e), reads.has(k), kept, min_reach(k), ScratchCbvMemo::None);
                 let Some((entry, promo_upd)) = entry else {
                     built.made = false;
                     return None;
@@ -8469,7 +8488,10 @@ impl State {
                 match promo_upd {
                     PromoUpdate::Keep => {}
                     PromoUpdate::Clear => {
-                        if let Some(pos) = built.promo_cache.iter().position(|(idx, _)| *idx == k as TableSlot) {
+                        if !built.promo_cache.is_empty()
+                            && entry_kind(*e) == ResourceType::Cbv
+                            && let Some(pos) = built.promo_cache.iter().position(|(idx, _)| *idx == k as TableSlot)
+                        {
                             built.promo_cache.swap_remove(pos);
                         }
                     }
@@ -8484,8 +8506,11 @@ impl State {
                 changed |= entry.word != *word;
                 *word = entry.word;
                 *e = walked(*e, &entry);
+                if entry.owed {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             if changed {
                 let Some((chunk, offset, gpu, room)) = self.put_tail(list, heap_key, host, &built.words, tail, need_view) else {
                     built.made = false;
@@ -8508,14 +8533,21 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for e in &mut built.entries {
                 match Lasts::of(*e) {
                     Lasts::Counts if emptied => *e |= OWED,
                     Lasts::Opening if opened => *e |= OWED,
                     _ => {}
                 }
+                if *e & OWED != 0 {
+                    let k = (*e & tablefill::INDEX) as usize;
+                    built.owing[k / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -10581,6 +10613,7 @@ enum TableRecord {
 }
 
 impl TableRecord {
+    #[inline]
     fn read(handle: u64, in_heap: bool, single_read: bool) -> Self {
         if !in_heap {
             Self::Missing
@@ -10591,6 +10624,7 @@ impl TableRecord {
         }
     }
 
+    #[inline]
     fn words(self) -> Option<[u64; 4]> {
         match self {
             Self::Missing => None,
@@ -10601,6 +10635,7 @@ impl TableRecord {
         }
     }
 
+    #[inline]
     fn staged(self) -> Option<crate::descriptor::Record> {
         match self {
             Self::Missing => None,
@@ -10609,6 +10644,7 @@ impl TableRecord {
         }
     }
 
+    #[inline]
     fn view(self) -> Option<View> {
         match self {
             Self::Missing => None,
