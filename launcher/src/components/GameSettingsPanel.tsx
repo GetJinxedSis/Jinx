@@ -5,6 +5,7 @@ import { GameSettingsIni, JinxConfig } from "../types";
 
 interface Props {
   cfg: JinxConfig;
+  syncVersion?: number;
   notify: (text: string, kind?: "ok" | "err") => void;
 }
 
@@ -16,7 +17,7 @@ const QUALITY_OPTS = [
   ["ultra", "Ultra"],
 ];
 
-export function GameSettingsPanel({ cfg, notify }: Props) {
+export function GameSettingsPanel({ cfg, syncVersion = 0, notify }: Props) {
   const [gs, setGs] = useState<GameSettingsIni | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -31,15 +32,15 @@ export function GameSettingsPanel({ cfg, notify }: Props) {
 
   useEffect(() => {
     load();
-  }, [cfg.runtimeDir]);
+  }, [cfg.runtimeDir, syncVersion]);
 
-  const handleSave = async () => {
-    if (!gs) return;
+  const handleSave = async (next?: GameSettingsIni, silent = false) => {
+    const target = next ?? gs;
+    if (!target) return;
     setSaving(true);
     try {
-      const msg = await invoke<string>("save_game_settings", { cfg, settings: gs });
-      notify(msg, "ok");
-      await load();
+      const msg = await invoke<string>("save_game_settings", { cfg, settings: target });
+      if (!silent) notify(msg, "ok");
     } catch (e) {
       notify(String(e), "err");
     } finally {
@@ -66,7 +67,11 @@ export function GameSettingsPanel({ cfg, notify }: Props) {
       </span>
       <select
         value={String(gs[key])}
-        onChange={(e) => setGs({ ...gs, [key]: e.target.value })}
+        onChange={(e) => {
+          const next = { ...gs, [key]: e.target.value };
+          setGs(next);
+          handleSave(next, true);
+        }}
         className="w-full px-3 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[13px] text-[#F5F1EB]"
       >
         {options.map(([val, text]) => (
@@ -99,7 +104,7 @@ export function GameSettingsPanel({ cfg, notify }: Props) {
             </button>
             <button
               disabled={saving}
-              onClick={handleSave}
+              onClick={() => handleSave()}
               className="px-4 py-2 rounded-xl bg-[#E4B86A] text-[#0B0A09] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />

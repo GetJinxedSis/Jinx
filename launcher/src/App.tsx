@@ -29,9 +29,11 @@ import {
   Bookmark,
 } from "lucide-react";
 import {
+  GameSettingsIni,
   JinxConfig,
   ModEntry,
   MonitorInfo,
+  PROFILE_PRESETS,
   PROFILES,
   RuntimeComponent,
   SaveBackup,
@@ -206,6 +208,7 @@ export default function App() {
   const [envVal, setEnvVal] = useState("");
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [presetName, setPresetName] = useState("");
+  const [settingsSyncVer, setSettingsSyncVer] = useState(0);
 
   const notify = useCallback((text: string, kind: "ok" | "err" = "ok") => {
     setToast({ text, kind });
@@ -282,6 +285,39 @@ export default function App() {
       }
     },
     [cfg, notify, refreshData]
+  );
+
+  const applyProfilePreset = useCallback(
+    async (profId: string) => {
+      if (!cfg) return;
+      const preset = PROFILE_PRESETS[profId];
+      const profLabel = PROFILES.find((p) => p.id === profId)?.name ?? profId;
+      const next: JinxConfig = {
+        ...cfg,
+        activeProfile: profId,
+        settings: preset
+          ? { ...cfg.settings, ...preset.settings }
+          : { ...cfg.settings },
+      };
+      setCfg(next);
+      try {
+        await invoke("save_config", { cfg: next });
+        if (preset?.gameSettings) {
+          const curGs = await invoke<GameSettingsIni>("load_game_settings", { cfg: next });
+          const mergedGs: GameSettingsIni = { ...curGs, ...preset.gameSettings };
+          await invoke("save_game_settings", { cfg: next, settings: mergedGs });
+          setSettingsSyncVer((v) => v + 1);
+        }
+        notify(
+          preset
+            ? `Applied "${profLabel}" base preset — tweak any setting in Configure (auto-saved)`
+            : `Switched to Custom profile (kept your current settings)`
+        );
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, notify]
   );
 
   const handleLaunch = async () => {
@@ -518,7 +554,7 @@ export default function App() {
               <div className="flex items-end justify-between gap-8">
                 <div className="space-y-2.5 max-w-[600px]">
                   <div className="text-[11px] font-mono uppercase tracking-[0.22em] text-[#E4B86A]">
-                    Jinx Runtime · {activeProfile.tag} · {cfg.settings.upscaler}
+                    Jinx Runtime · {activeProfile.tag} · {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} · {cfg.settings.upscaler.toUpperCase()} · {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
                   </div>
                   <h1 className="text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
                     {activeProfile.name}
@@ -558,7 +594,7 @@ export default function App() {
                   return (
                     <button
                       key={prof.id}
-                      onClick={() => updateCfg((p) => ({ ...p, activeProfile: prof.id }))}
+                      onClick={() => applyProfilePreset(prof.id)}
                       className={`text-left rounded-xl p-3.5 transition-all cursor-pointer backdrop-blur-xl ${
                         selected
                           ? "bg-[#231E18]/90 border border-[#E4B86A]/65 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.3)]"
@@ -700,10 +736,26 @@ export default function App() {
                 >
                   Save Preset
                 </button>
+                {PROFILE_PRESETS[cfg.activeProfile] && (
+                  <button
+                    type="button"
+                    onClick={() => applyProfilePreset(cfg.activeProfile)}
+                    className="px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3 text-[#E4B86A]" />
+                    Reset to {activeProfile.name}
+                  </button>
+                )}
               </div>
             </div>
 
-            {cfgSec === "ingame" && <GameSettingsPanel cfg={cfg} notify={notify} />}
+            {cfgSec === "ingame" && (
+              <GameSettingsPanel
+                cfg={cfg}
+                syncVersion={settingsSyncVer}
+                notify={notify}
+              />
+            )}
             {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
 
             {cfgSec === "startup" && (
