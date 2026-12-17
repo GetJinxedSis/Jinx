@@ -857,13 +857,24 @@ struct Table([OnceLock<Box<[Entry]>>; PAGES]);
 
 impl Table {
     /// Entry `i`, its page made now if it is not yet; none past the table.
+    #[inline(always)]
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        let slot = self.0.get(i as usize / PAGE)?;
+        if let Some(page) = slot.get() {
+            return page.get(i as usize % PAGE);
+        }
+        self.init_entry(slot, i)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_entry<'a>(&self, slot: &'a OnceLock<Box<[Entry]>>, i: u32) -> Option<&'a Entry> {
+        let page = slot.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
         page.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
-    #[inline]
+    #[inline(always)]
     fn made(&self, i: u32) -> Option<&Entry> {
         self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
     }
@@ -884,16 +895,19 @@ const OTHER: u32 = 1 << 30;
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
+#[inline(always)]
 fn entry(i: u32) -> Option<&'static Entry> {
     TABLE.entry(i)
 }
 
 /// The table's entry `i`, if its page is made.
+#[inline(always)]
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
+#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
     key != 0 && (key >> 32) as u32 & !TEXTURE == generation
 }
@@ -1237,6 +1251,7 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
+#[inline]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
@@ -1492,6 +1507,7 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
+#[inline]
 fn now() -> u64 {
     crate::frame::current() + 1
 }
@@ -1526,6 +1542,7 @@ fn touch(used: &AtomicU64, now: u64) {
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
+#[inline]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1539,6 +1556,7 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
+#[inline]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
