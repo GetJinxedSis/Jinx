@@ -707,7 +707,7 @@ fn alias_tiled_buffers() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("LARP_ALIAS_TILED_BUFFERS")
-            .is_some_and(|v| v.to_str().map(str::trim) == Some("1"));
+            .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
         tracing::info!(on, "alias pool: tiled buffers in shared tile heap (LARP_ALIAS_TILED_BUFFERS)");
         on
     })
