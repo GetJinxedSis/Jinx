@@ -131,6 +131,18 @@ const POOL_MB: u64 = 512;
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
+/// Smaller positions-pool chunk on `< 7 GiB` GPUs, matched 1:1 to `Kind::CardRtTiles`
+/// heaps so freed position chunks release their heap immediately and 64 KiB structure
+/// chunks fragment across 512 KiB instead of 2 MiB heaps.
+pub(crate) const TINY_CARD_POOL_CHUNK: u64 = 512 << 10;
+
+fn pool_chunk_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < (7 << 30) {
+        TINY_CARD_POOL_CHUNK
+    } else {
+        POOL_CHUNK
+    }
+}
 
 /// A chunk of a block of the title's structure memory where it is a reserved buffer: one tile
 /// (where the title's allocators put a structure in a block was not read).
@@ -302,7 +314,8 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    let sparse = Sparse::new(size, POOL_CHUNK, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
+    let chunk = pool_chunk_for(crate::heaps::dedicated());
+    let sparse = Sparse::new(size, chunk, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, Class::Positions);
     let pool = match &sparse {
         Some(s) => {
             crate::host::note_buffer(WHAT, s.resource(), size);

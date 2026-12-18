@@ -104,7 +104,8 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
         Kind::Card => 64 << 20,
         Kind::CardTiles if dedicated < TINY_CARD => crate::pieces::TINY_CARD_CHUNK,
         Kind::CardTiles => crate::pieces::SMALL_CARD_CHUNK,
-        Kind::CardSlabs | Kind::CardRtTiles if dedicated < TINY_CARD => 2 << 20,
+        Kind::CardSlabs if dedicated < TINY_CARD => 2 << 20,
+        Kind::CardRtTiles if dedicated < TINY_CARD => crate::rt::TINY_CARD_POOL_CHUNK,
         Kind::CardSlabs | Kind::CardRtTiles => 8 << 20,
         _ => unreachable!("PC heaps handled above"),
     }
@@ -112,7 +113,9 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
 
 fn piece_len_for_dedicated(kind: Kind, size: u64, dedicated: u64, small_pc: bool) -> Option<u64> {
     let heap = heap_size(kind, dedicated, small_pc);
-    let cap = if kind == Kind::CardSlabs || (kind == Kind::CardTiles && low_end(dedicated)) {
+    let cap = if kind == Kind::CardSlabs
+        || (matches!(kind, Kind::CardTiles | Kind::CardRtTiles) && low_end(dedicated))
+    {
         heap
     } else {
         heap / 2
@@ -1056,12 +1059,13 @@ mod lifetime_heap_tests {
         let small = 8 << 30;
         for (kind, tiny_mib, small_mib) in [
             (Kind::Card, 16 << 10, 64 << 10), (Kind::CardSlabs, 2 << 10, 8 << 10),
-            (Kind::CardTiles, crate::pieces::TINY_CARD_CHUNK >> 10, crate::pieces::SMALL_CARD_CHUNK >> 10), (Kind::CardRtTiles, 2 << 10, 8 << 10),
+            (Kind::CardTiles, crate::pieces::TINY_CARD_CHUNK >> 10, crate::pieces::SMALL_CARD_CHUNK >> 10),
+            (Kind::CardRtTiles, crate::rt::TINY_CARD_POOL_CHUNK >> 10, 8 << 10),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
             assert_eq!(heap_size(kind, tiny, false), tiny_mib << 10);
             assert_eq!(heap_size(kind, small, false), small_mib << 10);
-            let cap = if matches!(kind, Kind::CardSlabs | Kind::CardTiles) {
+            let cap = if matches!(kind, Kind::CardSlabs | Kind::CardTiles | Kind::CardRtTiles) {
                 tiny_mib << 10
             } else {
                 tiny_mib << 9
