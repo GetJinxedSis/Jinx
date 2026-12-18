@@ -126,6 +126,7 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
+    compute_tiles_waited: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The size of a render target descriptor, for the slots of the
@@ -2668,6 +2669,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            compute_tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             messages,
@@ -9320,6 +9322,8 @@ impl Host {
                         });
                     }
                 }
+                crate::poolheap::send(self);
+                self.copies_behind_tiles();
                 self.copy_send_refs(number, &copies);
                 SUBMIT_SUB_US[10].fetch_add(t_cq.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -9628,6 +9632,8 @@ impl Host {
                     shadow: Some(std::sync::Arc::as_ptr(&send.copy) as usize),
                 })
                 .collect();
+            crate::poolheap::send(self);
+            self.copies_behind_tiles();
             self.copy_send_refs(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -12536,6 +12542,27 @@ impl Host {
         crate::pieces::copies_waited();
     }
 
+    /// The compute queue runs nothing sent to it from here on before the
+    /// graphics queue has mapped every tiled resource (`poolheap` / `sparse`)
+    /// whose mapping was sent so far: a GPU-side wait on the compute queue
+    /// for `tiles_fence`, skipped when already waited or completed.
+    fn compute_behind_tiles(&self) {
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        if value <= self.compute_tiles_waited.load(Ordering::Relaxed) {
+            return;
+        }
+        self.compute_tiles_waited.store(value, Ordering::Relaxed);
+        // SAFETY: a plain query.
+        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
+            return;
+        }
+        // SAFETY: our compute queue and a fence of ours, at a value whose
+        // signal is on the graphics queue.
+        if let Err(e) = unsafe { self.queues[crate::queues::COMPUTE].Wait(&self.tiles_fence, value) } {
+            fail(format_args!("the compute queue could not be told to wait for the tile mappings ({e})"));
+        }
+    }
+
     /// The title's waits put a submission to host queue `queue` behind the
     /// flights `after` names (per host queue, [`Host::execute_late`]): the
     /// other queue's fence value its work is behind by the title's waits,
@@ -13516,6 +13543,7 @@ impl Host {
                 let _order = (queue == crate::queues::COMPUTE).then(|| {
                     let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
                     self.behind_fetch();
+                    self.compute_behind_tiles();
                     order
                 });
                 // A group that would end with the submission's last list
