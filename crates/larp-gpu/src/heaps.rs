@@ -100,7 +100,7 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
         return HEAP;
     }
     match kind {
-        Kind::Card if dedicated < TINY_CARD => 16 << 20,
+        Kind::Card if dedicated < TINY_CARD => 8 << 20,
         Kind::Card => 64 << 20,
         Kind::CardTiles if dedicated < TINY_CARD => crate::pieces::TINY_CARD_CHUNK,
         Kind::CardTiles => crate::pieces::SMALL_CARD_CHUNK,
@@ -115,6 +115,7 @@ fn piece_len_for_dedicated(kind: Kind, size: u64, dedicated: u64, small_pc: bool
     let heap = heap_size(kind, dedicated, small_pc);
     let cap = if kind == Kind::CardSlabs
         || (matches!(kind, Kind::CardTiles | Kind::CardRtTiles) && low_end(dedicated))
+        || (kind == Kind::Card && dedicated != 0 && dedicated < TINY_CARD)
     {
         heap
     } else {
@@ -1058,18 +1059,14 @@ mod lifetime_heap_tests {
         let tiny = 6 << 30;
         let small = 8 << 30;
         for (kind, tiny_mib, small_mib) in [
-            (Kind::Card, 16 << 10, 64 << 10), (Kind::CardSlabs, 2 << 10, 8 << 10),
+            (Kind::Card, 8 << 10, 64 << 10), (Kind::CardSlabs, 2 << 10, 8 << 10),
             (Kind::CardTiles, crate::pieces::TINY_CARD_CHUNK >> 10, crate::pieces::SMALL_CARD_CHUNK >> 10),
             (Kind::CardRtTiles, crate::rt::TINY_CARD_POOL_CHUNK >> 10, 8 << 10),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
             assert_eq!(heap_size(kind, tiny, false), tiny_mib << 10);
             assert_eq!(heap_size(kind, small, false), small_mib << 10);
-            let cap = if matches!(kind, Kind::CardSlabs | Kind::CardTiles | Kind::CardRtTiles) {
-                tiny_mib << 10
-            } else {
-                tiny_mib << 9
-            };
+            let cap = tiny_mib << 10;
             assert_eq!(piece_len_for_dedicated(kind, cap, tiny, false), Some(cap));
             assert_eq!(piece_len_for_dedicated(kind, cap + 1, tiny, false), None);
         }
