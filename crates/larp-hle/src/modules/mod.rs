@@ -14,6 +14,7 @@ pub mod bink;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
+pub mod dsp_hooks;
 pub mod dstorage;
 pub mod files;
 pub mod gameinput;
@@ -48,7 +49,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         gameinput::module(),
         d3d12x::module(),
         audio::module(),
-        dsp::module(),
+        if dsp_hooks::selected() { dsp_hooks::module() } else { dsp::module() },
         xg::module(),
         apu::module(),
         media::module(),

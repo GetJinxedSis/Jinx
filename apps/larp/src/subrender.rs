@@ -565,8 +565,25 @@ fn lpt_mode() -> LptMode {
     })
 }
 
+/// `LARP_SUBRENDER_LPT` named in the environment (and not off) selects the alternative scheduler (off unless
+/// named): its batch order at the wave's start ([`ours_lock_and_wake_locked`]), its
+/// pop ([`ours_worker_pick_locked`]) with `LARP_LPT_HEAD_FIRST`, its early wake (`LARP_LPT_EARLY_WAKE`) and its
+/// reading of `LARP_LPT_DYNAMIC_POP` (on only when set to 1). With the switch unset the main scheduler runs
+/// (dynamic by default, with its hoist credits).
+fn ours_lpt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_SUBRENDER_LPT").is_some() && lpt_mode() != LptMode::Off;
+        if on {
+            tracing::info!("subrender LPT: the alternative scheduler (LARP_SUBRENDER_LPT set: {:?})", lpt_mode());
+        }
+        on
+    })
+}
+
 static LPT_BASE: AtomicUsize = AtomicUsize::new(0);
 static LPT_PENDING_LEN: AtomicUsize = AtomicUsize::new(0);
+static UNLOCK_WAKE_READY: AtomicBool = AtomicBool::new(false);
 static mut LPT_PENDING_EVENTS: [usize; 16] = [0; 16];
 
 /// Lock-free EMA duration table (microseconds) for dynamic full-wave LPT.
@@ -929,10 +946,14 @@ thread_local! {
 fn lpt_dynamic_pop_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_LPT_DYNAMIC_POP").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        );
+        let on = if ours_lpt() {
+            matches!(std::env::var("LARP_LPT_DYNAMIC_POP").ok().as_deref().map(str::trim), Some("1" | "true" | "on" | "yes"))
+        } else {
+            !matches!(
+                std::env::var("LARP_LPT_DYNAMIC_POP").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "no")
+            )
+        };
         tracing::info!("perf: dynamic ready-aware subrender pop + collision-free EMA (LARP_LPT_DYNAMIC_POP) on={on}");
         on
     })
@@ -1047,6 +1068,18 @@ extern "system" fn lpt_defer_wake(event: usize) -> usize {
         let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
         return set_event(event);
     }
+    if ours_lpt() && early_wake() {
+        // `LARP_LPT_EARLY_WAKE=1`: the batch's first wake (the title wakes every thread in a row here): what
+        // the batch's end did per batch.
+        if !EARLY_BATCH.swap(true, Ordering::AcqRel) {
+            crate::rage_opt::bump_frame_epoch();
+            // No "first eight as pushed" wave: a pop picks among what is pushed so far from the first one on.
+            LPT_WAVE_POPS.store(8, Ordering::Release);
+            ACTIVE_DYN_HOISTED.store(0, Ordering::Release);
+        }
+        let set_event: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x5930) };
+        return set_event(event);
+    }
     let idx = LPT_PENDING_LEN.load(Ordering::Relaxed);
     if idx < 16 {
         // SAFETY: only called from the Render thread inside `run_phases`.
@@ -1071,6 +1104,9 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
     let res = lock_fn(mutex);
+    if ours_lpt() {
+        return ours_lock_and_wake_locked(base, res);
+    }
 
     let pending = LPT_PENDING_LEN.load(Ordering::Acquire);
     if pending == 0 || base == 0 {
@@ -1307,8 +1343,43 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
         }
     }
 
-    lpt_flush_pending_wakes();
+    WakeAfterUnlock::current().at_lock(lpt_flush_pending_wakes);
     res
+}
+
+fn unlock_wake_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // Off by default (`=1`).
+        matches!(std::env::var("LARP_SUBRENDER_UNLOCK_WAKE").ok().as_deref().map(str::trim), Some("1" | "on" | "true"))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct WakeAfterUnlock(bool);
+
+impl WakeAfterUnlock {
+    fn current() -> Self {
+        Self(UNLOCK_WAKE_READY.load(Ordering::Acquire))
+    }
+
+    fn at_lock(self, flush: impl FnOnce()) {
+        if !self.0 {
+            flush();
+        }
+    }
+}
+
+fn release_then_flush<R>(release: impl FnOnce() -> R, flush: impl FnOnce()) -> R {
+    let res = release();
+    flush();
+    res
+}
+
+extern "system" fn lpt_unlock_and_wake(mutex: usize) -> usize {
+    let base = LPT_BASE.load(Ordering::Relaxed);
+    let unlock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B630) };
+    release_then_flush(|| unlock_fn(mutex), lpt_flush_pending_wakes)
 }
 
 /// Computes the ready status and EMA/seed weight (microseconds) for a queued phase object.
@@ -1372,6 +1443,9 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + 0x4E9_B640) };
     let res = lock_fn(mutex);
+    if ours_lpt() {
+        return ours_worker_pick_locked(base, res);
+    }
 
     if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
@@ -2514,6 +2588,371 @@ larp_p11_at_6d:
 /// critical-path lighting phase (`Part A1/A2/B/C`) defers the ~3 ms
 /// once-per-frame `heap_buffers` sweep, runs at `TIME_CRITICAL`, tracks split
 /// roles / parity / profiling cleanly, and feeds the live dynamic EMA LPT table.
+// ---------------------------------------------------------------------------
+// The alternative scheduler ([`ours_lpt`]).
+// ---------------------------------------------------------------------------
+
+/// A batch whose threads were woken at its first task ([`early_wake`]) is being pushed.
+static EARLY_BATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `LARP_LPT_EARLY_WAKE=1`, off by default: the recording threads are woken at a batch's first task, as the
+/// title wakes them, and not when the whole batch is pushed.
+///
+/// The scheduler held the wakes back until the render thread had pushed every task, to put the heavy ones first
+/// in the queue: all eight threads stand idle for that time (1.5 to 2 ms a frame, measured: every thread's first
+/// task starts together at that mark), and the phase runner's time is that wait, plus the tasks' time over the
+/// threads, plus the hand-on. With this the threads take tasks as they are pushed; a thread that pops still
+/// takes a heavy ready task ahead of lighter ones (`LARP_LPT_DYNAMIC_POP`) and the oldest unfinished one first
+/// (`LARP_LPT_HEAD_FIRST`), so the order is the scheduler's among what is pushed so far.
+fn early_wake() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LPT_EARLY_WAKE").is_ok_and(|v| v == "1");
+        tracing::info!("subrender LPT: recording threads woken at a batch's first task (LARP_LPT_EARLY_WAKE) on={on}");
+        on
+    })
+}
+
+/// Pops by [`head_first`]: the oldest unfinished task was the queue's first already; it was behind others and is
+/// popped ahead of them; the queue's oldest entry is no task record (the rule not applied: must stay 0).
+static HEAD_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `LARP_LPT_HEAD_FIRST=1`, off by default: a recording thread that pops a task takes the oldest queued
+/// one (in the order the render thread pushed them) when every task pushed before it is finished.
+///
+/// The title's page budget lets only the oldest unfinished task of a batch
+/// hand its list on early and take pages from those before it; every later task waits for pages, or for its
+/// turn, until the tasks before it are done. The title pops first in, first out, so that task is always on a
+/// thread. The scheduler here pops heavy tasks ahead of older ones: with the budget empty all the threads can
+/// then hold later tasks, each waiting for pages, while the one task that could free them is still queued,
+/// and nothing moves again (the title stops itself after 20 s). With this rule that task is never left
+/// queued; every other pop is the scheduler's as before.
+fn head_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LPT_HEAD_FIRST").is_ok_and(|v| v == "1");
+        tracing::info!("subrender LPT: the oldest unfinished task is popped first (LARP_LPT_HEAD_FIRST) on={on}");
+        on
+    })
+}
+
+/// The alternative scheduler's `lpt_lock_and_wake` after the queue mutex is taken ([`ours_lpt`]): its batch order.
+fn ours_lock_and_wake_locked(base: usize, res: usize) -> usize {
+    EARLY_BATCH.store(false, Ordering::Release);
+
+    let pending = LPT_PENDING_LEN.load(Ordering::Acquire);
+    if pending == 0 || base == 0 {
+        return res;
+    }
+    crate::rage_opt::bump_frame_epoch();
+    LPT_WAVE_POPS.store(0, Ordering::Release);
+    ACTIVE_DYN_HOISTED.store(0, Ordering::Release);
+
+    let mode = lpt_mode();
+    if mode != LptMode::Off {
+        // SAFETY: we exclusively hold `queue_mutex` and workers have not yet been woken.
+        unsafe {
+            let ring = (base + 0x9C3_BA30) as *mut usize;
+            let write_idx = ((base + 0x9C3_BE48) as *const u32).read_volatile() as usize;
+            let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+            let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+
+            if count > 1 && count <= 120 && (read_idx + count) % 128 == write_idx % 128 {
+                let mut tasks: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
+                // `LARP_LPT_HOIST_DEP`:
+                //   "0"/"off"  -> never hoist `dep_sem != 0` phases
+                //   "cap6"     -> hoist ready `dep_sem != 0` phases but cap total hoisted
+                //                 ahead of FIFO task[0] to 6 (keeping 2 workers draining FIFO!)
+                //   "ready"    -> hoist all ready (`sem_val < 0`) `dep_sem != 0` phases
+                static DEP_CFG: OnceLock<(bool, usize, &'static str)> = OnceLock::new();
+                let &(allow_dep, cap_hoist, dep_mode_name) = DEP_CFG.get_or_init(|| {
+                    let s = std::env::var("LARP_LPT_HOIST_DEP")
+                        .ok()
+                        .unwrap_or_else(|| "cap6".to_string())
+                        .trim()
+                        .to_ascii_lowercase();
+                    match s.as_str() {
+                        "0" | "off" | "false" | "no" => (false, 128, "off"),
+                        "cap5" => (true, 5, "cap5"),
+                        "cap7" => (true, 7, "cap7"),
+                        "ready" => (true, 128, "ready"),
+                        _ => (true, 6, "cap6"),
+                    }
+                });
+                let mut dep_total = 0u32;
+                let mut dep_ready = 0u32;
+                let mut dep_neg = 0u32;
+                let mut dep_zero = 0u32;
+                let mut dep_pos = 0u32;
+                for j in 0..count {
+                    let ptr = ring.add((read_idx + 1 + j) % 128).read();
+                    let weight: u32 = if ptr != 0 {
+                        let phase = (ptr as *const usize).read();
+                        if phase != 0 {
+                            let dep_sem = (phase as *const usize).read();
+                            let is_ready = if dep_sem == 0 {
+                                true
+                            } else {
+                                dep_total += 1;
+                                let sem_val = (*(dep_sem as *const std::sync::atomic::AtomicI32)).load(Ordering::Acquire);
+                                if sem_val < 0 {
+                                    dep_neg += 1;
+                                    dep_ready += 1;
+                                    allow_dep
+                                } else if sem_val == 0 {
+                                    dep_zero += 1;
+                                    false
+                                } else {
+                                    dep_pos += 1;
+                                    false
+                                }
+                            };
+                            if is_ready {
+                                let fn_ptr = ((phase + 0x08) as *const usize).read();
+                                let pid = ((phase + 0x1C) as *const u32).read();
+                                if phase == (&raw const P11_B_PHASE) as usize
+                                    && !P11_READY_FAST.load(Ordering::Acquire)
+                                {
+                                    0
+                                } else {
+                                    let ema = if use_ema {
+                                        let slot = lpt_ema_slot(phase, base, fn_ptr, pid);
+                                        LPT_EMA_US[slot].load(Ordering::Relaxed)
+                                    } else {
+                                        0
+                                    };
+                                    if ema > 0 {
+                                        ema
+                                    } else if phase == (&raw const PART_A2_PHASE) as usize {
+                                        6_000
+                                    } else if phase == (&raw const PART_B_PHASE) as usize {
+                                        if SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) { 7_500 } else { 22_500 }
+                                    } else if phase == (&raw const PART_C_PHASE) as usize {
+                                        5_500
+                                    } else if phase == (&raw const P11_B_PHASE) as usize {
+                                        5_200
+                                    } else {
+                                        let fn_rva = fn_ptr.wrapping_sub(base);
+                                        if fn_rva == 0x015b_4aa0 && SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                                            5_000
+                                        } else if fn_rva == 0x015b_4aa0 && SPLIT_3WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                                            11_000
+                                        } else if fn_rva == 0x0125_8ad0 && P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Acquire) {
+                                            4_800
+                                        } else {
+                                            u32::from(lpt_phase_weight(pid, fn_rva)) * 100
+                                        }
+                                    }
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    tasks[j] = (ptr, weight, j as u8);
+                }
+                static DEP_LOG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if dep_total > 0 {
+                    let n = DEP_LOG_N.fetch_add(1, Ordering::Relaxed) + 1;
+                    if n == 1 || n == 5 || n == 200 || n == 2000 {
+                        tracing::info!(
+                            "subrender LPT dep_sem stats (wave {n}): count={count} dep_total={dep_total} neg={dep_neg} zero={dep_zero} pos={dep_pos} ready={dep_ready} p11_split={} mode={dep_mode_name} dyn_hoists={} unready_skips={}",
+                            P11_SPLIT_ACTIVE_THIS_FRAME.load(Ordering::Relaxed),
+                            DYN_HOIST_COUNT.load(Ordering::Relaxed),
+                            DYN_UNREADY_SKIP.load(Ordering::Relaxed),
+                        );
+                    }
+                }
+
+                let mut out: [usize; 128] = [0; 128];
+                match mode {
+                    LptMode::Off => {}
+                    LptMode::All => {
+                        tasks[..count].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+                        for j in 0..count {
+                            out[j] = tasks[j].0;
+                        }
+                    }
+                    LptMode::Dynamic => {
+                        // Hoist heavy ready phases (>= 1.2 ms EMA) descending, optionally
+                        // capped to `cap_hoist` ahead of FIFO task[0] so at least 2 workers
+                        // always drain FIFO from t=0 (preventing any hidden FIFO dep stall).
+                        const HEAVY_US: u32 = 1_200;
+                        let mut heavy: [(usize, u32, u8); 128] = [(0, 0, 0); 128];
+                        let mut heavy_n = 0usize;
+                        for j in 0..count {
+                            if tasks[j].1 >= HEAVY_US {
+                                heavy[heavy_n] = tasks[j];
+                                heavy_n += 1;
+                            }
+                        }
+                        heavy[..heavy_n].sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+                        let take_n = heavy_n.min(cap_hoist);
+                        let mut chosen = [false; 128];
+                        let mut out_len = 0usize;
+                        for j in 0..take_n {
+                            chosen[heavy[j].2 as usize] = true;
+                            out[out_len] = heavy[j].0;
+                            out_len += 1;
+                        }
+                        for j in 0..count {
+                            if !chosen[j] {
+                                out[out_len] = tasks[j].0;
+                                out_len += 1;
+                            }
+                        }
+                    }
+                    LptMode::TopN(n) => {
+                        let mut chosen = [false; 128];
+                        let mut out_len = 0usize;
+                        for _ in 0..n.min(count) {
+                            let mut best_j: Option<usize> = None;
+                            let mut best_w = 0u32;
+                            for j in 0..count {
+                                if !chosen[j] && tasks[j].1 > best_w {
+                                    best_w = tasks[j].1;
+                                    best_j = Some(j);
+                                }
+                            }
+                            let Some(bj) = best_j else { break };
+                            chosen[bj] = true;
+                            out[out_len] = tasks[bj].0;
+                            out_len += 1;
+                        }
+                        for j in 0..count {
+                            if !chosen[j] {
+                                out[out_len] = tasks[j].0;
+                                out_len += 1;
+                            }
+                        }
+                    }
+                }
+
+                for j in 0..count {
+                    ring.add((read_idx + 1 + j) % 128).write(out[j]);
+                }
+            }
+        }
+    }
+
+    lpt_flush_pending_wakes();
+    res
+}
+
+/// The alternative scheduler's `lpt_worker_lock_and_pick` after the queue mutex is taken ([`ours_lpt`]): its pop
+/// (`LARP_LPT_DYNAMIC_POP=1`, `LARP_LPT_HEAD_FIRST=1`).
+fn ours_worker_pick_locked(base: usize, res: usize) -> usize {
+    if base == 0 || lpt_mode() == LptMode::Off || !lpt_dynamic_pop_enabled() {
+        return res;
+    }
+
+    // SAFETY: we exclusively hold `queue_mutex` right before `0x43c42b1` pops `ring[(read_idx + 1) % 128]`.
+    unsafe {
+        let count = ((base + 0x9C3_BE50) as *const u32).read_volatile() as usize;
+        if count <= 1 || count > 120 {
+            return res;
+        }
+        let read_idx = ((base + 0x9C3_BE4C) as *const u32).read_volatile() as usize;
+        let ring = (base + 0x9C3_BA30) as *mut usize;
+        let slot0 = (read_idx + 1) & 127;
+        let head_ptr = ring.add(slot0).read();
+        if head_ptr == 0 {
+            return res;
+        }
+
+        // `LARP_LPT_HEAD_FIRST=1`: the oldest unfinished task of the batch is never left queued.
+        if head_first() {
+            let records = base + 0x9C3_BE60;
+            let mut oldest = (usize::MAX, 0usize);
+            for j in 0..count {
+                let ptr = ring.add((read_idx + 1 + j) & 127).read();
+                if ptr == 0 {
+                    break;
+                }
+                if ptr < oldest.0 {
+                    oldest = (ptr, j);
+                }
+            }
+            let (ptr, j) = oldest;
+            if ptr >= records && (ptr - records) % 0x30 == 0 && (ptr - records) / 0x30 < 128 {
+                let index = (ptr - records) / 0x30;
+                let earlier_done = (0..index).all(|i| ((records + i * 0x30 + 0x20) as *const u8).read_volatile() != 0);
+                if earlier_done {
+                    // Rotate ring[0..=j] right by 1: the others keep their order.
+                    for k in (1..=j).rev() {
+                        ring.add((read_idx + 1 + k) & 127).write(ring.add((read_idx + k) & 127).read());
+                    }
+                    ring.add(slot0).write(ptr);
+                    HEAD_FIRST[usize::from(j != 0)].fetch_add(1, Ordering::Relaxed);
+                    LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+                    return res;
+                }
+            } else {
+                HEAD_FIRST[2].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let pop_idx = LPT_WAVE_POPS.fetch_add(1, Ordering::Relaxed);
+        // Preserve the initial 8-worker wave dispatch ([top-6 ready] + [2 FIFO head]).
+        if pop_idx < 8 {
+            return res;
+        }
+        // Always reserve >= 2 workers to drain FIFO head in strict FIFO order (deadlock-proof).
+        if ACTIVE_DYN_HOISTED.load(Ordering::Acquire) >= 6 {
+            return res;
+        }
+
+        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let head_phase = (head_ptr as *const usize).read();
+        let (head_ready, head_w) = lpt_eval_phase(head_phase, base, use_ema, false);
+
+        let mut best_j = 0usize;
+        let mut best_w = 0u32;
+        for j in 1..count {
+            let ptr = ring.add((read_idx + 1 + j) & 127).read();
+            if ptr == 0 {
+                // NULL sentinel terminates the current parallel wave; never cross it.
+                break;
+            }
+            let phase = (ptr as *const usize).read();
+            let (ready, w) = lpt_eval_phase(phase, base, use_ema, false);
+            if ready && w > best_w {
+                best_w = w;
+                best_j = j;
+            }
+        }
+
+        const DYN_HEAVY_US: u32 = 3_000;
+        let should_hoist = best_j > 0
+            && ((!head_ready) || (best_w >= DYN_HEAVY_US && best_w > head_w));
+        if should_hoist {
+            let best_ptr = ring.add((read_idx + 1 + best_j) & 127).read();
+            // Rotate ring[0..=best_j] right by 1 so all remaining tasks preserve exact FIFO order.
+            for k in (1..=best_j).rev() {
+                let src = (read_idx + 1 + k - 1) & 127;
+                let dst = (read_idx + 1 + k) & 127;
+                ring.add(dst).write(ring.add(src).read());
+            }
+            ring.add(slot0).write(best_ptr);
+            ACTIVE_DYN_HOISTED.fetch_add(1, Ordering::AcqRel);
+            TLS_DYN_HOISTED.with(|c| c.set(true));
+            if !head_ready {
+                DYN_UNREADY_SKIP.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DYN_HOIST_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    res
+}
+
+
+
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
@@ -2773,6 +3212,21 @@ fn install_lpt_scheduler(s: &Subrender, base: usize, threads: usize) {
         if let Err(e) = larp_loader::call_site(base + 0x43C_407A, &WAKE_OLD, lpt_defer_wake as *const () as usize) {
             tracing::warn!("subrender LPT: wake hook not placed: {e}");
             return;
+        }
+        if unlock_wake_enabled() {
+            const UNLOCK_OLD: [u8; 5] = [0xE8, 0x95, 0x7A, 0xAD, 0x00];
+            const UNLOCK_FULL_OLD: [u8; 5] = [0xE8, 0x23, 0x7A, 0xAD, 0x00];
+            let unlock = larp_loader::call_site(base + 0x43C_3B96, &UNLOCK_OLD, lpt_unlock_and_wake as *const () as usize);
+            let unlock_full = larp_loader::call_site(base + 0x43C_3C08, &UNLOCK_FULL_OLD, lpt_unlock_and_wake as *const () as usize);
+            let ready = unlock.is_ok() && unlock_full.is_ok();
+            UNLOCK_WAKE_READY.store(ready, Ordering::Release);
+            if ready {
+                tracing::info!("subrender LPT: worker wakes fire after queue_mutex unlock (LARP_SUBRENDER_UNLOCK_WAKE=1)");
+            } else {
+                tracing::warn!("subrender LPT: unlock hooks not placed ({unlock:?}, {unlock_full:?}); wakes stay under queue_mutex");
+            }
+        } else {
+            tracing::info!("subrender LPT: worker wakes fire under queue_mutex (LARP_SUBRENDER_UNLOCK_WAKE=0)");
         }
         let pop = larp_loader::call_site(base + 0x43C_42AC, &POP_LOCK_OLD, lpt_worker_lock_and_pick as *const () as usize);
         let exec = larp_loader::call_site(base + 0x43C_430F, &EXEC_OLD, lpt_exec_task as *const () as usize);

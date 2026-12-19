@@ -1573,3 +1573,33 @@ mod abi {
         });
     }
 }
+
+/// `LARP_AUDIO_HELPER=fast` (off by default): audio helper threads run as Windows "Pro Audio" MMCSS task.
+pub(crate) fn helper_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_AUDIO_HELPER").is_ok_and(|v| v.trim() == "fast");
+        if on {
+            tracing::info!("audio: audio helper threads run as Pro Audio (LARP_AUDIO_HELPER=fast)");
+        }
+        on
+    })
+}
+
+pub(crate) fn helper_thread() {
+    #[link(name = "avrt")]
+    unsafe extern "system" {
+        fn AvSetMmThreadCharacteristicsW(task: *const u16, index: *mut u32) -> *mut std::ffi::c_void;
+    }
+    let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
+    let mut index = 0u32;
+    let h = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
+    if h.is_null() {
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                2,
+            );
+        }
+    }
+}

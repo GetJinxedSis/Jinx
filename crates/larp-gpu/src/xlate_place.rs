@@ -21,7 +21,7 @@ struct CpuSetInfoHeader {
 }
 
 unsafe extern "system" {
-    fn GetCurrentThread() -> isize;
+    fn GetCurrentThread() -> *mut std::ffi::c_void;
     fn GetCurrentProcess() -> isize;
     fn DuplicateHandle(
         source_process: isize,
@@ -139,19 +139,19 @@ pub(crate) fn translator() {
     let mut dup: isize = 0;
     let ok = unsafe {
         let p = GetCurrentProcess();
-        DuplicateHandle(p, GetCurrentThread(), p, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) != 0
+        DuplicateHandle(p, GetCurrentThread() as isize, p, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) != 0
     };
     if ok && dup != 0 {
         TRANSLATORS.lock().unwrap_or_else(|e| e.into_inner()).push(dup);
     }
-    apply_sets(unsafe { GetCurrentThread() }, BOOSTS.load(Ordering::Acquire) == 0);
+    apply_sets(unsafe { GetCurrentThread() as isize }, BOOSTS.load(Ordering::Acquire) == 0);
 }
 
 pub(crate) fn xlate_level_now() {
     if !slow_first_on() {
         return;
     }
-    apply_sets(unsafe { GetCurrentThread() }, BOOSTS.load(Ordering::Acquire) == 0);
+    apply_sets(unsafe { GetCurrentThread() as isize }, BOOSTS.load(Ordering::Acquire) == 0);
 }
 
 pub(crate) fn boost(up: bool) {
