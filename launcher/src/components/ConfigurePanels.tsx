@@ -1,4 +1,5 @@
-import { AlertTriangle, Plus, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, ClipboardPaste, Copy, Plus, RotateCcw, Trash2 } from "lucide-react";
 import { RuntimeSettings } from "../types";
 import { isSettingDifferent } from "../presets";
 import {
@@ -634,6 +635,104 @@ export function InputAudioPanel({
   );
 }
 
+
+interface AdvancedFlagSpec {
+  key: string;
+  desc: string;
+  defaultLabel: string;
+  options: { value: string; label: string }[];
+}
+
+interface AdvancedFlagGroup {
+  title: string;
+  subtitle: string;
+  flags: AdvancedFlagSpec[];
+}
+
+const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
+  {
+    title: "CPU Layer & Title Remake",
+    subtitle: "Default ON ? click 0 to disable or check for parity",
+    flags: [
+      { key: "LARP_RECOMP_TUPDATE_OPT", desc: "Recomp tupdate prefetch optimization", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE", desc: "Master switch for native Rust render-layer remake", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_FILL", desc: "Native descriptor table fill replacement", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_BIND", desc: "Native buffer bind & shape cache", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_DIRECT", desc: "Direct GPU command-list state bridge", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_ADDRESS", desc: "Fast address-only buffer recording", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_MATERIAL", desc: "Native material binding path", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_REMAKE_WORDS", desc: "Gather table words directly during fill", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+    ],
+  },
+  {
+    title: "GPU Bind & Descriptor Fast Paths",
+    subtitle: "Default ON ? recording & descriptor optimizations",
+    flags: [
+      { key: "LARP_BIND_PLAN", desc: "Precomputed per-PSO stage bind steps", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_HOST_DEDUPE", desc: "OMSetRenderTargets host deduplication", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_PLAIN_VIEWS", desc: "Fast plain-view descriptor classification", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_PLAIN_PLACED", desc: "Plain-view path for placed textures/buffers", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_PLAIN_TARGETS", desc: "Skip redundant target tracking on plain reads/writes", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "reads", label: "reads" }, { value: "writes", label: "writes" }, { value: "0", label: "0" }] },
+      { key: "LARP_PORT_FILL", desc: "Ported fill words without per-list walk", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_ONCE_WIDE", desc: "Wider once-view cache for descriptor slots", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_BUFFER_SEQ_ISOLATE", desc: "Keep buffer find caches valid across texture changes", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_TABLE_NATIVE", desc: "Per-frame native view word buffers (~54 MB VRAM)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+    ],
+  },
+  {
+    title: "Audio DSP & Subrender Scheduler",
+    subtitle: "Default ON ? async SIMD audio & wake optimizations",
+    flags: [
+      { key: "LARP_DSP_AHEAD", desc: "Async convolution reverb helper thread", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_CONV_SIMD", desc: "8-wide SIMD audio convolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_AUDIO_HELPER", desc: "Run audio helper threads as Pro Audio MMCSS", defaultLabel: "fast", options: [{ value: "fast", label: "fast" }, { value: "0", label: "off" }] },
+      { key: "LARP_SUBRENDER_UNLOCK_WAKE", desc: "Fire subrender worker wakes after mutex unlock", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+    ],
+  },
+  {
+    title: "Parallel Deferred Recording (Opt-In)",
+    subtitle: "Default OFF ? experimental worker count & core placement tuning",
+    flags: [
+      { key: "LARP_DEFER", desc: "Record command lists as notes & translate in parallel", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_DEFER_WORKERS", desc: "Deferred translator worker thread count", defaultLabel: "Auto (4)", options: [{ value: "2", label: "2" }, { value: "3", label: "3" }, { value: "4", label: "4" }, { value: "6", label: "6" }] },
+      { key: "LARP_XLATE_PLACE", desc: "Hybrid CPU placement for defer translators", defaultLabel: "OFF", options: [{ value: "slow-first", label: "slow-first" }, { value: "0", label: "off" }] },
+      { key: "LARP_REPLAY", desc: "Replay lock mode for deferred command lists", defaultLabel: "default", options: [{ value: "lean", label: "lean" }] },
+      { key: "LARP_NOTE_WORDS", desc: "Record gathered table words into deferred notes", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_EXEC_HELP", desc: "Submit thread helps translate queued lists while waiting", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_EXEC_ORDER", desc: "Prioritize executing lists to front of translator queue", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+    ],
+  },
+  {
+    title: "Experimental Native Flat & LPT (Opt-In)",
+    subtitle: "Default OFF ? experimental A/B flags",
+    flags: [
+      { key: "LARP_FLAT_NATIVE", desc: "Bind flat descriptor tables from native words", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_FLAT_MEMO", desc: "Memoize repeated flat table copies per list", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_SUBRENDER_LPT", desc: "Alternative subrender LPT scheduler", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_LPT_HEAD_FIRST", desc: "Pop oldest queued subrender task first", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_LPT_EARLY_WAKE", desc: "Wake subrender workers on batch first task", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+    ],
+  },
+];
+
+function parseEnvBlock(raw: string): Record<string, string> {
+  const parsed: Record<string, string> = {};
+  for (const rawLine of raw.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith("//")) continue;
+    line = line.replace(/^export\s+/i, "").replace(/^\$env:/i, "").trim();
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+      v = v.slice(1, -1);
+    }
+    if (k) parsed[k] = v;
+  }
+  return parsed;
+}
+
 export function PerfEnvPanel({
   settings: s,
   baseline: base,
@@ -653,6 +752,33 @@ export function PerfEnvPanel({
   const diff = <K extends keyof RuntimeSettings>(k: K) => isSettingDifferent(s, base, k);
   const show = <K extends keyof RuntimeSettings>(k: K, ...t: string[]) =>
     matchesSettingFilter(search, modifiedOnly, diff(k), ...t);
+
+  const [bulkText, setBulkText] = useState("");
+  const [bulkNote, setBulkNote] = useState<string | null>(null);
+  const [copiedEnv, setCopiedEnv] = useState(false);
+
+  const setEnvOverride = (key: string, val: string | null) => {
+    const next = { ...(s.extraEnv ?? {}) };
+    if (val === null) {
+      delete next[key];
+    } else {
+      next[key] = val;
+    }
+    updateSettings({ extraEnv: next });
+  };
+
+  const applyBulkText = (text: string) => {
+    const parsed = parseEnvBlock(text);
+    const count = Object.keys(parsed).length;
+    if (count === 0) {
+      setBulkNote("No KEY=VALUE lines found");
+      return;
+    }
+    updateSettings({ extraEnv: { ...(s.extraEnv ?? {}), ...parsed } });
+    setBulkText("");
+    setBulkNote(`Applied ${count} flag${count === 1 ? "" : "s"}`);
+    window.setTimeout(() => setBulkNote(null), 2500);
+  };
 
   return (
     <div className="space-y-5">
@@ -812,36 +938,132 @@ export function PerfEnvPanel({
         )}
       </SectionCard>
 
-      {show("extraEnv", "Custom LARP_* Environment Overrides", "env variable") && (
+      {show("extraEnv", "Advanced CPU & Runtime Flags", "remake defer bind plan native dsp lpt env") && (
+        <SectionCard
+          title="Advanced CPU & Runtime Flags"
+          description="Toggle built-in CPU-layer, descriptor, audio DSP, and deferred-recording flags without editing files. Default-ON optimizations stay active unless overridden."
+          scope="rig"
+          badge={`${ADVANCED_FLAG_GROUPS.flatMap((g) => g.flags).filter((f) => (s.extraEnv ?? {})[f.key] !== undefined).length} Overridden`}
+          collapsible
+          defaultCollapsed={true}
+        >
+          <div className="p-4 space-y-4">
+            {ADVANCED_FLAG_GROUPS.map((group) => (
+              <div key={group.title} className="space-y-2">
+                <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
+                  <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
+                  <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {group.flags.map((flag) => {
+                    const current = (s.extraEnv ?? {})[flag.key];
+                    const isOverridden = current !== undefined;
+                    return (
+                      <div
+                        key={flag.key}
+                        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] ${
+                          isOverridden
+                            ? "bg-[#E4B86A]/8 border-[#E4B86A]/35"
+                            : "bg-[#0E0D0B] border-[#F5E8D0]/10"
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[#F5F1EB]">{flag.key}</span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F5E8D0]/8 text-[#A69C8E] font-mono">
+                              Default: {flag.defaultLabel}
+                            </span>
+                          </div>
+                          <div className="text-[10.5px] text-[#8E8579] truncate">{flag.desc}</div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setEnvOverride(flag.key, null)}
+                            className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
+                              !isOverridden
+                                ? "bg-[#E4B86A]/20 border-[#E4B86A]/50 text-[#F3D59B]"
+                                : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#8E8579] hover:text-[#F5F1EB]"
+                            }`}
+                          >
+                            Default
+                          </button>
+                          {flag.options.map((opt) => {
+                            const active = isOverridden && current === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                onClick={() => setEnvOverride(flag.key, opt.value)}
+                                className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
+                                  active
+                                    ? "bg-[#E4B86A]/25 border-[#E4B86A]/65 text-[#F3D59B] font-semibold"
+                                    : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#B8AEA0] hover:border-[#E4B86A]/35 hover:text-[#F5F1EB]"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        </SectionCard>
+      )}
+
+      {show("extraEnv", "Custom LARP_* Environment Overrides", "env variable bulk paste") && (
         <SectionCard
           title="Custom LARP_* Environment Overrides"
-          description="Applied last at launch — overrides any matching launcher or settings.ini value."
+          description="Applied last at launch ? overrides any matching launcher or settings.ini value. Supports single edits or bulk KEY=VALUE paste."
           scope="rig"
           badge={`${Object.keys(s.extraEnv ?? {}).length} Active`}
           collapsible
           defaultCollapsed={Object.keys(s.extraEnv ?? {}).length === 0}
         >
-          <div className="p-4 space-y-2.5">
+          <div className="p-4 space-y-3">
             <div className="flex gap-2">
               <input
-                placeholder="LARP_..."
+                placeholder="LARP_... (or paste KEY=VALUE lines)"
                 value={envKey}
                 onChange={(e) => setEnvKey(e.target.value)}
+                onPaste={(e) => {
+                  const text = e.clipboardData.getData("text");
+                  if (text.includes("=") && (text.includes("\n") || text.includes("\r"))) {
+                    e.preventDefault();
+                    applyBulkText(text);
+                  }
+                }}
                 className="flex-1 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono"
               />
               <input
                 placeholder="Value"
                 value={envVal}
                 onChange={(e) => setEnvVal(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && envKey.trim()) {
+                    setEnvOverride(envKey.trim(), envVal.trim());
+                    setEnvKey("");
+                    setEnvVal("");
+                  }
+                }}
                 className="w-40 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono"
               />
               <button
                 type="button"
                 onClick={() => {
                   if (!envKey.trim()) return;
-                  updateSettings({
-                    extraEnv: { ...s.extraEnv, [envKey.trim()]: envVal.trim() },
-                  });
+                  if (envKey.includes("=")) {
+                    applyBulkText(envKey);
+                    setEnvKey("");
+                    setEnvVal("");
+                    return;
+                  }
+                  setEnvOverride(envKey.trim(), envVal.trim());
                   setEnvKey("");
                   setEnvVal("");
                 }}
@@ -850,29 +1072,79 @@ export function PerfEnvPanel({
                 <Plus className="w-3.5 h-3.5" /> Add
               </button>
             </div>
-            {Object.entries(s.extraEnv ?? {}).length > 0 && (
-              <div className="space-y-1">
-                {Object.entries(s.extraEnv).map(([k, v]) => (
-                  <div
-                    key={k}
-                    className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/20 text-[11.5px] font-mono"
+
+            <div className="space-y-1.5">
+              <textarea
+                rows={3}
+                placeholder={"Bulk paste KEY=VALUE lines (one per line):\nLARP_BIND_PLAN=check\nLARP_REMAKE_WORDS=check\nLARP_DEFER=1"}
+                value={bulkText}
+                onChange={(e) => setBulkText(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[11.5px] font-mono text-[#F5F1EB] placeholder:text-[#8E8579]/70 focus:border-[#E4B86A] focus:outline-none resize-y"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!bulkText.trim()}
+                    onClick={() => applyBulkText(bulkText)}
+                    className="px-3 py-1 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 disabled:opacity-40 text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                   >
-                    <div>
-                      <span className="text-[#F3D59B]">{k}</span>
-                      <span className="text-[#8E8579]"> = </span>
-                      <span className="text-[#F5F1EB]">{v}</span>
-                    </div>
+                    <ClipboardPaste className="w-3.5 h-3.5" /> Apply Pasted Flags
+                  </button>
+                  {bulkNote && <span className="text-[11px] text-[#E4B86A] font-mono">{bulkNote}</span>}
+                </div>
+                {Object.keys(s.extraEnv ?? {}).length > 0 && (
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        const next = { ...s.extraEnv };
-                        delete next[k];
-                        updateSettings({ extraEnv: next });
+                        const block = Object.entries(s.extraEnv ?? {})
+                          .map(([k, v]) => `${k}=${v}`)
+                          .join("\n");
+                        navigator.clipboard?.writeText(block);
+                        setCopiedEnv(true);
+                        window.setTimeout(() => setCopiedEnv(false), 1800);
                       }}
-                      className="text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[#B8AEA0] hover:text-[#F5F1EB] text-[11px] flex items-center gap-1 cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Copy className="w-3 h-3" /> {copiedEnv ? "Copied" : "Copy All"}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => updateSettings({ extraEnv: {} })}
+                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-rose-400/25 text-rose-300/80 hover:text-rose-200 hover:border-rose-400/45 text-[11px] flex items-center gap-1 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" /> Clear All
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {Object.entries(s.extraEnv ?? {}).length > 0 && (
+              <div className="space-y-1 pt-1">
+                {Object.entries(s.extraEnv).map(([k, v]) => (
+                  <div
+                    key={k}
+                    className="flex items-center justify-between gap-2 px-3 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/20 text-[11.5px] font-mono"
+                  >
+                    <span className="text-[#F3D59B] truncate">{k}</span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[#8E8579]">=</span>
+                      <input
+                        value={v}
+                        onChange={(e) => setEnvOverride(k, e.target.value)}
+                        className="w-36 px-2 py-0.5 rounded bg-[#161411] border border-[#F5E8D0]/15 text-[#F5F1EB] text-[11.5px] font-mono focus:border-[#E4B86A] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setEnvOverride(k, null)}
+                        title={`Remove ${k}`}
+                        className="text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
