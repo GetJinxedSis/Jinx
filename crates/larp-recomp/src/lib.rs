@@ -58,6 +58,8 @@ pub mod stream_gc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod sync;
 pub mod tables;
+#[cfg(windows)]
+pub mod tupdate;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

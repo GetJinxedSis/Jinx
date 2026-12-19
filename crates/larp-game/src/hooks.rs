@@ -811,6 +811,8 @@ pub struct DescriptorTables {
     /// jump of its thunk, and writes every entry the layout names into the
     /// table, which nothing writes after.
     pub fills: [Function; 2],
+    /// What the layer's remade functions need (`apps/larp` `remake`).
+    pub layer: Option<RenderLayer>,
     /// Offset in the image of `g_desc_global_tables`, `count` pointers to
     /// the table objects (null until the title's init makes them, and for
     /// a block whose hash has no layout); of the byte
@@ -822,6 +824,61 @@ pub struct DescriptorTables {
     pub made: usize,
     pub layout_at: usize,
     pub table_at: usize,
+}
+
+/// The title's rendering layer: the functions that consume its graphics context, which the layer's remake
+/// replaces, and the functions and globals of the title the remade ones still use (offsets in the image).
+#[derive(Debug, Clone, Copy)]
+pub struct RenderLayer {
+    pub draw_a: Function,
+    pub draw_mesh: Function,
+    pub draw_at: Function,
+    pub flush_bindings: Function,
+    pub flush_state: Function,
+    pub acquire_list: usize,
+    pub after_flush: usize,
+    pub table_memory: usize,
+    pub fill: usize,
+    pub mask_const: usize,
+    pub signature: usize,
+    pub handle_delta: usize,
+    pub pipeline_lookup: usize,
+    pub draw_buffer: usize,
+    pub draw_base: usize,
+    pub compute_flush: Function,
+    pub compute_dispatch: Function,
+    pub dispatch_signature: usize,
+    pub draw_indexed: Function,
+    pub draw_item_b: Function,
+    pub draw_at_b: Function,
+    pub draw_item_c: Function,
+    pub draw_at_c: Function,
+    pub compute_dispatch_at: Function,
+    pub signature_b: usize,
+    pub signature_c: usize,
+    pub compute_list_flush: Function,
+    pub compute_list_acquire: usize,
+    pub compute_list_after: usize,
+    pub compute_list_memory: usize,
+    pub compute_list_fill: usize,
+    pub draw_plain: Function,
+    pub quad_indices: usize,
+    pub fan_indices: usize,
+    pub compute_dispatch_direct: Function,
+    pub list_dispatch: Function,
+    pub list_dispatch_at: Function,
+    pub list_dispatch_item: Function,
+    pub list_signature: usize,
+    pub draw_indexed_one: Function,
+    pub empty: [usize; 3],
+    pub makers: [usize; 4],
+    pub bind_buffer: [Function; 2],
+    pub format_bits: usize,
+    pub format_element: usize,
+    pub format_pair: usize,
+    pub moved: usize,
+    pub ring_memory: usize,
+    pub track_slot: usize,
 }
 
 /// The render phases of a frame: the stretches the title's render thread
@@ -1192,6 +1249,15 @@ pub struct Speech {
 /// spatial sound never set; after it was set once (Windows Sonic for
 /// Headphones, then Off again) the setup succeeded every time. Which call
 /// failed is not known.
+/// `LARP_FRAME_RING_PAGES` / `LARP_FRAME_RING_PAGE`.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameRing {
+    pub before_read: usize,
+    pub call: [u8; 5],
+    pub page_bytes: usize,
+    pub pages: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct AudioMixUnlock {
     /// Offset in the image of the early return's `je rel32` (after the
@@ -1326,8 +1392,11 @@ pub struct Hooks {
     pub turn_limit: Option<Load>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
+    pub record_pools: Option<RecordPools>,
+    pub pool_full: Option<PoolFull>,
     pub veh_free_list: Option<VehFreeList>,
     pub spin_fixes: Option<SpinFixes>,
+    pub frame_ring: Option<FrameRing>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1634,6 +1703,60 @@ const HOOKS: &[Hooks] = &[Hooks {
             Function { rva: 0x4D9_EFD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
             Function { rva: 0x4EE_C8E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
         ],
+        layer: Some(RenderLayer {
+            draw_a: Function { rva: 0x4E3_3E10, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            flush_bindings: Function { rva: 0x3_2130, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            flush_state: Function { rva: 0x3_2520, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            acquire_list: 0x18_8430,
+            after_flush: 0x4E3_4010,
+            table_memory: 0x248_4AA0,
+            fill: 0x4D9_EFC0,
+            mask_const: 0x615_C3A0,
+            signature: 0x75E_75F8,
+            handle_delta: 0x75E_73B0,
+            draw_mesh: Function { rva: 0x555_E640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+            draw_at: Function { rva: 0x555_E800, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+            pipeline_lookup: 0xB5_A5D0,
+            draw_buffer: 0x75D_F108,
+            draw_base: 0x75D_F140,
+            compute_flush: Function { rva: 0x248_C2A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            compute_dispatch: Function { rva: 0x248_CA90, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            dispatch_signature: 0x75E_75F0,
+            draw_indexed: Function { rva: 0x248_CE00, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            draw_item_b: Function { rva: 0x248_D000, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            draw_at_b: Function { rva: 0x248_D1B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+            draw_item_c: Function { rva: 0x248_D350, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            draw_at_c: Function { rva: 0x248_D500, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+            compute_dispatch_at: Function { rva: 0x248_CBE0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            signature_b: 0x75E_75D8,
+            signature_c: 0x75E_75E0,
+            compute_list_flush: Function { rva: 0x248_C6B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            compute_list_acquire: 0x247_4A90,
+            compute_list_after: 0x4DA_6190,
+            compute_list_memory: 0x248_CA60,
+            compute_list_fill: 0x4EE_C8D0,
+            draw_plain: Function { rva: 0xB_FA70, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            quad_indices: 0x75E_77C8,
+            fan_indices: 0x75E_77D0,
+            compute_dispatch_direct: Function { rva: 0x5_6A20, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            list_dispatch: Function { rva: 0x13_E340, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+            list_dispatch_at: Function { rva: 0x248_CD20, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+            list_dispatch_item: Function { rva: 0x9_4360, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+            list_signature: 0x75E_75E8,
+            empty: [0x75E_7540, 0x75E_7570, 0x75E_7598],
+            makers: [0x4D9_F1F0, 0x4D9_F500, 0x4EE_CB20, 0x4EE_CB30],
+            bind_buffer: [
+                Function { rva: 0x4D9_DCE0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+                Function { rva: 0x4E3_2500, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            ],
+            format_bits: 0x4D9_F3C0,
+            format_element: 0x4D9_DEB0,
+            format_pair: 0x615_C080,
+            moved: 0x9E1_DAC0,
+            ring_memory: 0x4D9_F3E0,
+            track_slot: 0x4430,
+            draw_indexed_one: Function { rva: 0x27_4750, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        }),
         objects: 0x765_0D90,
         count: 124,
         made: 0x765_118C,
@@ -2213,6 +2336,45 @@ const HOOKS: &[Hooks] = &[Hooks {
             (0x0161_2DBB, 0, 1),
         ],
     }),
+    record_pools: Some(RecordPools {
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool_index: 9,
+    }),
+    pool_full: Some(PoolFull {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
         size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
@@ -2270,6 +2432,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         frameheap_buffers: 0x77A_E1D0,
         frameheap_buffer_stride: 0x18,
         frameheap_state: 0x77A_E340,
+    }),
+    frame_ring: Some(FrameRing {
+        before_read: 0x247_8465,
+        call: [0xE8, 0xF6, 0x35, 0x83, 0x03],
+        page_bytes: 0xA94_3910,
+        pages: 0xA94_3914,
     }),
 }];
 
@@ -2349,6 +2517,31 @@ pub struct WeatherGlobals {
     pub weather_set_count: usize,
     pub active_cycle_idx: usize,
     pub active_season_idx: usize,
+}
+
+/// Boot-time expansion of the 48-byte render record pool and 32-byte GPU record pool (`apps/larp` `poolfix.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    pub gpupool_count_lookup: Function,
+    pub record32_pool_index: u32,
+}
+
+/// Graceful empty return instead of `int3` trap when a title element pool is full (`apps/larp` `poolfull.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PoolFull {
+    pub take: Function,
+    pub trap: Load,
+    pub pool: usize,
+    pub storage_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    pub empty: u32,
 }
 
 /// The frame task graph's pool of parallel-for batch contexts (`apps/larp` `jobpool.rs`):
