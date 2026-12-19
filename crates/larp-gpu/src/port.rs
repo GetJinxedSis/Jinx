@@ -27,7 +27,7 @@ use crate::tablefill::{self, Described};
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = stage::plain_on() && std::env::var("LARP_PORT_FILL").is_ok_and(|v| v.trim() == "1");
+        let on = stage::plain_on() && !matches!(std::env::var("LARP_PORT_FILL").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
         if on {
             tracing::info!(
                 "bandaid ported fill: a table whose every entry is plain has its words taken at the title's bind, \
@@ -52,9 +52,9 @@ pub(crate) fn native() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let mode = match std::env::var("LARP_TABLE_NATIVE").as_deref().map(str::trim) {
-            Ok("1") => 1,
+            Ok("0" | "off" | "false") => 0,
             Ok("check") => 2,
-            _ => 0,
+            _ => 1,
         };
         if mode != 0 && !on() {
             tracing::warn!("LARP_TABLE_NATIVE: needs LARP_PORT_FILL=1 and LARP_PLAIN_VIEWS=1, it is off");
@@ -208,7 +208,7 @@ const ONCE_MOST_WIDE: usize = 1 << 16;
 /// Whether `LARP_ONCE_WIDE=1` is set ([`ONCE_MOST_WIDE`], and [`once`]'s sweeps).
 fn once_wide() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_ONCE_WIDE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_ONCE_WIDE").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 /// Asks of [`constants_once`]: answered by a view kept, by a view made now; and refused: bytes flights write,
 /// a copy that is not the card's own, a buffer object with a write lock open, off 256 bytes, no room for the

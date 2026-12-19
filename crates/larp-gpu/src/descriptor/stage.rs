@@ -641,7 +641,7 @@ static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn buffer_seq() -> u64 {
     static ISOLATE: OnceLock<bool> = OnceLock::new();
     if *ISOLATE.get_or_init(|| {
-        let on = std::env::var("LARP_BUFFER_SEQ_ISOLATE").is_ok_and(|value| value.trim() == "1");
+        let on = !matches!(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
         if on {
             tracing::info!("draw: find caches stand across texture changes (LARP_BUFFER_SEQ_ISOLATE=1)");
         }
@@ -962,7 +962,7 @@ const FRAMED_PLAIN: u32 = 1 << 30;
 pub(crate) fn plain_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PLAIN_VIEWS").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(std::env::var("LARP_PLAIN_VIEWS").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
         if on {
             tracing::info!(
                 "bandaid plain views (LARP_PLAIN_VIEWS=1): a table entry whose staged view is of a texture the                  title fills (no target, depth or unordered use, no alias, cast or placed view) or of a buffer                  whose card buffer is the layer's (not a buffer object's) is named by its slot with no per-list work"
@@ -990,10 +990,10 @@ fn targets_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let mode = match std::env::var("LARP_PLAIN_TARGETS").as_deref().map(str::trim) {
-            Ok("1") => 3,
+            Ok("0" | "off" | "false") => 0,
             Ok("reads") => 1,
             Ok("writes") => 2,
-            _ => 0,
+            _ => 3,
         };
         if mode != 0 {
             tracing::info!(
@@ -1010,7 +1010,7 @@ fn targets_mode() -> u8 {
 /// placed is plain where the texture it stands for would be ([`Kept::plain`]).
 fn placed_plain() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_PLAIN_PLACED").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_PLAIN_PLACED").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 
 /// The flags a kept view's key carries beside its generation.
@@ -2128,7 +2128,7 @@ fn stay() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // (`LARP_REMAKE_WORDS`: the remake's fills keep a plain view's word by the slot it is bound at.)
-        let words = std::env::var("LARP_REMAKE_WORDS").is_ok_and(|v| matches!(v.trim(), "1" | "check"));
+        let words = !matches!(std::env::var("LARP_REMAKE_WORDS").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
         let on = std::env::var("LARP_STAGE_STAY").is_ok_and(|v| v.trim() == "1") || slot_memo() == 1 || words;
         if on {
             tracing::info!("bandaid staged views stay (LARP_STAGE_STAY=1): a table entry's kept view is let go when its end is told, not for standing idle; its uses are not noted");

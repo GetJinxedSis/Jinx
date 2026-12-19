@@ -65,7 +65,7 @@ impl Count {
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_REMAKE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_REMAKE").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 
 /// `LARP_REMAKE_FILL=1` (with `LARP_REMAKE=1`; off by default): our flushes fill their tables with [`fill`], ours,
@@ -74,9 +74,9 @@ pub fn on() -> bool {
 fn fill_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_REMAKE_FILL").as_deref().map(str::trim) {
-        Ok("1") => 1,
+        Ok("0" | "off" | "false") => 0,
         Ok("check") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -86,9 +86,9 @@ fn fill_mode() -> u8 {
 fn bind_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_REMAKE_BIND").as_deref().map(str::trim) {
-        Ok("1") => 1,
+        Ok("0" | "off" | "false") => 0,
         Ok("check") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -194,8 +194,9 @@ unsafe fn buffer_view(layer: &Layer, block: u64, index: u64, address: u64, size:
 fn address_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var("LARP_REMAKE_ADDRESS").as_deref().map(str::trim) {
-        Ok("1") if bind_mode() != 0 => 1,
+        Ok("0" | "off" | "false") => 0,
         Ok("check") if bind_mode() != 0 => 2,
+        _ if bind_mode() != 0 => 1,
         _ => 0,
     })
 }
@@ -254,7 +255,7 @@ extern "system" fn bind_buffer_compute(block: u64, slot: u32, address: u64, size
 /// list for each.
 fn direct() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_REMAKE_DIRECT").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_REMAKE_DIRECT").ok().as_deref().map(str::trim), Some("0" | "off" | "false")))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -819,9 +820,9 @@ fn words_mode() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
         let mode = match std::env::var("LARP_REMAKE_WORDS").as_deref().map(str::trim) {
-            Ok("1") => 1,
+            Ok("0" | "off" | "false") => 0,
             Ok("check") => 2,
-            _ => 0,
+            _ => 1,
         };
         if mode != 0 && !(fill_mode() == 1 && bind_mode() != 0 && direct()) {
             tracing::warn!("LARP_REMAKE_WORDS: needs LARP_REMAKE=1, LARP_REMAKE_FILL=1, LARP_REMAKE_BIND and LARP_REMAKE_DIRECT=1; it is off");
@@ -2410,7 +2411,7 @@ fn model_place(base: usize) {
 /// [`material_bind`].
 pub(crate) fn material_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && std::env::var("LARP_REMAKE_MATERIAL").is_ok_and(|v| v.trim() == "1")) && MATERIAL_BASE.load(Relaxed) != 0
+    *ON.get_or_init(|| on() && !matches!(std::env::var("LARP_REMAKE_MATERIAL").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))) && MATERIAL_BASE.load(Relaxed) != 0
 }
 
 /// The image's base once [`place`] ran for the build the places below were read from.

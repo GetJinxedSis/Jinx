@@ -728,9 +728,9 @@ pub(crate) mod hostcalls {
         match MODE.load(Relaxed) {
             u8::MAX => {
                 let m = match std::env::var("LARP_HOST_DEDUPE").map(|v| v.trim().to_owned()).as_deref() {
-                    Ok("1") => 1,
+                    Ok("0" | "off" | "false") => 0,
                     Ok("check") => 2,
-                    _ => 0,
+                    _ => 1,
                 };
                 MODE.store(m, Relaxed);
                 if m == 1 {
@@ -782,9 +782,9 @@ fn bind_plan() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = match std::env::var("LARP_BIND_PLAN").as_deref().map(str::trim) {
-            Ok("1") => 1,
+            Ok("0" | "off" | "false") => 0,
             Ok("check") => 2,
-            _ => 0,
+            _ => 1,
         };
         if on != 0 {
             tracing::info!(check = on == 2, "draws: precomputed per-stage bind plan active (LARP_BIND_PLAN)");

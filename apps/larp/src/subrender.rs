@@ -1351,7 +1351,7 @@ fn unlock_wake_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         // Off by default (`=1`).
-        matches!(std::env::var("LARP_SUBRENDER_UNLOCK_WAKE").ok().as_deref().map(str::trim), Some("1" | "on" | "true"))
+        !matches!(std::env::var("LARP_SUBRENDER_UNLOCK_WAKE").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
     })
 }
 
