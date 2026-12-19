@@ -21,6 +21,8 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod poolfix;
+mod poolfull;
 mod precompile;
 mod rage_opt;
 mod run;
