@@ -2138,6 +2138,10 @@ impl Shadow {
     }
 
     /// Clamps `asked` bytes at `address` to the copy's bounds.
+    pub(crate) fn object_lock_open(&self) -> Option<bool> {
+        self.uploaded.as_ref().map(|object| object.lock_open())
+    }
+
     pub(crate) fn clamp_len(&self, address: u64, asked: u64) -> u64 {
         asked.min(self.start + self.len - address)
     }
@@ -2583,6 +2587,10 @@ impl Shadow {
 
     /// Whether this is the copy of a buffer object of `crate::bufobj`'s
     /// class ([`Shadow::uploaded_copy`]).
+    pub(crate) fn writes_ask_nothing(&self) -> bool {
+        self.fed || self.owned && self.uploaded.is_none() && !self.pieces && self.readback.is_none()
+    }
+
     pub(crate) fn uploaded(&self) -> bool {
         self.uploaded.is_some()
     }

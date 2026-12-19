@@ -542,7 +542,7 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
 }
 
 /// Lets go the ended views and sets no live list can find any more: a
-/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
+/// burst (a sweep's: 65,537 waited at once) on the releasing thread,
 /// not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
     if ready.len() >= REAPED_FROM {
@@ -620,6 +620,40 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    invalidate(start, end, true);
+}
+
+// (`LARP_BUFFER_SEQ_ISOLATE`, off by default: `=1` turns it on.)
+/// A texture registry or object change cannot change the buffer backing,
+/// even at the same address. Keep the full history and all range checks:
+/// staged views can watch that address through either kind of entry.
+pub(crate) fn placed_texture_changed(address: u64) {
+    invalidate(address, address.saturating_add(1), false);
+}
+
+/// The count of changes that can change what `crate::shadow::find` answers (buffer changes only), for pure
+/// find caches ([`buffer_seq`]).
+static BUFFER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// For pure shadow::find caches only. Never use this as a history cursor. [`seq`] unless
+/// `LARP_BUFFER_SEQ_ISOLATE=1`.
+#[inline]
+pub(crate) fn buffer_seq() -> u64 {
+    static ISOLATE: OnceLock<bool> = OnceLock::new();
+    if *ISOLATE.get_or_init(|| {
+        let on = std::env::var("LARP_BUFFER_SEQ_ISOLATE").is_ok_and(|value| value.trim() == "1");
+        if on {
+            tracing::info!("draw: find caches stand across texture changes (LARP_BUFFER_SEQ_ISOLATE=1)");
+        }
+        on
+    }) {
+        BUFFER_SEQ.load(SeqCst)
+    } else {
+        seq()
+    }
+}
+
+fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
@@ -627,6 +661,11 @@ pub(crate) fn changed(start: u64, end: u64) {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
+        // Publish the buffer change first. A bind that snapshots the new
+        // SEQ must never reuse a memo from before this change.
+        if buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+        }
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
         if log.len() >= log_most() {
             log.pop_front();
@@ -725,6 +764,11 @@ fn moved_now() {
 pub(crate) fn moved() -> u64 {
     MOVED.load(Acquire)
 }
+
+/// `crate::port`: a static every recording thread reads at each table or bind, on lines of its own: beside a
+/// static that other threads write, each read fetched the line again from the core that wrote last.
+#[repr(align(128))]
+pub(crate) struct Lone<T>(pub(crate) T);
 
 /// The count of changes told ([`changed`]): an answer of `crate::shadow`'s
 /// `find` taken while it was this count is what `find` gives while it still
@@ -888,28 +932,594 @@ static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
-/// The flag of [`Entry::key`] in the generation's kind bits (0 for a
-/// table entry): the view is `Got::Other` (`View::Constant` or sampler),
-/// which the list makes itself without staging or locking `Entry::kept`.
-const OTHER: u32 = 1 << 30;
 
 /// The table's entry `i`, its page made now if it is not yet; none past the
 /// table.
-#[inline(always)]
 fn entry(i: u32) -> Option<&'static Entry> {
     TABLE.entry(i)
 }
 
 /// The table's entry `i`, if its page is made.
-#[inline(always)]
 fn entry_made(i: u32) -> Option<&'static Entry> {
     TABLE.made(i)
 }
 
 /// Whether the entry key `key` answers for records of `generation`.
-#[inline(always)]
 fn answers(key: u64, generation: u32) -> bool {
-    key != 0 && (key >> 32) as u32 & !TEXTURE == generation
+    key != 0 && (key >> 32) as u32 & !(TEXTURE | PLAIN) == generation
+}
+
+/// `LARP_PLAIN_VIEWS=1`, off by default: the flag of [`Entry::key`] beside [`TEXTURE`]: a list that reads the
+/// view through a table needs nothing of it but its slot ([`Kept::plain`]). A bind returns the slot from the
+/// key alone ([`quick_plain`]), with none of the list's bits read or set.
+const PLAIN: u32 = 1 << 30;
+
+/// In the place a record carries for a view of per-frame memory ([`Carried::position`], below
+/// [`FRAMED_MOST`] otherwise; not [`ENTRY`] or [`BYTES`]): the view is plain ([`carry`]).
+const FRAMED_PLAIN: u32 = 1 << 30;
+
+/// Whether `LARP_PLAIN_VIEWS=1` is set.
+pub(crate) fn plain_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PLAIN_VIEWS").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "bandaid plain views (LARP_PLAIN_VIEWS=1): a table entry whose staged view is of a texture the                  title fills (no target, depth or unordered use, no alias, cast or placed view) or of a buffer                  whose card buffer is the layer's (not a buffer object's) is named by its slot with no per-list work"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_PLAIN_TARGETS=1` with `LARP_PLAIN_VIEWS=1`, off by default: a shader view of a texture the title's
+/// commands also write (a target, a depth texture, one that allows unordered access) is plain too. A read of
+/// it notes the texture in its list (`HostList::uses`) and records nothing on the host: the title's barriers
+/// have it in a layout that holds the read. The note names the texture for the order between the host queues,
+/// which already allows for reads it is not told of (views a shader picks from a heap:
+/// `crate::host`'s `untold` and `bracketed` wait for a copy back's layout change whatever a flight names, and
+/// the title's fences order its own writes). The layer's own textures (moved at a use), placed views, casts,
+/// aliases and twins stay on the bind's general path.
+fn targets_plain() -> bool {
+    targets_mode() & 1 != 0
+}
+
+/// `LARP_PLAIN_TARGETS`: bit 0 the reads (`1`, `reads`), bit 1 shaders' writes through unordered views of
+/// textures read through no readback buffer (`1`, `writes`); 0 off.
+fn targets_mode() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let mode = match std::env::var("LARP_PLAIN_TARGETS").as_deref().map(str::trim) {
+            Ok("1") => 3,
+            Ok("reads") => 1,
+            Ok("writes") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(
+                "bandaid plain targets (LARP_PLAIN_TARGETS): not noted in a list: a shader's read of a texture the                  title also writes {}, a shader's write through an unordered view of a texture with no readback                  buffer {}",
+                mode & 1 != 0,
+                mode & 2 != 0
+            );
+        }
+        mode
+    })
+}
+
+/// `LARP_PLAIN_PLACED=1` with `LARP_PLAIN_VIEWS=1`, off by default: a shader view of a texture the title
+/// placed is plain where the texture it stands for would be ([`Kept::plain`]).
+fn placed_plain() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PLAIN_PLACED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The flags a kept view's key carries beside its generation.
+fn key_flags(kept: &Kept) -> u32 {
+    let mut flags = 0;
+    if super::host::is_texture_view(&kept.view) {
+        flags |= TEXTURE;
+    }
+    if plain_on() && kept.plain() {
+        flags |= PLAIN;
+    }
+    flags
+}
+
+impl Kept {
+    /// A buffer view of a buffer object's copy, a write lock open on the object or not.
+    fn object_copy(&self) -> bool {
+        self.texture.is_none()
+            && self.range.is_some()
+            && self.resolved.as_ref().is_some_and(|(copy, _, _)| copy.only_held() && copy.object_lock_open().is_some())
+    }
+
+    /// A buffer view of a buffer object's copy with no write lock open on the object now.
+    fn quiet_object(&self) -> bool {
+        self.texture.is_none()
+            && self.range.is_some()
+            && self.resolved.as_ref().is_some_and(|(copy, _, _)| copy.only_held() && copy.object_lock_open() == Some(false))
+    }
+
+    /// Whether a list whose shaders may write through the view (the unordered kind) needs nothing of it, for
+    /// a view that is [`Kept::plain`]: a null view of the title's own; or a buffer view of the fed heap, where
+    /// what shaders write stays in the card buffer and nothing comes back (`Shadow::gpu_writes` only holds the
+    /// copy for the list, which this view does already).
+    fn plain_unordered(&self) -> bool {
+        of_nothing(&self.view)
+            || self.texture.is_none() && self.range.is_some() && self.resolved.as_ref().is_some_and(|(copy, _, _)| copy.writes_ask_nothing())
+            || matches!(&self.view, View::Unordered(resource, ..)
+                if self.card_only_unordered() && !crate::copyback::buffers::reads_back(*resource))
+    }
+
+    /// `LARP_PLAIN_TARGETS=1`: an unordered view of a texture with a host copy that allows unordered access
+    /// and is not a depth texture, the layer's own, a placed view, a cast, an alias or one with a twin.
+    /// A shader's write through it is noted in its list (`HostList::uses`) for the copy into a readback
+    /// buffer, which only a texture read through one needs ([`Kept::plain_unordered`] asks at each use), and
+    /// for the order between the host queues, where the title's fences order its own writes.
+    fn card_only_unordered(&self) -> bool {
+        targets_mode() & 2 != 0
+            && matches!(&self.view, View::Unordered(..))
+            && self.texture.as_ref().is_some_and(|t| {
+                t.placed.is_none()
+                    && !t.side.cast
+                    && t.side.alias.is_none()
+                    && t.side.twin.is_none()
+                    && t.side.copy.as_ref().is_some_and(|c| c.rest().is_none() && c.flags() & 0x4 != 0 && c.flags() & 0x2 == 0)
+            })
+    }
+
+    /// Whether a list that reads the view as a shader view or as constants needs nothing of it
+    /// (`crate::draw`'s `readable` would note nothing that anything reads):
+    /// - a shader view of a texture the title fills: its host copy allows no target, depth or unordered use, is
+    ///   not the layer's own, and the view is not one the title placed, a cast or an alias. A use notes it in
+    ///   the list (`HostList::uses`) for the order between the host queues and the copy back, which ask about
+    ///   textures a list writes or the layer brackets: such a texture is neither;
+    /// - a buffer view whose copy's card buffer is the layer's and is not a buffer object's: a use holds the
+    ///   copy for the list (`Shadow::owned_use`), and this view holds it already, until every list that could
+    ///   name it has ended.
+    ///
+    /// Unordered access through a buffer view is not covered: the bind asks only for the other kinds.
+    fn plain(&self) -> bool {
+        // A null view of the title's own (`of_nothing`): there is nothing to make readable.
+        if of_nothing(&self.view) {
+            return true;
+        }
+        match (&self.view, &self.texture, &self.resolved) {
+            (View::Shader(..), Some(t), _) => {
+                t.placed.is_none()
+                    && !t.side.cast
+                    && t.side.alias.is_none()
+                    && t.side.twin.is_none()
+                    // (With no host copy a use finds nothing to note: `readable` notes the copy's use, and
+                    // a copy made later makes the view again.)
+                    && t.side.copy.as_ref().is_none_or(|c| c.rest().is_none() && (c.flags() & 0x7 == 0 || targets_plain()))
+            }
+            // `LARP_PLAIN_PLACED=1`: a shader view the title placed that stands for a texture that would be
+            // plain by the rule above (the view it stands for is kept with it, and a use by the bind's general
+            // path notes only that texture's use).
+            (View::Placed(false, ..), Some(t), _) if placed_plain() && t.placed.is_some() => {
+                // (A cast: a view in another format of a texture the host writes. Its read is noted as a
+                // target's is, which `LARP_PLAIN_TARGETS` leaves out; read by the very command that writes it,
+                // nothing is noted either.)
+                (!t.side.cast || targets_plain())
+                    && t.side.alias.is_none()
+                    && t.side.twin.is_none()
+                    && t.side.copy.as_ref().is_some_and(|c| c.rest().is_none() && (c.flags() & 0x7 == 0 || targets_plain()))
+            }
+            (View::Unordered(..), Some(t), _) if t.side.copy.is_some() => self.card_only_unordered(),
+            // A view of a texture with no host side at all (a view the title placed in memory no texture
+            // was made for): a use finds nothing to note, and what makes it another makes the view again.
+            (_, Some(t), _) => {
+                t.placed.is_none() && t.side.copy.is_none() && !t.side.cast && t.side.alias.is_none() && t.side.twin.is_none()
+            }
+            (_, None, Some((copy, _, _))) => self.range.is_some() && copy.only_held() && !copy.uploaded(),
+            _ => false,
+        }
+    }
+}
+
+/// `LARP_PLAIN_VIEWS=1`: what a table's record names when a list needs nothing of it but a word
+/// ([`fast`]).
+pub(crate) enum Fast {
+    /// Bytes of the fed heap, their address and length ([`carried_bytes`]).
+    Bytes(u64, u32),
+    /// A plain view's slot ([`quick_plain`]), and whether it is a texture view's (a buffer
+    /// view's slot is packed with its shift, `crate::draw`'s `pack_table_word`).
+    Slot(u32, bool),
+    /// A plain view of per-frame memory, by the slot its record carries.
+    Framed(u32),
+    /// A constant buffer view named whole in the record, its address and size.
+    Constants(u64, u32),
+    /// A null constant buffer view (no address or no size): read as zeros.
+    NoConstants,
+}
+
+/// The record `r` as it lies in a table (32 bytes), read once: bytes of the fed heap, or with `slots` a plain
+/// view's slot; none for any other record, which the bind's general path takes.
+#[inline]
+pub(crate) fn fast(r: &[u64; 4], slots: bool, unordered: bool) -> Option<Fast> {
+    if r[0] as u32 != super::VIEW_TAG {
+        return None;
+    }
+    let generation = r[1] as u32;
+    if generation >> KIND_SHIFT == super::CONSTANT {
+        return match super::constant_of((r[0] >> 32) as u32, generation) {
+            View::Constant(address, size) if address != 0 && size != 0 => Some(Fast::Constants(address, size)),
+            View::Constant(..) => Some(Fast::NoConstants),
+            _ => None,
+        };
+    }
+    let record = Record {
+        i: (r[0] >> 32) as u32,
+        generation,
+        carried: [(r[1] >> 32) as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32],
+    };
+    if let Some((at, len)) = carried_bytes(&record) {
+        return Some(Fast::Bytes(at, len));
+    }
+    if !slots {
+        return None;
+    }
+    quick_plain(&record, unordered).map(|(index, texture)| if index & FAST_FRAMED != 0 { Fast::Framed(index & !FAST_FRAMED) } else { Fast::Slot(index, texture) })
+}
+
+/// `LARP_PLAIN_VIEWS=1`: the slot of the calling thread's own view, in its set, of the view of per-frame
+/// memory placed record `i`, `generation` names (found, or made now, as [`take_placed`] does), if a list needs
+/// nothing of it but its slot: its copy's card buffer is the layer's and not a buffer object's
+/// (`Shadow::owned_use` only holds it, and the view does), and for the unordered kind what shaders write stays
+/// there (`Shadow::writes_ask_nothing`). None for any other view, which the bind's general path takes. The
+/// caller's list is live: the slot and its view stay until that list ends.
+fn quick_framed(i: u32, generation: u32, unordered: bool) -> Option<u32> {
+    let key = u64::from(generation) << 32 | u64::from(i);
+    let plain = |f: &Framed| {
+        f.resolved
+            .as_ref()
+            .is_some_and(|(copy, _, _)| copy.only_held() && !copy.uploaded() && (!unordered || copy.writes_ask_nothing()))
+    };
+    with_mine(|m| {
+        m.begin();
+        let address = super::placed_address(i, generation)?;
+        if !within(&m.heap, address, address + 1) {
+            return None;
+        }
+        let heap = heap()?;
+        if let Some(f) = m.fallback.get(&key)
+            && heap.owner[f.slot as usize].load(Acquire) == m.set.serial
+        {
+            return plain(f).then_some(f.index);
+        }
+        let view = view_at(i, generation)?;
+        let range = range(&view).filter(|r| within(&m.heap, r.0, r.1))?;
+        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+            return None;
+        }
+        let (framed, _) = m.frame(heap, view, range).ok()?;
+        count(N::FallbackMade);
+        let index = plain(&framed).then_some(framed.index);
+        m.fallback.insert(key, framed);
+        index
+    })
+}
+
+thread_local! {
+    /// While a persistent table's words are made (`crate::port::persistent_placed`): the buffer objects
+    /// whose copies answered an entry ([`note_quiet`]).
+    static QUIET: std::cell::RefCell<Option<Vec<Arc<crate::bufobj::Object>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// An answer was given that holds only while no write lock is open on buffer object `object` (a view of its
+/// copy taken as plain): kept for the words being made, if any ([`quiet_collect`]).
+pub(crate) fn note_quiet(object: &Arc<crate::bufobj::Object>) {
+    QUIET.with(|q| {
+        if let Some(objects) = q.borrow_mut().as_mut()
+            && !objects.iter().any(|o| Arc::ptr_eq(o, object))
+        {
+            objects.push(object.clone());
+        }
+    });
+}
+
+/// Whether the calling thread is making a persistent table's words ([`quiet_collect`]): an entry of a buffer
+/// object's copy is then taken with a write lock open too, since every bind that reads the words notes the
+/// use in its list (`crate::port::persistent_placed`).
+pub(crate) fn quiet_collecting() -> bool {
+    QUIET.with(|q| q.borrow().is_some())
+}
+
+/// `crate::port::persistent_placed`: from here to [`quiet_collected`], the calling thread keeps the
+/// objects of [`note_quiet`].
+pub(crate) fn quiet_collect() {
+    QUIET.with(|q| *q.borrow_mut() = Some(Vec::new()));
+}
+
+/// The objects noted since [`quiet_collect`].
+pub(crate) fn quiet_collected() -> Vec<Arc<crate::bufobj::Object>> {
+    QUIET.with(|q| q.borrow_mut().take().unwrap_or_default())
+}
+
+/// `crate::port::persistent_placed`: the view the table record `r` names is staged now if it is not yet (as
+/// [`take`] makes it at a list's first use of it), for the list `live`, which is live: a persistent table's
+/// words are made for every list, at the title's write and not at each list's first read. Not for a constant
+/// buffer view (the draw's own). Whether the record names no view at all.
+pub(crate) fn stage_now(r: &[u64; 4], live: &Live) -> Now {
+    if r[0] as u32 != super::VIEW_TAG || !matches!((r[1] as u32) >> KIND_SHIFT, 0 | PLACED | MIP) {
+        return Now::Other;
+    }
+    let record = Record {
+        i: (r[0] >> 32) as u32,
+        generation: r[1] as u32,
+        carried: [(r[1] >> 32) as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32],
+    };
+    match take(&record, live) {
+        Got::Staged(_) => Now::Staged,
+        Got::Gone => Now::Null,
+        Got::Refused(view) => Now::Refused(view),
+        Got::Other(View::Constant(address, size)) => Now::Constants(address, size),
+        // (A view with no staging slot, which each list makes in a slot of its own: left to the bind.)
+        Got::Other(_) | Got::Direct(_) => Now::Other,
+    }
+}
+
+/// What [`stage_now`] found: the view staged; no view (the null slot, as the bind's general path has it); a
+/// view the host refused (a null view of its kind); a constant buffer view, whose constants the caller places;
+/// anything else.
+pub(crate) enum Now {
+    Staged,
+    Null,
+    Refused(View),
+    Constants(u64, u32),
+    Other,
+}
+
+/// `crate::port::placed_once`, `LARP_FED_PLACED_ONCE`: for a record of a placed shader view of a buffer that
+/// carries nothing, the bytes of the fed heap it reads as `host::fed_bytes` answers them now (a raw or structured
+/// view wholly in the fed heap, whose card buffer is made): what the record would carry had it been written after
+/// the feed's buffer was made (a view the title makes at load, before it, carries nothing).
+pub(crate) fn placed_fed_bytes(r: &[u64; 4]) -> Option<(u64, u32)> {
+    match super::record_view(r)? {
+        View::Placed(false, resource, desc) if resource[0] == BUFFER => super::host::fed_bytes(&resource, &desc).ok(),
+        _ => None,
+    }
+}
+
+/// `crate::port::placed_once`: for a record of a placed shader view of a buffer that carries no slot and no
+/// entry, the view and the addresses it reads (from, to).
+pub(crate) fn placed_buffer_bare(r: &[u64; 4]) -> Option<(View, u64, u64)> {
+    placed_buffer(r, true)
+}
+
+/// For a record of a placed shader view of a buffer (`bare`: only one that carries no slot and no entry), the
+/// view and the addresses it reads (from, to).
+pub(crate) fn placed_buffer(r: &[u64; 4], bare: bool) -> Option<(View, u64, u64)> {
+    if r[0] as u32 != super::VIEW_TAG || (r[1] as u32) >> KIND_SHIFT != PLACED {
+        return None;
+    }
+    let record = Record {
+        i: (r[0] >> 32) as u32,
+        generation: r[1] as u32,
+        carried: [(r[1] >> 32) as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32],
+    };
+    if bare && (carried(&record).is_some() || carried_entry(&record).is_some() || carried_bytes(&record).is_some()) {
+        return None;
+    }
+    let view = super::record_view(r)?;
+    if !matches!(&view, View::Placed(false, resource, _) if resource[0] == BUFFER) {
+        return None;
+    }
+    let (from, to) = range(&view)?;
+    Some((view, from, to))
+}
+
+/// (A probe, counts on): what kind of record `r` is, for an entry of a persistent table that got no
+/// word: 0 no view tag, else 1 + the record's kind (slot, constant, placed, mip).
+pub(crate) fn slow_record_kind(r: &[u64; 4]) -> usize {
+    if r[0] as u32 != super::VIEW_TAG { 0 } else { 1 + ((r[1] as u32) >> KIND_SHIFT) as usize }
+}
+
+/// (A probe, counts on): where [`quick_plain`] stops for placed record `r`: 0 it carries a slot not
+/// said plain; with an entry carried: 1 no entry made, 2 the entry answers no more, 3 not of the plain kind, 4
+/// other; with nothing carried ([`quick_framed`]): 5 no address, 6 outside this thread's heap, 7 the thread's own
+/// view not plain, 8 no view at the record, 9 its range outside, 10 not a placed buffer view, 11 a view to make;
+/// 12 no set of the thread's.
+pub(crate) fn slow_placed_why(r: &[u64; 4]) -> usize {
+    let record = Record {
+        i: (r[0] >> 32) as u32,
+        generation: r[1] as u32,
+        carried: [(r[1] >> 32) as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32],
+    };
+    if carried(&record).is_some() {
+        return 0;
+    }
+    if let Some((i, generation)) = carried_entry(&record) {
+        return match PLACED_TABLE.made(i) {
+            None => 1,
+            Some(e) => {
+                let key = e.key.load(Acquire);
+                if !answers(key, generation) { 2 } else if (key >> 32) as u32 & PLAIN == 0 { 3 } else { 4 }
+            }
+        };
+    }
+    let (i, generation) = (record.i, record.generation);
+    let key = u64::from(generation) << 32 | u64::from(i);
+    with_mine(|m| {
+        let Some(address) = super::placed_address(i, generation) else { return Some(5) };
+        if !within(&m.heap, address, address + 1) {
+            return Some(6);
+        }
+        if m.fallback.contains_key(&key) {
+            return Some(7);
+        }
+        let Some(view) = view_at(i, generation) else { return Some(8) };
+        if range(&view).filter(|r| within(&m.heap, r.0, r.1)).is_none() {
+            return Some(9);
+        }
+        if !matches!(&view, View::Placed(_, resource, _) if resource[0] == BUFFER) {
+            return Some(10);
+        }
+        Some(11)
+    })
+    .unwrap_or(12)
+}
+
+/// (A probe): what the placed buffer view of record `r` is, for the log: its resource and view
+/// words, the range it reads, how `host::fed_bytes` answers it (0 bytes, 1 typed, 2 outside) and the told runs.
+pub(crate) fn slow_placed_say(r: &[u64; 4]) -> String {
+    match super::record_view(r) {
+        Some(View::Placed(unordered, resource, desc)) => {
+            let fed = match super::host::fed_bytes(&resource, &desc) {
+                Ok(_) => 0,
+                Err(super::host::NotFed::Typed) => 1,
+                Err(super::host::NotFed::Outside) => 2,
+            };
+            let view = View::Placed(unordered, resource, desc);
+            let runs = crate::regions::graphics_heap();
+            format!("unordered {unordered} resource {resource:x?} desc {desc:x?} range {:x?} fed_bytes {fed} runs {runs:x?}", range(&view))
+        }
+        _ => "no placed view".into(),
+    }
+}
+
+/// In [`quick_plain`]'s answer: the slot is one the record carries (a view of per-frame memory).
+pub(crate) const FAST_FRAMED: u32 = 1 << 31;
+
+/// The slot of the view record `r` names if its key says a list needs nothing more of it ([`PLAIN`]), with the
+/// use noted for the idle sweep as [`take`] notes it: one load, and one store a frame.
+///
+/// `unordered`: the entry is of the unordered kind (shaders may write through the view): only a view that is
+/// plain for that too ([`Kept::plain_unordered`]).
+pub(crate) fn quick_plain(r: &Record, unordered: bool) -> Option<(u32, bool)> {
+    let (e, generation) = match r.generation >> KIND_SHIFT {
+        0 => (entry_made(r.i)?, r.generation),
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED
+                && let Some(c) = carried(r)
+            {
+                QUICK_DYNAMIC.set(true);
+                return (!unordered && c.position & FRAMED_PLAIN != 0).then_some((c.index | FAST_FRAMED, false));
+            }
+            let Some((i, generation)) = carried_entry(r) else {
+                // A view of per-frame memory whose record carries no slot of a set still there (made in a
+                // frame before): the calling thread's own view of it in its set, as [`take_placed`] finds it.
+                QUICK_DYNAMIC.set(true);
+                return (r.generation >> KIND_SHIFT == PLACED)
+                    .then(|| quick_framed(r.i, r.generation, unordered))
+                    .flatten()
+                    .map(|index| (index | FAST_FRAMED, false));
+            };
+            (PLACED_TABLE.made(i)?, generation)
+        }
+        _ => return None,
+    };
+    let key = e.key.load(Acquire);
+    let flags = (key >> 32) as u32;
+    if !answers(key, generation) {
+        return None;
+    }
+    if flags & PLAIN == 0 || unordered {
+        QUICK_DYNAMIC.set(true);
+        // A buffer object's copy: a list owes it only the note of a use made while a write lock on the object
+        // is open (`Shadow::owned_use`). With none open now it is plain; with one open the bind's general path
+        // takes it and notes the use. (The caller's list is live: the kept view is read with no lock.)
+        let words = (r.generation >> KIND_SHIFT != 0).then(|| u64::from(r.generation) << 32 | u64::from(r.i));
+        let kept = e.view.load(Acquire).cast_const();
+        if kept.is_null() {
+            return None;
+        }
+        let k = live_ref(kept);
+        if !kept_answers(k, key, generation, words) {
+            return None;
+        }
+        if unordered {
+            if flags & PLAIN == 0 || !k.plain_unordered() {
+                return None;
+            }
+        } else {
+            if !k.quiet_object() && !(quiet_collecting() && k.object_copy()) {
+                return None;
+            }
+            if let Some(object) = k.resolved.as_ref().and_then(|(copy, _, _)| copy.uploaded_object()) {
+                note_quiet(object);
+            }
+        }
+    }
+    touch_entry(&e.used, now());
+    Some((key as u32, flags & TEXTURE != 0))
+}
+
+/// `LARP_PREFETCH=1` (off by default): the loads that carry the time of
+/// the table fill's look-up are asked for ahead (a table's entries' keys before its loop, [`prefetch`]).
+/// Changes nothing that is read or written.
+pub(crate) fn prefetch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PREFETCH").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("bandaid prefetch (LARP_PREFETCH=1): a table's entry keys before its loop");
+        }
+        on
+    })
+}
+
+/// [`prefetch_on`]: the key of the entry the table record `r` names, if it names one, asked for now.
+#[inline]
+pub(crate) fn prefetch(r: &[u64; 4]) {
+    if r[0] as u32 != super::VIEW_TAG {
+        return;
+    }
+    let e = match (r[1] as u32) >> KIND_SHIFT {
+        0 => TABLE.made((r[0] >> 32) as u32),
+        PLACED | MIP if r[3] as u32 == ENTRY => PLACED_TABLE.made((r[1] >> 32) as u32),
+        _ => None,
+    };
+    if let Some(e) = e {
+        // SAFETY: a prefetch reads nothing and faults on nothing.
+        unsafe { std::arch::x86_64::_mm_prefetch(std::ptr::from_ref(&e.key).cast(), std::arch::x86_64::_MM_HINT_T0) };
+    }
+}
+
+/// `LARP_SLOT_MEMO` (off by default; `1` on, `check` both ways compared and counted): 0 off, 1 on, 2 check. A table fill gathers its records from the title's binding block,
+/// slot by slot, and most slots hold at the next fill what they held at the last (a material's textures, the
+/// frame's shadow maps). The thread that fills keeps, by the block's slot, the record it last found there and
+/// the plain view's slot that record named (`crate::port`'s `words_of`); a record found again byte for byte,
+/// with no entry's key changed meanwhile ([`moved`]), names the same slot, and no entry is read for it.
+/// Only for a view that is plain by its key ([`quick_dynamic`] says when the answer needed more). With `1` the
+/// entries' views stay ([`stay`]), and nothing is taken from the memo while the slots are short ([`stay_short`]).
+/// `LARP_SLOT_MEMO=record` (`record-check`): the memo kept by the record itself, not by the block's slot it was
+/// gathered from.
+pub(crate) fn memo_by_record() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SLOT_MEMO").is_ok_and(|v| v.trim().starts_with("record")))
+}
+
+pub(crate) fn slot_memo() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_SLOT_MEMO").as_deref().map(str::trim) {
+            Ok("1" | "record") => 1,
+            Ok("check" | "record-check") => 2,
+            _ => 0,
+        };
+        if mode != 0 {
+            tracing::info!(check = mode == 2, by_record = memo_by_record(), "bandaid slot memo (LARP_SLOT_MEMO): a fill's record found again at its slot of the binding block names the slot it named, with no entry read");
+        }
+        mode
+    })
+}
+
+thread_local! {
+    /// [`slot_memo`]: the calling thread's last [`quick_plain`] answered by more than a plain key (a buffer
+    /// object's copy, an unordered view, a view of per-frame memory): not for the memo.
+    static QUICK_DYNAMIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the thread's last [`fast`] answer was of the kind the memo does not keep; cleared by the asking.
+pub(crate) fn quick_dynamic() -> bool {
+    QUICK_DYNAMIC.replace(false)
+}
+
+/// With [`stay`]: whether the staging slots are short (uses are noted again).
+pub(crate) fn stay_short() -> bool {
+    STAY_SHORT.0.load(Relaxed) != 0
 }
 
 /// The ranges of the kept views that have one, for [`changed`]: by the
@@ -1248,15 +1858,17 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
 }
 
-/// Carried words for `len` bytes at `at` in the fed heap (`LARP_REMAKE_ADDRESS`).
+/// Remake (`super::placed_bytes`): the words [`carry`] gives the record words `i`, `generation` of a placed
+/// view of the `len` bytes at `at` of the fed heap, with the way counted as [`carry`] counts it.
+/// .
 pub(crate) fn bytes_carried(i: u32, generation: u32, at: u64, len: u32) -> [u32; 5] {
+    ways::add(Way::Bytes);
     bytes_words(&Record { i, generation, carried: [0; 5] }, at, len)
 }
 
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).
-#[inline]
 pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
     let [len, lo, hi, position, check] = r.carried;
     if check == 0 || position != BYTES {
@@ -1418,14 +2030,6 @@ pub(crate) enum Got {
 /// `live`, which is live ([`Live::begin`]): what it gives stands until that
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
-/// Result of [`take_or_quick`]: either a repeat fast-path hit (`Quick`) or
-/// a full [`Got`] resolved without repeating the carried-word hash or table
-/// lookup.
-pub(crate) enum TakeOrQuick {
-    Quick(Quick),
-    Got(Got),
-}
-
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
@@ -1440,38 +2044,6 @@ pub(crate) fn take(r: &Record, live: &Live) -> Got {
         }
         MIP => take_entry(r, true),
         _ => Got::Gone,
-    }
-}
-
-/// Combined single-pass [`quick`] + [`take`]: hashes carried words and reads
-/// `TABLE`/`PLACED_TABLE` at most once. When a staged slot answers, calls
-/// `accept_quick(q)` first; if accepted, returns `TakeOrQuick::Quick(q)`
-/// without loading `Entry::view` or touching `Entry::used`. Otherwise resolves
-/// the full [`Got`] reusing the already-fetched entry and key.
-#[inline]
-pub(crate) fn take_or_quick(
-    r: &Record,
-    live: &Live,
-    accept_quick: impl FnOnce(Quick) -> bool,
-) -> TakeOrQuick {
-    debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
-    match r.generation >> KIND_SHIFT {
-        0 => take_kept_or_quick(r.i, r.generation, accept_quick),
-        PLACED => {
-            if let Some(c) = carried(r) {
-                let q = Quick { index: c.index, texture: false, carried: true };
-                if accept_quick(q) {
-                    return TakeOrQuick::Quick(q);
-                }
-                if let Some(taken) = take_carried(&c) {
-                    return TakeOrQuick::Got(Got::Staged(taken));
-                }
-                return TakeOrQuick::Got(take_entry(r, true));
-            }
-            take_entry_or_quick(r, accept_quick)
-        }
-        MIP => take_entry_or_quick(r, accept_quick),
-        _ => TakeOrQuick::Got(Got::Gone),
     }
 }
 
@@ -1512,7 +2084,6 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
-#[inline]
 fn now() -> u64 {
     crate::frame::current() + 1
 }
@@ -1544,10 +2115,76 @@ fn touch(used: &AtomicU64, now: u64) {
     }
 }
 
+/// `LARP_STAGE_STAY=1`, off by default: a table entry's kept view stays until its end is told (the view's record
+/// written over, its resource released, what it viewed gone: `forgot`, [`left`], [`changed`]), as a view a PC
+/// renderer makes once stays until it destroys the resource. The uses of an entry are then not noted and
+/// [`sweep`] lets no entry go for standing idle. Why: the note is a store into the line that holds the entry's
+/// key, and every recording thread that reads the key afterwards fetches the line again from the core that wrote
+/// it. Should the slots run short all the same ([`STAY_SHORT`]), uses are noted again and the idle go as without
+/// the switch. Views kept by address ([`SHARED`]), whose end nothing tells, are swept as before. On too with
+/// `LARP_SLOT_MEMO=1` and with `LARP_REMAKE_WORDS` (the remake's fills keep a plain view's word by the slot it
+/// is bound at).
+fn stay() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // (`LARP_REMAKE_WORDS`: the remake's fills keep a plain view's word by the slot it is bound at.)
+        let words = std::env::var("LARP_REMAKE_WORDS").is_ok_and(|v| matches!(v.trim(), "1" | "check"));
+        let on = std::env::var("LARP_STAGE_STAY").is_ok_and(|v| v.trim() == "1") || slot_memo() == 1 || words;
+        if on {
+            tracing::info!("bandaid staged views stay (LARP_STAGE_STAY=1): a table entry's kept view is let go when its end is told, not for standing idle; its uses are not noted");
+        }
+        on
+    })
+}
+
+/// With [`stay`]: the frame (plus one) at which a sweep found the staging slots short; 0 while there is room.
+static STAY_SHORT: Lone<AtomicU64> = Lone(AtomicU64::new(0));
+
+/// [`touch`] of a table entry: nothing with [`stay`] while there is room.
+#[inline]
+fn touch_entry(used: &AtomicU64, now: u64) {
+    if stay() && STAY_SHORT.0.load(Relaxed) == 0 {
+        return;
+    }
+    touch(used, now);
+}
+
+/// The staging slots handed out so far (the high mark), those given back and free now, and all there are.
+fn staging_slots() -> (usize, usize, usize) {
+    heap().map_or((0, 0, 0), |h| (h.next.load(Relaxed) as usize, h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots as usize))
+}
+
+/// With [`stay`], at a sweep at frame `now` (plus one): whether no entry is let go for standing idle. Under an
+/// eighth of the slots left: uses are noted from now on and, once they have been for long enough to tell the
+/// idle, the idle go; with a quarter free again the entries stay as before.
+fn stays(now: u64) -> bool {
+    if !stay() {
+        return false;
+    }
+    let (handed, free, all) = staging_slots();
+    let room = all.saturating_sub(handed) + free;
+    let short = STAY_SHORT.0.load(Relaxed);
+    if short == 0 {
+        if room < all / 8 {
+            STAY_SHORT.0.store(now, Relaxed);
+            tracing::warn!("bandaid staged views stay (LARP_STAGE_STAY=1): {room} of {all} staging slots left at frame {now}: uses are noted again and idle views let go until a quarter is free");
+        }
+        return true;
+    }
+    if now < short + IDLE_FRAMES + 2 * SWEEP_FRAMES {
+        return true;
+    }
+    if room >= all / 4 {
+        STAY_SHORT.0.store(0, Relaxed);
+        tracing::info!("bandaid staged views stay (LARP_STAGE_STAY=1): {room} of {all} staging slots free again at frame {now}");
+        return true;
+    }
+    false
+}
+
 /// Whether kept view `k` is the one an entry whose key is `key` answers
 /// with for records of `generation` (`words`: of an entry of
 /// [`PLACED_TABLE`], the record's words, whose view it must be).
-#[inline]
 fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool {
     answers(key, generation)
         && k.staged.index == key as u32
@@ -1561,7 +2198,6 @@ fn kept_answers(k: &Kept, key: u64, generation: u32, words: Option<u64>) -> bool
 /// [`kept_answers`]: read from the entry's place for it ([`Entry::view`])
 /// with no lock. For a live list's look ([`take`], [`find`]): a view whose
 /// place it read is let go only after it ends.
-#[inline]
 fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> Option<*const Kept> {
     if !answers(key, generation) {
         return None;
@@ -1579,7 +2215,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
-    if was != 0 && was != new && (was >> 32) as u32 & OTHER == 0 {
+    if was != 0 && was != new {
         moved_now();
     }
     old
@@ -1587,71 +2223,27 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 
 /// The kept view of table entry `i` at `generation`, found or made now.
 fn take_kept(i: u32, generation: u32) -> Got {
-    match take_kept_or_quick(i, generation, |_| false) {
-        TakeOrQuick::Got(got) => got,
-        TakeOrQuick::Quick(_) => unreachable!(),
-    }
-}
-
-#[inline]
-fn take_kept_or_quick(
-    i: u32,
-    generation: u32,
-    accept_quick: impl FnOnce(Quick) -> bool,
-) -> TakeOrQuick {
+    let now = now();
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
-        return TakeOrQuick::Got(match view_at(i, generation) {
+        return match view_at(i, generation) {
             Some(view) if is_other(&view) => Got::Other(view),
             Some(view) => {
                 count(N::Direct);
                 Got::Direct(view)
             }
             None => Got::Gone,
-        });
+        };
     };
-    let key = e.key.load(Acquire);
-    let other_key = u64::from(generation | OTHER) << 32;
-    if key == other_key {
-        return TakeOrQuick::Got(match view_at(i, generation) {
-            Some(view) => Got::Other(view),
-            None => Got::Gone,
-        });
+    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, None) {
+        touch_entry(&e.used, now);
+        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
-    if answers(key, generation) {
-        let flags = (key >> 32) as u32;
-        let q = Quick { index: key as u32, texture: flags & TEXTURE != 0, carried: false };
-        if accept_quick(q) {
-            return TakeOrQuick::Quick(q);
-        }
-        if let Some(kept) = kept_answering(e, key, generation, None) {
-            touch(&e.used, now());
-            return TakeOrQuick::Got(Got::Staged(Taken {
-                shows: Shows::Kept(kept),
-                found: Found::Table,
-                made: false,
-            }));
-        }
-    }
-    TakeOrQuick::Got(take_kept_slow(e, i, generation, other_key))
-}
-
-#[cold]
-#[inline(never)]
-fn take_kept_slow(e: &'static Entry, i: u32, generation: u32, other_key: u64) -> Got {
-    let now = now();
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
-    if key == other_key {
-        drop(held);
-        return match view_at(i, generation) {
-            Some(view) => Got::Other(view),
-            None => Got::Gone,
-        };
-    }
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, None)) {
-        touch(&e.used, now);
+        touch_entry(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     let Some(view) = view_at(i, generation) else {
@@ -1659,19 +2251,13 @@ fn take_kept_slow(e: &'static Entry, i: u32, generation: u32, other_key: u64) ->
         return Got::Gone;
     };
     if is_other(&view) {
-        if held.is_none() {
-            e.key.store(other_key, Release);
-        }
         return Got::Other(view);
     }
     let kept = match make_kept(view, u64::from(generation) << 32 | u64::from(i)) {
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
+    let flags = key_flags(&kept);
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner());
@@ -1711,65 +2297,23 @@ fn take_kept_slow(e: &'static Entry, i: u32, generation: u32, other_key: u64) ->
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
 fn take_entry(r: &Record, make: bool) -> Got {
-    match take_entry_or_quick_inner(r, make, |_| false) {
-        TakeOrQuick::Got(got) => got,
-        TakeOrQuick::Quick(_) => unreachable!(),
-    }
-}
-
-#[inline]
-fn take_entry_or_quick(r: &Record, accept_quick: impl FnOnce(Quick) -> bool) -> TakeOrQuick {
-    take_entry_or_quick_inner(r, true, accept_quick)
-}
-
-#[inline]
-fn take_entry_or_quick_inner(
-    r: &Record,
-    make: bool,
-    accept_quick: impl FnOnce(Quick) -> bool,
-) -> TakeOrQuick {
     let Some((i, generation)) = carried_entry(r) else {
-        return TakeOrQuick::Got(take_placed(r.i, r.generation, make));
+        return take_placed(r.i, r.generation, make);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return TakeOrQuick::Got(take_placed(r.i, r.generation, make));
+        return take_placed(r.i, r.generation, make);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
-    let key = e.key.load(Acquire);
-    if answers(key, generation) {
-        let flags = (key >> 32) as u32;
-        let q = Quick { index: key as u32, texture: flags & TEXTURE != 0, carried: false };
-        if accept_quick(q) {
-            return TakeOrQuick::Quick(q);
-        }
-        if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-            touch(&e.used, now());
-            return TakeOrQuick::Got(Got::Staged(Taken {
-                shows: Shows::Kept(kept),
-                found: Found::Table,
-                made: false,
-            }));
-        }
-    }
-    TakeOrQuick::Got(take_entry_slow(r, e, i, generation, words, make))
-}
-
-#[cold]
-#[inline(never)]
-fn take_entry_slow(
-    r: &Record,
-    e: &'static Entry,
-    i: u32,
-    generation: u32,
-    words: u64,
-    make: bool,
-) -> Got {
     let now = now();
+    if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
+        touch_entry(&e.used, now);
+        return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
+    }
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
     if let Some(kept) = held.as_ref().filter(|k| kept_answers(k, key, generation, Some(words))) {
-        touch(&e.used, now);
+        touch_entry(&e.used, now);
         return Got::Staged(Taken::kept(kept, Found::Table, false));
     }
     // The entry ended since the record was written ([`left`]): the record
@@ -1790,10 +2334,7 @@ fn take_entry_slow(
         Ok(kept) => kept,
         Err(got) => return got,
     };
-    let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
-        flags |= TEXTURE;
-    }
+    let flags = key_flags(&kept);
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
     let old = {
         let mut ranged = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
@@ -2109,18 +2650,18 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
     };
     ways::add(way);
     let Some(heap) = heap() else { return [0; 5] };
-    with_mine(|m| {
+    let framed = with_mine(|m| {
         m.begin();
         if !within(&m.heap, range.0, range.1) {
-            return [0; 5];
+            return None;
         }
         let r = Record { i, generation, carried: [0; 5] };
         let reuse = crate::w4::placed_srv_cache();
         if reuse && let Some(kept) = m.kept(heap, view) {
-            return carried_words(&r, &kept);
+            return Some(carried_words(&r, &kept));
         }
         let Ok((framed, position)) = m.frame(heap, view.clone(), range) else {
-            return [0; 5];
+            return Some([0; 5]);
         };
         count(N::Carried);
         #[cfg(feature = "diagnostics")]
@@ -2128,11 +2669,32 @@ pub(crate) fn carry(view: &View, i: u32, generation: u32) -> [u32; 5] {
         if reuse {
             m.keep(view, framed.slot, position);
         }
-        carried_words(
+        // `LARP_PLAIN_VIEWS=1`: a view a list needs nothing of but its slot, as [`Kept::plain`] says of a
+        // buffer view; said in the place the record carries ([`FRAMED_PLAIN`]).
+        let position = if plain_on()
+            && !*unordered
+            && framed.resolved.as_ref().is_some_and(|(copy, _, _)| copy.only_held() && !copy.uploaded())
+        {
+            position | FRAMED_PLAIN
+        } else {
+            position
+        };
+        Some(carried_words(
             &r,
             &Carried { index: framed.index, slot: framed.slot, serial: m.set.serial, position },
-        )
-    })
+        ))
+    });
+    match framed {
+        Some(words) => words,
+        // `LARP_PLAIN_VIEWS=1`: a view that lies whole in one buffer object's memory is given its entry, as a
+        // piece's is, so a bind finds its kept view by the record with no search by address ([`quick_plain`]); the
+        // object's release ends the entry (`crate::bufobj::released`).
+        None if plain_on() && !*unordered && crate::bufobj::in_one(range.0 as usize, (range.1 - range.0) as usize) => {
+            count(N::NamedPieces);
+            entry(range.0)
+        }
+        None => [0; 5],
+    }
 }
 
 /// A thread's own: the staging slots it took and has not used, its set of
@@ -2313,7 +2875,16 @@ impl Mine {
             return None;
         }
         crate::w4::count(crate::w4::Count::PlacedSrvKept);
-        Some(Carried { index: framed.index, slot: at.slot, serial, position: at.position })
+        // `LARP_PLAIN_VIEWS=1`: said plain as at its making ([`carry`]).
+        let position = if plain_on()
+            && matches!(view, View::Placed(false, ..))
+            && framed.resolved.as_ref().is_some_and(|(copy, _, _)| copy.only_held() && !copy.uploaded())
+        {
+            at.position | FRAMED_PLAIN
+        } else {
+            at.position
+        };
+        Some(Carried { index: framed.index, slot: at.slot, serial, position })
     }
 
     #[inline(never)]
@@ -2420,12 +2991,14 @@ fn range(view: &View) -> Option<(u64, u64)> {
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
 /// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
+#[allow(clippy::too_many_arguments)]
 fn sweep_table_incremental(
     table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    stays: bool,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2446,10 +3019,8 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if (key >> 32) as u32 & OTHER != 0 {
-                continue;
-            }
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            // `LARP_STAGE_STAY`: with [`stays`], no entry goes for standing idle.
+            if key != 0 && (stays || used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2497,12 +3068,13 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let stays = stays(now);
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, now, stays, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2899,4 +3471,20 @@ pub(crate) fn line(frames: f64) {
         per(N::EndedSets.into()),
     );
     ways::line(frames);
+}
+
+pub(crate) enum TakeOrQuick {
+    Quick(Quick),
+    Got(Got),
+}
+
+pub(crate) fn take_or_quick(
+    r: &Record,
+    live: &Live,
+    accept_quick: impl FnOnce(Quick) -> bool,
+) -> TakeOrQuick {
+    if let Some(q) = quick(r) && accept_quick(q) {
+        return TakeOrQuick::Quick(q);
+    }
+    TakeOrQuick::Got(take(r, live))
 }

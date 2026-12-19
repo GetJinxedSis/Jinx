@@ -1317,6 +1317,7 @@ mod resolved_check {
 struct Scratch {
     /// A stage's user-data dwords ([`State::bind`]).
     values: Vec<u32>,
+    port: Vec<u32>,
     /// The tables' user-data dwords of a stage that reads its tables
     /// through lists, by root parameter ([`State::table_lists`]).
     made: Vec<(u8, u32)>,
@@ -1340,7 +1341,8 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, flat_vas, table_ats, promo_vas, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, port, made, flat_vas, table_ats, promo_vas, addresses, constants, rtvs, words, starts, selected } = self;
+        port.clear();
         values.reuse();
         made.reuse();
         flat_vas.reuse();
@@ -1563,6 +1565,8 @@ struct Built {
     prior: bool,
     layout: u64,
     records: Vec<Option<[u64; 4]>>,
+    port: Vec<u32>,
+    ported: bool,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -1656,6 +1660,8 @@ impl Built {
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
+        self.port.clear();
+        self.ported = false;
         self.owed = 0;
         self.gpu = 0;
         self.room = 0;
@@ -1808,7 +1814,7 @@ fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
 }
 
 #[inline]
-fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+pub(crate) fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
     if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
         return word;
     }
@@ -4147,6 +4153,40 @@ impl State {
     }
 
     pub(crate) fn set_table_with(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        self.set_table_noted(compute, slot, handle, noted);
+        if let Some(layout) = noted
+            && crate::port::on()
+        {
+            let scope = self.live.begin();
+            let mut words = std::mem::take(&mut self.scratch.port);
+            words.clear();
+            if crate::port::fill(self.heaps[0] as u64, handle, layout, scope, &mut words).is_some()
+                && let Some(at) = self.table_slots[usize::from(compute)].get_mut(slot as usize)
+                && at.table == handle
+            {
+                at.built.port.clear();
+                at.built.port.extend_from_slice(&words);
+            }
+            self.scratch.port = words;
+        }
+    }
+
+    pub(crate) fn gather_heap(&mut self) -> u64 {
+        self.live.begin();
+        self.heaps[0] as u64
+    }
+
+    pub(crate) fn set_table_gathered(&mut self, compute: bool, slot: u32, handle: u64, layout: u64, words: &[u32]) {
+        self.set_table_noted(compute, slot, handle, Some(layout));
+        if let Some(at) = self.table_slots[usize::from(compute)].get_mut(slot as usize)
+            && at.table == handle
+        {
+            at.built.port.clear();
+            at.built.port.extend_from_slice(words);
+        }
+    }
+
+    pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let ci = usize::from(compute);
         let slots = &mut self.table_slots[ci];
         let s = slot as usize;
@@ -4157,12 +4197,15 @@ impl State {
         at.used = true;
         let mut changed = false;
         if let Some(layout) = noted {
-            // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
+            at.built.port.clear();
+            at.built.ported = false;
             changed = true;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+            at.built.port.clear();
+            at.built.ported = false;
             changed = true;
         }
         let roots = self.roots(compute);
@@ -4173,6 +4216,71 @@ impl State {
         if changed {
             self.bind_cache[ci].valid = false;
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stand_ported(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        (table, described): (u64, Described),
+        now: Counts,
+        port: &[u32],
+        (tail, need_view): (u64, bool),
+        built: &mut Built,
+    ) -> Option<Option<()>> {
+        const PORT_PLACE: u32 = larp_shader::emit::CONSTANTS_IN_HEAP | larp_shader::emit::BYTES_IN_HEAP;
+        use crate::port::HEAD;
+        use crate::tablefill::{self, N};
+        let Described::Transient(layout) = described else { return None };
+        let head = port.get(..HEAD)?;
+        let heap0 = u64::from(head[2]) | u64::from(head[3]) << 32;
+        if u64::from(head[0]) | u64::from(head[1]) << 32 != table || heap0 != self.heaps[0] as u64 {
+            return None;
+        }
+        let (count, bytes) = (head[4], head[5] as usize);
+        let len = count.max(1) as usize;
+        if head[6] != 0 {
+            return None;
+        }
+        built.made = false;
+        built.prior = false;
+        built.entries.clear();
+        built.bytes.clear();
+        let Some(read) = tablefill::entries(described, &mut built.entries) else { return Some(None) };
+        if read != count || built.entries.len() != head[7] as usize || port.len() < HEAD + len + bytes {
+            return None;
+        }
+        built.words.clear();
+        built.words.extend_from_slice(&port[HEAD..HEAD + len]);
+        built.promo_cache.clear();
+        built.at.clear();
+        built.at.resize(len, 0);
+        built.records.clear();
+        built.records.resize(built.entries.len(), None);
+        for (i, e) in built.entries.iter_mut().enumerate() {
+            let k = (*e & tablefill::INDEX) as usize;
+            let word = built.words[k];
+            let own = if word & PORT_PLACE != 0 { Own::Place } else { Own::None };
+            built.at[k] = i as u16 + 1;
+            *e = walked(*e, &Entry { word, owed: false, lasts: Lasts::List, own });
+        }
+        built.bytes.extend(port[HEAD + len..HEAD + len + bytes].iter().map(|&k| k as TableSlot));
+        built.found.clear();
+        built.owe();
+        let Some(place) = self.put_tail(list, heap_key, host, &built.words, tail, need_view) else { return Some(None) };
+        (built.chunk, built.offset, built.gpu, built.room) = place;
+        built.rows = held_rows(built.words.len(), tail);
+        (built.part, built.list, built.live, built.heap, built.writes) =
+            (self.part, list.id(), self.live.serial(), heap_key, 0);
+        built.title_null = host.title_null();
+        (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+        built.ported = true;
+        tablefill::add(N::BuiltTransient, 1);
+        tablefill::add(N::Entries, built.entries.len() as u64);
+        tablefill::add(N::Bytes, built.bytes.len() as u64);
+        Some(Some(()))
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
@@ -8317,12 +8425,23 @@ impl State {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
         };
+        let promo_here = promo_cbvs.iter().any(|c| c.table_slot == table_slot);
         let stands = built.made
+            && !(built.ported && promo_here)
             && built.part == self.part
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if !stands && staged_here && !promo_here && built.port.get(6) == Some(&0) {
+            let mut port = std::mem::take(&mut built.port);
+            let done = self.stand_ported(list, host, heap_key, (table, described), now, &port, (tail, need_view), built);
+            port.clear();
+            built.port = port;
+            if let Some(done) = done {
+                return done;
+            }
+        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let single_read = single_read && matches!(described, Described::Transient(_));
@@ -8354,6 +8473,7 @@ impl State {
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
             built.made = false;
+            built.ported = false;
             std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
             built.entries.clear();

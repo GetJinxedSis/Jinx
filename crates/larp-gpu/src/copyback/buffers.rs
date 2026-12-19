@@ -442,6 +442,10 @@ pub(crate) fn forget(resource: usize) {
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
+pub(crate) fn reads_back(resource: usize) -> bool {
+    kept().by_resource.contains_key(&resource)
+}
+
 pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
     let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
     let any_first = {
