@@ -622,6 +622,7 @@ pub(crate) struct State {
     /// Fast-bind cache for consecutive draws/dispatches where pipeline, heaps,
     /// descriptor tables, and root views have not changed (graphics [0], compute [1]).
     bind_cache: [BindCache; 2],
+    fixed: Box<HostFixed>,
 }
 
 const _: () = assert!(std::mem::size_of::<State>() <= 3584);
@@ -716,6 +717,57 @@ struct BindCache {
     frame: u64,
     consts_gen: u64,
     stage_values: [Vec<u32>; 2],
+}
+
+/// `LARP_HOST_DEDUPE=1`: dedupe render-target `OMSetRenderTargets` calls per host list.
+pub(crate) mod hostcalls {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    pub(crate) fn mode() -> u8 {
+        static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+        match MODE.load(Relaxed) {
+            u8::MAX => {
+                let m = match std::env::var("LARP_HOST_DEDUPE").map(|v| v.trim().to_owned()).as_deref() {
+                    Ok("1") => 1,
+                    Ok("check") => 2,
+                    _ => 0,
+                };
+                MODE.store(m, Relaxed);
+                if m == 1 {
+                    tracing::info!("draws: render-target OMSetRenderTargets dedup active (LARP_HOST_DEDUPE=1)");
+                }
+                m
+            }
+            m => m,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn dedupe() -> bool {
+        mode() == 1
+    }
+}
+
+#[derive(Default)]
+struct HostFixed {
+    list: u64,
+    targets: Option<(Vec<(usize, crate::descriptor::RtvRecord)>, Option<(usize, crate::descriptor::RtvRecord)>)>,
+}
+
+impl HostFixed {
+    fn forget(&mut self) {
+        self.targets = None;
+    }
+
+    #[inline]
+    fn at(&mut self, list: &HostList) -> &mut Self {
+        let id = list.id();
+        if self.list != id {
+            self.forget();
+            self.list = id;
+        }
+        self
+    }
 }
 
 /// `LARP_BIND_PLAN` (off by default): 1 = walk precomputed per-PSO stage `Steps`, 2 (`check`) = compare both.
@@ -3768,7 +3820,9 @@ impl State {
             local_dispatched,
             consts_gen,
             bind_cache,
+            fixed,
         } = self;
+        fixed.forget();
         if *local_drawn != 0 {
             DRAWN.0.fetch_add(*local_drawn, Ordering::Relaxed);
             *local_drawn = 0;
@@ -4215,6 +4269,28 @@ impl State {
         self.targets_noted = None;
         self.bind_cache[0].valid = false;
         self.bind_cache[1].valid = false;
+        if hostcalls::dedupe() && !crate::gbuffer::watching() {
+            let raw = |r: &crate::descriptor::RtvRecord| {
+                crate::resource::host_resource(r.resource).map_or(0, |t| t.as_raw() as usize)
+            };
+            let f = self.fixed.at(list);
+            let same = f.targets.as_ref().is_some_and(|(had, had_depth)| {
+                had.len() == self.target_views.len()
+                    && had.iter().zip(&self.target_views).all(|(h, r)| h.1 == *r && h.0 == raw(r))
+                    && match (had_depth, &self.depth_view) {
+                        (None, None) => true,
+                        (Some(h), Some(r)) => h.1 == *r && h.0 == raw(r),
+                        _ => false,
+                    }
+            });
+            if same {
+                return;
+            }
+            let (had, had_depth) = f.targets.get_or_insert_with(|| (Vec::new(), None));
+            had.clear();
+            had.extend(self.target_views.iter().map(|r| (raw(r), *r)));
+            *had_depth = self.depth_view.map(|r| (raw(&r), r));
+        }
         self.targets.clear();
         self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
@@ -4383,6 +4459,7 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
+        self.fixed.forget();
         self.host_pipeline = 0;
         self.host_depth_bias = None;
         self.host_roots[1] = 0;
