@@ -1144,6 +1144,7 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
+    let original = if crate::remake::material_on() { crate::remake::material_bind } else { original };
     if !heapfeed::on() || descriptor == 0 {
         return original(material, ctx, descriptor);
     }

@@ -93,6 +93,11 @@ pub fn filled(table: u64, layout: u64) {
     NOTE.set((table, layout));
 }
 
+/// Restores a thread's fill note for a follow-up bind (`LARP_REMAKE_DIRECT`).
+pub fn renote(table: u64, layout: u64) {
+    NOTE.set((table, layout));
+}
+
 /// The layout of the calling thread's last fill, if it filled the table at
 /// `table`, which the thread binds now: the note is taken. A table with a
 /// note is a table just filled, whatever was bound at its address before.

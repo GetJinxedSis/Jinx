@@ -3128,3 +3128,80 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+/// Direct command-list state access for `apps/larp/src/remake.rs` (`LARP_REMAKE_DIRECT`).
+pub mod direct {
+    use super::*;
+
+    pub const GOT_PLAIN: u8 = 0;
+    pub const GOT_FIXED: u8 = 1;
+    pub const GOT_BYTES: u8 = 2;
+    pub const GOT_ONCE: u8 = 3;
+    pub const GOT_SLOW: u8 = 4;
+
+    pub struct Run {
+        state: RecorderGuard<'static, crate::draw::State>,
+    }
+
+    pub fn run(this: u64) -> Option<Run> {
+        let this = this as This;
+        if this.is_null() {
+            return None;
+        }
+        // SAFETY: the title passes one of our lists, which lives while the title holds it.
+        let list: &'static List = unsafe { &*this.cast::<List>() };
+        host_list(this)?;
+        Some(Run { state: list.state.recording() })
+    }
+
+    impl Run {
+        pub fn table(&mut self, compute: bool, slot: u32, handle: u64, layout: Option<u64>) {
+            let noted = crate::tablefill::noted(handle);
+            self.state.set_table_with(compute, slot, handle, layout.or(noted));
+        }
+
+        pub fn table_words(&mut self, compute: bool, slot: u32, handle: u64, layout: u64, _words: Words) {
+            let noted = crate::tablefill::noted(handle);
+            self.state.set_table_with(compute, slot, handle, Some(layout).or(noted));
+        }
+
+        pub fn view(&mut self, compute: bool, unordered: bool, slot: u32, address: u64) {
+            let size = crate::rootsize::bound(compute, unordered, slot, address).unwrap_or(0);
+            self.state.set_view(compute, slot, address, size);
+        }
+
+        pub fn constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
+            self.state.set_constants(compute, slot, values, offset);
+        }
+    }
+
+    /// Stubbed word gatherer until `port.rs` is ported; `gather_heap` returns `None` so `remake.rs`
+    /// cleanly uses its standard `fill` path.
+    pub struct Words;
+
+    impl Words {
+        #[inline]
+        pub fn heap0(&self) -> u64 { 0 }
+        #[inline]
+        pub fn decode(&mut self, _k: u32, _r: &[u64; 4], _unordered: bool) -> (u32, u8) { (0, GOT_SLOW) }
+        #[inline]
+        pub fn resolve(&mut self, _k: u32, _r: &[u64; 4], _unordered: bool) -> (Option<u32>, u8) { (None, GOT_SLOW) }
+        #[inline]
+        pub fn put(&mut self, _k: u32, _word: u32) {}
+        #[inline]
+        pub fn put_bytes(&mut self, _k: u32, _word: u32, _r: &[u64; 4]) {}
+    }
+
+    pub fn words(_this: u64, _table: u64, _layout: u64, _count: u32) -> Option<Words> { None }
+    pub fn gather_heap(_this: u64) -> Option<u64> { None }
+    pub fn words_with(_heap0: u64, _table: u64, _layout: u64, _count: u32) -> Option<Words> { None }
+    pub fn note_table_words(_this: u64, _compute: bool, _slot: u32, _handle: u64, _layout: u64, words: Words) -> Result<(), Words> {
+        Err(words)
+    }
+    #[inline]
+    pub fn moved() -> u64 { 0 }
+    #[inline]
+    pub fn short() -> bool { true }
+    pub fn gathered() -> [u64; 2] { [0, 0] }
+    pub fn order_free(_state: u64) -> bool { false }
+}

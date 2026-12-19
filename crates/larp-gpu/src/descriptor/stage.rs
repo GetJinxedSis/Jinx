@@ -1248,6 +1248,11 @@ fn bytes_words(r: &Record, at: u64, len: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: len, serial: at, position: BYTES })
 }
 
+/// Carried words for `len` bytes at `at` in the fed heap (`LARP_REMAKE_ADDRESS`).
+pub(crate) fn bytes_carried(i: u32, generation: u32, at: u64, len: u32) -> [u32; 5] {
+    bytes_words(&Record { i, generation, carried: [0; 5] }, at, len)
+}
+
 /// The bytes of the fed heap record `r` carries, their address and length,
 /// if it carries any: a list names them by their place in the heap view
 /// (`crate::draw`, `larp_shader::emit::BYTES_IN_HEAP`).

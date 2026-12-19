@@ -1806,6 +1806,10 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
+pub(crate) fn table_fill_original(which: usize) -> usize {
+    TABLE_FILLS[which].load(Ordering::Acquire)
+}
+
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
 /// layout, for the bind that follows on this thread

@@ -2675,6 +2675,130 @@ pub(crate) extern "system" fn create_placed_uav(
 /// its host view made now, by the calling thread, and its record carries
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`).
+const BINDER_KEPT: usize = 256;
+thread_local! {
+    static BINDER_NUMBERS: std::cell::RefCell<[(u64, u32, u32, u32); BINDER_KEPT]> =
+        const { std::cell::RefCell::new([(0, 0, 0, 0); BINDER_KEPT]) };
+}
+
+#[inline]
+fn binder_place(size: u64, stride: u32, tag: u32) -> usize {
+    ((size as u32).wrapping_mul(0x9E37_79B1)
+        ^ stride.wrapping_mul(0x85EB_CA6B)
+        ^ tag.wrapping_mul(0xC2B2_AE35)) as usize
+        >> 24
+        & (BINDER_KEPT - 1)
+}
+
+/// Remake (`LARP_REMAKE_ADDRESS`): record a fed-heap raw/structured buffer directly by address.
+pub(crate) fn placed_bytes(handle: u64, address: u64, size: u64, stride: u32, format: u8) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let n = N[0].fetch_add(1, Relaxed) + 1;
+    if n.is_multiple_of(1 << 22) {
+        tracing::info!(
+            "remake (LARP_REMAKE_ADDRESS): {} buffers asked by address, {} recorded with no description ({:.1}%)",
+            n,
+            N[1].load(Relaxed),
+            N[1].load(Relaxed) as f64 * 100.0 / n as f64
+        );
+    }
+    if handle == 0 || address >> PLACED_ADDRESS_BITS != 0 || crate::mips::is_handle(address) {
+        return false;
+    }
+    let host_format = crate::resource::pc_format(u32::from(format));
+    let element = if stride == 0 && format == 0x27 && host_format == 39 {
+        4
+    } else if stride != 0 && host_format == 0 {
+        u64::from(stride)
+    } else {
+        return false;
+    };
+    let bytes = u64::from((size / element) as u32) * element;
+    let Ok(len) = u32::try_from(bytes) else { return false };
+    if len == 0
+        || crate::pieces::holds(address, 1)
+        || crate::heapfeed::copy_holding(address, size.max(1)).is_none()
+        || !crate::heapfeed::holds(address, bytes)
+    {
+        return false;
+    }
+    let tag = u32::from(format) + 1;
+    let kept = BINDER_NUMBERS.with_borrow(|n| n[binder_place(size, stride, tag)]);
+    if (kept.0, kept.1, kept.2) != (size, stride, tag) || shader_slot(handle).is_some() {
+        return false;
+    }
+    let [i, generation] = placed_words(kept.3, address);
+    write_words(handle, i, generation, Some(stage::bytes_carried(i, generation, address, len)));
+    N[1].fetch_add(1, Relaxed);
+    true
+}
+
+/// Remake (`LARP_REMAKE_BIND`): direct placed-buffer view entry with per-thread shape-number cache.
+pub(crate) fn placed_buffer(
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    handle: u64,
+    size: u64,
+    stride: u32,
+    format: u8,
+    check: bool,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use BINDER_NUMBERS as NUMBERS;
+    static N: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if handle == 0 || resource[0] != 1 || address >> PLACED_ADDRESS_BITS != 0 || crate::mips::is_handle(address) {
+        create_placed_srv(std::ptr::null_mut(), resource, desc, handle);
+        return;
+    }
+    let (resource, desc) = (crate::resource::placed_desc_key(resource), normalize_placed_desc(false, desc));
+    let tag = u32::from(format) + 1;
+    let at = binder_place(size, stride, tag);
+    let kept = NUMBERS.with_borrow(|n| n[at]);
+    let n = N[0].fetch_add(1, Relaxed) + 1;
+    let number = if (kept.0, kept.1, kept.2) == (size, stride, tag) {
+        N[1].fetch_add(1, Relaxed);
+        if check && shape_number(shape_of(false, &resource, &desc).0) != Some(kept.3) && N[2].fetch_add(1, Relaxed) < 8 {
+            tracing::error!(size, stride, format, number = kept.3, "LARP_REMAKE_BIND=check: cached shape number mismatch");
+        }
+        kept.3
+    } else {
+        let (shape, _) = shape_of(false, &resource, &desc);
+        let number = if setnames::on() { shape_known(&shape, shape_hash(&shape)) } else { shape_number(shape) };
+        let Some(number) = number else {
+            create_placed_srv(std::ptr::null_mut(), &resource, &desc, handle);
+            return;
+        };
+        NUMBERS.with_borrow_mut(|n| n[at] = (size, stride, tag, number));
+        number
+    };
+    if n.is_multiple_of(1 << 22) {
+        tracing::info!(
+            "remake (LARP_REMAKE_BIND): {} buffers bound, {} shape-cached ({:.1}%), {} wrong",
+            n,
+            N[1].load(Relaxed),
+            N[1].load(Relaxed) as f64 * 100.0 / n as f64,
+            N[2].load(Relaxed)
+        );
+    }
+    let [i, generation] = placed_words(number, address);
+    placed_record_named(handle, &View::Placed(false, resource, desc), i, generation);
+}
+
+fn placed_record_named(handle: u64, host: &View, i: u32, generation: u32) {
+    let host = host.clone();
+    let carried = stage::carry(&host, i, generation);
+    write_words(handle, i, generation, Some(carried));
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.remake(index, handle, host::By::Write);
+        return;
+    }
+    mirror(handle, host::By::Write);
+}
+
 fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;

@@ -159,6 +159,8 @@ mod titleviews;
 pub mod planes;
 mod stall;
 pub mod streamed;
+pub mod flushcount;
+pub mod listhold;
 pub mod tablefill;
 mod vmcalls;
 mod viking_drop;

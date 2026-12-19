@@ -25,6 +25,7 @@ mod poolfix;
 mod poolfull;
 mod precompile;
 mod rage_opt;
+mod remake;
 mod run;
 mod shader;
 mod subrender;
