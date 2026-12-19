@@ -1476,6 +1476,12 @@ extern "system" fn release(this: This) -> u32 {
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
+pub(crate) fn unpin(this: This) {
+    if !this.is_null() {
+        release(this);
+    }
+}
+
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();

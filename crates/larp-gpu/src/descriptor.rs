@@ -2858,6 +2858,9 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
+        if kind == VIEWS_KIND && crate::defer::ever() {
+            crate::tablefill::persistent_in(dst, len, crate::defer::before_table_write);
+        }
         for k in 0..u64::from(count) {
             let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
             match step {
