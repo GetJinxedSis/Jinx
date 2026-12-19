@@ -718,6 +718,24 @@ struct BindCache {
     stage_values: [Vec<u32>; 2],
 }
 
+/// `LARP_BIND_PLAN` (off by default): 1 = walk precomputed per-PSO stage `Steps`, 2 (`check`) = compare both.
+fn bind_plan() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = match std::env::var("LARP_BIND_PLAN").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("check") => 2,
+            _ => 0,
+        };
+        if on != 0 {
+            tracing::info!(check = on == 2, "draws: precomputed per-stage bind plan active (LARP_BIND_PLAN)");
+        }
+        on
+    })
+}
+
+static PLAN_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 fn fast_bind_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -2035,7 +2053,7 @@ const SINGLES_AT_ONCE: u32 = 16;
 
 /// The most entries a table's list has: a selected entry past it (an index
 /// from a root constant) is not written.
-const LIST_MOST: u32 = 1 << 14;
+pub(crate) const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
 /// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
@@ -5019,7 +5037,9 @@ impl State {
                 self.host_depth_bias = Some(bias);
             }
         }
+        let planned = bind_plan();
         for (stage_i, stage) in p.stages.iter().enumerate() {
+            let steps = if planned != 0 { Some(stage.steps()).filter(|s| s.usable) } else { None };
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -5144,26 +5164,77 @@ impl State {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
-                for u in &t.host.user_data {
-                    if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
-                        values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias).map(|s| shadow_bias(s, a))
-                        });
-                        continue;
+                let listed_values = |this: &mut Self, values: &mut [u32]| {
+                    for u in &t.host.user_data {
+                        if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                            let roots = if compute { &this.compute } else { &this.graphics };
+                            values[u.index as usize] = view_bias(roots, &this.upload_blocks, u.slot, |a| {
+                                this.memo.find(a, 1, Asker::ViewBias).map(|s| shadow_bias(s, a))
+                            });
+                            continue;
+                        }
+                        if let RootType::Other(kind) = u.root {
+                            values[u.index as usize] =
+                                this.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            continue;
+                        }
+                        let listed = made
+                            .iter()
+                            .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                        values[u.index as usize] = match listed {
+                            Some(&(_, offset)) => offset,
+                            None => this.user_value(compute, u.slot, u.root, u.dword),
+                        };
                     }
-                    if let RootType::Other(kind) = u.root {
-                        values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
-                        continue;
+                };
+                match steps {
+                    Some(s) => {
+                        use crate::pipeline::host::Step;
+                        for op in s.values() {
+                            let value = match op.kind {
+                                Step::TABLE => match made.iter().find(|m| m.0 == op.slot) {
+                                    Some(&(_, offset)) => offset,
+                                    None => self.user_value(compute, op.slot, RootType::Table, op.dword),
+                                },
+                                Step::CONSTANT => match self.roots_ref(compute).get(usize::from(op.slot)) {
+                                    Some(Root::Constants(c)) => c.get(op.dword as usize).copied().unwrap_or(0),
+                                    _ => self.user_value(compute, op.slot, RootType::Constants, op.dword),
+                                },
+                                Step::BIAS => {
+                                    let roots = if compute { &self.compute } else { &self.graphics };
+                                    view_bias(roots, &self.upload_blocks, op.slot, |a| {
+                                        self.memo.find(a, 1, Asker::ViewBias).map(|s| shadow_bias(s, a))
+                                    })
+                                }
+                                _ => self.host_word(compute, op.extra, op.slot, op.dword, memory.as_ref()),
+                            };
+                            values[usize::from(op.at)] = value;
+                        }
+                        if planned == 2 {
+                            let mut theirs = vec![0; dwords as usize];
+                            listed_values(self, &mut theirs);
+                            let checked = PLAN_CHECKED[0].fetch_add(1, Ordering::Relaxed) + 1;
+                            if checked.is_power_of_two() && checked >= 1 << 16 {
+                                tracing::info!(
+                                    checked,
+                                    differed = PLAN_CHECKED[1].load(Ordering::Relaxed),
+                                    "LARP_BIND_PLAN=check: stages compared"
+                                );
+                            }
+                            if theirs != values {
+                                if PLAN_CHECKED[1].fetch_add(1, Ordering::Relaxed) < 16 {
+                                    tracing::error!(
+                                        shader = %stage.shader.hash,
+                                        ours = ?values,
+                                        theirs = ?theirs,
+                                        "LARP_BIND_PLAN=check: user data mismatch"
+                                    );
+                                }
+                                values.copy_from_slice(&theirs);
+                            }
+                        }
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
-                    values[u.index as usize] = match listed {
-                        Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
-                    };
+                    None => listed_values(self, &mut values),
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, &values) };
@@ -5237,8 +5308,18 @@ impl State {
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let _rec_rvs = SampledSub::enter(9);
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
-            for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
-                for &(slot, param) in views {
+            let planned_views = steps.map(|s| {
+                s.views().iter().map(|v| {
+                    use crate::pipeline::host::Step;
+                    (v.kind != Step::VIEW_CBV, v.slot, v.dword, v.kind == Step::VIEW_SRV && v.extra != 0)
+                })
+            });
+            let stage_views = steps.is_none().then(|| {
+                [(&stage.root_cbvs, false), (&stage.root_srvs, true)]
+                    .into_iter()
+                    .flat_map(|(views, srv)| views.iter().map(move |&(slot, param)| (srv, slot, param, srv && plan.biased(slot))))
+            });
+            for (srv, slot, param, biased) in planned_views.into_iter().flatten().chain(stage_views.into_iter().flatten()) {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
                         list.note_open_picks();
                         // Ours: the directory of title memory by address.
@@ -5312,7 +5393,7 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
-                        let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        let gpu = self.root_srv(list, address, size, biased);
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -5331,7 +5412,6 @@ impl State {
                     };
                     // SAFETY: an open list; the address is in live memory.
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
-                }
             }
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {

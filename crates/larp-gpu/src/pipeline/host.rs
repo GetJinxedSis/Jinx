@@ -422,6 +422,145 @@ pub(crate) struct Stage {
     pub(crate) specialized: Option<Arc<Translated>>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// Precomputed flat bind steps (`LARP_BIND_PLAN`).
+    steps: std::sync::OnceLock<Steps>,
+}
+
+/// One step of a stage's precomputed bind plan (`LARP_BIND_PLAN`).
+#[derive(Clone, Copy)]
+pub(crate) struct Step {
+    pub(crate) kind: u8,
+    pub(crate) slot: u8,
+    pub(crate) at: u16,
+    pub(crate) dword: u32,
+    pub(crate) extra: u32,
+}
+
+impl Step {
+    pub(crate) const TABLE: u8 = 1;
+    pub(crate) const CONSTANT: u8 = 2;
+    pub(crate) const BIAS: u8 = 3;
+    pub(crate) const HOST: u8 = 4;
+    pub(crate) const VIEW_CBV: u8 = 10;
+    pub(crate) const VIEW_SRV: u8 = 11;
+    pub(crate) const VIEW_MEMORY: u8 = 12;
+    pub(crate) const VIEW_STRUCTURE: u8 = 13;
+    pub(crate) const VIEW_TABLES: u8 = 14;
+    pub(crate) const VIEW_STRIDES: u8 = 15;
+    pub(crate) const VIEW_SHIFTS: u8 = 16;
+    pub(crate) const A_TABLE: u8 = 20;
+    pub(crate) const INDEXED: u16 = 1;
+    pub(crate) const HALVES_FAR: u16 = 2;
+    pub(crate) const HALVES: u16 = 4;
+    pub(crate) const TAKES_SLOTS: u16 = 8;
+
+    pub(crate) fn view_kind(srv: bool, slot: u8) -> u8 {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
+        if !srv {
+            Step::VIEW_CBV
+        } else if slot == SLOT_MEMORY {
+            Step::VIEW_MEMORY
+        } else if sites::is_rtas_slot(slot) {
+            Step::VIEW_STRUCTURE
+        } else if slot == SLOT_TABLES {
+            Step::VIEW_TABLES
+        } else if slot == SLOT_STRIDES {
+            Step::VIEW_STRIDES
+        } else if slot == SLOT_SHIFTS {
+            Step::VIEW_SHIFTS
+        } else {
+            Step::VIEW_SRV
+        }
+    }
+}
+
+/// Precomputed bind steps for a stage, laid out in one contiguous slice (`LARP_BIND_PLAN`).
+pub(crate) struct Steps {
+    all: Box<[Step]>,
+    values: u16,
+    views: u16,
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    #[allow(dead_code)]
+    pub(crate) packed_shifts: bool,
+    #[allow(dead_code)]
+    pub(crate) halves: bool,
+    pub(crate) usable: bool,
+}
+
+impl Steps {
+    fn of(stage: &Stage) -> Steps {
+        use larp_shader::RootType;
+        use larp_shader::emit::USER_VIEW_BIAS;
+        let t = stage.translated();
+        let mut usable = true;
+        let mut all = Vec::new();
+        for u in &t.host.user_data {
+            let (kind, extra) = match u.root {
+                RootType::Table => (Step::TABLE, 0),
+                RootType::Constants => (Step::CONSTANT, 0),
+                RootType::Other(USER_VIEW_BIAS) => {
+                    (Step::BIAS, u32::from(stage.root_srvs.iter().any(|&(s, _)| s == u.slot)))
+                }
+                RootType::Other(kind) => (Step::HOST, kind),
+                _ => {
+                    usable = false;
+                    (Step::HOST, 0)
+                }
+            };
+            usable &= u.index <= u32::from(u16::MAX);
+            all.push(Step { kind, slot: u.slot, at: u.index as u16, dword: u.dword, extra });
+        }
+        let values = all.len();
+        for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            for &(slot, param) in views {
+                let kind = Step::view_kind(srv, slot);
+                let extra = match kind {
+                    Step::VIEW_SRV => u32::from(stage.plan.biased(slot)),
+                    Step::VIEW_STRUCTURE => u32::from(slot - larp_shader::emit::sites::SLOT_RTAS),
+                    _ => 0,
+                };
+                all.push(Step { kind, slot, at: 0, dword: param, extra });
+            }
+        }
+        let views = all.len() - values;
+        for table in &stage.plan.tables {
+            let mut at = 0;
+            if !table.indexed.is_empty() {
+                at |= Step::INDEXED;
+            }
+            if table.halves.last().is_some_and(|&k| k >= crate::draw::LIST_MOST) {
+                at |= Step::HALVES_FAR;
+            }
+            if !table.half_dwords.is_empty() {
+                at |= Step::HALVES;
+            }
+            if table.every_slot || table.slot_bits.iter().any(|&w| w != 0) {
+                at |= Step::TAKES_SLOTS;
+            }
+            let reach = (table.named.len() as u32).max(table.halves.last().map_or(0, |&k| k + 1));
+            all.push(Step { kind: Step::A_TABLE, slot: table.slot, at, dword: reach, extra: 0 });
+        }
+        usable &= values <= usize::from(u16::MAX) && views <= usize::from(u16::MAX);
+        Steps {
+            all: all.into(),
+            values: values as u16,
+            views: views as u16,
+            stores: t.stores,
+            stores_by_address: t.stores_by_address,
+            packed_shifts: t.packed_shifts,
+            halves: !t.host.half_views.is_empty(),
+            usable,
+        }
+    }
+
+    pub(crate) fn values(&self) -> &[Step] {
+        &self.all[..usize::from(self.values)]
+    }
+
+    pub(crate) fn views(&self) -> &[Step] {
+        &self.all[usize::from(self.values)..usize::from(self.values) + usize::from(self.views)]
+    }
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -598,6 +737,10 @@ fn uses_heap_structures(hash: &str, replaced: bool, root_srvs: &[u8]) -> bool {
 }
 
 impl Stage {
+    pub(crate) fn steps(&self) -> &Steps {
+        self.steps.get_or_init(|| Steps::of(self))
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if let Some(t) = &self.specialized {
             return t;
@@ -1152,6 +1295,7 @@ impl HostPipeline {
                             fallback,
                             specialized: specialized_stages[i].clone(),
                             plan: Plan::of(translated),
+                            steps: std::sync::OnceLock::new(),
                         });
                     }
                     canon_made = Some(root);
@@ -1215,6 +1359,7 @@ impl HostPipeline {
                                 fallback,
                                 specialized: specialized_stages[0].clone(),
                                 plan: Plan::of(translated),
+                            steps: std::sync::OnceLock::new(),
                             });
                             super::cs_canon::record_hit(key.kind());
                             canon_made = Some((root, Arc::<[u8]>::from(bytes)));
@@ -1293,6 +1438,7 @@ impl HostPipeline {
                         fallback,
                         specialized: specialized_stages[i].clone(),
                         plan: Plan::of(translated),
+                            steps: std::sync::OnceLock::new(),
                     };
                     if hdr_layer_constants(&shader.hash) {
                         stage.layer_constants = Some(params.len() as u32);
@@ -2906,6 +3052,7 @@ impl HostPipeline {
             fallback: false,
             specialized: None,
             plan,
+            steps: std::sync::OnceLock::new(),
         };
         HostPipeline {
             uber: None,
