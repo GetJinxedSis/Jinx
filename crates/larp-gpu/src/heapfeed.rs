@@ -966,6 +966,10 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
 static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
+pub(crate) fn made_holding(at: u64, len: u64) -> bool {
+    holds(at, len) && FED.get().is_some()
+}
+
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     if !holds(at, len) {
         return None;

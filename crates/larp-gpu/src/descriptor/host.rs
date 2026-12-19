@@ -76,6 +76,8 @@ pub(crate) struct HostHeap {
     dynamic_base: u32,
     ring: Option<std::sync::Arc<crate::host::PlaneRing>>,
     sampler: bool,
+    null_raw: std::sync::OnceLock<Option<u32>>,
+    words: std::sync::OnceLock<Option<(u32, Vec<(ID3D12Resource, usize, u32, usize, u64)>)>>,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -644,6 +646,8 @@ impl HostHeap {
             dynamic_base,
             ring,
             sampler,
+            null_raw: std::sync::OnceLock::new(),
+            words: std::sync::OnceLock::new(),
             heap_view: Default::default(),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
@@ -1961,6 +1965,67 @@ impl HostHeap {
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
+    pub(crate) fn words(&self, v: usize, title: u32) -> Option<(*mut u32, u32, u32)> {
+        self.words
+            .get_or_init(|| {
+                if self.sampler {
+                    return None;
+                }
+                let host = host()?;
+                let slots = title.max(self.count) as usize + crate::port::SPARE as usize;
+                let room = if crate::port::flat_native() != 0 { 16384 } else { 0 };
+                let bytes = (slots + room) as u64 * 4;
+                let mut all = Vec::new();
+                for _ in 0..crate::port::VERSIONS {
+                    let (buffer, data) = match host.card_mapped_buffer(crate::hostmem::Pool::Bind, bytes) {
+                        Some(made) => made,
+                        None => host.upload_buffer(crate::hostmem::Pool::Bind, bytes)?,
+                    };
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), slots + room).fill(self.title_null()) };
+                    let view = self.dynamic(1)?;
+                    self.raw_at(view, &buffer, 0, bytes);
+                    crate::host::name(&buffer, || "words by view heap slot".to_owned());
+                    let mirror = if crate::port::flat_native() != 0 {
+                        Box::leak(vec![self.title_null(); slots].into_boxed_slice()).as_mut_ptr() as usize
+                    } else {
+                        0
+                    };
+                    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+                    all.push((buffer, data as usize, view, mirror, gpu));
+                }
+                tracing::info!(
+                    slots,
+                    versions = all.len(),
+                    megabytes = bytes * all.len() as u64 >> 20,
+                    "native tables (LARP_TABLE_NATIVE): allocated per-frame view word buffers"
+                );
+                Some((title.max(self.count), all))
+            })
+            .as_ref()
+            .and_then(|(title, all)| Some((all.get(v)?, *title)))
+            .map(|(&(_, data, view, _, _), title)| (data as *mut u32, view, title))
+    }
+
+    pub(crate) fn words_gpu(&self, v: usize) -> Option<u64> {
+        let (_, all) = self.words.get()?.as_ref()?;
+        let &(_, _, _, _, gpu) = all.get(v)?;
+        Some(gpu)
+    }
+
+    pub(crate) fn words_copy(&self, v: usize) -> Option<*mut u32> {
+        let (_, all) = self.words.get()?.as_ref()?;
+        let &(_, _, _, mirror, _) = all.get(v)?;
+        (mirror != 0).then_some(mirror as *mut u32)
+    }
+
+    pub(crate) fn null_raw(&self) -> Option<u32> {
+        *self.null_raw.get_or_init(|| {
+            let index = self.dynamic(1)?;
+            self.null_raw_at(index);
+            Some(index)
+        })
+    }
+
     pub(crate) fn null_raw_at(&self, index: u32) {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);

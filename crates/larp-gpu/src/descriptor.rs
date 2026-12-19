@@ -92,6 +92,10 @@ impl Heap {
         self.desc.kind == SAMPLERS
     }
 
+    pub(crate) fn count(&self) -> u32 {
+        self.desc.count
+    }
+
     /// The host heap, made on first use from what the title wrote so far.
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
@@ -1024,7 +1028,7 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 }
 
 /// The constant buffer view [`constant_words`] named.
-fn constant_of(i: u32, generation: u32) -> View {
+pub(crate) fn constant_of(i: u32, generation: u32) -> View {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
@@ -2458,6 +2462,13 @@ fn view_from_header(tag: u32, i: u32, generation: u32) -> Option<View> {
 }
 
 /// A lookup can use a coherent snapshot without rereading the descriptor's address.
+pub(crate) fn record_view(r: &[u64; 4]) -> Option<View> {
+    if r[0] as u32 != VIEW_TAG {
+        return None;
+    }
+    view_at((r[0] >> 32) as u32, r[1] as u32)
+}
+
 pub(crate) fn view_from_words(words: [u64; 4]) -> Option<View> {
     let (tag, i, generation) = (words[0] as u32, (words[0] >> 32) as u32, words[1] as u32);
     view_from_header(tag, i, generation)

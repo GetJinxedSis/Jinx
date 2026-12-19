@@ -120,6 +120,10 @@ pub(crate) fn unfilled(table: u64) -> Described {
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    entries_slots(described, out, None)
+}
+
+pub(crate) fn entries_slots(described: Described, out: &mut Vec<u32>, mut slots: Option<&mut Vec<u16>>) -> Option<u32> {
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -162,6 +166,9 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
                 continue;
             }
             out.push(k | class << CLASS_SHIFT);
+            if let Some(slots) = slots.as_deref_mut() {
+                slots.push((word & 0x7FF) as u16);
+            }
         }
     }
     Some(count)

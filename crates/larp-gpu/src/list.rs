@@ -3129,15 +3129,11 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 #[cfg(test)]
 mod wait_tests;
 
-/// Direct command-list state access for `apps/larp/src/remake.rs` (`LARP_REMAKE_DIRECT`).
+/// Direct command-list state access for `apps/larp/src/remake.rs` (`LARP_REMAKE_DIRECT`, `LARP_REMAKE_WORDS`).
 pub mod direct {
     use super::*;
 
-    pub const GOT_PLAIN: u8 = 0;
-    pub const GOT_FIXED: u8 = 1;
-    pub const GOT_BYTES: u8 = 2;
-    pub const GOT_ONCE: u8 = 3;
-    pub const GOT_SLOW: u8 = 4;
+    pub use crate::port::{GOT_BYTES, GOT_FIXED, GOT_ONCE, GOT_PLAIN, GOT_SLOW};
 
     pub struct Run {
         state: RecorderGuard<'static, crate::draw::State>,
@@ -3160,9 +3156,11 @@ pub mod direct {
             self.state.set_table_with(compute, slot, handle, layout.or(noted));
         }
 
-        pub fn table_words(&mut self, compute: bool, slot: u32, handle: u64, layout: u64, _words: Words) {
-            let noted = crate::tablefill::noted(handle);
-            self.state.set_table_with(compute, slot, handle, Some(layout).or(noted));
+        pub fn table_words(&mut self, compute: bool, slot: u32, handle: u64, layout: u64, words: Words) {
+            let _ = crate::tablefill::noted(handle);
+            let out = words.0.end();
+            self.state.set_table_gathered(compute, slot, handle, layout, &out);
+            crate::port::Gather::done(out);
         }
 
         pub fn view(&mut self, compute: bool, unordered: bool, slot: u32, address: u64) {
@@ -3175,33 +3173,66 @@ pub mod direct {
         }
     }
 
-    /// Stubbed word gatherer until `port.rs` is ported; `gather_heap` returns `None` so `remake.rs`
-    /// cleanly uses its standard `fill` path.
-    pub struct Words;
+    pub struct Words(crate::port::Gather);
 
     impl Words {
         #[inline]
-        pub fn heap0(&self) -> u64 { 0 }
+        pub fn heap0(&self) -> u64 {
+            self.0.heap0()
+        }
+
         #[inline]
-        pub fn decode(&mut self, _k: u32, _r: &[u64; 4], _unordered: bool) -> (u32, u8) { (0, GOT_SLOW) }
+        pub fn decode(&mut self, k: u32, r: &[u64; 4], unordered: bool) -> (u32, u8) {
+            self.0.decode(k, r, unordered)
+        }
+
         #[inline]
-        pub fn resolve(&mut self, _k: u32, _r: &[u64; 4], _unordered: bool) -> (Option<u32>, u8) { (None, GOT_SLOW) }
+        pub fn resolve(&mut self, k: u32, r: &[u64; 4], unordered: bool) -> (Option<u32>, u8) {
+            self.0.resolve(k, r, unordered)
+        }
+
         #[inline]
-        pub fn put(&mut self, _k: u32, _word: u32) {}
+        pub fn put(&mut self, k: u32, word: u32) {
+            self.0.put(k, word);
+        }
+
         #[inline]
-        pub fn put_bytes(&mut self, _k: u32, _word: u32, _r: &[u64; 4]) {}
+        pub fn put_bytes(&mut self, k: u32, word: u32, r: &[u64; 4]) {
+            self.0.put_bytes(k, word, r);
+        }
     }
 
-    pub fn words(_this: u64, _table: u64, _layout: u64, _count: u32) -> Option<Words> { None }
-    pub fn gather_heap(_this: u64) -> Option<u64> { None }
-    pub fn words_with(_heap0: u64, _table: u64, _layout: u64, _count: u32) -> Option<Words> { None }
+    pub fn words(this: u64, table: u64, layout: u64, count: u32) -> Option<Words> {
+        words_with(gather_heap(this)?, table, layout, count)
+    }
+
+    pub fn gather_heap(this: u64) -> Option<u64> {
+        run(this).map(|mut r| r.state.gather_heap())
+    }
+
+    pub fn words_with(heap0: u64, table: u64, layout: u64, count: u32) -> Option<Words> {
+        crate::port::Gather::begin(heap0, table, layout, count).map(Words)
+    }
+
     pub fn note_table_words(_this: u64, _compute: bool, _slot: u32, _handle: u64, _layout: u64, words: Words) -> Result<(), Words> {
         Err(words)
     }
+
     #[inline]
-    pub fn moved() -> u64 { 0 }
+    pub fn moved() -> u64 {
+        crate::descriptor::stage::moved()
+    }
+
     #[inline]
-    pub fn short() -> bool { true }
-    pub fn gathered() -> [u64; 2] { [0, 0] }
-    pub fn order_free(_state: u64) -> bool { false }
+    pub fn short() -> bool {
+        crate::descriptor::stage::stay_short()
+    }
+
+    pub fn gathered() -> [u64; 2] {
+        crate::port::gathered_counts()
+    }
+
+    pub fn order_free(_state: u64) -> bool {
+        false
+    }
 }
