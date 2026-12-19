@@ -282,6 +282,8 @@ pub struct RuntimeSettings {
     pub stream_budget_mb: Option<u32>,
     pub card_budget_mb: Option<u32>,
     pub extra_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub disabled_extra_env: BTreeMap<String, String>,
 }
 
 impl Default for RuntimeSettings {
@@ -357,6 +359,7 @@ impl Default for RuntimeSettings {
             stream_budget_mb: None,
             card_budget_mb: None,
             extra_env: BTreeMap::new(),
+            disabled_extra_env: BTreeMap::new(),
         }
     }
 }

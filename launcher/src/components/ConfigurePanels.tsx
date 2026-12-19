@@ -759,12 +759,48 @@ export function PerfEnvPanel({
 
   const setEnvOverride = (key: string, val: string | null) => {
     const next = { ...(s.extraEnv ?? {}) };
+    const nextDisabled = { ...(s.disabledExtraEnv ?? {}) };
     if (val === null) {
       delete next[key];
+      delete nextDisabled[key];
     } else {
       next[key] = val;
+      delete nextDisabled[key];
     }
-    updateSettings({ extraEnv: next });
+    updateSettings({ extraEnv: next, disabledExtraEnv: nextDisabled });
+  };
+
+  const setEnvValueKeepState = (key: string, val: string, enabled: boolean) => {
+    if (enabled) {
+      updateSettings({ extraEnv: { ...(s.extraEnv ?? {}), [key]: val } });
+    } else {
+      updateSettings({ disabledExtraEnv: { ...(s.disabledExtraEnv ?? {}), [key]: val } });
+    }
+  };
+
+  const toggleEnvEnabled = (key: string, val: string, currentlyEnabled: boolean) => {
+    const next = { ...(s.extraEnv ?? {}) };
+    const nextDisabled = { ...(s.disabledExtraEnv ?? {}) };
+    if (currentlyEnabled) {
+      delete next[key];
+      nextDisabled[key] = val;
+    } else {
+      delete nextDisabled[key];
+      next[key] = val;
+    }
+    updateSettings({ extraEnv: next, disabledExtraEnv: nextDisabled });
+  };
+
+  const resetAdvancedFlagsToDefaults = () => {
+    const next = { ...(s.extraEnv ?? {}) };
+    const nextDisabled = { ...(s.disabledExtraEnv ?? {}) };
+    for (const g of ADVANCED_FLAG_GROUPS) {
+      for (const f of g.flags) {
+        delete next[f.key];
+        delete nextDisabled[f.key];
+      }
+    }
+    updateSettings({ extraEnv: next, disabledExtraEnv: nextDisabled });
   };
 
   const applyBulkText = (text: string) => {
@@ -774,11 +810,25 @@ export function PerfEnvPanel({
       setBulkNote("No KEY=VALUE lines found");
       return;
     }
-    updateSettings({ extraEnv: { ...(s.extraEnv ?? {}), ...parsed } });
+    const nextDisabled = { ...(s.disabledExtraEnv ?? {}) };
+    for (const k of Object.keys(parsed)) {
+      delete nextDisabled[k];
+    }
+    updateSettings({ extraEnv: { ...(s.extraEnv ?? {}), ...parsed }, disabledExtraEnv: nextDisabled });
     setBulkText("");
     setBulkNote(`Applied ${count} flag${count === 1 ? "" : "s"}`);
     window.setTimeout(() => setBulkNote(null), 2500);
   };
+
+  const allEnvEntries: { key: string; value: string; enabled: boolean }[] = [
+    ...Object.entries(s.extraEnv ?? {}).map(([key, value]) => ({ key, value, enabled: true })),
+    ...Object.entries(s.disabledExtraEnv ?? {})
+      .filter(([key]) => (s.extraEnv ?? {})[key] === undefined)
+      .map(([key, value]) => ({ key, value, enabled: false })),
+  ].sort((a, b) => a.key.localeCompare(b.key));
+  const advOverrideCount = ADVANCED_FLAG_GROUPS.flatMap((g) => g.flags).filter(
+    (f) => (s.extraEnv ?? {})[f.key] !== undefined || (s.disabledExtraEnv ?? {})[f.key] !== undefined
+  ).length;
 
   return (
     <div className="space-y-5">
@@ -943,11 +993,24 @@ export function PerfEnvPanel({
           title="Advanced CPU & Runtime Flags"
           description="Toggle built-in CPU-layer, descriptor, audio DSP, and deferred-recording flags without editing files. Default-ON optimizations stay active unless overridden."
           scope="rig"
-          badge={`${ADVANCED_FLAG_GROUPS.flatMap((g) => g.flags).filter((f) => (s.extraEnv ?? {})[f.key] !== undefined).length} Overridden`}
+          badge={`${advOverrideCount} Overridden`}
           collapsible
           defaultCollapsed={true}
         >
           <div className="p-4 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-1">
+              <span className="text-[11px] text-[#8E8579]">
+                Default-ON flags run automatically even with no overrides set.
+              </span>
+              <button
+                type="button"
+                disabled={advOverrideCount === 0}
+                onClick={resetAdvancedFlagsToDefaults}
+                className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/35 text-[#F3D59B] hover:bg-[#E4B86A]/15 disabled:opacity-35 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" /> Reset Flags to Defaults
+              </button>
+            </div>
             {ADVANCED_FLAG_GROUPS.map((group) => (
               <div key={group.title} className="space-y-2">
                 <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
@@ -1093,7 +1156,7 @@ export function PerfEnvPanel({
                   </button>
                   {bulkNote && <span className="text-[11px] text-[#E4B86A] font-mono">{bulkNote}</span>}
                 </div>
-                {Object.keys(s.extraEnv ?? {}).length > 0 && (
+                {allEnvEntries.length > 0 && (
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
@@ -1107,39 +1170,65 @@ export function PerfEnvPanel({
                       }}
                       className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[#B8AEA0] hover:text-[#F5F1EB] text-[11px] flex items-center gap-1 cursor-pointer"
                     >
-                      <Copy className="w-3 h-3" /> {copiedEnv ? "Copied" : "Copy All"}
+                      <Copy className="w-3 h-3" /> {copiedEnv ? "Copied" : "Copy Active"}
                     </button>
                     <button
                       type="button"
-                      onClick={() => updateSettings({ extraEnv: {} })}
+                      onClick={() => updateSettings({ extraEnv: { ...(base.extraEnv ?? {}) }, disabledExtraEnv: {} })}
                       className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-rose-400/25 text-rose-300/80 hover:text-rose-200 hover:border-rose-400/45 text-[11px] flex items-center gap-1 cursor-pointer"
                     >
-                      <RotateCcw className="w-3 h-3" /> Clear All
+                      <RotateCcw className="w-3 h-3" /> Reset to Default
                     </button>
                   </div>
                 )}
               </div>
             </div>
 
-            {Object.entries(s.extraEnv ?? {}).length > 0 && (
+            {allEnvEntries.length > 0 && (
               <div className="space-y-1 pt-1">
-                {Object.entries(s.extraEnv).map(([k, v]) => (
+                {allEnvEntries.map(({ key: k, value: v, enabled }) => (
                   <div
                     key={k}
-                    className="flex items-center justify-between gap-2 px-3 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/20 text-[11.5px] font-mono"
+                    className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] font-mono transition ${
+                      enabled
+                        ? "bg-[#0E0D0B] border-[#E4B86A]/25"
+                        : "bg-[#0E0D0B]/60 border-[#F5E8D0]/8 opacity-65"
+                    }`}
                   >
-                    <span className="text-[#F3D59B] truncate">{k}</span>
+                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={enabled}
+                        title={enabled ? `Disable ${k} without deleting` : `Re-enable ${k}`}
+                        onClick={() => toggleEnvEnabled(k, v, enabled)}
+                        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition cursor-pointer ${
+                          enabled
+                            ? "bg-[#E4B86A]/35 border-[#E4B86A]/65"
+                            : "bg-[#1B1916] border-[#F5E8D0]/15"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
+                            enabled ? "translate-x-3.5 bg-[#F3D59B]" : "translate-x-0.5 bg-[#8E8579]"
+                          }`}
+                        />
+                      </button>
+                      <span className={`truncate ${enabled ? "text-[#F3D59B]" : "text-[#8E8579] line-through"}`}>
+                        {k}
+                      </span>
+                    </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="text-[#8E8579]">=</span>
                       <input
                         value={v}
-                        onChange={(e) => setEnvOverride(k, e.target.value)}
+                        onChange={(e) => setEnvValueKeepState(k, e.target.value, enabled)}
                         className="w-36 px-2 py-0.5 rounded bg-[#161411] border border-[#F5E8D0]/15 text-[#F5F1EB] text-[11.5px] font-mono focus:border-[#E4B86A] focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setEnvOverride(k, null)}
-                        title={`Remove ${k}`}
+                        title={`Delete ${k}`}
                         className="text-[#8E8579] hover:text-rose-300 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
