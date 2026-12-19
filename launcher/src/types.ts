@@ -74,6 +74,7 @@ export interface RuntimeSettings {
   streamBudgetMb: number | null;
   cardBudgetMb: number | null;
   extraEnv: Record<string, string>;
+  disabledExtraEnv?: Record<string, string>;
 }
 
 export interface PresetVisualPayload {

@@ -77,6 +77,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   streamBudgetMb: null,
   cardBudgetMb: null,
   extraEnv: {},
+  disabledExtraEnv: {},
 };
 
 export const DEFAULT_GAME_SETTINGS: GameSettingsIni = {
