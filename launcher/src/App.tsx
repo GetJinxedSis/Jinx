@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
@@ -25,38 +25,76 @@ import {
   Keyboard,
   RotateCcw,
   Upload,
-  Bookmark,
   Search,
   Filter,
+  FileUp,
+  FileDown,
+  Zap,
+  Save,
+  GitFork,
+  Plus,
+  GripVertical,
+  Pencil,
+  Check,
+  Camera,
+  Package,
+  HardDrive,
+  Activity,
+  Terminal,
 } from "lucide-react";
 import {
+  ControlsConfig,
   GameSettingsIni,
   JinxConfig,
   ModEntry,
   MonitorInfo,
-  PROFILE_PRESETS,
-  PROFILES,
+  ParsedIniPreset,
   RuntimeComponent,
+  RuntimeSettings,
   SaveBackup,
+  SyncFromIniResult,
   SystemStatus,
   TelemetrySample,
   TelemetrySummary,
+  UserPreset,
 } from "./types";
-import { computeModifiedCounts } from "./presets";
+import {
+  applyVisualsToState,
+  computeDirtyDiff,
+  computeModifiedCounts,
+  DEFAULT_GAME_SETTINGS,
+  DEFAULT_RUNTIME_SETTINGS,
+  extractVisualsFromState,
+  findPresetById,
+  getAllPresets,
+  getPresetBaselineGameSettings,
+  getPresetBaselineSettings,
+  slugifyPresetId,
+} from "./presets";
 import { GameSettingsPanel } from "./components/GameSettingsPanel";
 import { ControlsPanel } from "./components/ControlsPanel";
 import { SystemHealthCard } from "./components/SystemHealthCard";
 import { ScreenshotsPanel } from "./components/ScreenshotsPanel";
-import { DisplayPanel } from "./components/DisplayPanel";
+import { DisplaySyncPanel, UpscalingPanel } from "./components/DisplayPanel";
 import {
+  ConsoleRtPanel,
   InputAudioPanel,
   PerfEnvPanel,
   StartupPanel,
-  VisualsPanel,
 } from "./components/ConfigurePanels";
+import { PresetImportModal } from "./components/PresetImportModal";
+import { PresetExportModal } from "./components/PresetExportModal";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
-type ConfigSection = "startup" | "display" | "visuals" | "ingame" | "input" | "keybinds" | "memory";
+type ConfigSection =
+  | "visuals"
+  | "ingame"
+  | "display"
+  | "upscaling"
+  | "startup"
+  | "input"
+  | "keybinds"
+  | "memory";
 
 function SparklineChart({
   title,
@@ -163,8 +201,15 @@ function SparklineChart({
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("play");
-  const [cfgSec, setCfgSec] = useState<ConfigSection>("startup");
+  const [cfgSec, setCfgSec] = useState<ConfigSection>("visuals");
+  const [telView, setTelView] = useState<"charts" | "log">("charts");
+  const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
+  const [setSec, setSetSec] = useState<"health" | "dlls" | "paths">("health");
   const [cfg, setCfg] = useState<JinxConfig | null>(null);
+  const [draftSettings, setDraftSettings] = useState<RuntimeSettings>(DEFAULT_RUNTIME_SETTINGS);
+  const [savedGs, setSavedGs] = useState<GameSettingsIni>(DEFAULT_GAME_SETTINGS);
+  const [draftGs, setDraftGs] = useState<GameSettingsIni>(DEFAULT_GAME_SETTINGS);
+
   const [heroUrl, setHeroUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
@@ -172,35 +217,105 @@ export default function App() {
   const [backups, setBackups] = useState<SaveBackup[]>([]);
   const [components, setComponents] = useState<RuntimeComponent[]>([]);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
-  const [toast, setToast] = useState<{ text: string; kind: "ok" | "err" } | null>(null);
+  const [toasts, setToasts] = useState<{ id: number; text: string; kind: "ok" | "err" }[]>([]);
+  const toastIdRef = useRef(1);
   const [consoleOut, setConsoleOut] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [envKey, setEnvKey] = useState("");
   const [envVal, setEnvVal] = useState("");
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
-  const [presetName, setPresetName] = useState("");
-  const [settingsSyncVer, setSettingsSyncVer] = useState(0);
   const [cfgSearch, setCfgSearch] = useState("");
   const [modifiedOnly, setModifiedOnly] = useState(false);
-  const [ingameModifiedCount, setIngameModifiedCount] = useState(0);
 
-  const modCounts = useMemo(
-    () => (cfg ? computeModifiedCounts(cfg, ingameModifiedCount) : null),
-    [cfg, ingameModifiedCount]
-  );
+  // Preset Save-As & Import Modal state
+  const [showSaveAs, setShowSaveAs] = useState(false);
+  const [saveAsName, setSaveAsName] = useState("");
+  const [parsedImport, setParsedImport] = useState<ParsedIniPreset | null>(null);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [dragPresetId, setDragPresetId] = useState<string | null>(null);
+  const [dragOverId, setDragOverId] = useState<string | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameText, setRenameText] = useState("");
 
   const notify = useCallback((text: string, kind: "ok" | "err" = "ok") => {
-    setToast({ text, kind });
-    setTimeout(() => setToast((cur) => (cur?.text === text ? null : cur)), 4500);
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-2), { id, text, kind }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3800);
   }, []);
 
+  const dirtyDiff = useMemo(
+    () =>
+      cfg
+        ? computeDirtyDiff(draftSettings, cfg.settings, draftGs, savedGs)
+        : { visualCount: 0, rigCount: 0, total: 0 },
+    [cfg, draftSettings, draftGs, savedGs]
+  );
+
+  const dirtyRef = useRef(0);
+  dirtyRef.current = dirtyDiff.total;
+
+  const modCounts = useMemo(
+    () => (cfg ? computeModifiedCounts(cfg, draftSettings, draftGs) : null),
+    [cfg, draftSettings, draftGs]
+  );
+
+  const allPresets = useMemo(() => (cfg ? getAllPresets(cfg) : []), [cfg]);
+
+  const baseSettings = useMemo(
+    () => (cfg ? getPresetBaselineSettings(cfg, cfg.activeProfile) : DEFAULT_RUNTIME_SETTINGS),
+    [cfg]
+  );
+  const baseGs = useMemo(
+    () => (cfg ? getPresetBaselineGameSettings(cfg, cfg.activeProfile) : DEFAULT_GAME_SETTINGS),
+    [cfg]
+  );
+
+  // Two-way sync from settings.ini (pulls live in-game F10 edits into launcher)
+  const syncFromIni = useCallback(
+    async (targetCfg: JinxConfig, silent = true) => {
+      try {
+        const res = await invoke<SyncFromIniResult>("sync_from_settings_ini", { cfg: targetCfg });
+        setSavedGs(res.gameSettings);
+        setDraftGs(res.gameSettings);
+
+        if (res.found && Object.keys(res.runtimePatch).length > 0) {
+          let changed = false;
+          const nextSettings: RuntimeSettings = { ...targetCfg.settings };
+          for (const [k, v] of Object.entries(res.runtimePatch)) {
+            const key = k as keyof RuntimeSettings;
+            if (nextSettings[key] !== v) {
+              (nextSettings as unknown as Record<string, unknown>)[key] = v;
+              changed = true;
+            }
+          }
+          if (changed) {
+            const updated: JinxConfig = { ...targetCfg, settings: nextSettings };
+            setCfg(updated);
+            setDraftSettings(nextSettings);
+            await invoke("save_config", { cfg: updated }).catch(() => {});
+            if (!silent) {
+              notify("Synced latest in-game F10 changes from settings.ini");
+            }
+          } else if (!silent) {
+            notify("Pulled latest settings.ini");
+          }
+        } else if (!silent) {
+          notify(res.found ? "settings.ini is already in sync" : "settings.ini not created yet");
+        }
+      } catch (e) {
+        if (!silent) notify(String(e), "err");
+      }
+    },
+    [notify]
+  );
+
   const refreshData = useCallback((c: JinxConfig) => {
-    // 1. Instant (<1ms) path & readiness check so Play unlocks immediately
     invoke<SystemStatus>("get_quick_status", { cfg: c })
       .then((quick) =>
         setStatus((prev) => ({
           ...quick,
-          // Preserve already-detected hardware/hash/cache if we're refreshing
           cpuName:
             prev && !prev.cpuName.startsWith("Detecting") ? prev.cpuName : quick.cpuName,
           gpuName:
@@ -214,7 +329,6 @@ export default function App() {
       )
       .catch(() => {});
 
-    // 2. Hero wallpaper loads independently without waiting on CIM or cache scan
     if (c.heroImagePath) {
       invoke<string | null>("read_hero_data_url", { path: c.heroImagePath })
         .then(setHeroUrl)
@@ -223,7 +337,6 @@ export default function App() {
       setHeroUrl(null);
     }
 
-    // 3. Fast filesystem lists load independently
     invoke<RuntimeComponent[]>("get_runtime_components", { cfg: c })
       .then(setComponents)
       .catch(() => {});
@@ -234,31 +347,52 @@ export default function App() {
     invoke<TelemetrySummary>("get_play_log_summary", { cfg: c })
       .then(setTelemetry)
       .catch(() => {});
-
-    // 4. Full status (hardware names, SHA-256, cache folder size) finishes in background
     invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
   }, []);
 
+  const cfgRef = useRef<JinxConfig | null>(null);
+  cfgRef.current = cfg;
+
   useEffect(() => {
-    // Load jinx.json alone first (<1ms) so UI, paths & settings appear on frame 1
     invoke<JinxConfig>("load_config").then((loaded) => {
-      setCfg(loaded);
-      refreshData(loaded);
+      const normalized: JinxConfig = {
+        ...loaded,
+        settings: { ...DEFAULT_RUNTIME_SETTINGS, ...loaded.settings },
+        userPresets: loaded.userPresets ?? [],
+        presetOverrides: loaded.presetOverrides ?? {},
+        presetOrder: loaded.presetOrder ?? [],
+        presetRenames: loaded.presetRenames ?? {},
+      };
+      setCfg(normalized);
+      setDraftSettings(normalized.settings);
+      refreshData(normalized);
+      syncFromIni(normalized, true);
     });
-    // Enumerate displays asynchronously in background without blocking startup
     invoke<MonitorInfo[]>("list_monitors")
       .then(setMonitors)
       .catch(() => {});
-  }, [refreshData]);
+  }, [refreshData, syncFromIni]);
+
+  // Re-sync from settings.ini whenever the launcher window regains focus (if no unsaved edits)
+  useEffect(() => {
+    const onFocus = () => {
+      if (cfgRef.current && dirtyRef.current === 0) {
+        syncFromIni(cfgRef.current, true);
+      }
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [syncFromIni]);
 
   const updateCfg = useCallback(
     async (updater: (prev: JinxConfig) => JinxConfig, refresh = false) => {
       if (!cfg) return;
       const next = updater(cfg);
       setCfg(next);
+      setDraftSettings(next.settings);
       try {
         await invoke("save_config", { cfg: next });
-        if (refresh) await refreshData(next);
+        if (refresh) refreshData(next);
       } catch (e) {
         notify(String(e), "err");
       }
@@ -266,32 +400,211 @@ export default function App() {
     [cfg, notify, refreshData]
   );
 
-  const applyProfilePreset = useCallback(
-    async (profId: string) => {
+  // Switch preset: applies ONLY Visuals & Console Target; preserves ALL PC/Rig preferences!
+  const activatePreset = useCallback(
+    async (presetId: string) => {
       if (!cfg) return;
-      const preset = PROFILE_PRESETS[profId];
-      const profLabel = PROFILES.find((p) => p.id === profId)?.name ?? profId;
-      const next: JinxConfig = {
+      const target = findPresetById(cfg, presetId);
+      if (!target) return;
+
+      const { nextSettings, nextGs, resetExtraKeys } = applyVisualsToState(
+        cfg.settings,
+        savedGs,
+        target.visuals
+      );
+      const nextCfg: JinxConfig = {
         ...cfg,
-        activeProfile: profId,
-        settings: preset
-          ? { ...cfg.settings, ...preset.settings }
-          : { ...cfg.settings },
+        activeProfile: target.id,
+        customBaseProfile: null,
+        settings: nextSettings,
       };
-      setCfg(next);
+      setCfg(nextCfg);
+      setDraftSettings(nextSettings);
+      setSavedGs(nextGs);
+      setDraftGs(nextGs);
+      setShowSaveAs(false);
+
       try {
-        await invoke("save_config", { cfg: next });
-        if (preset?.gameSettings) {
-          const curGs = await invoke<GameSettingsIni>("load_game_settings", { cfg: next });
-          const mergedGs: GameSettingsIni = { ...curGs, ...preset.gameSettings };
-          await invoke("save_game_settings", { cfg: next, settings: mergedGs });
-          setSettingsSyncVer((v) => v + 1);
+        await invoke("save_config", { cfg: nextCfg });
+        await invoke("save_game_settings", {
+          cfg: nextCfg,
+          settings: nextGs,
+          resetExtraKeys,
+        });
+        notify(`Switched to "${target.name}" (PC/Display/Upscaler prefs preserved)`);
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, savedGs, notify]
+  );
+
+  // Apply staged changes: forks into Custom if visual preset keys changed; otherwise saves Rig only
+  const applyStagedChanges = useCallback(
+    async (mode: "fork-or-rig" | "overwrite-active" | "save-new", newName?: string) => {
+      if (!cfg) return;
+      const visualsChanged = dirtyDiff.visualCount > 0;
+      const prevExtraKeys = Object.keys(savedGs.extraCvars ?? {});
+      const resetExtraKeys = prevExtraKeys.filter((k) => !(k in (draftGs.extraCvars ?? {})));
+
+      let nextCfg: JinxConfig = {
+        ...cfg,
+        settings: { ...draftSettings, extraEnv: { ...draftSettings.extraEnv } },
+      };
+
+      let toastMsg = "Applied PC / Rig preferences";
+
+      if (mode === "save-new" && newName && newName.trim()) {
+        const cleanName = newName.trim();
+        const id = `user:${slugifyPresetId(cleanName)}`;
+        const visuals = extractVisualsFromState(draftSettings, draftGs);
+        const newPreset: UserPreset = {
+          id,
+          name: cleanName,
+          tag: visuals.consoleTarget === "series-s" ? "SERIES-S" : "CUSTOM",
+          summary: "Custom visual & console preset.",
+          vram: "Custom",
+          visuals,
+        };
+        nextCfg = {
+          ...nextCfg,
+          activeProfile: id,
+          customBaseProfile: null,
+          userPresets: [
+            ...(cfg.userPresets ?? []).filter((p) => p.id !== id && p.name !== cleanName),
+            newPreset,
+          ],
+        };
+        toastMsg = `Saved & activated new preset "${cleanName}"`;
+      } else if (mode === "overwrite-active" && cfg.activeProfile !== "custom") {
+        const current = findPresetById(cfg, cfg.activeProfile);
+        const visuals = extractVisualsFromState(draftSettings, draftGs);
+        if (current?.isBuiltin) {
+          nextCfg = {
+            ...nextCfg,
+            presetOverrides: {
+              ...(cfg.presetOverrides ?? {}),
+              [current.id]: visuals,
+            },
+          };
+          toastMsg = `Updated "${current.name}" preset (factory default still restorable)`;
+        } else if (current) {
+          nextCfg = {
+            ...nextCfg,
+            userPresets: (cfg.userPresets ?? []).map((p) =>
+              p.id === current.id || p.name === current.name ? { ...p, visuals } : p
+            ),
+          };
+          toastMsg = `Updated preset "${current.name}"`;
         }
-        notify(
-          preset
-            ? `Applied "${profLabel}" base preset — tweak any setting in Configure (auto-saved)`
-            : `Switched to Custom profile (kept your current settings)`
-        );
+      } else if (visualsChanged) {
+        const baseForCustom =
+          cfg.activeProfile === "custom"
+            ? (cfg.customBaseProfile ?? "series-x")
+            : cfg.activeProfile;
+        nextCfg = {
+          ...nextCfg,
+          activeProfile: "custom",
+          customBaseProfile: baseForCustom,
+        };
+        toastMsg =
+          dirtyDiff.rigCount > 0
+            ? "Forked visual changes to Custom & applied Rig preferences"
+            : "Forked visual changes into Custom profile";
+      }
+
+      setCfg(nextCfg);
+      setDraftSettings(nextCfg.settings);
+      setSavedGs(draftGs);
+      setShowSaveAs(false);
+      setSaveAsName("");
+
+      try {
+        await invoke("save_config", { cfg: nextCfg });
+        await invoke("save_game_settings", {
+          cfg: nextCfg,
+          settings: draftGs,
+          resetExtraKeys,
+        });
+        notify(toastMsg);
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, draftSettings, draftGs, savedGs, dirtyDiff, notify]
+  );
+
+  const discardStagedChanges = useCallback(() => {
+    if (!cfg) return;
+    setDraftSettings(cfg.settings);
+    setDraftGs(savedGs);
+    setShowSaveAs(false);
+    setSaveAsName("");
+    notify("Discarded unsaved changes");
+  }, [cfg, savedGs, notify]);
+
+  const restoreBuiltinFactory = useCallback(
+    async (presetId: string) => {
+      if (!cfg) return;
+      const nextOverrides = { ...(cfg.presetOverrides ?? {}) };
+      delete nextOverrides[presetId];
+      const nextRenames = { ...(cfg.presetRenames ?? {}) };
+      delete nextRenames[presetId];
+      const tempCfg: JinxConfig = {
+        ...cfg,
+        presetOverrides: nextOverrides,
+        presetRenames: nextRenames,
+      };
+      const factoryPreset = findPresetById(tempCfg, presetId);
+      if (!factoryPreset) return;
+
+      let nextCfg = tempCfg;
+      let nextGs = savedGs;
+      let resetExtraKeys: string[] = [];
+
+      if (cfg.activeProfile === presetId) {
+        const applied = applyVisualsToState(cfg.settings, savedGs, factoryPreset.visuals);
+        nextCfg = { ...tempCfg, settings: applied.nextSettings };
+        nextGs = applied.nextGs;
+        resetExtraKeys = applied.resetExtraKeys;
+        setDraftSettings(applied.nextSettings);
+        setSavedGs(nextGs);
+        setDraftGs(nextGs);
+      }
+
+      setCfg(nextCfg);
+      try {
+        await invoke("save_config", { cfg: nextCfg });
+        if (cfg.activeProfile === presetId) {
+          await invoke("save_game_settings", {
+            cfg: nextCfg,
+            settings: nextGs,
+            resetExtraKeys,
+          });
+        }
+        notify(`Restored "${factoryPreset.name}" to factory defaults`);
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, savedGs, notify]
+  );
+
+  const deleteUserPreset = useCallback(
+    async (presetId: string, presetName: string) => {
+      if (!cfg) return;
+      const remaining = (cfg.userPresets ?? []).filter(
+        (p) => p.id !== presetId && p.name !== presetName
+      );
+      const nextCfg: JinxConfig = {
+        ...cfg,
+        activeProfile: cfg.activeProfile === presetId ? "custom" : cfg.activeProfile,
+        userPresets: remaining,
+      };
+      setCfg(nextCfg);
+      try {
+        await invoke("save_config", { cfg: nextCfg });
+        notify(`Deleted preset "${presetName}"`);
       } catch (e) {
         notify(String(e), "err");
       }
@@ -299,8 +612,179 @@ export default function App() {
     [cfg, notify]
   );
 
+  const handleStartImportIni = useCallback(async () => {
+    try {
+      const path = await invoke<string | null>("pick_preset_ini_file");
+      if (!path) return;
+      const parsed = await invoke<ParsedIniPreset>("parse_preset_ini", { path });
+      setParsedImport(parsed);
+    } catch (e) {
+      notify(String(e), "err");
+    }
+  }, [notify]);
+
+  const handleConfirmImportIni = useCallback(
+    async (opts: {
+      name: string;
+      tag: string;
+      vram: string;
+      activateNow: boolean;
+      importRig: boolean;
+      importBindings: boolean;
+    }) => {
+      if (!cfg || !parsedImport) return;
+      const id = `user:${slugifyPresetId(opts.name)}`;
+      const newPreset: UserPreset = {
+        id,
+        name: opts.name,
+        tag: opts.tag,
+        summary: `Imported from ${parsedImport.filePath.split(/[\\/]/).pop() ?? "preset.ini"}.`,
+        vram: opts.vram,
+        visuals: parsedImport.visuals,
+      };
+
+      let nextSettings: RuntimeSettings = { ...cfg.settings };
+      if (opts.importRig) {
+        for (const [k, v] of Object.entries(parsedImport.rigSettings)) {
+          (nextSettings as unknown as Record<string, unknown>)[k] = v;
+        }
+      }
+
+      let nextGs = savedGs;
+      let resetExtraKeys: string[] = [];
+      let nextActiveProfile = cfg.activeProfile;
+      let nextCustomBase = cfg.customBaseProfile;
+
+      if (opts.activateNow) {
+        const applied = applyVisualsToState(nextSettings, savedGs, newPreset.visuals);
+        nextSettings = applied.nextSettings;
+        nextGs = applied.nextGs;
+        resetExtraKeys = applied.resetExtraKeys;
+        nextActiveProfile = id;
+        nextCustomBase = null;
+      }
+
+      const nextCfg: JinxConfig = {
+        ...cfg,
+        activeProfile: nextActiveProfile,
+        customBaseProfile: nextCustomBase,
+        settings: nextSettings,
+        userPresets: [
+          ...(cfg.userPresets ?? []).filter((p) => p.id !== id && p.name !== opts.name),
+          newPreset,
+        ],
+      };
+
+      setCfg(nextCfg);
+      setDraftSettings(nextSettings);
+      if (opts.activateNow) {
+        setSavedGs(nextGs);
+        setDraftGs(nextGs);
+      }
+      setParsedImport(null);
+
+      try {
+        await invoke("save_config", { cfg: nextCfg });
+        if (opts.activateNow) {
+          await invoke("save_game_settings", {
+            cfg: nextCfg,
+            settings: nextGs,
+            resetExtraKeys,
+          });
+        }
+        if (opts.importBindings && Object.keys(parsedImport.bindings).length > 0) {
+          const curCtrl = await invoke<ControlsConfig>("load_controls_ini", { cfg: nextCfg });
+          const mergedCtrl: ControlsConfig = {
+            ...curCtrl,
+            bindings: { ...curCtrl.bindings, ...parsedImport.bindings },
+          };
+          await invoke("save_controls_ini", { cfg: nextCfg, controls: mergedCtrl });
+        }
+        notify(`Imported preset "${opts.name}"`);
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, parsedImport, savedGs, notify]
+  );
+
+  const reorderPresets = useCallback(
+    async (fromId: string, toId: string) => {
+      if (!cfg || fromId === toId) return;
+      const ids = allPresets.map((p) => p.id);
+      const fromIdx = ids.indexOf(fromId);
+      const toIdx = ids.indexOf(toId);
+      if (fromIdx === -1 || toIdx === -1) return;
+      ids.splice(fromIdx, 1);
+      ids.splice(toIdx, 0, fromId);
+      await updateCfg((p) => ({ ...p, presetOrder: ids }));
+    },
+    [cfg, allPresets, updateCfg]
+  );
+
+  const commitRenamePreset = useCallback(
+    async (presetId: string, isBuiltin: boolean, rawName: string) => {
+      const clean = rawName.trim();
+      setRenamingId(null);
+      if (!cfg || !clean) return;
+      if (isBuiltin) {
+        await updateCfg((p) => ({
+          ...p,
+          presetRenames: { ...(p.presetRenames ?? {}), [presetId]: clean },
+        }));
+      } else {
+        await updateCfg((p) => ({
+          ...p,
+          userPresets: (p.userPresets ?? []).map((u) =>
+            u.id === presetId || `user:${slugifyPresetId(u.name)}` === presetId
+              ? { ...u, name: clean }
+              : u
+          ),
+        }));
+      }
+      notify(`Renamed preset to "${clean}"`);
+    },
+    [cfg, updateCfg, notify]
+  );
+
+  const handleExportIni = useCallback(() => {
+    setShowExportModal(true);
+  }, []);
+
+  const handleConfirmExportIni = useCallback(
+    async (opts: {
+      name: string;
+      includeVisuals: boolean;
+      includeRig: boolean;
+      includeBindings: boolean;
+    }) => {
+      if (!cfg) return;
+      setShowExportModal(false);
+      const visuals = extractVisualsFromState(draftSettings, draftGs);
+      try {
+        const msg = await invoke<string>("export_preset_ini", {
+          cfg: { ...cfg, settings: draftSettings },
+          presetName: opts.name,
+          visuals,
+          includeVisuals: opts.includeVisuals,
+          includeRig: opts.includeRig,
+          includeBindings: opts.includeBindings,
+        });
+        notify(msg);
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, draftSettings, draftGs, notify]
+  );
+
   const handleLaunch = async () => {
     if (!cfg) return;
+    if (dirtyDiff.total > 0) {
+      notify("You have unsaved changes in Configure — Apply or Discard them first.", "err");
+      setTab("configure");
+      return;
+    }
     setBusy("launch");
     try {
       const msg = await invoke<string>("launch_game", { cfg });
@@ -339,7 +823,7 @@ export default function App() {
       const out = await fn();
       setConsoleOut(out || `${label} completed.`);
       notify(`${label} finished`);
-      if (refresh) await refreshData(cfg);
+      if (refresh) refreshData(cfg);
     } catch (e) {
       setConsoleOut(String(e));
       notify(String(e), "err");
@@ -354,7 +838,7 @@ export default function App() {
     try {
       const msg = await invoke<string>("download_component", { cfg, id });
       notify(msg || `Installed ${name}`);
-      await refreshData(cfg);
+      refreshData(cfg);
     } catch (e) {
       notify(String(e), "err");
     } finally {
@@ -376,7 +860,7 @@ export default function App() {
     try {
       const msg = await invoke<string>("import_components_from_dir", { cfg });
       notify(msg);
-      await refreshData(cfg);
+      refreshData(cfg);
     } catch (e) {
       notify(String(e), "err");
     } finally {
@@ -385,9 +869,53 @@ export default function App() {
   };
 
   const win = getCurrentWindow();
-  const activeProfile = PROFILES.find((p) => p.id === cfg?.activeProfile) ?? PROFILES[0];
+  const activePresetObj = cfg ? findPresetById(cfg, cfg.activeProfile) : undefined;
+  const customBaseObj =
+    cfg && cfg.activeProfile === "custom" && cfg.customBaseProfile
+      ? findPresetById(cfg, cfg.customBaseProfile)
+      : undefined;
+
+  const activeTitle =
+    cfg?.activeProfile === "custom"
+      ? "Custom"
+      : activePresetObj?.name ?? "Series X";
+  const activeTag =
+    cfg?.activeProfile === "custom"
+      ? customBaseObj
+        ? `FORKED · ${customBaseObj.name.toUpperCase()}`
+        : "CUSTOM"
+      : activePresetObj?.tag ?? "SERIES-X";
+  const activeSummary =
+    cfg?.activeProfile === "custom"
+      ? customBaseObj
+        ? `Custom visual tweaks forked from ${customBaseObj.name}. Save as a preset anytime in Configure.`
+        : "Custom visual & console configuration."
+      : activePresetObj?.summary ?? "";
+
   const ready = Boolean(status?.gameReady && status?.runtimeReady);
   const missingRequiredDlls = components.filter((c) => c.required && !c.installed);
+  const mfgDllInstalled = components.find((c) => c.id === "mfg_unlocker")?.installed ?? true;
+
+  const patchDraftSettings = useCallback((patch: Partial<RuntimeSettings>) => {
+    setDraftSettings((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const patchDraftGs = useCallback((patch: Partial<GameSettingsIni>) => {
+    setDraftGs((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const PRESET_NAV: [ConfigSection, string, typeof Sun][] = [
+    ["visuals", "Console & RT", Sun],
+    ["ingame", "In-Game Quality", SlidersHorizontal],
+  ];
+  const RIG_NAV: [ConfigSection, string, typeof Monitor][] = [
+    ["display", "Display & HDR", Monitor],
+    ["upscaling", "Upscaling & FG", Zap],
+    ["startup", "Startup & DLC", Sparkles],
+    ["input", "Input & Audio", Gamepad2],
+    ["keybinds", "Keybinds", Keyboard],
+    ["memory", "Perf & Env", ShieldCheck],
+  ];
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col border border-[#F5E8D0]/10">
@@ -440,12 +968,12 @@ export default function App() {
                 }`}
               >
                 <span>{label}</span>
-                {id === "configure" && modCounts && modCounts.total > 0 && (
+                {id === "configure" && dirtyDiff.total > 0 && (
                   <span
-                    title={`${modCounts.total} setting${modCounts.total > 1 ? "s" : ""} modified from ${activeProfile.name} preset`}
-                    className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B]"
+                    title={`${dirtyDiff.total} unsaved change${dirtyDiff.total > 1 ? "s" : ""}`}
+                    className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#E4B86A] text-[#0B0A09] font-semibold"
                   >
-                    {modCounts.total}
+                    {dirtyDiff.total}
                   </span>
                 )}
                 {active && (
@@ -479,7 +1007,7 @@ export default function App() {
       </header>
 
       {/* Main Content Stage */}
-      <main className="relative z-10 flex-1 overflow-y-auto">
+      <main className="relative z-10 flex-1 overflow-hidden">
         {!cfg ? (
           <div className="h-full flex items-center justify-center text-[#A39A8E] text-sm">
             Loading Jinx...
@@ -487,7 +1015,6 @@ export default function App() {
         ) : tab === "play" ? (
           /* ART-FORWARD CINEMATIC HERO HUB */
           <div className="h-full flex flex-col justify-between px-9 py-7">
-            {/* Top utility row over hero */}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <span
@@ -536,19 +1063,19 @@ export default function App() {
               </button>
             </div>
 
-            {/* Bottom-anchored Cinematic Title + Play CTA + Profile Dock */}
-            <div className="space-y-6">
+            <div className="space-y-5">
               <div className="flex items-end justify-between gap-8">
-                <div className="space-y-2.5 max-w-[600px]">
-                  <div className="text-[11px] font-mono uppercase tracking-[0.22em] text-[#E4B86A]">
-                    Jinx Runtime · {activeProfile.tag} · {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} · {cfg.settings.upscaler.toUpperCase()} · {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+                <div className="space-y-2 max-w-[640px]">
+                  <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
+                    {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
+                    {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
+                    {cfg.settings.upscaler.toUpperCase()} ·{" "}
+                    {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
                   </div>
-                  <h1 className="text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
-                    {activeProfile.name}
+                  <h1 className="text-[44px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
+                    {activeTitle}
                   </h1>
-                  <p className="text-[14px] text-[#B8AFA3] leading-relaxed">
-                    {activeProfile.summary}
-                  </p>
+                  <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
                 </div>
 
                 <div className="flex flex-col items-end gap-3 shrink-0">
@@ -574,107 +1101,318 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Horizontal Profile Dock */}
-              <div className="grid grid-cols-6 gap-2.5 pt-2">
-                {PROFILES.map((prof) => {
-                  const selected = cfg.activeProfile === prof.id;
-                  return (
-                    <button
-                      key={prof.id}
-                      onClick={() => applyProfilePreset(prof.id)}
-                      className={`text-left rounded-xl p-3.5 transition-all cursor-pointer backdrop-blur-xl ${
-                        selected
-                          ? "bg-[#231E18]/90 border border-[#E4B86A]/65 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.3)]"
-                          : "bg-[#14120F]/70 border border-[#F5E8D0]/[0.08] hover:border-[#F5E8D0]/22 hover:bg-[#1B1814]/80"
-                      }`}
-                    >
+              {/* Unified Preset Dock (Shipped + User + Imported + Custom Fork) */}
+              <div className="space-y-2 pt-1">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#8E8579]">
+                    Visual &amp; Console Presets · Your PC/DLSS/Monitor settings stay untouched
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStartImportIni}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#F3D59B] bg-[#191510]/85 border border-[#E4B86A]/30 hover:bg-[#241E16] cursor-pointer transition-colors"
+                  >
+                    <Plus className="w-3 h-3" /> Import .ini Preset
+                  </button>
+                </div>
+
+                <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1">
+                  {allPresets.map((prof) => {
+                    const selected = cfg.activeProfile === prof.id;
+                    const isDragTarget = dragOverId === prof.id && dragPresetId && dragPresetId !== prof.id;
+                    const isRenaming = renamingId === prof.id;
+                    return (
+                      <div
+                        key={prof.id}
+                        draggable={!isRenaming}
+                        onDragStart={(e) => {
+                          setDragPresetId(prof.id);
+                          e.dataTransfer.effectAllowed = "move";
+                        }}
+                        onDragOver={(e) => {
+                          e.preventDefault();
+                          if (dragOverId !== prof.id) setDragOverId(prof.id);
+                        }}
+                        onDragLeave={() => {
+                          if (dragOverId === prof.id) setDragOverId(null);
+                        }}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          if (dragPresetId) reorderPresets(dragPresetId, prof.id);
+                          setDragPresetId(null);
+                          setDragOverId(null);
+                        }}
+                        onDragEnd={() => {
+                          setDragPresetId(null);
+                          setDragOverId(null);
+                        }}
+                        onClick={() => {
+                          if (!isRenaming) activatePreset(prof.id);
+                        }}
+                        className={`group relative min-w-[152px] max-w-[192px] flex-1 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl ${
+                          isDragTarget
+                            ? "ring-2 ring-[#E4B86A] scale-[1.02] bg-[#262018]"
+                            : selected
+                              ? "bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]"
+                              : "bg-[#14120F]/72 border border-[#F5E8D0]/[0.09] hover:border-[#F5E8D0]/25 hover:bg-[#1B1814]/82"
+                        } ${dragPresetId === prof.id ? "opacity-55" : ""}`}
+                      >
+                        <div className="flex items-center justify-between gap-1">
+                          <div className="flex items-center gap-1 min-w-0 flex-1">
+                            <GripVertical
+                              className="w-3 h-3 text-[#6E675D] opacity-0 group-hover:opacity-100 cursor-grab shrink-0 transition-opacity"
+                            />
+                            {isRenaming ? (
+                              <input
+                                type="text"
+                                autoFocus
+                                value={renameText}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) => setRenameText(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    commitRenamePreset(prof.id, prof.isBuiltin, renameText);
+                                  } else if (e.key === "Escape") {
+                                    setRenamingId(null);
+                                  }
+                                }}
+                                onBlur={() => commitRenamePreset(prof.id, prof.isBuiltin, renameText)}
+                                className="w-full px-1.5 py-0.5 rounded bg-[#0C0B09] border border-[#E4B86A]/60 text-[12px] text-[#F5F1EB] focus:outline-none"
+                              />
+                            ) : (
+                              <span
+                                className={`text-[13px] font-semibold truncate ${
+                                  selected ? "text-[#F3D59B]" : "text-[#F5F1EB]"
+                                }`}
+                              >
+                                {prof.name}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-0.5 shrink-0">
+                            {isRenaming ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  commitRenamePreset(prof.id, prof.isBuiltin, renameText);
+                                }}
+                                className="p-0.5 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                              >
+                                <Check className="w-3 h-3" />
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                title="Rename preset"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingId(prof.id);
+                                  setRenameText(prof.name);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-[#F3D59B] cursor-pointer transition-opacity"
+                              >
+                                <Pencil className="w-2.5 h-2.5" />
+                              </button>
+                            )}
+                            {prof.isBuiltin && prof.isEdited && (
+                              <button
+                                type="button"
+                                title="Restore factory defaults"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  restoreBuiltinFactory(prof.id);
+                                }}
+                                className="p-0.5 rounded text-[#E4B86A] hover:bg-[#E4B86A]/20 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                              </button>
+                            )}
+                            {!prof.isBuiltin && (
+                              <button
+                                type="button"
+                                title={`Delete "${prof.name}"`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  deleteUserPreset(prof.id, prof.name);
+                                }}
+                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer transition-opacity"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 mt-1 pl-4">
+                          <span className="text-[10px] font-mono text-[#8E8579] truncate">
+                            {prof.vram}
+                          </span>
+                          <span className="text-[9.5px] font-mono uppercase text-[#A39A8E]">
+                            {prof.visuals.consoleTarget === "series-s" ? "S" : "X"}
+                            {prof.isEdited ? " · Edited" : !prof.isBuiltin ? " · User" : ""}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {cfg.activeProfile === "custom" && (
+                    <div className="min-w-[148px] max-w-[185px] flex-1 rounded-xl p-3 bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]">
                       <div className="flex items-center justify-between gap-1">
-                        <span
-                          className={`text-[13px] font-semibold truncate ${
-                            selected ? "text-[#F3D59B]" : "text-[#F5F1EB]"
-                          }`}
-                        >
-                          {prof.name}
+                        <span className="text-[13px] font-semibold text-[#F3D59B] truncate">
+                          Custom
                         </span>
+                        <GitFork className="w-3 h-3 text-[#E4B86A] shrink-0" />
                       </div>
-                      <div className="text-[10.5px] font-mono text-[#8E8579] mt-1">
-                        {prof.vram}
+                      <div className="text-[10px] font-mono text-[#A39A8E] mt-1 truncate">
+                        {customBaseObj ? `From ${customBaseObj.name}` : "Forked"}
                       </div>
-                    </button>
-                  );
-                })}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
         ) : tab === "configure" ? (
-          /* DEEP RUNTIME CONFIGURATOR */
-          <div className="max-w-[980px] mx-auto px-8 py-6 space-y-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-xl font-semibold text-[#F5F1EB]">Runtime Configurator</h2>
-                <p className="text-[12.5px] text-[#A39A8E]">
-                  Stored in jinx.json and translated cleanly to runtime flags & LARP_* variables at launch.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-[#14120F]/90 border border-[#F5E8D0]/10">
-                {(
-                  [
-                    ["startup", "Startup & DLC", Sparkles],
-                    ["display", "Display", Monitor],
-                    ["visuals", "RT & Visuals", Sun],
-                    ["ingame", "In-Game", SlidersHorizontal],
-                    ["input", "Input & Audio", Gamepad2],
-                    ["keybinds", "Keybinds", Keyboard],
-                    ["memory", "Perf & Env", ShieldCheck],
-                  ] as [ConfigSection, string, typeof Monitor][]
-                ).map(([sec, label, Icon]) => {
-                  const modCount = modCounts ? modCounts[sec] : 0;
-                  const active = cfgSec === sec;
-                  return (
+          /* COMPACT 2-COLUMN RUNTIME CONFIGURATOR WITH STICKY SIDEBAR & DIRTY BAR */
+          <div className="h-full flex overflow-hidden">
+            {/* Left Sidebar Navigation */}
+            <aside className="w-[230px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 flex flex-col justify-between p-3.5 overflow-y-auto">
+              <div className="space-y-5">
+                {/* Active Preset Mini Card */}
+                <div className="rounded-xl p-3 bg-[#181511] border border-[#E4B86A]/25 space-y-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[9.5px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                      Active Preset
+                    </span>
+                    {activePresetObj?.isBuiltin && activePresetObj.isEdited && (
+                      <button
+                        type="button"
+                        onClick={() => restoreBuiltinFactory(activePresetObj.id)}
+                        title="Restore factory defaults"
+                        className="text-[10px] text-[#E4B86A] hover:underline flex items-center gap-0.5 cursor-pointer"
+                      >
+                        <RotateCcw className="w-2.5 h-2.5" /> Factory
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-[13.5px] font-semibold text-[#F5F1EB] truncate">
+                    {activeTitle}
+                  </div>
+                  <div className="flex items-center gap-1.5 pt-0.5">
                     <button
-                      key={sec}
-                      onClick={() => setCfgSec(sec)}
-                      title={
-                        modCount > 0
-                          ? `${modCount} modified setting${modCount > 1 ? "s" : ""} from ${activeProfile.name} preset`
-                          : undefined
-                      }
-                      className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#E4B86A] text-[#0B0A09]"
-                          : "text-[#A39A8E] hover:text-[#F5F1EB]"
-                      }`}
+                      type="button"
+                      onClick={handleStartImportIni}
+                      className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
                     >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{label}</span>
-                      {modCount > 0 && (
-                        <span
-                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                            active
-                              ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                              : "bg-[#E4B86A]/20 text-[#F3D59B] border border-[#E4B86A]/40"
-                          }`}
-                        >
-                          {modCount}
-                        </span>
-                      )}
+                      <FileUp className="w-3 h-3 text-[#E4B86A]" /> Import
                     </button>
-                  );
-                })}
-              </div>
-            </div>
+                    <button
+                      type="button"
+                      onClick={handleExportIni}
+                      className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
+                    >
+                      <FileDown className="w-3 h-3 text-[#E4B86A]" /> Export
+                    </button>
+                  </div>
+                </div>
 
-            {/* Search, Modified Filter & Legend Bar */}
-            <div className="noir-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 flex-1 min-w-[240px]">
-                <div className="relative flex-1 max-w-xs">
+                {/* Group 1: Visual Preset Sections */}
+                <div className="space-y-1">
+                  <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#E4B86A]" />
+                    Visual Preset
+                  </div>
+                  {PRESET_NAV.map(([sec, label, Icon]) => {
+                    const active = cfgSec === sec;
+                    const count = modCounts ? modCounts[sec] : 0;
+                    return (
+                      <button
+                        key={sec}
+                        onClick={() => setCfgSec(sec)}
+                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                            : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </span>
+                        {count > 0 && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                              active
+                                ? "bg-[#0B0A09]/20 text-[#0B0A09]"
+                                : "bg-[#E4B86A]/20 text-[#F3D59B]"
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Group 2: PC / Rig Preferences */}
+                <div className="space-y-1">
+                  <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-emerald-300/90">
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    PC / Rig Prefs
+                  </div>
+                  {RIG_NAV.map(([sec, label, Icon]) => {
+                    const active = cfgSec === sec;
+                    const count = modCounts ? modCounts[sec] : 0;
+                    return (
+                      <button
+                        key={sec}
+                        onClick={() => setCfgSec(sec)}
+                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                            : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <Icon className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">{label}</span>
+                        </span>
+                        {count > 0 && (
+                          <span
+                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                              active
+                                ? "bg-[#0B0A09]/20 text-[#0B0A09]"
+                                : "bg-emerald-500/15 text-emerald-300"
+                            }`}
+                          >
+                            {count}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] text-[10.5px] text-[#7D756A] leading-snug px-1">
+                <span className="text-[#E4B86A]">Gold</span> sections switch with presets.{" "}
+                <span className="text-emerald-300">Green</span> sections stay locked to your PC.
+              </div>
+            </aside>
+
+            {/* Right Pane: Sticky Filter Bar + Scrollable Settings + Floating Dirty Bar */}
+            <div className="relative flex-1 flex flex-col overflow-hidden">
+              <div className="px-6 py-3 border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/80 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
+                <div className="relative flex-1 max-w-sm">
                   <Search className="w-3.5 h-3.5 text-[#8E8579] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
-                    placeholder="Filter settings (e.g. dlss, hdr, dlc, threads)..."
+                    placeholder="Filter settings (dlss, shadow, hdr, console)..."
                     value={cfgSearch}
                     onChange={(e) => setCfgSearch(e.target.value)}
-                    className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB]"
+                    className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0C0B09] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
                   />
                   {cfgSearch && (
                     <button
@@ -686,669 +1424,934 @@ export default function App() {
                     </button>
                   )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setModifiedOnly((v) => !v)}
-                  className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    modifiedOnly
-                      ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold"
-                      : "bg-[#0F0E0C] text-[#C8BFB3] border-[#F5E8D0]/12 hover:border-[#E4B86A]/40"
-                  }`}
-                >
-                  <Filter className="w-3 h-3" />
-                  Modified Only{modCounts && modCounts.total > 0 ? ` (${modCounts.total})` : ""}
-                </button>
-              </div>
-              <div className="flex items-center gap-3 text-[11px] text-[#8E8579]">
-                <span className="flex items-center gap-1.5">
-                  <span className="w-1.5 h-1.5 rounded-full bg-[#E4B86A]" />
-                  Preset default ({activeProfile.name})
-                </span>
-                <span className="flex items-center gap-1">
-                  <span className="px-1 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300 font-mono text-[9.5px]">
-                    F10 Live
-                  </span>
-                  Editable in-game
-                </span>
-              </div>
-            </div>
 
-            {/* Custom User Presets Bar */}
-            <div className="noir-panel rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[11px] uppercase tracking-wider text-[#A39A8E] flex items-center gap-1.5 mr-1">
-                  <Bookmark className="w-3.5 h-3.5 text-[#E4B86A]" /> Presets
-                </span>
-                {(cfg.userPresets ?? []).length === 0 ? (
-                  <span className="text-[12px] text-[#8E8579]">
-                    Save your current configuration as a reusable preset.
-                  </span>
-                ) : (
-                  (cfg.userPresets ?? []).map((pr) => (
-                    <div
-                      key={pr.name}
-                      className="flex items-center gap-1 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 pl-2.5 pr-1 py-1"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          updateCfg((p) => ({
-                            ...p,
-                            activeProfile: pr.activeProfile,
-                            settings: { ...p.settings, ...pr.settings },
-                          }));
-                          notify(`Loaded preset "${pr.name}"`);
-                        }}
-                        className="text-[12px] text-[#F3D59B] hover:underline cursor-pointer"
-                      >
-                        {pr.name}
-                      </button>
-                      <button
-                        type="button"
-                        title="Delete preset"
-                        onClick={() => {
-                          updateCfg((p) => ({
-                            ...p,
-                            userPresets: (p.userPresets ?? []).filter((x) => x.name !== pr.name),
-                          }));
-                          notify(`Deleted preset "${pr.name}"`);
-                        }}
-                        className="p-0.5 text-[#8E8579] hover:text-rose-300 cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  placeholder="New preset name..."
-                  value={presetName}
-                  onChange={(e) => setPresetName(e.target.value)}
-                  className="w-40 px-2.5 py-1.5 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB]"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    const name = presetName.trim();
-                    if (!name) return;
-                    updateCfg((p) => ({
-                      ...p,
-                      userPresets: [
-                        ...(p.userPresets ?? []).filter((x) => x.name !== name),
-                        {
-                          name,
-                          activeProfile: p.activeProfile,
-                          settings: { ...p.settings, extraEnv: { ...p.settings.extraEnv } },
-                        },
-                      ],
-                    }));
-                    setPresetName("");
-                    notify(`Saved preset "${name}"`);
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 text-[12px] font-medium cursor-pointer"
-                >
-                  Save Preset
-                </button>
-                {PROFILE_PRESETS[cfg.activeProfile] && (
+                <div className="flex items-center gap-2">
                   <button
                     type="button"
-                    onClick={() => applyProfilePreset(cfg.activeProfile)}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1 cursor-pointer"
+                    onClick={() => setModifiedOnly((v) => !v)}
+                    className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      modifiedOnly
+                        ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold"
+                        : "bg-[#0C0B09] text-[#C8BFB3] border-[#F5E8D0]/12 hover:border-[#E4B86A]/40"
+                    }`}
                   >
-                    <RotateCcw className="w-3 h-3 text-[#E4B86A]" />
-                    Reset to {activeProfile.name}
+                    <Filter className="w-3 h-3" />
+                    Modified Only{modCounts && modCounts.total > 0 ? ` (${modCounts.total})` : ""}
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => syncFromIni(cfg, false)}
+                    title="Pull live in-game F10 changes from settings.ini"
+                    className="px-2.5 py-1.5 rounded-lg bg-[#0C0B09] hover:bg-[#1C1814] border border-[#F5E8D0]/12 text-[11.5px] text-[#C8BFB3] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3 h-3 text-emerald-300" /> Sync F10
+                  </button>
+                </div>
               </div>
-            </div>
 
-            {cfgSec === "startup" && (
-              <StartupPanel
-                cfg={cfg}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                updateSettings={(patch) =>
-                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
-                }
-              />
-            )}
+              <div className="flex-1 overflow-y-auto px-6 py-5 pb-24">
+                <div className="max-w-[820px] mx-auto">
+                  {cfgSec === "visuals" && (
+                    <ConsoleRtPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                    />
+                  )}
 
-            {cfgSec === "display" && (
-              <DisplayPanel
-                cfg={cfg}
-                monitors={monitors}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                updateSettings={(patch) =>
-                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
-                }
-              />
-            )}
+                  {cfgSec === "ingame" && (
+                    <GameSettingsPanel
+                      gs={draftGs}
+                      baseline={baseGs}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      onChangeGs={patchDraftGs}
+                      onReloadIni={() => syncFromIni(cfg, false)}
+                    />
+                  )}
 
-            {cfgSec === "visuals" && (
-              <VisualsPanel
-                cfg={cfg}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                updateSettings={(patch) =>
-                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
-                }
-              />
-            )}
+                  {cfgSec === "display" && (
+                    <DisplaySyncPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      monitors={monitors}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                    />
+                  )}
 
-            {cfgSec === "ingame" && (
-              <GameSettingsPanel
-                cfg={cfg}
-                syncVersion={settingsSyncVer}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                onModifiedCountChange={setIngameModifiedCount}
-                notify={notify}
-              />
-            )}
+                  {cfgSec === "upscaling" && (
+                    <UpscalingPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                      mfgDllInstalled={mfgDllInstalled}
+                      mfgInstalling={downloadingId === "mfg_unlocker"}
+                      onInstallMfg={() => handleDownloadComponent("mfg_unlocker", "MFG Unlocker")}
+                    />
+                  )}
 
-            {cfgSec === "input" && (
-              <InputAudioPanel
-                cfg={cfg}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                updateSettings={(patch) =>
-                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
-                }
-              />
-            )}
+                  {cfgSec === "startup" && (
+                    <StartupPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                    />
+                  )}
 
-            {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
+                  {cfgSec === "input" && (
+                    <InputAudioPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                    />
+                  )}
 
-            {cfgSec === "memory" && (
-              <PerfEnvPanel
-                cfg={cfg}
-                search={cfgSearch}
-                modifiedOnly={modifiedOnly}
-                updateSettings={(patch) =>
-                  updateCfg((p) => ({ ...p, settings: { ...p.settings, ...patch } }))
-                }
-                envKey={envKey}
-                envVal={envVal}
-                setEnvKey={setEnvKey}
-                setEnvVal={setEnvVal}
-              />
-            )}
-          </div>
-        ) : tab === "telemetry" ? (
-          /* INTERACTIVE TELEMETRY CHARTS & DIAGNOSTICS */
-          <div className="max-w-[1040px] mx-auto px-8 py-6 space-y-5">
-            <div className="flex items-center justify-between">
-              <div>
-                <h2 className="text-xl font-semibold text-[#F5F1EB]">
-                  Session Telemetry & Diagnostics
-                </h2>
-                <p className="text-[12.5px] text-[#A39A8E]">
-                  Hover any chart to inspect per-window measurements from{" "}
-                  <span className="font-mono text-[#E4B86A]">play.log</span>.
-                </p>
+                  {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
+
+                  {cfgSec === "memory" && (
+                    <PerfEnvPanel
+                      settings={draftSettings}
+                      baseline={baseSettings}
+                      search={cfgSearch}
+                      modifiedOnly={modifiedOnly}
+                      updateSettings={patchDraftSettings}
+                      envKey={envKey}
+                      envVal={envVal}
+                      setEnvKey={setEnvKey}
+                      setEnvVal={setEnvVal}
+                    />
+                  )}
+                </div>
               </div>
-              <button
-                onClick={() => refreshData(cfg)}
-                className="px-3.5 py-2 rounded-xl bg-[#1A1714] border border-[#F5E8D0]/12 hover:border-[#E4B86A]/45 text-[12px] text-[#E7DFD3] flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5 text-[#E4B86A]" /> Refresh Log
-              </button>
-            </div>
 
-            {/* Interactive SVG Charts */}
-            <div className="grid grid-cols-2 gap-4">
-              <SparklineChart
-                title="Framerate"
-                unit="FPS"
-                samples={telemetry?.samples ?? []}
-                accessor={(s) => s.fps}
-                color="#E4B86A"
-                higherIsBetter
-              />
-              <SparklineChart
-                title="Frametime (gap)"
-                unit="ms"
-                samples={telemetry?.samples ?? []}
-                accessor={(s) => s.gapMs}
-                color="#D97757"
-              />
-              <SparklineChart
-                title="CPU Recording (submit_span)"
-                unit="ms"
-                samples={telemetry?.samples ?? []}
-                accessor={(s) => s.submitSpanMs}
-                color="#A6C48A"
-              />
-              <SparklineChart
-                title="Submit-Thread Peak (max_submit)"
-                unit="ms"
-                samples={telemetry?.samples ?? []}
-                accessor={(s) => s.maxSubmitMs}
-                color="#E5A93C"
-              />
-            </div>
+              {/* Floating Staged Dirty Bar */}
+              {dirtyDiff.total > 0 && (
+                <div className="absolute bottom-4 left-6 right-6 z-30">
+                  <div className="max-w-[820px] mx-auto rounded-xl px-4 py-3 bg-[#1B1611]/95 backdrop-blur-xl border border-[#E4B86A]/55 shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5 text-[12.5px]">
+                      <span className="w-2 h-2 rounded-full bg-[#E4B86A] animate-pulse" />
+                      <span className="font-medium text-[#F5F1EB]">
+                        {dirtyDiff.total} unsaved change{dirtyDiff.total > 1 ? "s" : ""}
+                      </span>
+                      <span className="text-[11px] font-mono text-[#A39A8E]">
+                        {[
+                          dirtyDiff.visualCount > 0 ? `${dirtyDiff.visualCount} preset` : "",
+                          dirtyDiff.rigCount > 0 ? `${dirtyDiff.rigCount} rig` : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </div>
 
-            {/* Maintenance Actions */}
-            <div className="noir-panel rounded-2xl p-5 space-y-3.5">
-              <div className="grid grid-cols-4 gap-3">
-                <button
-                  disabled={busy !== null}
-                  onClick={() =>
-                    runTool("NVIDIA Heap 2048 MB", () => invoke("run_nv_profile", { cfg, mb: 2048 }))
-                  }
-                  className="p-3.5 rounded-xl bg-[#14120F] border border-[#F5E8D0]/10 hover:border-[#E4B86A]/45 text-left cursor-pointer"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <Wrench className="w-4 h-4 text-[#E4B86A]" />
-                    <span className="inline-flex items-center gap-1 text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
-                      <ShieldCheck className="w-3 h-3" /> ADMIN
-                    </span>
+                    {showSaveAs ? (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          autoFocus
+                          placeholder="New preset name..."
+                          value={saveAsName}
+                          onChange={(e) => setSaveAsName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && saveAsName.trim()) {
+                              applyStagedChanges("save-new", saveAsName);
+                            } else if (e.key === "Escape") {
+                              setShowSaveAs(false);
+                            }
+                          }}
+                          className="w-44 px-2.5 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/45 text-[12px] text-[#F5F1EB] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={!saveAsName.trim()}
+                          onClick={() => applyStagedChanges("save-new", saveAsName)}
+                          className="gold-cta disabled:opacity-40 px-3.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
+                        >
+                          Save
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowSaveAs(false)}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#14120F] border border-[#F5E8D0]/12 text-[12px] text-[#A39A8E] cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={discardStagedChanges}
+                          className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[12px] text-[#C8BFB3] cursor-pointer"
+                        >
+                          Discard
+                        </button>
+
+                        {dirtyDiff.visualCount > 0 ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSaveAsName("");
+                                setShowSaveAs(true);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#E4B86A]/35 text-[12px] text-[#F3D59B] flex items-center gap-1 cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" /> Save as New
+                            </button>
+                            {cfg.activeProfile !== "custom" && (
+                              <button
+                                type="button"
+                                onClick={() => applyStagedChanges("overwrite-active")}
+                                className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/20 hover:bg-[#E4B86A]/30 border border-[#E4B86A]/50 text-[12px] text-[#F3D59B] font-medium flex items-center gap-1 cursor-pointer"
+                              >
+                                <Save className="w-3.5 h-3.5" /> Update &ldquo;{activeTitle}&rdquo;
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => applyStagedChanges("fork-or-rig")}
+                              className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <GitFork className="w-3.5 h-3.5" />
+                              {cfg.activeProfile === "custom" ? "Apply" : "Apply as Custom"}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => applyStagedChanges("fork-or-rig")}
+                            className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Save className="w-3.5 h-3.5" /> Apply Rig Changes
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  <div className="text-[12.5px] font-medium">NV Heap · 2048 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">12 GB+ GPUs · Prompts UAC</div>
-                </button>
-                <button
-                  disabled={busy !== null}
-                  onClick={() =>
-                    runTool("NVIDIA Heap 1024 MB", () => invoke("run_nv_profile", { cfg, mb: 1024 }))
-                  }
-                  className="p-3.5 rounded-xl bg-[#14120F] border border-[#F5E8D0]/10 hover:border-[#E4B86A]/45 text-left cursor-pointer"
-                >
-                  <div className="flex items-center justify-between mb-2">
-                    <Wrench className="w-4 h-4 text-[#E4B86A]" />
-                    <span className="inline-flex items-center gap-1 text-[9.5px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
-                      <ShieldCheck className="w-3 h-3" /> ADMIN
-                    </span>
-                  </div>
-                  <div className="text-[12.5px] font-medium">NV Heap · 1024 MB</div>
-                  <div className="text-[11px] text-[#8E8579]">6–8 GB GPUs · Prompts UAC</div>
-                </button>
-                <button
-                  disabled={busy !== null}
-                  onClick={() => runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }))}
-                  className="p-3.5 rounded-xl bg-[#14120F] border border-[#F5E8D0]/10 hover:border-[#E4B86A]/45 text-left cursor-pointer"
-                >
-                  <FileArchive className="w-4 h-4 text-emerald-400 mb-2" />
-                  <div className="text-[12.5px] font-medium">Zip Logs</div>
-                  <div className="text-[11px] text-[#8E8579]">Anonymized bundle</div>
-                </button>
-                <button
-                  disabled={busy !== null}
-                  onClick={() =>
-                    runTool("Clear Cache", () => invoke("clear_shader_cache", { cfg }), true)
-                  }
-                  className="p-3.5 rounded-xl bg-[#14120F] border border-[#F5E8D0]/10 hover:border-rose-400/45 text-left cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4 text-rose-400 mb-2" />
-                  <div className="text-[12.5px] font-medium">
-                    Clear Cache ({status?.cacheSizeMb.toFixed(0) ?? 0} MB)
-                  </div>
-                  <div className="text-[11px] text-[#8E8579]">Rebuild shaders</div>
-                </button>
-              </div>
-              {consoleOut && (
-                <pre className="p-3.5 rounded-xl bg-[#0A0908] border border-[#F5E8D0]/10 text-[11.5px] font-mono text-[#E4B86A] whitespace-pre-wrap max-h-32 overflow-y-auto">
-                  {consoleOut}
-                </pre>
+                </div>
               )}
             </div>
+          </div>
+        ) : tab === "telemetry" ? (
+          /* TELEMETRY COCKPIT: STICKY LEFT SIDEBAR + FULL-HEIGHT CHARTS/LOG STAGE */
+          <div className="h-full flex overflow-hidden">
+            <aside className="w-[260px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between overflow-y-auto">
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 gap-2">
+                  {[
+                    {
+                      label: "Last FPS",
+                      val: telemetry?.fpsEstimate ? telemetry.fpsEstimate.toFixed(1) : "—",
+                      accent: "text-[#F3D59B]",
+                    },
+                    {
+                      label: "Gap (ms)",
+                      val: telemetry?.gapMs ? telemetry.gapMs.toFixed(1) : "—",
+                      accent: "text-[#F5F1EB]",
+                    },
+                    {
+                      label: "Submit",
+                      val: telemetry?.submitSpanMs ? `${telemetry.submitSpanMs.toFixed(1)}ms` : "—",
+                      accent: "text-emerald-300",
+                    },
+                    {
+                      label: "VRAM",
+                      val: telemetry?.vramText ?? "—",
+                      accent: "text-[#D7CFC4]",
+                    },
+                  ].map((kpi) => (
+                    <div
+                      key={kpi.label}
+                      className="rounded-xl px-3 py-2.5 bg-[#181511] border border-[#F5E8D0]/[0.08]"
+                    >
+                      <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                        {kpi.label}
+                      </div>
+                      <div className={`text-[15px] font-semibold font-mono mt-0.5 truncate ${kpi.accent}`}>
+                        {kpi.val}
+                      </div>
+                    </div>
+                  ))}
+                </div>
 
-            <div className="noir-panel rounded-2xl p-5 space-y-2.5">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] uppercase tracking-wider text-[#A39A8E]">
-                  play.log Tail
-                </span>
+                <div className="space-y-1">
+                  <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                    View
+                  </div>
+                  <button
+                    onClick={() => setTelView("charts")}
+                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
+                      telView === "charts"
+                        ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                        : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                    }`}
+                  >
+                    <Activity className="w-3.5 h-3.5" /> Performance Charts
+                  </button>
+                  <button
+                    onClick={() => setTelView("log")}
+                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
+                      telView === "log"
+                        ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                        : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                    }`}
+                  >
+                    <Terminal className="w-3.5 h-3.5" /> play.log Tail
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="px-2 pb-0.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#A39A8E]">
+                    Maintenance Tools
+                  </div>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() =>
+                      runTool("NVIDIA Heap 2048 MB", () => invoke("run_nv_profile", { cfg, mb: 2048 }))
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="text-[12px] text-[#EFEAE2] flex items-center gap-2">
+                      <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" /> NV Heap 2048 MB
+                    </span>
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
+                      UAC
+                    </span>
+                  </button>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() =>
+                      runTool("NVIDIA Heap 1024 MB", () => invoke("run_nv_profile", { cfg, mb: 1024 }))
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center justify-between cursor-pointer"
+                  >
+                    <span className="text-[12px] text-[#EFEAE2] flex items-center gap-2">
+                      <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" /> NV Heap 1024 MB
+                    </span>
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
+                      UAC
+                    </span>
+                  </button>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() => runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }))}
+                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center gap-2 text-[12px] text-[#EFEAE2] cursor-pointer"
+                  >
+                    <FileArchive className="w-3.5 h-3.5 text-emerald-400" /> Zip Anonymized Logs
+                  </button>
+                  <button
+                    disabled={busy !== null}
+                    onClick={() =>
+                      runTool("Clear Cache", () => invoke("clear_shader_cache", { cfg }), true)
+                    }
+                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-rose-950/35 border border-[#F5E8D0]/10 hover:border-rose-400/35 text-left flex items-center justify-between text-[12px] text-[#EFEAE2] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Trash2 className="w-3.5 h-3.5 text-rose-400" /> Clear Cache
+                    </span>
+                    <span className="text-[10.5px] font-mono text-[#8E8579]">
+                      {status?.cacheSizeMb.toFixed(0) ?? 0} MB
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] flex gap-1.5">
+                <button
+                  onClick={() => refreshData(cfg)}
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#E7DFD3] flex items-center justify-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3 text-[#E4B86A]" /> Refresh
+                </button>
                 <button
                   onClick={() => invoke("open_folder", { cfg, kind: "logs" })}
-                  className="text-[12px] text-[#E4B86A] hover:underline flex items-center gap-1 cursor-pointer"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#E7DFD3] flex items-center justify-center gap-1 cursor-pointer"
                 >
-                  <FolderOpen className="w-3.5 h-3.5" /> Open Logs Folder
+                  <FolderOpen className="w-3 h-3 text-[#E4B86A]" /> Logs Dir
                 </button>
               </div>
-              <pre className="p-3.5 rounded-xl bg-[#0A0908] border border-[#F5E8D0]/[0.08] text-[11px] font-mono text-[#B8AFA3] whitespace-pre-wrap max-h-48 overflow-y-auto leading-relaxed">
-                {telemetry?.found
-                  ? telemetry.tailLines.join("\n")
-                  : "No play.log found yet."}
-              </pre>
+            </aside>
+
+            <div className="flex-1 flex flex-col overflow-hidden p-5 gap-3.5">
+              {consoleOut && (
+                <div className="relative rounded-xl bg-[#0A0908] border border-[#E4B86A]/30 px-3.5 py-2.5 text-[11.5px] font-mono text-[#E4B86A] flex items-start justify-between gap-3 shrink-0">
+                  <pre className="whitespace-pre-wrap max-h-20 overflow-y-auto flex-1">{consoleOut}</pre>
+                  <button
+                    onClick={() => setConsoleOut("")}
+                    className="text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {telView === "charts" ? (
+                <div className="flex-1 grid grid-cols-2 grid-rows-2 gap-3.5 min-h-0">
+                  <SparklineChart
+                    title="Framerate"
+                    unit="FPS"
+                    samples={telemetry?.samples ?? []}
+                    accessor={(s) => s.fps}
+                    color="#E4B86A"
+                    higherIsBetter
+                  />
+                  <SparklineChart
+                    title="Frametime (gap)"
+                    unit="ms"
+                    samples={telemetry?.samples ?? []}
+                    accessor={(s) => s.gapMs}
+                    color="#D97757"
+                  />
+                  <SparklineChart
+                    title="CPU Recording (submit_span)"
+                    unit="ms"
+                    samples={telemetry?.samples ?? []}
+                    accessor={(s) => s.submitSpanMs}
+                    color="#A6C48A"
+                  />
+                  <SparklineChart
+                    title="Submit-Thread Peak (max_submit)"
+                    unit="ms"
+                    samples={telemetry?.samples ?? []}
+                    accessor={(s) => s.maxSubmitMs}
+                    color="#E5A93C"
+                  />
+                </div>
+              ) : (
+                <div className="noir-panel rounded-xl overflow-hidden flex flex-col flex-1 min-h-0">
+                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
+                    <span className="text-[13.5px] font-semibold text-[#FBF7F0]">
+                      play.log Tail
+                    </span>
+                    <span className="text-[11px] font-mono text-[#8E8579] truncate max-w-md">
+                      {telemetry?.logPath || "No play.log yet"}
+                    </span>
+                  </div>
+                  <pre className="p-4 flex-1 overflow-y-auto bg-[#0A0908]/75 text-[11.5px] font-mono text-[#C8BFB3] whitespace-pre-wrap leading-relaxed">
+                    {telemetry?.found ? telemetry.tailLines.join("\n") : "No play.log found yet."}
+                  </pre>
+                </div>
+              )}
             </div>
           </div>
         ) : tab === "library" ? (
-          <div className="max-w-[980px] mx-auto px-8 py-6 space-y-5">
-            <div className="grid grid-cols-2 gap-5">
-              <div className="noir-panel rounded-2xl p-6 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h2 className="text-[15px] font-semibold">Save Backups ({backups.length})</h2>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      onClick={async () => {
-                        try {
-                          const picked = await invoke<string | null>("pick_folder", {
-                            title: "Select folder containing saves (runtime root or data/)",
-                          });
-                          if (!picked) return;
-                          const [list, msg] = await invoke<[SaveBackup[], string]>(
-                            "import_saves_from_dir",
-                            { cfg, sourceDir: picked }
-                          );
-                          setBackups(list);
-                          notify(msg);
-                        } catch (e) {
-                          notify(String(e), "err");
-                        }
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[12px] text-[#E7DFD3] flex items-center gap-1 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5 text-[#E4B86A]" /> Import
-                    </button>
-                    <button
-                      onClick={async () => {
-                        try {
-                          const list = await invoke<SaveBackup[]>("create_save_backup", { cfg });
-                          setBackups(list);
-                          notify("Save snapshot created");
-                        } catch (e) {
-                          notify(String(e), "err");
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[12px] font-semibold cursor-pointer"
-                    >
-                      + Backup
-                    </button>
-                  </div>
+          /* LIBRARY: LEFT SIDEBAR + FULL-HEIGHT SAVES / MODS / SCREENSHOTS STAGE */
+          <div className="h-full flex overflow-hidden">
+            <aside className="w-[225px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                  Library
                 </div>
-                {backups.length === 0 ? (
-                  <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
-                    No backups yet. Create a timestamped snapshot or import saves from another folder.
-                  </p>
-                ) : (
-                  <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                    {backups.map((b) => (
-                      <div
-                        key={b.name}
-                        className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
-                            {b.name}
-                          </div>
-                          <div className="text-[11px] text-[#8E8579]">
-                            {b.created} · {b.sizeMb.toFixed(1)} MB
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <button
-                            title="Restore this backup (creates a safety snapshot of current saves first)"
-                            onClick={async () => {
-                              try {
-                                const list = await invoke<SaveBackup[]>("restore_save_backup", {
-                                  cfg,
-                                  name: b.name,
-                                });
-                                setBackups(list);
-                                notify(`Restored "${b.name}" (previous saves backed up)`);
-                              } catch (e) {
-                                notify(String(e), "err");
-                              }
-                            }}
-                            className="px-2.5 py-1 rounded-lg bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/35 text-[#F3D59B] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
-                          >
-                            <RotateCcw className="w-3 h-3" /> Restore
-                          </button>
-                          <button
-                            title="Delete backup"
-                            onClick={async () => {
-                              try {
-                                const list = await invoke<SaveBackup[]>("delete_save_backup", {
-                                  cfg,
-                                  name: b.name,
-                                });
-                                setBackups(list);
-                                notify(`Deleted "${b.name}"`);
-                              } catch (e) {
-                                notify(String(e), "err");
-                              }
-                            }}
-                            className="p-1.5 rounded-lg text-[#8E8579] hover:text-rose-300 hover:bg-rose-950/40 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              <div className="noir-panel rounded-2xl p-6 space-y-4">
-                <div className="flex items-center justify-between">
-                  <h2 className="text-[15px] font-semibold">Mods ({mods.length})</h2>
-                  <button
-                    onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
-                    className="text-[12px] text-[#E4B86A] hover:underline flex items-center gap-1 cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" /> Open Folder
-                  </button>
-                </div>
-                {mods.length === 0 ? (
-                  <p className="text-[12.5px] text-[#8E8579] py-8 text-center">
-                    No mods detected in bin\mods\.
-                  </p>
-                ) : (
-                  <div className="space-y-2 max-h-80 overflow-y-auto">
-                    {mods.map((m) => (
-                      <div
-                        key={m.name}
-                        className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
-                      >
-                        <div className="truncate pr-2">
-                          <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
-                            {m.name}
-                          </div>
-                          <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
-                        </div>
-                        <button
-                          onClick={async () => {
-                            try {
-                              const next = await invoke<ModEntry[]>("toggle_mod", {
-                                cfg,
-                                name: m.name,
-                              });
-                              setMods(next);
-                            } catch (e) {
-                              notify(String(e), "err");
-                            }
-                          }}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                            m.enabled
-                              ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                              : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
-                          }`}
-                        >
-                          {m.enabled ? "Enabled" : "Disabled"}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            <ScreenshotsPanel cfg={cfg} notify={notify} />
-          </div>
-        ) : (
-          <div className="max-w-[880px] mx-auto px-8 py-6 space-y-5">
-            <SystemHealthCard
-              cfg={cfg}
-              onFixNvHeap={async (mb) => {
-                try {
-                  const res = await invoke<string>("run_nv_profile", { cfg, mb });
-                  notify(res);
-                } catch (e) {
-                  notify(String(e), "err");
-                }
-              }}
-            />
-            <div className="noir-panel rounded-2xl p-6 space-y-4">
-              <h2 className="text-[16px] font-semibold">Directories & Build Identity</h2>
-              {[
-                { label: "Game Directory", key: "gameDir" as const, val: cfg.gameDir },
-                { label: "Runtime Directory", key: "runtimeDir" as const, val: cfg.runtimeDir },
-              ].map((row) => (
-                <div
-                  key={row.key}
-                  className="flex items-center justify-between gap-4 p-4 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[11.5px] uppercase tracking-wider text-[#8E8579]">
-                      {row.label}
-                    </div>
-                    <div className="text-[13px] font-mono text-[#F5F1EB] truncate mt-0.5">
-                      {row.val || "Not configured"}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => handlePickFolder(row.key)}
-                    className="px-4 py-2 rounded-xl bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[12px] font-medium shrink-0 cursor-pointer"
-                  >
-                    Browse...
-                  </button>
-                </div>
-              ))}
-
-              <div className="grid grid-cols-2 gap-3 text-[12px] p-4 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]">
-                <div>
-                  <span className="text-[#8E8579]">CPU: </span>
-                  <span>{status?.cpuName}</span>
-                </div>
-                <div>
-                  <span className="text-[#8E8579]">Runtime SHA-256: </span>
-                  <span className="font-mono text-[#E4B86A]">#{status?.runtimeSha256Short}</span>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-2.5 pt-1">
-                {[
-                  { label: "Open Runtime", kind: "runtime" },
-                  { label: "Open Game", kind: "game" },
-                  { label: "Open Logs", kind: "logs" },
-                  { label: "Open Config (jinx.json)", kind: "config" },
-                ].map((b) => (
-                  <button
-                    key={b.kind}
-                    onClick={() => invoke("open_folder", { cfg, kind: b.kind })}
-                    className="px-3.5 py-2 rounded-xl bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[12px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
-                    {b.label}
-                  </button>
-                ))}
-                {heroUrl && (
-                  <button
-                    onClick={() => updateCfg((p) => ({ ...p, heroImagePath: "" }), true)}
-                    className="px-3.5 py-2 rounded-xl bg-[#161411] hover:bg-rose-950/50 border border-[#F5E8D0]/10 text-[12px] text-[#D7CFC4] cursor-pointer"
-                  >
-                    Reset Hero Backdrop
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {/* Third-Party Runtime Components Downloader */}
-            <div className="noir-panel rounded-2xl p-6 space-y-4">
-              <div className="flex items-center justify-between gap-4">
-                <div>
-                  <h2 className="text-[16px] font-semibold">Third-Party Runtime DLLs</h2>
-                  <p className="text-[12px] text-[#A39A8E]">
-                    Download official Microsoft, SDL3, NVIDIA, and AMD runtime DLLs directly from upstream, or import from an existing local folder.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {missingRequiredDlls.length > 0 && (
-                    <button
-                      disabled={downloadingId !== null}
-                      onClick={handleInstallRequired}
-                      className="px-3.5 py-2 rounded-xl bg-[#E4B86A] text-[#0B0A09] text-[12px] font-semibold disabled:opacity-45 cursor-pointer"
-                    >
-                      Install Required
-                    </button>
-                  )}
-                  <button
-                    disabled={downloadingId !== null}
-                    onClick={handleImportLocalDlls}
-                    className="px-3.5 py-2 rounded-xl bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[12px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
-                  >
-                    Import Local bin/
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                {components.map((comp) => {
-                  const isBusy = downloadingId === comp.id;
+                {(
+                  [
+                    ["saves", "Save Backups", FileArchive, backups.length],
+                    ["mods", "Mods Manager", Package, mods.length],
+                    ["screenshots", "Screenshots", Camera, null],
+                  ] as const
+                ).map(([id, label, Icon, count]) => {
+                  const active = libSec === id;
                   return (
-                    <div
-                      key={comp.id}
-                      className="flex items-center justify-between gap-4 px-4 py-3 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                    <button
+                      key={id}
+                      onClick={() => setLibSec(id)}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                          : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                      }`}
                     >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[13px] font-medium text-[#F5F1EB]">
-                            {comp.name}
-                          </span>
-                          <span
-                            className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                              comp.required
-                                ? "bg-[#E4B86A]/15 text-[#E4B86A]"
-                                : "bg-[#F5E8D0]/[0.06] text-[#8E8579]"
-                            }`}
-                          >
-                            {comp.required ? "REQUIRED" : "OPTIONAL"}
-                          </span>
-                        </div>
-                        <div className="text-[11.5px] font-mono text-[#8E8579] mt-0.5">
-                          {comp.detail} · {comp.sourceLabel}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2.5 shrink-0">
+                      <span className="flex items-center gap-2">
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{label}</span>
+                      </span>
+                      {count !== null && (
                         <span
-                          className={`text-[11.5px] font-medium ${
-                            comp.installed ? "text-emerald-400" : "text-amber-300"
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
+                            active
+                              ? "bg-[#0B0A09]/20 text-[#0B0A09]"
+                              : "bg-[#F5E8D0]/[0.08] text-[#A39A8E]"
                           }`}
                         >
-                          {comp.installed ? "Installed" : "Missing"}
+                          {count}
                         </span>
-                        <button
-                          disabled={downloadingId !== null}
-                          onClick={() => handleDownloadComponent(comp.id, comp.name)}
-                          className="px-3 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#2A251F] border border-[#F5E8D0]/15 text-[12px] text-[#F5F1EB] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5 text-[#E4B86A]" />
-                          {isBusy ? "Downloading..." : comp.installed ? "Reinstall" : "Download"}
-                        </button>
-                      </div>
-                    </div>
+                      )}
+                    </button>
                   );
                 })}
+              </div>
+
+              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1.5">
+                <button
+                  onClick={() => invoke("open_folder", { cfg, kind: "backups" })}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Backups
+                </button>
+                <button
+                  onClick={() => invoke("open_folder", { cfg, kind: "screenshots" })}
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Captures
+                </button>
+              </div>
+            </aside>
+
+            <div className="flex-1 overflow-hidden p-5">
+              {libSec === "saves" ? (
+                <div className="noir-panel rounded-xl overflow-hidden flex flex-col h-full">
+                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
+                    <div>
+                      <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+                        Save Backups ({backups.length})
+                      </h2>
+                      <p className="text-[11.5px] text-[#9E9589]">
+                        Timestamped snapshots of data/ — restoring always creates a safety backup first.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        onClick={async () => {
+                          try {
+                            const picked = await invoke<string | null>("pick_folder", {
+                              title: "Select folder containing saves (runtime root or data/)",
+                            });
+                            if (!picked) return;
+                            const [list, msg] = await invoke<[SaveBackup[], string]>(
+                              "import_saves_from_dir",
+                              { cfg, sourceDir: picked }
+                            );
+                            setBackups(list);
+                            notify(msg);
+                          } catch (e) {
+                            notify(String(e), "err");
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-[#E4B86A]" /> Import
+                      </button>
+                      <button
+                        onClick={async () => {
+                          try {
+                            const list = await invoke<SaveBackup[]>("create_save_backup", { cfg });
+                            setBackups(list);
+                            notify("Save snapshot created");
+                          } catch (e) {
+                            notify(String(e), "err");
+                          }
+                        }}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[12px] font-semibold cursor-pointer"
+                      >
+                        + Backup Now
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="p-4 flex-1 overflow-y-auto">
+                    {backups.length === 0 ? (
+                      <div className="h-full flex items-center justify-center text-[12.5px] text-[#8E8579]">
+                        No backups yet. Click + Backup Now or import saves from another folder.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {backups.map((b) => (
+                          <div
+                            key={b.name}
+                            className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
+                                {b.name}
+                              </div>
+                              <div className="text-[11px] text-[#8E8579]">
+                                {b.created} · {b.sizeMb.toFixed(1)} MB
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                title="Restore this backup (creates a safety snapshot of current saves first)"
+                                onClick={async () => {
+                                  try {
+                                    const list = await invoke<SaveBackup[]>("restore_save_backup", {
+                                      cfg,
+                                      name: b.name,
+                                    });
+                                    setBackups(list);
+                                    notify(`Restored "${b.name}" (previous saves backed up)`);
+                                  } catch (e) {
+                                    notify(String(e), "err");
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/35 text-[#F3D59B] text-[11px] font-medium flex items-center gap-1 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" /> Restore
+                              </button>
+                              <button
+                                title="Delete backup"
+                                onClick={async () => {
+                                  try {
+                                    const list = await invoke<SaveBackup[]>("delete_save_backup", {
+                                      cfg,
+                                      name: b.name,
+                                    });
+                                    setBackups(list);
+                                    notify(`Deleted "${b.name}"`);
+                                  } catch (e) {
+                                    notify(String(e), "err");
+                                  }
+                                }}
+                                className="p-1.5 rounded-lg text-[#8E8579] hover:text-rose-300 hover:bg-rose-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : libSec === "mods" ? (
+                <div className="noir-panel rounded-xl overflow-hidden flex flex-col h-full">
+                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
+                    <div>
+                      <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+                        Mods Manager ({mods.length})
+                      </h2>
+                      <p className="text-[11.5px] text-[#9E9589]">
+                        Toggle DLL/ASI plugins inside bin\mods\ without deleting files.
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
+                      className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#E4B86A] flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" /> Open Runtime Folder
+                    </button>
+                  </div>
+                  <div className="p-4 flex-1 overflow-y-auto">
+                    {mods.length === 0 ? (
+                      <div className="h-full flex items-center justify-center text-[12.5px] text-[#8E8579]">
+                        No mods detected in bin\mods\.
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {mods.map((m) => (
+                          <div
+                            key={m.name}
+                            className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
+                          >
+                            <div className="truncate pr-2">
+                              <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
+                                {m.name}
+                              </div>
+                              <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
+                            </div>
+                            <button
+                              onClick={async () => {
+                                try {
+                                  const next = await invoke<ModEntry[]>("toggle_mod", {
+                                    cfg,
+                                    name: m.name,
+                                  });
+                                  setMods(next);
+                                } catch (e) {
+                                  notify(String(e), "err");
+                                }
+                              }}
+                              className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                                m.enabled
+                                  ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
+                                  : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
+                              }`}
+                            >
+                              {m.enabled ? "Enabled" : "Disabled"}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <ScreenshotsPanel cfg={cfg} notify={notify} />
+              )}
+            </div>
+          </div>
+        ) : (
+          /* SETTINGS: LEFT SIDEBAR + FULL-HEIGHT HEALTH / DLLS / PATHS STAGE */
+          <div className="h-full flex overflow-hidden">
+            <aside className="w-[225px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between">
+              <div className="space-y-1">
+                <div className="px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                  System &amp; Setup
+                </div>
+                {(
+                  [
+                    ["health", "System Health", ShieldCheck, 0],
+                    ["dlls", "Runtime DLLs", Download, missingRequiredDlls.length],
+                    ["paths", "Paths & Build", HardDrive, 0],
+                  ] as const
+                ).map(([id, label, Icon, badgeCount]) => {
+                  const active = setSec === id;
+                  return (
+                    <button
+                      key={id}
+                      onClick={() => setSetSec(id)}
+                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                          : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{label}</span>
+                      </span>
+                      {badgeCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-amber-500/25 text-amber-200 border border-amber-400/40">
+                          {badgeCount}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1 text-[11px] font-mono text-[#8E8579] px-1">
+                <div className="truncate text-[#C8BFB3]">{status?.runtimeExeName ?? "jinx.exe"}</div>
+                <div>SHA #{status?.runtimeSha256Short ?? "—"}</div>
+              </div>
+            </aside>
+
+            <div className="flex-1 overflow-y-auto p-5">
+              <div className="max-w-[840px] mx-auto">
+                {setSec === "health" ? (
+                  <SystemHealthCard
+                    cfg={cfg}
+                    onFixNvHeap={async (mb) => {
+                      try {
+                        const res = await invoke<string>("run_nv_profile", { cfg, mb });
+                        notify(res);
+                      } catch (e) {
+                        notify(String(e), "err");
+                      }
+                    }}
+                  />
+                ) : setSec === "dlls" ? (
+                  <div className="noir-panel rounded-xl overflow-hidden">
+                    <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between gap-4">
+                      <div>
+                        <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+                          Third-Party Runtime DLLs
+                        </h2>
+                        <p className="text-[11.5px] text-[#9E9589]">
+                          One-click official installers for D3D12 Agility, SDL3, full DLSS/Streamline, MFG Unlocker, and FSR.
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {missingRequiredDlls.length > 0 && (
+                          <button
+                            disabled={downloadingId !== null}
+                            onClick={handleInstallRequired}
+                            className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold disabled:opacity-45 cursor-pointer"
+                          >
+                            Install Required
+                          </button>
+                        )}
+                        <button
+                          disabled={downloadingId !== null}
+                          onClick={handleImportLocalDlls}
+                          className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
+                        >
+                          Import Local bin/
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="divide-y divide-[#F5E8D0]/[0.05]">
+                      {components.map((comp) => {
+                        const isBusy = downloadingId === comp.id;
+                        return (
+                          <div
+                            key={comp.id}
+                            className="flex items-center justify-between gap-4 px-5 py-2.5 hover:bg-[#F5E8D0]/[0.02]"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[13px] font-medium text-[#EFEAE2]">
+                                  {comp.name}
+                                </span>
+                                <span
+                                  className={`text-[9.5px] font-mono px-1.5 py-0.2 rounded ${
+                                    comp.required
+                                      ? "bg-[#E4B86A]/18 text-[#E4B86A]"
+                                      : "bg-[#F5E8D0]/[0.06] text-[#8E8579]"
+                                  }`}
+                                >
+                                  {comp.required ? "REQUIRED" : "OPTIONAL"}
+                                </span>
+                              </div>
+                              <div className="text-[11px] font-mono text-[#8E8579] mt-0.5">
+                                {comp.detail} · {comp.sourceLabel}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-2.5 shrink-0">
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  comp.installed ? "text-emerald-400" : "text-amber-300"
+                                }`}
+                              >
+                                {comp.installed ? "Installed" : "Missing"}
+                              </span>
+                              <button
+                                disabled={downloadingId !== null}
+                                onClick={() => handleDownloadComponent(comp.id, comp.name)}
+                                className="px-3 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3 text-[#E4B86A]" />
+                                {isBusy ? "Downloading..." : comp.installed ? "Reinstall" : "Download"}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="noir-panel rounded-xl overflow-hidden">
+                    <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F]">
+                      <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+                        Directories &amp; Build Identity
+                      </h2>
+                      <p className="text-[11.5px] text-[#9E9589]">
+                        Game and runtime folder bindings, hardware identity, and quick folder access.
+                      </p>
+                    </div>
+
+                    <div className="p-5 space-y-3">
+                      {[
+                        { label: "Game Directory", key: "gameDir" as const, val: cfg.gameDir },
+                        { label: "Runtime Directory", key: "runtimeDir" as const, val: cfg.runtimeDir },
+                      ].map((row) => (
+                        <div
+                          key={row.key}
+                          className="flex items-center justify-between gap-4 px-4 py-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                              {row.label}
+                            </div>
+                            <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate mt-0.5">
+                              {row.val || "Not configured"}
+                            </div>
+                          </div>
+                          <button
+                            onClick={() => handlePickFolder(row.key)}
+                            className="px-3.5 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[11.5px] font-medium shrink-0 cursor-pointer"
+                          >
+                            Browse...
+                          </button>
+                        </div>
+                      ))}
+
+                      <div className="grid grid-cols-2 gap-3 text-[12px] px-4 py-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                        <div className="truncate">
+                          <span className="text-[#8E8579]">CPU: </span>
+                          <span>{status?.cpuName}</span>
+                        </div>
+                        <div>
+                          <span className="text-[#8E8579]">Runtime SHA-256: </span>
+                          <span className="font-mono text-[#E4B86A]">
+                            #{status?.runtimeSha256Short}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {[
+                          { label: "Open Runtime", kind: "runtime" },
+                          { label: "Open Game", kind: "game" },
+                          { label: "Open Logs", kind: "logs" },
+                          { label: "Open Config (jinx.json)", kind: "config" },
+                        ].map((b) => (
+                          <button
+                            key={b.kind}
+                            onClick={() => invoke("open_folder", { cfg, kind: b.kind })}
+                            className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+                            {b.label}
+                          </button>
+                        ))}
+                        {heroUrl && (
+                          <button
+                            onClick={() => updateCfg((p) => ({ ...p, heroImagePath: "" }), true)}
+                            className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-rose-950/50 border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] cursor-pointer"
+                          >
+                            Reset Hero Backdrop
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
         )}
       </main>
 
-      {/* Floating Noir Toast */}
-      {toast && (
-        <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-[12.5px] font-medium backdrop-blur-xl border shadow-2xl ${
-            toast.kind === "err"
-              ? "bg-rose-950/85 border-rose-400/40 text-rose-200"
-              : "bg-[#1E1A14]/90 border-[#E4B86A]/45 text-[#F3D59B]"
-          }`}
-        >
-          {toast.text}
+      {/* Preset .ini Import Modal */}
+      {parsedImport && (
+        <PresetImportModal
+          parsed={parsedImport}
+          onClose={() => setParsedImport(null)}
+          onConfirm={handleConfirmImportIni}
+        />
+      )}
+
+      {/* Preset .ini Export Modal */}
+      {showExportModal && (
+        <PresetExportModal
+          defaultName={activeTitle === "Custom" ? "Jinx Custom Preset" : activeTitle}
+          onClose={() => setShowExportModal(false)}
+          onConfirm={handleConfirmExportIni}
+        />
+      )}
+
+      {/* Top-Right Dismissible Toast Stack (never covers Dirty Bar or Play controls) */}
+      {toasts.length > 0 && (
+        <div className="fixed top-16 right-5 z-50 flex flex-col items-end gap-2 pointer-events-none max-w-sm">
+          {toasts.map((t) => (
+            <div
+              key={t.id}
+              className={`pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-xl text-[12px] font-medium backdrop-blur-xl border shadow-xl ${
+                t.kind === "err"
+                  ? "bg-rose-950/90 border-rose-400/45 text-rose-200"
+                  : "bg-[#1E1A14]/92 border-[#E4B86A]/45 text-[#F3D59B]"
+              }`}
+            >
+              <span className="leading-snug">{t.text}</span>
+              <button
+                type="button"
+                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                className="p-0.5 rounded opacity-65 hover:opacity-100 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ))}
         </div>
       )}
     </div>

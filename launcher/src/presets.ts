@@ -1,6 +1,14 @@
-import { GameSettingsIni, JinxConfig, PROFILE_PRESETS, RuntimeSettings } from "./types";
+import {
+  BUILTIN_PRESETS,
+  GameSettingsIni,
+  JinxConfig,
+  PresetVisualPayload,
+  RuntimeSettings,
+  UnifiedPreset,
+} from "./types";
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
+  consoleTarget: "series-x",
   skipToIis: true,
   movies: "intro",
   dlcUltimateEdition: false,
@@ -71,70 +79,100 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   extraEnv: {},
 };
 
-export function getProfileBaseline(profileId: string): RuntimeSettings {
-  const preset = PROFILE_PRESETS[profileId];
-  return preset
-    ? { ...DEFAULT_RUNTIME_SETTINGS, ...preset.settings }
-    : { ...DEFAULT_RUNTIME_SETTINGS };
-}
+export const DEFAULT_GAME_SETTINGS: GameSettingsIni = {
+  found: true,
+  filePath: "",
+  motionBlur: "default",
+  motionBlurScale: "default",
+  taa: "default",
+  textureDetail: "default",
+  hudPlacement: "default",
+  hudScale: "default",
+  exposure: "default",
+  gamma: "default",
+  directionalShadowQuality: "default",
+  localShadowQuality: "default",
+  globalIlluminationQuality: "default",
+  lightingQuality: "default",
+  reflectionQuality: "default",
+  mirrorQuality: "default",
+  particleQuality: "default",
+  subsurfaceScatterQuality: "default",
+  language: "default",
+  extraCvars: {},
+};
 
-export function getGameSettingsBaseline(profileId: string): GameSettingsIni {
-  const base: GameSettingsIni = {
-    found: true,
-    filePath: "",
-    motionBlur: "default",
-    motionBlurScale: "default",
-    taa: "default",
-    textureDetail: "default",
-    hudPlacement: "default",
-    hudScale: "default",
-    exposure: "default",
-    gamma: "default",
-    directionalShadowQuality: "default",
-    localShadowQuality: "default",
-    globalIlluminationQuality: "default",
-    lightingQuality: "default",
-    reflectionQuality: "default",
-    mirrorQuality: "default",
-    particleQuality: "default",
-    subsurfaceScatterQuality: "default",
-    language: "default",
-  };
-  const preset = PROFILE_PRESETS[profileId]?.gameSettings;
-  return preset ? { ...base, ...preset } : base;
-}
+export const DEFAULT_VISUAL_PAYLOAD: PresetVisualPayload = {
+  consoleTarget: "series-x",
+  rtUltra: "off",
+  rtExperimental: "off",
+  rtProbes: 32,
+  viewDistance: 1.0,
+  aniso16: true,
+  hairShadows: true,
+  weatherFix: true,
+  depthOfField: true,
+  darkEdges: true,
+  rrRtBlend: "auto",
+  gameSettings: {},
+};
 
-function normVal(v: unknown): string {
-  if (v === null || v === undefined) return "";
-  if (typeof v === "number") return Number.isInteger(v) ? String(v) : v.toFixed(2);
-  if (typeof v === "string") return v.trim().toLowerCase();
-  return String(v);
-}
+/** RuntimeSettings keys owned by Visual Presets (fork into Custom when edited). */
+export const PRESET_VISUAL_RUNTIME_KEYS: (keyof RuntimeSettings)[] = [
+  "consoleTarget",
+  "rtUltra",
+  "rtExperimental",
+  "rtProbes",
+  "viewDistance",
+  "aniso16",
+  "hairShadows",
+  "weatherFix",
+  "depthOfField",
+  "darkEdges",
+  "rrRtBlend",
+];
 
-export function isSettingDifferent<K extends keyof RuntimeSettings>(
-  current: RuntimeSettings,
-  baseline: RuntimeSettings,
-  key: K
-): boolean {
-  if (key === "extraEnv") {
-    return Object.keys(current.extraEnv ?? {}).length > 0;
-  }
-  return normVal(current[key]) !== normVal(baseline[key]);
-}
+/** Mapping between GameSettingsIni camelCase fields (preset-scoped) and settings.ini snake_case keys. */
+export const VISUAL_GAME_KEY_MAP: [keyof GameSettingsIni, string][] = [
+  ["motionBlur", "motion_blur"],
+  ["motionBlurScale", "motion_blur_scale"],
+  ["taa", "taa"],
+  ["textureDetail", "texture_detail"],
+  ["directionalShadowQuality", "directional_shadow_quality"],
+  ["localShadowQuality", "local_shadow_quality"],
+  ["globalIlluminationQuality", "global_illumination_quality"],
+  ["lightingQuality", "lighting_quality"],
+  ["reflectionQuality", "reflection_quality"],
+  ["mirrorQuality", "mirror_quality"],
+  ["particleQuality", "particle_quality"],
+  ["subsurfaceScatterQuality", "subsurface_scatter_quality"],
+];
+
+/** GameSettingsIni fields owned by PC / Rig Preferences (untouched by presets). */
+export const RIG_GAME_KEYS: (keyof GameSettingsIni)[] = [
+  "hudPlacement",
+  "hudScale",
+  "exposure",
+  "gamma",
+  "language",
+];
 
 export const TAB_SETTING_KEYS: Record<
-  "startup" | "display" | "visuals" | "input" | "memory",
+  "visuals" | "display" | "upscaling" | "startup" | "input" | "memory",
   (keyof RuntimeSettings)[]
 > = {
-  startup: [
-    "skipToIis",
-    "movies",
-    "screenOverlay",
-    "vise",
-    "firstPerson",
-    "dlcUltimateEdition",
-    "dlcViceCityPack",
-    "ownedAddons",
+  visuals: [
+    "consoleTarget",
+    "rtUltra",
+    "rtExperimental",
+    "rtProbes",
+    "viewDistance",
+    "aniso16",
+    "hairShadows",
+    "weatherFix",
+    "depthOfField",
+    "darkEdges",
+    "rrRtBlend",
   ],
   display: [
     "resolution",
@@ -149,6 +187,8 @@ export const TAB_SETTING_KEYS: Record<
     "hdrPaperWhite",
     "hdrMaxNits",
     "hdrTonemap",
+  ],
+  upscaling: [
     "upscaler",
     "upscalerMode",
     "dlssPreset",
@@ -156,7 +196,6 @@ export const TAB_SETTING_KEYS: Record<
     "textureBias",
     "rrPreset",
     "rrMode",
-    "rrRtBlend",
     "frameGen",
     "frameGenerator",
     "reflex",
@@ -167,16 +206,15 @@ export const TAB_SETTING_KEYS: Record<
     "mfgUnlocker",
     "frameWarp",
   ],
-  visuals: [
-    "rtUltra",
-    "rtExperimental",
-    "rtProbes",
-    "viewDistance",
-    "aniso16",
-    "hairShadows",
-    "weatherFix",
-    "depthOfField",
-    "darkEdges",
+  startup: [
+    "skipToIis",
+    "movies",
+    "screenOverlay",
+    "vise",
+    "firstPerson",
+    "dlcUltimateEdition",
+    "dlcViceCityPack",
+    "ownedAddons",
   ],
   input: [
     "prompts",
@@ -205,11 +243,288 @@ export const TAB_SETTING_KEYS: Record<
   ],
 };
 
-export interface TabModifiedCounts {
-  startup: number;
-  display: number;
+export function normVal(v: unknown): string {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : v.toFixed(2);
+  if (typeof v === "string") return v.trim().toLowerCase();
+  return String(v);
+}
+
+export function isSettingDifferent<K extends keyof RuntimeSettings>(
+  current: RuntimeSettings,
+  baseline: RuntimeSettings,
+  key: K
+): boolean {
+  if (key === "extraEnv") {
+    const a = current.extraEnv ?? {};
+    const b = baseline.extraEnv ?? {};
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return true;
+    return keysA.some((k) => a[k] !== b[k]);
+  }
+  return normVal(current[key]) !== normVal(baseline[key]);
+}
+
+export function getAllPresets(cfg: JinxConfig): UnifiedPreset[] {
+  const overrides = cfg.presetOverrides ?? {};
+  const renames = cfg.presetRenames ?? {};
+  const builtins: UnifiedPreset[] = BUILTIN_PRESETS.map((b) => {
+    const ov = overrides[b.id];
+    const renamed = renames[b.id];
+    return {
+      id: b.id,
+      name: renamed && renamed.trim() ? renamed.trim() : b.name,
+      tag: b.tag,
+      summary: b.summary,
+      vram: b.vram,
+      isBuiltin: true,
+      isEdited: Boolean(ov || (renamed && renamed.trim() && renamed.trim() !== b.name)),
+      visuals: ov ?? b.visuals,
+    };
+  });
+
+  const users: UnifiedPreset[] = (cfg.userPresets ?? []).map((u) => {
+    const id = u.id && u.id.trim() ? u.id : `user:${slugifyPresetId(u.name)}`;
+    const visuals: PresetVisualPayload = u.visuals
+      ? { ...DEFAULT_VISUAL_PAYLOAD, ...u.visuals, gameSettings: { ...(u.visuals.gameSettings ?? {}) } }
+      : u.settings
+        ? {
+            consoleTarget: u.settings.consoleTarget ?? "series-x",
+            rtUltra: u.settings.rtUltra ?? "off",
+            rtExperimental: u.settings.rtExperimental ?? "off",
+            rtProbes: u.settings.rtProbes ?? 32,
+            viewDistance: u.settings.viewDistance ?? 1.0,
+            aniso16: u.settings.aniso16 ?? true,
+            hairShadows: u.settings.hairShadows ?? true,
+            weatherFix: u.settings.weatherFix ?? true,
+            depthOfField: u.settings.depthOfField ?? true,
+            darkEdges: u.settings.darkEdges ?? true,
+            rrRtBlend: u.settings.rrRtBlend ?? "auto",
+            gameSettings: {},
+          }
+        : { ...DEFAULT_VISUAL_PAYLOAD };
+    return {
+      id,
+      name: u.name,
+      tag: u.tag || "USER",
+      summary: u.summary || "Custom visual & console preset.",
+      vram: u.vram || "Custom",
+      isBuiltin: false,
+      isEdited: false,
+      visuals,
+    };
+  });
+
+  const combined = [...builtins, ...users];
+  const order = cfg.presetOrder ?? [];
+  if (order.length === 0) return combined;
+  const rank = new Map(order.map((id, idx) => [id, idx]));
+  return combined.sort((a, b) => {
+    const ra = rank.has(a.id) ? rank.get(a.id)! : 9999;
+    const rb = rank.has(b.id) ? rank.get(b.id)! : 9999;
+    return ra - rb;
+  });
+}
+
+export function slugifyPresetId(name: string): string {
+  return (
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "preset"
+  );
+}
+
+export function findPresetById(cfg: JinxConfig, id: string): UnifiedPreset | undefined {
+  return getAllPresets(cfg).find((p) => p.id === id);
+}
+
+export function getPresetBaselineSettings(cfg: JinxConfig, profileId: string): RuntimeSettings {
+  const baseId = profileId === "custom" ? (cfg.customBaseProfile ?? "series-x") : profileId;
+  const preset = findPresetById(cfg, baseId);
+  if (!preset) return { ...DEFAULT_RUNTIME_SETTINGS };
+  const v = preset.visuals;
+  return {
+    ...DEFAULT_RUNTIME_SETTINGS,
+    consoleTarget: v.consoleTarget,
+    rtUltra: v.rtUltra,
+    rtExperimental: v.rtExperimental,
+    rtProbes: v.rtProbes,
+    viewDistance: v.viewDistance,
+    aniso16: v.aniso16,
+    hairShadows: v.hairShadows,
+    weatherFix: v.weatherFix,
+    depthOfField: v.depthOfField,
+    darkEdges: v.darkEdges,
+    rrRtBlend: v.rrRtBlend,
+  };
+}
+
+export function getPresetBaselineGameSettings(cfg: JinxConfig, profileId: string): GameSettingsIni {
+  const baseId = profileId === "custom" ? (cfg.customBaseProfile ?? "series-x") : profileId;
+  const preset = findPresetById(cfg, baseId);
+  const gs: GameSettingsIni = { ...DEFAULT_GAME_SETTINGS, extraCvars: {} };
+  if (!preset) return gs;
+
+  const namedSnake = new Set(VISUAL_GAME_KEY_MAP.map(([, snake]) => snake));
+  for (const [camel, snake] of VISUAL_GAME_KEY_MAP) {
+    const val = preset.visuals.gameSettings[snake];
+    if (val) {
+      (gs as unknown as Record<string, unknown>)[camel] = val;
+    }
+  }
+  for (const [k, v] of Object.entries(preset.visuals.gameSettings ?? {})) {
+    const klc = k.toLowerCase();
+    if (!namedSnake.has(klc) && v.toLowerCase() !== "default") {
+      gs.extraCvars[klc] = v;
+    }
+  }
+  return gs;
+}
+
+export function extractVisualsFromState(
+  settings: RuntimeSettings,
+  gs: GameSettingsIni
+): PresetVisualPayload {
+  const gameSettings: Record<string, string> = {};
+  for (const [camel, snake] of VISUAL_GAME_KEY_MAP) {
+    const val = String(gs[camel] ?? "default").trim();
+    if (val && val.toLowerCase() !== "default") {
+      gameSettings[snake] = val;
+    }
+  }
+  for (const [k, v] of Object.entries(gs.extraCvars ?? {})) {
+    const klc = k.trim().toLowerCase();
+    const val = v.trim();
+    if (klc && val && val.toLowerCase() !== "default") {
+      gameSettings[klc] = val;
+    }
+  }
+  return {
+    consoleTarget: settings.consoleTarget || "series-x",
+    rtUltra: settings.rtUltra,
+    rtExperimental: settings.rtExperimental,
+    rtProbes: settings.rtProbes,
+    viewDistance: settings.viewDistance,
+    aniso16: settings.aniso16,
+    hairShadows: settings.hairShadows,
+    weatherFix: settings.weatherFix,
+    depthOfField: settings.depthOfField,
+    darkEdges: settings.darkEdges,
+    rrRtBlend: settings.rrRtBlend,
+    gameSettings,
+  };
+}
+
+/**
+ * Applies ONLY visual & console target settings to RuntimeSettings and GameSettingsIni.
+ * Leaves ALL PC / Rig Preferences (resolution, fpsCap, upscaler, frameGen, HDR, DLC, input, audio, perf, HUD) untouched!
+ * Returns the new runtime settings, new game settings, and list of old extra cvar keys that should be reset to `default`.
+ */
+export function applyVisualsToState(
+  currentSettings: RuntimeSettings,
+  currentGs: GameSettingsIni,
+  visuals: PresetVisualPayload
+): {
+  nextSettings: RuntimeSettings;
+  nextGs: GameSettingsIni;
+  resetExtraKeys: string[];
+} {
+  const nextSettings: RuntimeSettings = {
+    ...currentSettings,
+    consoleTarget: visuals.consoleTarget || "series-x",
+    rtUltra: visuals.rtUltra ?? "off",
+    rtExperimental: visuals.rtExperimental ?? "off",
+    rtProbes: visuals.rtProbes ?? 32,
+    viewDistance: visuals.viewDistance ?? 1.0,
+    aniso16: visuals.aniso16 ?? true,
+    hairShadows: visuals.hairShadows ?? true,
+    weatherFix: visuals.weatherFix ?? true,
+    depthOfField: visuals.depthOfField ?? true,
+    darkEdges: visuals.darkEdges ?? true,
+    rrRtBlend: visuals.rrRtBlend ?? "auto",
+  };
+
+  const nextGs: GameSettingsIni = {
+    ...currentGs,
+    extraCvars: {},
+  };
+
+  const namedSnake = new Set(VISUAL_GAME_KEY_MAP.map(([, snake]) => snake));
+  for (const [camel, snake] of VISUAL_GAME_KEY_MAP) {
+    const val = visuals.gameSettings?.[snake];
+    (nextGs as unknown as Record<string, unknown>)[camel] = val && val.trim() ? val.trim() : "default";
+  }
+
+  for (const [k, v] of Object.entries(visuals.gameSettings ?? {})) {
+    const klc = k.trim().toLowerCase();
+    if (!namedSnake.has(klc) && v && v.trim().toLowerCase() !== "default") {
+      nextGs.extraCvars[klc] = v.trim();
+    }
+  }
+
+  const prevExtraKeys = Object.keys(currentGs.extraCvars ?? {});
+  const resetExtraKeys = prevExtraKeys.filter((k) => !(k in nextGs.extraCvars));
+
+  return { nextSettings, nextGs, resetExtraKeys };
+}
+
+export interface DirtyDiffSummary {
+  visualCount: number;
+  rigCount: number;
+  total: number;
+}
+
+export function computeDirtyDiff(
+  draftSettings: RuntimeSettings,
+  savedSettings: RuntimeSettings,
+  draftGs: GameSettingsIni,
+  savedGs: GameSettingsIni
+): DirtyDiffSummary {
+  let visualCount = 0;
+  let rigCount = 0;
+
+  const visualSet = new Set<keyof RuntimeSettings>(PRESET_VISUAL_RUNTIME_KEYS);
+  for (const key of Object.keys(DEFAULT_RUNTIME_SETTINGS) as (keyof RuntimeSettings)[]) {
+    if (isSettingDifferent(draftSettings, savedSettings, key)) {
+      if (visualSet.has(key)) visualCount++;
+      else rigCount++;
+    }
+  }
+
+  for (const [camel] of VISUAL_GAME_KEY_MAP) {
+    if (normVal(draftGs[camel]) !== normVal(savedGs[camel])) {
+      visualCount++;
+    }
+  }
+
+  const allExtraKeys = new Set([
+    ...Object.keys(draftGs.extraCvars ?? {}),
+    ...Object.keys(savedGs.extraCvars ?? {}),
+  ]);
+  for (const k of allExtraKeys) {
+    if (normVal(draftGs.extraCvars?.[k] ?? "default") !== normVal(savedGs.extraCvars?.[k] ?? "default")) {
+      visualCount++;
+    }
+  }
+
+  for (const key of RIG_GAME_KEYS) {
+    if (normVal(draftGs[key]) !== normVal(savedGs[key])) {
+      rigCount++;
+    }
+  }
+
+  return { visualCount, rigCount, total: visualCount + rigCount };
+}
+
+export interface SectionModifiedCounts {
   visuals: number;
   ingame: number;
+  display: number;
+  upscaling: number;
+  startup: number;
   input: number;
   keybinds: number;
   memory: number;
@@ -218,25 +533,48 @@ export interface TabModifiedCounts {
 
 export function computeModifiedCounts(
   cfg: JinxConfig,
-  ingameModified: number
-): TabModifiedCounts {
-  const base = getProfileBaseline(cfg.activeProfile);
-  const count = (keys: (keyof RuntimeSettings)[]) =>
-    keys.filter((k) => isSettingDifferent(cfg.settings, base, k)).length;
+  draftSettings: RuntimeSettings,
+  draftGs: GameSettingsIni
+): SectionModifiedCounts {
+  const baseSettings = getPresetBaselineSettings(cfg, cfg.activeProfile);
+  const baseGs = getPresetBaselineGameSettings(cfg, cfg.activeProfile);
 
-  const startup = count(TAB_SETTING_KEYS.startup);
-  const display = count(TAB_SETTING_KEYS.display);
+  const count = (keys: (keyof RuntimeSettings)[]) =>
+    keys.filter((k) => isSettingDifferent(draftSettings, baseSettings, k)).length;
+
+  let ingame = 0;
+  for (const [camel] of VISUAL_GAME_KEY_MAP) {
+    if (normVal(draftGs[camel]) !== normVal(baseGs[camel])) ingame++;
+  }
+  for (const k of RIG_GAME_KEYS) {
+    if (normVal(draftGs[k]) !== normVal(baseGs[k])) ingame++;
+  }
+  const extraKeys = new Set([
+    ...Object.keys(draftGs.extraCvars ?? {}),
+    ...Object.keys(baseGs.extraCvars ?? {}),
+  ]);
+  for (const k of extraKeys) {
+    if (normVal(draftGs.extraCvars?.[k] ?? "default") !== normVal(baseGs.extraCvars?.[k] ?? "default")) {
+      ingame++;
+    }
+  }
+
   const visuals = count(TAB_SETTING_KEYS.visuals);
+  const display = count(TAB_SETTING_KEYS.display);
+  const upscaling = count(TAB_SETTING_KEYS.upscaling);
+  const startup = count(TAB_SETTING_KEYS.startup);
   const input = count(TAB_SETTING_KEYS.input);
   const memory = count(TAB_SETTING_KEYS.memory);
+
   return {
-    startup,
-    display,
     visuals,
-    ingame: ingameModified,
+    ingame,
+    display,
+    upscaling,
+    startup,
     input,
     keybinds: 0,
     memory,
-    total: startup + display + visuals + ingameModified + input + memory,
+    total: visuals + ingame + display + upscaling + startup + input + memory,
   };
 }

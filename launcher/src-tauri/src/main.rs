@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tauri::Manager;
 
 mod features;
+mod presets_io;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -35,6 +36,9 @@ struct LauncherCache {
     runtime_size_bytes: u64,
     runtime_sha256_short: String,
     cache_size_mb: f64,
+    window_width: Option<u32>,
+    window_height: Option<u32>,
+    window_maximized: bool,
 }
 
 fn launcher_cache_path() -> PathBuf {
@@ -198,89 +202,92 @@ fn de_rt_experimental<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuntimeSettings {
+    // Console Target (Preset-scoped)
+    pub console_target: String,
     // Startup, Movies & DLC
-    skip_to_iis: bool,
-    movies: String,
-    dlc_ultimate_edition: bool,
-    dlc_vice_city_pack: bool,
-    owned_addons: String,
-    screen_overlay: bool,
-    vise: bool,
-    first_person: bool,
+    pub skip_to_iis: bool,
+    pub movies: String,
+    pub dlc_ultimate_edition: bool,
+    pub dlc_vice_city_pack: bool,
+    pub owned_addons: String,
+    pub screen_overlay: bool,
+    pub vise: bool,
+    pub first_person: bool,
     // Display & Upscaling
-    resolution: String,
-    monitor: String,
-    display_mode: String,
-    fps_cap: String,
+    pub resolution: String,
+    pub monitor: String,
+    pub display_mode: String,
+    pub fps_cap: String,
     #[serde(deserialize_with = "de_vsync")]
-    vsync: String,
-    no_tearing: String,
-    background_fps: String,
-    borderless: bool,
-    upscaler: String,
-    upscaler_mode: String,
-    upscaler_sharpening: String,
-    texture_bias: String,
-    dlss_preset: String,
-    rr_mode: String,
-    rr_preset: String,
-    rr_rt_blend: String,
-    streamline: bool,
+    pub vsync: String,
+    pub no_tearing: String,
+    pub background_fps: String,
+    pub borderless: bool,
+    pub upscaler: String,
+    pub upscaler_mode: String,
+    pub upscaler_sharpening: String,
+    pub texture_bias: String,
+    pub dlss_preset: String,
+    pub rr_mode: String,
+    pub rr_preset: String,
+    pub rr_rt_blend: String,
+    pub streamline: bool,
     #[serde(deserialize_with = "de_frame_gen")]
-    frame_gen: String,
-    frame_generator: String,
-    fg_hudless: String,
-    fg_target: String,
-    fg_min_fps: String,
-    mfg_unlocker: bool,
-    reflex: String,
-    frame_warp: bool,
-    reflex2: String,
-    hdr: bool,
-    hdr_auto: bool,
-    hdr_paper_white: u32,
-    hdr_max_nits: String,
-    hdr_tonemap: String,
+    pub frame_gen: String,
+    pub frame_generator: String,
+    pub fg_hudless: String,
+    pub fg_target: String,
+    pub fg_min_fps: String,
+    pub mfg_unlocker: bool,
+    pub reflex: String,
+    pub frame_warp: bool,
+    pub reflex2: String,
+    pub hdr: bool,
+    pub hdr_auto: bool,
+    pub hdr_paper_white: u32,
+    pub hdr_max_nits: String,
+    pub hdr_tonemap: String,
     // RT & Visuals
     #[serde(deserialize_with = "de_rt_ultra")]
-    rt_ultra: String,
+    pub rt_ultra: String,
     #[serde(deserialize_with = "de_rt_experimental")]
-    rt_experimental: String,
-    rt_probes: u32,
-    view_distance: f32,
-    aniso_16: bool,
-    hair_shadows: bool,
-    weather_fix: bool,
-    depth_of_field: bool,
-    dark_edges: bool,
+    pub rt_experimental: String,
+    pub rt_probes: u32,
+    pub view_distance: f32,
+    pub aniso_16: bool,
+    pub hair_shadows: bool,
+    pub weather_fix: bool,
+    pub depth_of_field: bool,
+    pub dark_edges: bool,
     // Input, Audio & DualSense
-    prompts: String,
-    darner_mouse: bool,
-    mouse_confine: bool,
-    ds_triggers: bool,
-    ds_haptics: bool,
-    ds_haptics_gain: u32,
-    ds_lightbar: String,
-    ds_trigger_strength: String,
-    ds_trigger_rumble: String,
-    audio_buffer: String,
-    audio_priority: bool,
-    audio_reverb: bool,
+    pub prompts: String,
+    pub darner_mouse: bool,
+    pub mouse_confine: bool,
+    pub ds_triggers: bool,
+    pub ds_haptics: bool,
+    pub ds_haptics_gain: u32,
+    pub ds_lightbar: String,
+    pub ds_trigger_strength: String,
+    pub ds_trigger_rumble: String,
+    pub audio_buffer: String,
+    pub audio_priority: bool,
+    pub audio_reverb: bool,
     // Performance, Shader Compile, Budgets & Env
-    compile_threads: String,
-    cpu_cores: String,
-    pipeline_wait: String,
-    vram_limit: String,
-    nvapi_cvv: bool,
-    gpu_debug: bool,
-    stream_budget_mb: Option<u32>,
-    card_budget_mb: Option<u32>,
-    extra_env: BTreeMap<String, String>,
+    pub compile_threads: String,
+    pub cpu_cores: String,
+    pub pipeline_wait: String,
+    pub vram_limit: String,
+    pub nvapi_cvv: bool,
+    pub gpu_debug: bool,
+    pub stream_budget_mb: Option<u32>,
+    pub card_budget_mb: Option<u32>,
+    pub extra_env: BTreeMap<String, String>,
 }
 
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            console_target: "series-x".into(),
             skip_to_iis: true,
             movies: "intro".into(),
             dlc_ultimate_edition: false,
@@ -300,7 +307,7 @@ impl Default for RuntimeSettings {
             upscaler: "default".into(),
             upscaler_mode: "default".into(),
             upscaler_sharpening: "default".into(),
-            texture_bias: "0".into(),
+            texture_bias: "auto".into(),
             dlss_preset: "default".into(),
             rr_mode: "default".into(),
             rr_preset: "default".into(),
@@ -355,11 +362,69 @@ impl Default for RuntimeSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
+pub struct PresetVisualPayload {
+    pub console_target: String,
+    pub rt_ultra: String,
+    pub rt_experimental: String,
+    pub rt_probes: u32,
+    pub view_distance: f32,
+    pub aniso_16: bool,
+    pub hair_shadows: bool,
+    pub weather_fix: bool,
+    pub depth_of_field: bool,
+    pub dark_edges: bool,
+    pub rr_rt_blend: String,
+    pub game_settings: BTreeMap<String, String>,
+}
+
+impl Default for PresetVisualPayload {
+    fn default() -> Self {
+        Self {
+            console_target: "series-x".into(),
+            rt_ultra: "off".into(),
+            rt_experimental: "off".into(),
+            rt_probes: 32,
+            view_distance: 1.0,
+            aniso_16: true,
+            hair_shadows: true,
+            weather_fix: true,
+            depth_of_field: true,
+            dark_edges: true,
+            rr_rt_blend: "auto".into(),
+            game_settings: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct UserPreset {
+    pub id: String,
     pub name: String,
-    pub active_profile: String,
-    pub settings: RuntimeSettings,
+    pub tag: String,
+    pub summary: String,
+    pub vram: String,
+    pub visuals: PresetVisualPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<RuntimeSettings>,
+}
+
+impl Default for UserPreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "Custom Preset".into(),
+            tag: "USER".into(),
+            summary: "Custom visual & console preset.".into(),
+            vram: "Custom".into(),
+            visuals: PresetVisualPayload::default(),
+            active_profile: None,
+            settings: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -368,10 +433,15 @@ pub struct JinxConfig {
     pub game_dir: String,
     pub runtime_dir: String,
     pub active_profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_base_profile: Option<String>,
     pub auto_exit_on_launch: bool,
     pub hero_image_path: String,
     pub settings: RuntimeSettings,
     pub user_presets: Vec<UserPreset>,
+    pub preset_overrides: BTreeMap<String, PresetVisualPayload>,
+    pub preset_order: Vec<String>,
+    pub preset_renames: BTreeMap<String, String>,
 }
 
 impl Default for JinxConfig {
@@ -380,10 +450,14 @@ impl Default for JinxConfig {
             game_dir: detect_default_game_dir().unwrap_or_default(),
             runtime_dir: detect_default_runtime_dir().unwrap_or_default(),
             active_profile: "series-x".into(),
+            custom_base_profile: None,
             auto_exit_on_launch: true,
             hero_image_path: String::new(),
             settings: RuntimeSettings::default(),
             user_presets: Vec::new(),
+            preset_overrides: BTreeMap::new(),
+            preset_order: Vec::new(),
+            preset_renames: BTreeMap::new(),
         }
     }
 }
@@ -651,7 +725,8 @@ async fn get_status(cfg: JinxConfig) -> SystemStatus {
 
         let (cpu_name, gpu_name) = cached_hardware_names().clone();
 
-        // Persist fast-startup cache beside jinx-launcher.exe
+        // Persist fast-startup cache beside jinx-launcher.exe (preserving window geometry)
+        let prev = load_disk_cache();
         save_disk_cache(&LauncherCache {
             cpu_name: cpu_name.clone(),
             gpu_name: gpu_name.clone(),
@@ -662,6 +737,9 @@ async fn get_status(cfg: JinxConfig) -> SystemStatus {
             runtime_size_bytes,
             runtime_sha256_short: runtime_sha256_short.clone(),
             cache_size_mb,
+            window_width: prev.window_width,
+            window_height: prev.window_height,
+            window_maximized: prev.window_maximized,
         });
 
         SystemStatus {
@@ -764,8 +842,8 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         features::rotate_play_logs(root_dir);
     }
 
-    let console_arg = match cfg.active_profile.as_str() {
-        "series-s" | "low-end-6gb" => "series-s",
+    let console_arg = match cfg.settings.console_target.as_str() {
+        "series-s" | "s" => "series-s",
         _ => "series-x",
     };
 
@@ -1155,11 +1233,16 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
 async fn run_nv_profile(cfg: JinxConfig, mb: u32) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let exe = resolve_runtime_exe(&cfg).ok_or("Runtime executable not found.")?;
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("jinx.exe")
+            .replace('\'', "''");
         let exe_str = exe.to_string_lossy().replace('\'', "''");
         let script = format!(
             r#"$ErrorActionPreference='Stop'
 $tmp = Join-Path $env:TEMP ('jinx-nv-' + [guid]::NewGuid().ToString('N') + '.txt')
-$inner = "& '{exe_str}' nv-profile --mb {mb} *> '$tmp'; exit `$LASTEXITCODE"
+$inner = "& '{exe_str}' nv-profile --mb {mb} --exe '{exe_name}' *> '$tmp'; exit `$LASTEXITCODE"
 $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
 try {{
   $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-EncodedCommand',$enc) -Verb RunAs -WindowStyle Hidden -Wait -PassThru
@@ -1464,6 +1547,28 @@ fn runtime_bin_dir(cfg: &JinxConfig) -> Result<PathBuf, String> {
 #[tauri::command]
 fn get_runtime_components(cfg: JinxConfig) -> Vec<RuntimeComponent> {
     let bin = Path::new(&cfg.runtime_dir).join("bin");
+    let dlss_dir = bin.join("dlss");
+    let dlss_files = ["nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"];
+    let dlss_present = dlss_files.iter().filter(|f| dlss_dir.join(f).is_file()).count();
+
+    let sl_dir = bin.join("streamline");
+    let sl_files = [
+        "sl.interposer.dll",
+        "sl.common.dll",
+        "sl.dlss.dll",
+        "sl.dlss_g.dll",
+        "sl.pcl.dll",
+        "sl.reflex.dll",
+        "nvngx_dlss.dll",
+        "nvngx_dlssg.dll",
+    ];
+    let sl_present = sl_files.iter().filter(|f| sl_dir.join(f).is_file()).count();
+
+    let mfg_installed = bin.join("version.dll").is_file()
+        || bin.join("MFGUnlocker.dll").is_file()
+        || bin.join("winmm.dll").is_file()
+        || bin.join("mfg").join("winmm.dll").is_file();
+
     vec![
         RuntimeComponent {
             id: "d3d12".into(),
@@ -1483,19 +1588,27 @@ fn get_runtime_components(cfg: JinxConfig) -> Vec<RuntimeComponent> {
         },
         RuntimeComponent {
             id: "dlss".into(),
-            name: "NVIDIA DLSS".into(),
+            name: "NVIDIA DLSS Suite (SR + RR + FG)".into(),
             required: false,
-            installed: bin.join("dlss").join("nvngx_dlss.dll").is_file(),
-            source_label: "NVIDIA/DLSS".into(),
-            detail: "bin\\dlss\\nvngx_dlss.dll".into(),
+            installed: dlss_present == dlss_files.len(),
+            source_label: "NVIDIA/DLSS + Streamline".into(),
+            detail: format!("bin\\dlss\\ ({dlss_present}/3: dlss, dlssd, dlssg)"),
         },
         RuntimeComponent {
             id: "streamline".into(),
-            name: "NVIDIA Streamline SDK".into(),
+            name: "NVIDIA Streamline SDK (Full)".into(),
             required: false,
-            installed: bin.join("streamline").join("sl.interposer.dll").is_file(),
+            installed: sl_present == sl_files.len(),
             source_label: "NVIDIA-RTX/Streamline".into(),
-            detail: "bin\\streamline\\sl.interposer.dll".into(),
+            detail: format!("bin\\streamline\\ ({sl_present}/8 plugins + NGX)"),
+        },
+        RuntimeComponent {
+            id: "mfg_unlocker".into(),
+            name: "MFG Unlocker (3x–6x Frame Gen)".into(),
+            required: false,
+            installed: mfg_installed,
+            source_label: "dashdogy/MFG-Unlocker".into(),
+            detail: "bin\\version.dll (auto-loads beside jinx.exe)".into(),
         },
         RuntimeComponent {
             id: "fsr".into(),
@@ -1548,10 +1661,33 @@ try {{
             ),
             "dlss" => format!(
                 r#"$ErrorActionPreference='Stop'
-$dst = Join-Path '{bin_str}' 'dlss'
-New-Item -ItemType Directory -Path $dst -Force | Out-Null
-Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
-Write-Output 'Installed official NVIDIA nvngx_dlss.dll -> bin\dlss\'"#
+$tmp = Join-Path $env:TEMP ('jinx-dlss-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $dst = Join-Path '{bin_str}' 'dlss'
+  $sl = Join-Path '{bin_str}' 'streamline'
+  New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
+  try {{ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlssd.dll' -OutFile (Join-Path $dst 'nvngx_dlssd.dll') }} catch {{}}
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
+  $asset = $rel.assets | Where-Object {{ $_.name -match 'streamline-sdk-.*\.zip$' }} | Select-Object -First 1
+  if ($asset) {{
+    $zip = Join-Path $tmp $asset.name
+    Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+    Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+    $dlssg = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'nvngx_dlssg.dll' -Recurse | Select-Object -First 1
+    if ($dlssg) {{ Copy-Item $dlssg.FullName (Join-Path $dst 'nvngx_dlssg.dll') -Force }}
+    if (-not (Test-Path (Join-Path $dst 'nvngx_dlssd.dll'))) {{
+      $dlssd = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'nvngx_dlssd.dll' -Recurse | Select-Object -First 1
+      if ($dlssd) {{ Copy-Item $dlssd.FullName (Join-Path $dst 'nvngx_dlssd.dll') -Force }}
+    }}
+  }}
+  if (Test-Path $sl) {{
+    if (Test-Path (Join-Path $dst 'nvngx_dlss.dll')) {{ Copy-Item (Join-Path $dst 'nvngx_dlss.dll') (Join-Path $sl 'nvngx_dlss.dll') -Force }}
+    if (Test-Path (Join-Path $dst 'nvngx_dlssg.dll')) {{ Copy-Item (Join-Path $dst 'nvngx_dlssg.dll') (Join-Path $sl 'nvngx_dlssg.dll') -Force }}
+  }}
+  Write-Output 'Installed NVIDIA DLSS Suite (dlss, dlssd, dlssg) -> bin\dlss\'
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
             ),
             "streamline" => format!(
                 r#"$ErrorActionPreference='Stop'
@@ -1565,11 +1701,50 @@ try {{
   Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
   Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
   $dst = Join-Path '{bin_str}' 'streamline'
+  $dlssDst = Join-Path '{bin_str}' 'dlss'
   New-Item -ItemType Directory -Path $dst -Force | Out-Null
+  New-Item -ItemType Directory -Path $dlssDst -Force | Out-Null
+  $want = @('sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll')
   $x64 = Get-ChildItem (Join-Path $tmp 'ex') -Directory -Recurse | Where-Object {{ $_.FullName -match 'bin\\x64$' }} | Select-Object -First 1
-  if (-not $x64) {{ throw 'bin\x64 directory not found inside Streamline archive.' }}
-  Get-ChildItem $x64.FullName -Filter '*.dll' | Copy-Item -Destination $dst -Force
-  Write-Output ('Installed ' + $asset.name + ' -> bin\streamline\')
+  if ($x64) {{
+    Get-ChildItem $x64.FullName -Filter '*.dll' | Where-Object {{ $want -contains $_.Name.ToLower() }} | Copy-Item -Destination $dst -Force
+  }}
+  foreach ($w in $want) {{
+    if (-not (Test-Path (Join-Path $dst $w))) {{
+      $found = Get-ChildItem (Join-Path $tmp 'ex') -Filter $w -Recurse | Select-Object -First 1
+      if ($found) {{ Copy-Item $found.FullName (Join-Path $dst $w) -Force }}
+    }}
+  }}
+  if (-not (Test-Path (Join-Path $dst 'nvngx_dlss.dll'))) {{
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
+  }}
+  if (Test-Path (Join-Path $dst 'nvngx_dlssg.dll')) {{
+    Copy-Item (Join-Path $dst 'nvngx_dlssg.dll') (Join-Path $dlssDst 'nvngx_dlssg.dll') -Force
+  }}
+  Write-Output ('Installed full ' + $asset.name + ' -> bin\streamline\')
+}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
+            ),
+            "mfg_unlocker" => format!(
+                r#"$ErrorActionPreference='Stop'
+$tmp = Join-Path $env:TEMP ('jinx-mfg-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+try {{
+  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/dashdogy/MFG-Unlocker/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
+  $asset = $rel.assets | Where-Object {{ $_.name -match 'MFGUnlocker.*\.zip$' }} | Select-Object -First 1
+  if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\.zip$' }} | Select-Object -First 1 }}
+  if (-not $asset) {{ throw 'MFG-Unlocker release zip not found.' }}
+  $zip = Join-Path $tmp $asset.name
+  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
+  $dll = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'MFGUnlocker.dll' -Recurse | Select-Object -First 1
+  if (-not $dll) {{ throw 'MFGUnlocker.dll missing in release archive.' }}
+  $target = Join-Path '{bin_str}' 'version.dll'
+  $backup = Join-Path '{bin_str}' 'version.dll.original'
+  if ((Test-Path $target) -and (-not (Test-Path $backup))) {{
+    Copy-Item $target $backup -Force
+  }}
+  Copy-Item $dll.FullName $target -Force
+  Write-Output ('Installed ' + $asset.name + ' -> bin\version.dll')
 }} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
             ),
             "fsr" => format!(
@@ -1707,6 +1882,10 @@ fn main() {
             features::list_monitors,
             features::load_game_settings,
             features::save_game_settings,
+            presets_io::sync_from_settings_ini,
+            presets_io::pick_preset_ini_file,
+            presets_io::parse_preset_ini,
+            presets_io::export_preset_ini,
             features::load_controls_ini,
             features::save_controls_ini,
             open_folder,
