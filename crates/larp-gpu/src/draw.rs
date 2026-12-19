@@ -752,6 +752,13 @@ pub(crate) mod hostcalls {
 struct HostFixed {
     list: u64,
     targets: Option<(Vec<(usize, crate::descriptor::RtvRecord)>, Option<(usize, crate::descriptor::RtvRecord)>)>,
+    /// `LARP_FLAT_NATIVE`: flat table GPU VAs produced by `native_lists`.
+    flat_native: Vec<(u8, u64)>,
+    /// `LARP_FLAT_NATIVE`: table locations in the native words buffer `(slot, at, len, kind)`.
+    native_lies: Vec<(u8, u32, u32, u8)>,
+    native_version: u32,
+    native_used: bool,
+    flat_check: Vec<(u8, Vec<u32>, Vec<u32>, u8)>,
 }
 
 impl HostFixed {
@@ -1190,7 +1197,8 @@ impl Memo {
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        // Buffer changes only with `LARP_BUFFER_SEQ_ISOLATE=1`.
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -1566,6 +1574,7 @@ struct Built {
     layout: u64,
     records: Vec<Option<[u64; 4]>>,
     port: Vec<u32>,
+    native: Option<([u64; 4], crate::port::Placed)>,
     ported: bool,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -1639,6 +1648,8 @@ struct SlotTable {
     described: Described,
     used: bool,
     built: Box<Built>,
+    native: Option<(u64, crate::port::Placed)>,
+    by_place: Vec<u32>,
 }
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
@@ -1660,7 +1671,8 @@ impl Built {
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
-        self.port.clear();
+        reuse_built_vec(&mut self.port);
+        self.native = None;
         self.ported = false;
         self.owed = 0;
         self.gpu = 0;
@@ -1682,6 +1694,7 @@ impl Built {
 
 impl SlotTable {
     fn reuse(&mut self) {
+        self.native = None;
         if std::mem::take(&mut self.used) {
             self.built.reuse();
         }
@@ -1692,6 +1705,58 @@ impl SlotTable {
         self.described = Described::None;
         self.used = false;
         self.built.reuse();
+        self.native = None;
+    }
+
+    fn placed_taken(&self, plan: &crate::pipeline::host::TablePlan) -> bool {
+        use crate::port::HEAD;
+        let port = &self.built.port;
+        let by_place: &[u32] = match port.get(..HEAD) {
+            Some(head) if u64::from(head[0]) | u64::from(head[1]) << 32 == self.table => {
+                let (len, bytes) = (head[4].max(1) as usize, head[5] as usize);
+                match port.get(HEAD + len..HEAD + len + bytes) {
+                    Some(by_place) => by_place,
+                    None => &self.by_place,
+                }
+            }
+            _ => &self.by_place,
+        };
+        if self.native.is_some_and(|(_, p)| p.bytes as usize != by_place.len()) {
+            crate::port::bump(&crate::port::TAKEN_AT[1]);
+            return true;
+        }
+        let reads = Reads { named: &plan.named, bits: &plan.named_bits, picks: &plan.halves };
+        let mut any = false;
+        for &k in by_place {
+            let taken = plan.every_slot || plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            if taken && reads.has(k) {
+                any = true;
+                if let Described::Transient(layout) = self.described {
+                    crate::port::take(layout, false, k);
+                }
+            }
+        }
+        any
+    }
+
+    fn placed(&mut self, words: &[u32]) {
+        use crate::port::HEAD;
+        self.by_place.clear();
+        if let Some(head) = words.get(..HEAD)
+            && head[8] != 0
+        {
+            let (len, bytes) = (head[4].max(1) as usize, head[5] as usize);
+            if let Some(by_place) = words.get(HEAD + len..HEAD + len + bytes) {
+                self.by_place.extend_from_slice(by_place);
+            }
+        }
+        self.native = match words.get(..crate::port::HEAD) {
+            Some(head) if head[8] != 0 => Some((
+                u64::from(head[2]) | u64::from(head[3]) << 32,
+                crate::port::Placed { version: head[8] - 1, at: 0, len: head[4].max(1), bytes: head[5] },
+            )),
+            _ => None,
+        };
     }
 }
 
@@ -2346,6 +2411,38 @@ fn stage_card_cbv(
 ) -> Option<u64> {
     let zero = if bytes < reach { Some(&zero_cb()?.0) } else { None };
     list.stage_promoted_cbv(buffer, offset, bytes, reach, zero)
+}
+
+/// `LARP_FLAT_MEMO`: per-thread per-list cache of flat table scratch copies keyed by `(version, at, len)`.
+struct FlatMemo {
+    list: u64,
+    kept: [(u32, u32, u32, u64); 256],
+}
+
+thread_local! {
+    static FLAT_MEMO: std::cell::RefCell<FlatMemo> = const { std::cell::RefCell::new(FlatMemo { list: 0, kept: [(0, 0, 0, 0); 256] }) };
+}
+
+#[inline]
+fn flat_memo_place(at: u32) -> usize {
+    (at.wrapping_mul(0x9E37_79B1) >> 24) as usize
+}
+
+fn flat_memo_get(list: u64, version: u32, at: u32, len: u32) -> Option<u64> {
+    FLAT_MEMO.with_borrow(|m| {
+        let k = m.kept[flat_memo_place(at)];
+        (m.list == list && k.3 != 0 && (k.0, k.1, k.2) == (version, at, len)).then_some(k.3)
+    })
+}
+
+fn flat_memo_put(list: u64, version: u32, at: u32, len: u32, gpu: u64) {
+    FLAT_MEMO.with_borrow_mut(|m| {
+        if m.list != list {
+            m.list = list;
+            m.kept = [(0, 0, 0, 0); 256];
+        }
+        m.kept[flat_memo_place(at)] = (version, at, len, gpu);
+    });
 }
 
 #[inline]
@@ -4166,6 +4263,7 @@ impl State {
             {
                 at.built.port.clear();
                 at.built.port.extend_from_slice(&words);
+                at.placed(&words);
             }
             self.scratch.port = words;
         }
@@ -4183,6 +4281,26 @@ impl State {
         {
             at.built.port.clear();
             at.built.port.extend_from_slice(words);
+            at.placed(words);
+        }
+    }
+
+    pub(crate) fn port_words(&mut self, compute: bool, slot: u32, words: &[u32], live: &std::sync::Mutex<crate::descriptor::stage::Live>) {
+        use crate::port::HEAD;
+        let Some(at) = self.table_slots[usize::from(compute)].get_mut(slot as usize) else { return };
+        let Some(head) = words.get(..HEAD) else { return };
+        let table = u64::from(head[0]) | u64::from(head[1]) << 32;
+        let len = HEAD + head[4].max(1) as usize + head[5] as usize + head[6] as usize;
+        if at.table != table || at.built.made || !matches!(at.described, Described::Transient(_)) || words.len() < len {
+            return;
+        }
+        at.built.port.clear();
+        at.built.port.extend_from_slice(&words[..len]);
+        at.placed(&words[..len]);
+        let mut theirs = live.lock().unwrap_or_else(|e| e.into_inner());
+        if theirs.serial() != 0 && (self.live.serial() == 0 || self.live.serial() > theirs.serial()) {
+            std::mem::swap(&mut self.live, &mut *theirs);
+            theirs.end();
         }
     }
 
@@ -4201,11 +4319,13 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
             at.built.port.clear();
             at.built.ported = false;
+            at.native = None;
             changed = true;
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
             at.built.port.clear();
             at.built.ported = false;
+            at.native = None;
             changed = true;
         }
         let roots = self.roots(compute);
@@ -4858,7 +4978,7 @@ impl State {
         let _rec = SampledSub::enter(3);
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -5264,6 +5384,7 @@ impl State {
             flat_vas.clear();
             table_ats.clear();
             promo_vas.clear();
+            self.fixed.native_used = false;
             let list_view = if plan.lists {
                 match self.table_lists(list, t, plan, compute, &mut made, &mut flat_vas, &mut table_ats) {
                     Some(view) => view,
@@ -5303,7 +5424,12 @@ impl State {
                 let fast_use_at = self.promo_fast_use_at.0;
                 let mut ok = true;
                 for &(cbv, param) in &stage.promo_cbvs {
-                    let Some((va, delta)) = self.resolve_promo_cbv(list, compute, &table_ats, cbv, param, wide, fast_use_at) else {
+                    let resolved = if self.fixed.native_used {
+                        self.resolve_promo_native(list, compute, cbv, param, wide)
+                    } else {
+                        self.resolve_promo_cbv(list, compute, &table_ats, cbv, param, wide, fast_use_at)
+                    };
+                    let Some((va, delta)) = resolved else {
                         ok = false;
                         break;
                     };
@@ -7862,6 +7988,422 @@ impl State {
         }
     }
 
+    fn resolve_promo_native(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        cbv: larp_shader::emit::PromoCbv,
+        param: u32,
+        wide_window: bool,
+    ) -> Option<(u64, u32)> {
+        let zero = || zero_cb().map(|&(_, va)| (va, 0u32));
+        if cbv.reg >= 8 || cbv.max_bytes == 0 || cbv.max_bytes > larp_shader::emit::PROMO_CBV_MAX_BYTES {
+            return None;
+        }
+        let Some(&(_, at, len, _)) = self.fixed.native_lies.iter().find(|l| l.0 == cbv.table_slot) else {
+            return zero();
+        };
+        let k = u32::from(cbv.entry_idx);
+        if k >= len {
+            return zero();
+        }
+        let heap = crate::descriptor::heap(self.heaps[0] as crate::object::This);
+        let host = heap.host()?;
+        let mirror = host.words_copy(self.fixed.native_version as usize)?;
+        // SAFETY: a dword of the copy within the table's words.
+        let word = unsafe { mirror.add((at + k) as usize).read() };
+        if word == host.title_null() {
+            return zero();
+        }
+        let reach = promoted_reach(cbv.max_bytes);
+        if (word & larp_shader::emit::CONSTANTS_IN_HEAP) != 0 {
+            let units = word & 0x0FFF_FFFF;
+            let (card_va, width, len) = card_geometry()?;
+            let offset = u64::from(units) * PROMO_ROW;
+            if heap_promotion_fits(offset, cbv.max_bytes, len, width) {
+                let (va, delta) = if wide_window {
+                    let current_va = self.sent.current_cbv(compute, param);
+                    promoted_window_va(card_va, offset, reach, width, current_va)
+                } else {
+                    promoted_va(card_va + offset)
+                };
+                if u64::from(delta) * PROMO_ROW + reach <= ZERO_CB_BYTES {
+                    return Some((va, delta));
+                }
+            }
+            let raw_end = len.min(larp_shader::emit::CONSTANTS_REACH);
+            let raw = raw_end.checked_sub(offset)?;
+            let bytes = cbv_copy_bytes(offset, reach, raw, width)?;
+            let (buffer, card_title_start, _) = crate::heapfeed::card_buffer()?;
+            let va = stage_card_cbv(list, &buffer, offset, bytes, reach)?;
+            if let Some(title_addr) = card_title_start.checked_add(offset)
+                && let Some(shadow) = crate::heapfeed::copy_holding(title_addr, bytes)
+            {
+                list.note_card_read(shadow, title_addr, bytes);
+            }
+            return Some((va, 0));
+        }
+        let (va, bytes) = crate::port::once_va(word)?;
+        (reach <= bytes).then_some((va, 0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_lists(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        (heap_key, staged_here, now): (usize, bool, Counts),
+        (plan, packed_shifts): (&crate::pipeline::host::Plan, bool),
+        compute: bool,
+        made: &mut Vec<(u8, u32)>,
+    ) -> Result<(D3D12_GPU_DESCRIPTOR_HANDLE, u32), usize> {
+        let flat = !plan.flat_tables.is_empty();
+        let flat_ok = flat && crate::port::flat_native() != 0;
+        let promo = !plan.promo_cbvs.is_empty();
+        let promo_ok = promo && crate::port::flat_native() == 1;
+        if (!plan.needs_t252 && !flat_ok && !promo_ok) || (flat && !flat_ok) || (promo && !promo_ok) || (!packed_shifts && !crate::port::unpacked_native()) {
+            for (k, why) in [!plan.needs_t252, flat, !plan.promo_cbvs.is_empty(), !packed_shifts].into_iter().enumerate() {
+                if why {
+                    crate::port::bump(&crate::port::REFUSED[k]);
+                }
+            }
+            return Err(1);
+        }
+        let mut lie: [(u8, u32, u32, u8); 8] = [(u8::MAX, 0, 0, 0); 8];
+        let mut lies = 0usize;
+        let mut note_lie = |slot: u8, at: u32, len: u32, kind: u8| {
+            if lies < lie.len() {
+                lie[lies] = (slot, at, len, kind);
+                lies += 1;
+            }
+        };
+        let heap0 = self.heaps[0] as u64;
+        let takes_slots = |p: &crate::pipeline::host::TablePlan| p.every_slot || p.slot_bits.iter().any(|&w| w != 0);
+        let mut version = None;
+        for table_plan in &plan.tables {
+            let slot = usize::from(table_plan.slot);
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(slot) else { continue };
+            if heap.index(table).is_none() {
+                continue;
+            }
+            if !table_plan.indexed.is_empty() || table_plan.halves.last().is_some_and(|&k| k >= LIST_MOST) {
+                let why = if !table_plan.indexed.is_empty() { 0 } else { 2 };
+                crate::port::bump(&crate::port::BESIDE[why]);
+                return Err(4);
+            }
+            if !table_plan.half_dwords.is_empty() {
+                if !half_twins(heap, &self.live, table, &table_plan.half_dwords).is_empty() {
+                    crate::port::bump(&crate::port::BESIDE[1]);
+                    return Err(4);
+                }
+                crate::port::bump(&crate::port::PAST[0]);
+            }
+            let s = self.table_slots[usize::from(compute)].get(slot).filter(|s| s.table == table);
+            if let Some((with, p)) = s.and_then(|s| s.native)
+                && with == heap0
+            {
+                if *version.get_or_insert(p.version) != p.version {
+                    return Err(7);
+                }
+                if p.bytes != 0 && takes_slots(table_plan) && s.is_none_or(|s| s.placed_taken(table_plan)) {
+                    crate::port::bump(&crate::port::TAKEN_AT[0]);
+                    return Err(3);
+                }
+            }
+        }
+        let Some(version) = version.or_else(|| crate::port::version().map(|v| v as u32)) else { return Err(8) };
+        let Some((_, view, _)) = host.words(version as usize, heap.count()) else { return Err(8) };
+        let start = made.len();
+        for table_plan in &plan.tables {
+            let slot = table_plan.slot;
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                continue;
+            };
+            let Some(first) = heap.index(table) else { continue };
+            let reach = (table_plan.named.len() as u32).max(table_plan.halves.last().map_or(0, |&k| k + 1));
+            let s = self.table_slots[usize::from(compute)].get(usize::from(slot)).filter(|s| s.table == table);
+            let described = s.map_or(Described::None, |s| s.described);
+            if let Some((with, p)) = s.and_then(|s| s.native)
+                && with == heap0
+            {
+                if reach > p.len {
+                    made.truncate(start);
+                    crate::port::bump(&crate::port::PAST[1]);
+                    return Err(4);
+                }
+                made.push((slot, first * 32));
+                note_lie(slot, first, p.len, 0);
+                continue;
+            }
+            if let Described::Persistent(i) = described
+                && crate::port::shared_on()
+                && let Some(p) = crate::port::persistent_placed(list, &self.live, heap, host, heap0, table, i, version)
+            {
+                if p.bytes != 0 && takes_slots(table_plan) {
+                    made.truncate(start);
+                    crate::port::bump(&crate::port::TAKEN_AT[1]);
+                    return Err(3);
+                }
+                if reach > p.len {
+                    made.truncate(start);
+                    crate::port::bump(&crate::port::BESIDE[3]);
+                    return Err(4);
+                }
+                made.push((slot, p.at * 32));
+                note_lie(slot, p.at, p.len, 1);
+                continue;
+            }
+            let at = match described {
+                Described::None => {
+                    made.truncate(start);
+                    return Err(5);
+                }
+                Described::Transient(_) => At::Slot(slot),
+                Described::Persistent(i) => At::Persistent(i),
+            };
+            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks: &table_plan.halves };
+            let standing = crate::port::on() && matches!(at, At::Slot(_)) && {
+                let b = self.built_ref(compute, at);
+                b.made
+                    && b.owed == 0
+                    && b.counts == now
+                    && b.part == self.part
+                    && b.list == list.id()
+                    && b.live == self.live.serial()
+                    && b.heap == heap_key
+                    && b.writes == 0
+                    && b.found.is_empty()
+                    && b.port.is_empty()
+            };
+            if !standing {
+                if crate::port::counts_on() {
+                    let why = if !crate::port::on() { 0 } else if !matches!(at, At::Slot(_)) { 1 } else {
+                        let b = self.built_ref(compute, at);
+                        if !b.made { 2 } else if b.owed != 0 { 3 }
+                        else if b.counts != now { 4 } else if b.part != self.part { 5 } else if b.list != list.id() { 6 }
+                        else if b.live != self.live.serial() { 7 } else if b.heap != heap_key { 8 } else if b.writes != 0 { 9 }
+                        else if !b.found.is_empty() { 10 } else { 11 }
+                    };
+                    crate::port::PROBE2[8 + why].fetch_add(1, Ordering::Relaxed);
+                }
+                let lent = self.lent.take().unwrap_or_default();
+                let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+                let stood = self.stand(
+                    list,
+                    host,
+                    heap,
+                    heap_key,
+                    staged_here,
+                    (table, first, described),
+                    now,
+                    reads,
+                    slot,
+                    &plan.promo_cbvs,
+                    0,
+                    plan.needs_t252,
+                    &mut built,
+                    single_read_stand(),
+                );
+                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                if stood.is_none() {
+                    made.truncate(start);
+                    return Err(6);
+                }
+            }
+            let built = self.built_mut(compute, at);
+            let takes = |k: u32| {
+                (table_plan.every_slot || table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)) && reads.has(k)
+            };
+            let viewed = takes_slots(table_plan) && built.bytes.iter().any(|&k| takes(u32::from(k)));
+            if reach as usize > built.words.len() {
+                made.truncate(start);
+                crate::port::bump(&crate::port::BESIDE[4]);
+                return Err(4);
+            }
+            let key = [built.chunk as u64, built.offset, built.list, built.live];
+            let placed = match built.native {
+                _ if viewed => {
+                    let mut words = built.words.clone();
+                    let mut left = 0;
+                    let mut all = true;
+                    for &k in built.bytes.iter() {
+                        let k = u32::from(k);
+                        if !takes(k) {
+                            left += 1;
+                            continue;
+                        }
+                        if let Described::Transient(layout) = described {
+                            crate::port::take(layout, false, k);
+                        }
+                        // SAFETY: an entry of the table in the view heap, 32 bytes (the list was built of it).
+                        let r = unsafe { ((table + u64::from(k) * 32) as *const [u64; 4]).read_unaligned() };
+                        let view = match crate::descriptor::stage::fast(&r, false, false) {
+                            Some(crate::descriptor::stage::Fast::Bytes(a, len)) => crate::port::bytes_once(host, &r, a, len),
+                            _ => None,
+                        };
+                        match (view, words.get_mut(k as usize)) {
+                            (Some(view), Some(word)) => *word = view,
+                            _ => all = false,
+                        }
+                    }
+                    if !all {
+                        made.truncate(start);
+                        crate::port::bump(&crate::port::BESIDE[5]);
+                        return Err(3);
+                    }
+                    crate::port::bump(&crate::port::PAST[1]);
+                    crate::port::spare(heap, host, &words, left, version)
+                }
+                Some((was, p)) if was == key && p.version == version => Some(p),
+                _ => {
+                    let p = crate::port::spare(heap, host, &built.words, built.bytes.len() as u32, version);
+                    built.native = p.map(|p| (key, p));
+                    p
+                }
+            };
+            let Some(p) = placed else {
+                made.truncate(start);
+                return Err(6);
+            };
+            made.push((slot, p.at * 32));
+            note_lie(slot, p.at, p.len, 2);
+        }
+        if made.len() == start {
+            return Err(8);
+        }
+        if !packed_shifts {
+            let shifted = match host.words_copy(version as usize) {
+                None => true,
+                Some(mirror) => made[start..].iter().any(|m| match lie[..lies].iter().find(|l| l.0 == m.0) {
+                    None => true,
+                    // SAFETY: the table's words in the copy of the version's words.
+                    Some(&(_, at, len, _)) => has_packed_shift(unsafe { std::slice::from_raw_parts(mirror.add(at as usize), len as usize) }),
+                }),
+            };
+            if shifted {
+                made.truncate(start);
+                crate::port::bump(&crate::port::REFUSED[3]);
+                return Err(1);
+            }
+        }
+        if flat_ok {
+            let Some(mirror) = host.words_copy(version as usize) else {
+                made.truncate(start);
+                return Err(8);
+            };
+            self.fixed.flat_native.clear();
+            for &(slot, _) in &plan.flat_tables {
+                let Some(&(_, at, len, kind)) = lie[..lies].iter().find(|l| l.0 == slot) else {
+                    if made[start..].iter().any(|m| m.0 == slot) {
+                        made.truncate(start);
+                        self.fixed.flat_native.clear();
+                        return Err(8);
+                    }
+                    continue;
+                };
+                // SAFETY: `len` dwords at `at` of the copy, which has a dword for every slot and the spare ones.
+                let from = unsafe { std::slice::from_raw_parts(mirror.add(at as usize), len.max(1) as usize) };
+                if crate::port::flat_native() == 2 {
+                    let n = len.max(1) as usize;
+                    let card = host.words(version as usize, heap.count()).map(|(w, _, _)| unsafe { std::slice::from_raw_parts(w.add(at as usize), n) }.to_vec());
+                    let bucket = match n { 0..=16 => 0, 17..=64 => 1, 65..=256 => 2, 257..=1024 => 3, _ => 4 };
+                    crate::port::FLAT_SIZES[usize::from(kind) * 5 + bucket].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::port::FLAT_SIZES[15 + usize::from(kind)].fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                    if card.as_deref().is_some_and(|c| c != from) {
+                        crate::port::FLAT_SIZES[18].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    self.fixed.flat_check.push((slot, from.to_vec(), card.unwrap_or_default(), kind));
+                    continue;
+                }
+                let lies_at = (kind != 0)
+                    .then(|| host.words_gpu(version as usize))
+                    .flatten()
+                    .map(|base| base + u64::from(at) * 4)
+                    .filter(|va| va.is_multiple_of(PROMO_ALIGN));
+                let gpu = match lies_at {
+                    Some(va) => {
+                        crate::port::bump(&crate::port::FLAT[3]);
+                        va
+                    }
+                    None => {
+                        let memo = crate::port::flat_memo();
+                        let kept = if memo { flat_memo_get(list.id(), version, at, len) } else { None };
+                        match kept {
+                            Some(gpu) => {
+                                crate::port::bump(&crate::port::FLAT_MEMO[0]);
+                                gpu
+                            }
+                            None => {
+                                let Some((_, _, gpu, _)) = self.put_tail(list, heap_key, host, from, FLAT_CBV_BYTES, false) else {
+                                    made.truncate(start);
+                                    self.fixed.flat_native.clear();
+                                    return Err(6);
+                                };
+                                crate::port::bump(&crate::port::FLAT[0]);
+                                if memo {
+                                    flat_memo_put(list.id(), version, at, len, gpu);
+                                }
+                                gpu
+                            }
+                        }
+                    }
+                };
+                self.fixed.flat_native.push((slot, gpu));
+            }
+            if crate::port::flat_native() == 2 {
+                made.truncate(start);
+                return Err(1);
+            }
+        }
+        self.fixed.native_lies.clear();
+        self.fixed.native_lies.extend_from_slice(&lie[..lies]);
+        self.fixed.native_version = version;
+        if promo_ok {
+            let Some(mirror) = host.words_copy(version as usize) else {
+                made.truncate(start);
+                return Err(8);
+            };
+            for cbv in &plan.promo_cbvs {
+                let ok = match lie[..lies].iter().find(|l| l.0 == cbv.table_slot) {
+                    None => true,
+                    Some(&(_, _, len, _)) if u32::from(cbv.entry_idx) >= len => true,
+                    Some(&(_, at, _, _)) => {
+                        // SAFETY: a dword of the copy within the table's words.
+                        let word = unsafe { mirror.add(at as usize + usize::from(cbv.entry_idx)).read() };
+                        let ok = word == host.title_null()
+                            || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0
+                            || crate::port::once_va(word).is_some_and(|(_, bytes)| promoted_reach(cbv.max_bytes) <= bytes);
+                        if !ok {
+                            let why = usize::from(crate::port::once_va(word).is_some());
+                            crate::port::bump(&crate::port::PROMO_WHY[why]);
+                        }
+                        ok
+                    }
+                };
+                if !ok {
+                    crate::port::bump(&crate::port::REFUSED[2]);
+                    made.truncate(start);
+                    self.fixed.flat_native.clear();
+                    return Err(1);
+                }
+            }
+        }
+        for table_plan in &plan.tables {
+            let slot = table_plan.slot;
+            if let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot))
+                && heap.index(table).is_none()
+            {
+                for u in &table_plan.used {
+                    if !self.past_host(u, compute) {
+                        self.table_entry(list, u, compute);
+                    }
+                }
+            }
+        }
+        Ok((host.gpu_handle(view), version))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn table_lists(
         &mut self,
@@ -7957,6 +8499,26 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        // `LARP_TABLE_NATIVE`: every view table of the stage read where the title put it.
+        let mut checked = None;
+        if crate::port::native() != 0 {
+            let mut theirs = Vec::new();
+            let check = crate::port::native() == 2;
+            self.fixed.flat_check.clear();
+            match self.native_lists(list, heap, host, (heap_key, staged_here, now), (plan, t.packed_shifts), compute, if check { &mut theirs } else { &mut *made }) {
+                Ok((_, version)) if check => {
+                    crate::port::stage_bound(0);
+                    checked = Some((theirs, version));
+                }
+                Ok((view, _)) => {
+                    crate::port::stage_bound(0);
+                    self.fixed.native_used = true;
+                    flat_vas.extend(self.fixed.flat_native.drain(..));
+                    return Some(Some(view));
+                }
+                Err(why) => crate::port::stage_bound(why),
+            }
+        }
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -8307,6 +8869,29 @@ impl State {
                     return None;
                 }
             };
+            if let Some((theirs, version)) = checked.take()
+                && let Some((native, _, slots)) = host.words(version as usize, heap.count())
+            {
+                for (slot, at) in theirs {
+                    let Some(p) = starts.iter().find(|p| p.slot == slot) else {
+                        crate::port::compared(slot, compute, u32::MAX, 0, 0);
+                        continue;
+                    };
+                    let old: &[u32] = match p.source {
+                        Source::Table(table) => &self.built_ref(compute, table).words,
+                        Source::Own(start) => &words[start..start + p.len],
+                    };
+                    let persistent = matches!(p.source, Source::Table(At::Persistent(_)));
+                    for (k, &word) in old.iter().enumerate() {
+                        if (at / 32) as usize + k >= (slots + crate::port::SPARE) as usize {
+                            break;
+                        }
+                        // SAFETY: the words of this table in the version it was placed in, within its dwords.
+                        let theirs = unsafe { native.add((at / 32) as usize + k).read() };
+                        crate::port::compared(slot, compute, k as u32 | u32::from(persistent) << 31, word, theirs);
+                    }
+                }
+            }
             Some(host.gpu_handle(view))
         } else {
             None
@@ -8314,6 +8899,31 @@ impl State {
         if !lone {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
             if has_flat {
+                if !self.fixed.flat_check.is_empty() {
+                    for (slot, mine, card, kind) in std::mem::take(&mut self.fixed.flat_check) {
+                        if let Some(p) = starts.iter().find(|p| p.slot == slot) {
+                            let theirs: &[u32] = match p.source {
+                                Source::Table(table) => &self.built_ref(compute, table).words,
+                                Source::Own(start) => &words[start..start + p.len],
+                            };
+                            let n = theirs.len().min(mine.len());
+                            let other = (0..n).filter(|&k| theirs[k] != mine[k]).count() + theirs.len().abs_diff(mine.len()).min(1);
+                            crate::port::FLAT[1].fetch_add(n as u64, Ordering::Relaxed);
+                            crate::port::FLAT[2].fetch_add(other as u64, Ordering::Relaxed);
+                            let card_other = (0..n.min(card.len())).filter(|&k| theirs[k] != card[k]).count();
+                            if other != 0 {
+                                crate::port::FLAT_SIZES[19 + usize::from(kind)].fetch_add(1, Ordering::Relaxed);
+                                if card_other == 0 {
+                                    crate::port::FLAT_SIZES[22].fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            if other != 0 && crate::port::FLAT_SIZES[23].fetch_add(1, Ordering::Relaxed) < 12 {
+                                let own = matches!(p.source, Source::Own(_));
+                                tracing::warn!(slot, kind, own, len = theirs.len(), mine_len = mine.len(), card_other, theirs = ?&theirs[..theirs.len().min(12)], mine = ?&mine[..mine.len().min(12)], card = ?&card[..card.len().min(12)], "flat native (check): the copy's words differ from the walk's");
+                            }
+                        }
+                    }
+                }
                 for &(slot, _) in &plan.flat_tables {
                     if let Some(p) = starts.iter().find(|p| p.slot == slot) {
                         if p.gpu != 0 && p.gpu.is_multiple_of(PROMO_ALIGN) && p.room >= FLAT_CBV_BYTES {
@@ -8595,6 +9205,10 @@ impl State {
                 }
                 hash
             });
+            if crate::port::native() == 2 {
+                crate::port::walked_build(matches!(described, Described::Persistent(_)), from_before);
+            }
+            let plain_on = crate::descriptor::stage::plain_on();
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -8663,13 +9277,67 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let (entry, promo_upd) = match bytes_word(list, host, input, &mut self.fed_held_list) {
-                    Some(word) => {
-                        built.bytes.push(slot);
-                        (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, PromoUpdate::Clear)
+                let once_ok = !promo_here;
+                let fast = match &record {
+                    Some(r) if plain_on => {
+                        use crate::descriptor::stage::Fast;
+                        match crate::descriptor::stage::fast(r, staged_here, entry_kind(e) == ResourceType::Uav) {
+                            Some(Fast::Bytes(at, len)) => host
+                                .heap_view(at, len)
+                                .filter(|_| crate::heapfeed::made_holding(at, u64::from(len)))
+                                .map(|units| (larp_shader::emit::BYTES_IN_HEAP | units, Own::Place, true, PromoUpdate::Clear))
+                                .or_else(|| {
+                                    crate::port::bytes_once(host, r, at, len).filter(|_| once_ok).map(|index| {
+                                        built.ported = true;
+                                        (index, Own::None, false, PromoUpdate::Clear)
+                                    })
+                                }),
+                            Some(Fast::Slot(index, texture)) => {
+                                Some((if texture { index } else { pack_table_word(index, host) }, Own::None, false, PromoUpdate::Clear))
+                            }
+                            Some(Fast::Framed(index)) => Some((pack_table_word(index, host), Own::None, false, PromoUpdate::Clear)),
+                            Some(Fast::Constants(address, size)) => {
+                                if crate::heapfeed::holds(address, u64::from(size)) {
+                                    host.heap_view(address, size)
+                                        .filter(|_| crate::heapfeed::made_holding(address, u64::from(size)))
+                                        .map(|units| (larp_shader::emit::CONSTANTS_IN_HEAP | units, Own::Place, false, PromoUpdate::Clear))
+                                } else if once_ok {
+                                    crate::port::constants_once(host, address, size).map(|index| {
+                                        built.ported = true;
+                                        (index, Own::None, false, PromoUpdate::Clear)
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                            Some(Fast::NoConstants) => {
+                                host.null_raw().map(|index| (index, Own::None, false, PromoUpdate::Set(BuiltPromo::Zero)))
+                            }
+                            None if staged_here && once_ok && entry_kind(e) != ResourceType::Uav => {
+                                crate::port::placed_once(host, r).map(|index| {
+                                    built.ported = true;
+                                    (index, Own::None, false, PromoUpdate::Clear)
+                                })
+                            }
+                            None => None,
+                        }
                     }
-                    None => {
-                        self.list_entry(list, input, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, min_reach(k), ScratchCbvMemo::None)?
+                    _ => None,
+                };
+                let (entry, promo_upd) = if let Some((word, own, bytes, promo)) = fast {
+                    if bytes {
+                        built.bytes.push(slot);
+                    }
+                    (Entry { word, owed: false, lasts: Lasts::List, own }, promo)
+                } else {
+                    match bytes_word(list, host, input, &mut self.fed_held_list) {
+                        Some(word) => {
+                            built.bytes.push(slot);
+                            (Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }, PromoUpdate::Clear)
+                        }
+                        None => {
+                            self.list_entry(list, input, host, heap_key, staged_here, entry_kind(e), reads.has(k), kept, min_reach(k), ScratchCbvMemo::None)?
+                        }
                     }
                 };
                 match promo_upd {
