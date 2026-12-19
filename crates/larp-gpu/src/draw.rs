@@ -4071,6 +4071,10 @@ impl State {
     /// and a slot nothing described asks again at its next bind (the
     /// persistent tables are read once the title has made them).
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
+        self.set_table_with(compute, slot, handle, crate::tablefill::noted(handle));
+    }
+
+    pub(crate) fn set_table_with(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
         let ci = usize::from(compute);
         let slots = &mut self.table_slots[ci];
         let s = slot as usize;
@@ -4080,7 +4084,7 @@ impl State {
         let at = &mut slots[s];
         at.used = true;
         let mut changed = false;
-        if let Some(layout) = crate::tablefill::noted(handle) {
+        if let Some(layout) = noted {
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
