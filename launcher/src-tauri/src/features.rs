@@ -64,6 +64,7 @@ pub struct GameSettingsIni {
     pub particle_quality: String,
     pub subsurface_scatter_quality: String,
     pub language: String,
+    pub extra_cvars: BTreeMap<String, String>,
 }
 
 impl Default for GameSettingsIni {
@@ -88,6 +89,7 @@ impl Default for GameSettingsIni {
             particle_quality: "default".into(),
             subsurface_scatter_quality: "default".into(),
             language: "default".into(),
+            extra_cvars: BTreeMap::new(),
         }
     }
 }
@@ -401,18 +403,26 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
         let mut nv_shader_heap_mb: Option<u32> = None;
         let mut nv_shader_heap_status = "Not checked".to_owned();
         if let Some(exe) = resolve_runtime_exe(&cfg) {
+            let exe_name = exe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("jinx.exe")
+                .to_ascii_lowercase();
             if let Ok(out) = hidden_cmd(&exe).arg("nv-profile").output() {
-                let text = format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                let lower = text.to_ascii_lowercase();
-                if lower.contains("no nvidia") || lower.contains("not nvidia") {
+                let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+                let combined = format!("{stdout}\n{stderr}");
+                if combined.contains("no nvidia") || combined.contains("not nvidia") {
                     nv_shader_heap_status = "N/A (Non-NVIDIA)".into();
                 } else {
-                    // Parse first "<N> mib" or "<N> mb"
-                    for token_pair in lower.split_whitespace().collect::<Vec<_>>().windows(2) {
+                    // Prefer the line specifically matching the active executable (e.g. "jinx.exe:")
+                    let prefix = format!("{exe_name}:");
+                    let target_line = stdout
+                        .lines()
+                        .find(|l| l.trim_start().starts_with(&prefix))
+                        .or_else(|| stdout.lines().find(|l| l.contains("mib") || l.contains("mb")))
+                        .unwrap_or(&combined);
+                    for token_pair in target_line.split_whitespace().collect::<Vec<_>>().windows(2) {
                         if matches!(token_pair[1].trim_matches(|c: char| !c.is_alphanumeric()), "mib" | "mb") {
                             if let Ok(mb) = token_pair[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>() {
                                 nv_shader_heap_mb = Some(mb);
@@ -421,9 +431,9 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
                         }
                     }
                     nv_shader_heap_status = match nv_shader_heap_mb {
-                        Some(mb) if mb >= 1024 => format!("{mb} MiB (Healthy)"),
-                        Some(mb) => format!("{mb} MiB (Below 1024 MiB — click Fix Shader Heap)"),
-                        None => "Driver default (~512 MiB)".into(),
+                        Some(mb) if mb >= 1024 => format!("{exe_name} · {mb} MiB (Healthy)"),
+                        Some(mb) => format!("{exe_name} · {mb} MiB (Below 1024 MiB)"),
+                        None => format!("{exe_name} · Driver default (~512 MiB)"),
                     };
                 }
             }
@@ -538,7 +548,7 @@ pub fn resolve_monitor_resolution(monitor: &str) -> Option<String> {
 // Pack 3: In-Game Graphics Settings (data\*\settings.ini comment-preserving sync)
 // ---------------------------------------------------------------------------
 
-fn find_game_settings_ini(runtime_dir: &str) -> PathBuf {
+pub(crate) fn find_game_settings_ini(runtime_dir: &str) -> PathBuf {
     let data = Path::new(runtime_dir).join("data");
     if let Ok(entries) = fs::read_dir(&data) {
         for entry in entries.flatten() {
@@ -641,7 +651,11 @@ pub fn load_game_settings(cfg: JinxConfig) -> GameSettingsIni {
 }
 
 #[tauri::command]
-pub fn save_game_settings(cfg: JinxConfig, settings: GameSettingsIni) -> Result<String, String> {
+pub fn save_game_settings(
+    cfg: JinxConfig,
+    settings: GameSettingsIni,
+    reset_extra_keys: Option<Vec<String>>,
+) -> Result<String, String> {
     let path = find_game_settings_ini(&cfg.runtime_dir);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create settings dir: {e}"))?;
@@ -697,6 +711,10 @@ pub fn save_game_settings(cfg: JinxConfig, settings: GameSettingsIni) -> Result<
     }
 
     fs::write(&path, lines.join("\r\n") + "\r\n").map_err(|e| format!("write settings.ini: {e}"))?;
+    let resets = reset_extra_keys.unwrap_or_default();
+    if !settings.extra_cvars.is_empty() || !resets.is_empty() {
+        crate::presets_io::write_extra_cvars_to_ini(&cfg.runtime_dir, &settings.extra_cvars, &resets)?;
+    }
     Ok(format!("Saved in-game settings to {}", path.display()))
 }
 

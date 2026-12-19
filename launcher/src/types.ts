@@ -1,5 +1,7 @@
 export interface RuntimeSettings {
-  // Startup, Movies & DLC
+  // Console Target (Preset-scoped)
+  consoleTarget: string;
+  // Startup, Movies & DLC (PC / Rig)
   skipToIis: boolean;
   movies: string;
   dlcUltimateEdition: boolean;
@@ -8,7 +10,7 @@ export interface RuntimeSettings {
   screenOverlay: boolean;
   vise: boolean;
   firstPerson: boolean;
-  // Display & Upscaling
+  // Display & Upscaling (PC / Rig, except rrRtBlend which is Preset-scoped)
   resolution: string;
   monitor: string;
   displayMode: string;
@@ -39,7 +41,7 @@ export interface RuntimeSettings {
   hdrPaperWhite: number;
   hdrMaxNits: string;
   hdrTonemap: string;
-  // RT & Visuals
+  // RT & Visuals (Preset-scoped)
   rtUltra: string;
   rtExperimental: string;
   rtProbes: number;
@@ -49,7 +51,7 @@ export interface RuntimeSettings {
   weatherFix: boolean;
   depthOfField: boolean;
   darkEdges: boolean;
-  // Input, Audio & DualSense
+  // Input, Audio & DualSense (PC / Rig)
   prompts: string;
   darnerMouse: boolean;
   mouseConfine: boolean;
@@ -62,7 +64,7 @@ export interface RuntimeSettings {
   audioBuffer: string;
   audioPriority: boolean;
   audioReverb: boolean;
-  // Performance, Shader Compile, Budgets & Env
+  // Performance, Shader Compile, Budgets & Env (PC / Rig)
   compileThreads: string;
   cpuCores: string;
   pipelineWait: string;
@@ -74,20 +76,45 @@ export interface RuntimeSettings {
   extraEnv: Record<string, string>;
 }
 
+export interface PresetVisualPayload {
+  consoleTarget: string;
+  rtUltra: string;
+  rtExperimental: string;
+  rtProbes: number;
+  viewDistance: number;
+  aniso16: boolean;
+  hairShadows: boolean;
+  weatherFix: boolean;
+  depthOfField: boolean;
+  darkEdges: boolean;
+  rrRtBlend: string;
+  gameSettings: Record<string, string>;
+}
+
 export interface UserPreset {
+  id: string;
   name: string;
-  activeProfile: string;
-  settings: RuntimeSettings;
+  tag: string;
+  summary: string;
+  vram: string;
+  visuals: PresetVisualPayload;
+  // Legacy fields kept optional for backwards-compatible migration
+  activeProfile?: string;
+  settings?: RuntimeSettings;
 }
 
 export interface JinxConfig {
   gameDir: string;
   runtimeDir: string;
   activeProfile: string;
+  customBaseProfile?: string | null;
   autoExitOnLaunch: boolean;
   heroImagePath: string;
   settings: RuntimeSettings;
   userPresets: UserPreset[];
+  presetOverrides: Record<string, PresetVisualPayload>;
+  presetOrder?: string[];
+  presetRenames?: Record<string, string>;
 }
 
 export interface ScreenshotEntry {
@@ -137,6 +164,25 @@ export interface GameSettingsIni {
   particleQuality: string;
   subsurfaceScatterQuality: string;
   language: string;
+  extraCvars: Record<string, string>;
+}
+
+export interface SyncFromIniResult {
+  found: boolean;
+  filePath: string;
+  runtimePatch: Record<string, string | boolean | number>;
+  gameSettings: GameSettingsIni;
+}
+
+export interface ParsedIniPreset {
+  suggestedName: string;
+  filePath: string;
+  visuals: PresetVisualPayload;
+  rigSettings: Record<string, string | boolean | number>;
+  bindings: Record<string, string>;
+  visualCvarCount: number;
+  rigSettingCount: number;
+  bindingCount: number;
 }
 
 export interface ControlsConfig {
@@ -207,247 +253,149 @@ export interface RuntimeComponent {
   detail: string;
 }
 
-export interface ProfileDef {
+export interface BuiltinPresetDef {
   id: string;
   name: string;
   tag: string;
   summary: string;
   vram: string;
+  visuals: PresetVisualPayload;
 }
 
-export const PROFILES: ProfileDef[] = [
+export interface UnifiedPreset {
+  id: string;
+  name: string;
+  tag: string;
+  summary: string;
+  vram: string;
+  isBuiltin: boolean;
+  isEdited: boolean;
+  visuals: PresetVisualPayload;
+}
+
+export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
   {
     id: "series-x",
     name: "Series X",
-    tag: "SERIES-X",
-    summary: "Balanced 4K-class console baseline with full asset streaming.",
+    tag: "SERIES-X · PS5",
+    summary: "Stock Xbox Series X & base PS5 console baseline (full parity) with full asset streaming.",
     vram: "8–12 GB",
+    visuals: {
+      consoleTarget: "series-x",
+      rtUltra: "off",
+      rtExperimental: "off",
+      rtProbes: 32,
+      viewDistance: 1.0,
+      aniso16: true,
+      hairShadows: true,
+      weatherFix: true,
+      depthOfField: true,
+      darkEdges: true,
+      rrRtBlend: "auto",
+      gameSettings: {},
+    },
   },
   {
     id: "series-s",
     name: "Series S",
     tag: "SERIES-S",
-    summary: "Lighter streaming profile tailored for tighter VRAM envelopes.",
+    summary: "Stock Xbox Series S console baseline (lighter textures, BVH, shadows, water & hair).",
     vram: "6–8 GB",
+    visuals: {
+      consoleTarget: "series-s",
+      rtUltra: "off",
+      rtExperimental: "off",
+      rtProbes: 32,
+      viewDistance: 1.0,
+      aniso16: true,
+      hairShadows: true,
+      weatherFix: true,
+      depthOfField: true,
+      darkEdges: true,
+      rrRtBlend: "auto",
+      gameSettings: {},
+    },
   },
   {
     id: "ps5-pro",
     name: "PS5 Pro",
-    tag: "HQ · RT",
-    summary: "High-fidelity target with enhanced ray tracing & draw distance.",
+    tag: "PS5 PRO · RT",
+    summary: "Accurate PS5 Pro deltas over base PS5/Series X: High GI, Ultra BVH, High RT shadows & High alpha shadows.",
     vram: "10–16 GB",
+    visuals: {
+      consoleTarget: "series-x",
+      rtUltra: "off",
+      rtExperimental: "off",
+      rtProbes: 32,
+      viewDistance: 1.0,
+      aniso16: true,
+      hairShadows: true,
+      weatherFix: true,
+      depthOfField: true,
+      darkEdges: true,
+      rrRtBlend: "auto",
+      gameSettings: {
+        global_illumination_quality: "high",
+        directional_shadow_quality: "low",
+        local_shadow_quality: "low",
+        bvh_quality: "ultra",
+        rt_directional_shadows: "high",
+        rt_local_shadows: "high",
+        rt_lod_light_shadows: "on",
+        shadow_alpha_shadow_quality: "high",
+        motion_blur_scale: "1.5",
+      },
+    },
   },
   {
     id: "low-end-6gb",
     name: "6 GB Laptop",
     tag: "6 GB SAFE",
-    summary: "Tuned for 6 GB GPUs while preserving the 50% auto-stream floor.",
+    summary: "Series S target with light RT probes while keeping full streaming crisp.",
     vram: "6 GB",
+    visuals: {
+      consoleTarget: "series-s",
+      rtUltra: "off",
+      rtExperimental: "off",
+      rtProbes: 16,
+      viewDistance: 1.0,
+      aniso16: true,
+      hairShadows: true,
+      weatherFix: true,
+      depthOfField: true,
+      darkEdges: true,
+      rrRtBlend: "auto",
+      gameSettings: {},
+    },
   },
   {
     id: "high-end-pc",
     name: "High-End PC",
     tag: "MAX",
-    summary: "Uncapped headroom for desktop 12 GB+ GPUs and high refresh rates.",
+    summary: "Maximum visual fidelity with Ultra particles, SSS, and crisp RT.",
     vram: "12 GB+",
-  },
-  {
-    id: "custom",
-    name: "Custom",
-    tag: "CUSTOM",
-    summary: "Applies your custom VRAM budgets and LARP_* environment overrides.",
-    vram: "Custom",
-  },
-];
-
-export interface ProfilePresetBundle {
-  settings: Partial<RuntimeSettings>;
-  gameSettings?: Partial<GameSettingsIni>;
-}
-
-const DEFAULT_GAME_TIERS: Partial<GameSettingsIni> = {
-  motionBlur: "default",
-  textureDetail: "default",
-  directionalShadowQuality: "default",
-  localShadowQuality: "default",
-  globalIlluminationQuality: "default",
-  lightingQuality: "default",
-  reflectionQuality: "default",
-  mirrorQuality: "default",
-  particleQuality: "default",
-  subsurfaceScatterQuality: "default",
-};
-
-export const PROFILE_PRESETS: Record<string, ProfilePresetBundle> = {
-  "series-x": {
-    settings: {
-      resolution: "2560x1440",
-      fpsCap: "60",
-      upscaler: "dlss",
-      upscalerMode: "quality",
-      dlssPreset: "k",
-      streamline: true,
-      frameGen: "2x",
-      frameGenerator: "dlss",
-      reflex: "boost",
-      vramLimit: "off",
-      rtUltra: "off",
-      rtExperimental: "off",
-      weatherFix: true,
-      hairShadows: true,
-      aniso16: true,
-      streamBudgetMb: null,
-      cardBudgetMb: null,
-    },
-    gameSettings: { ...DEFAULT_GAME_TIERS },
-  },
-  "series-s": {
-    settings: {
-      resolution: "2560x1440",
-      fpsCap: "60",
-      upscaler: "dlss",
-      upscalerMode: "balanced",
-      dlssPreset: "k",
-      streamline: true,
-      frameGen: "2x",
-      frameGenerator: "dlss",
-      reflex: "on",
-      vramLimit: "off",
-      rtUltra: "off",
-      rtExperimental: "off",
-      weatherFix: true,
-      hairShadows: true,
-      aniso16: true,
-      streamBudgetMb: null,
-      cardBudgetMb: null,
-    },
-    gameSettings: { ...DEFAULT_GAME_TIERS },
-  },
-  "ps5-pro": {
-    settings: {
-      movies: "off",
-      screenOverlay: true,
-      firstPerson: false,
-      resolution: "default",
-      monitor: "primary",
-      fpsCap: "60",
-      vsync: "default",
-      noTearing: "default",
-      backgroundFps: "default",
-      upscaler: "dlss-rr",
-      upscalerMode: "quality",
-      upscalerSharpening: "off",
-      textureBias: "default",
-      dlssPreset: "default",
-      rrMode: "quality",
-      rrPreset: "default",
-      rrRtBlend: "auto",
-      streamline: true,
-      frameGen: "default",
-      frameGenerator: "dlss",
-      fgHudless: "auto",
-      fgTarget: "off",
-      fgMinFps: "off",
-      mfgUnlocker: false,
-      reflex: "boost",
-      frameWarp: false,
-      hdr: false,
-      hdrAuto: true,
-      hdrPaperWhite: 150,
-      hdrMaxNits: "display",
-      hdrTonemap: "game",
-      rtUltra: "off",
+    visuals: {
+      consoleTarget: "series-x",
+      rtUltra: "auto",
       rtExperimental: "default",
       rtProbes: 32,
-      viewDistance: 1.0,
-      weatherFix: true,
-      hairShadows: true,
+      viewDistance: 1.15,
       aniso16: true,
-      depthOfField: false,
+      hairShadows: true,
+      weatherFix: true,
+      depthOfField: true,
       darkEdges: true,
-      prompts: "auto",
-      mouseConfine: true,
-      dsHapticsGain: 8,
-      dsLightbar: "game",
-      dsTriggerStrength: "strong",
-      dsTriggerRumble: "vibration",
-      audioBuffer: "default",
-      audioPriority: true,
-      audioReverb: true,
-      compileThreads: "default",
-      cpuCores: "fast",
-      pipelineWait: "full",
-      vramLimit: "default",
-      nvapiCvv: false,
-      gpuDebug: false,
-      streamBudgetMb: null,
-      cardBudgetMb: null,
-    },
-    gameSettings: {
-      ...DEFAULT_GAME_TIERS,
-      motionBlur: "off",
-      lightingQuality: "high",
-      particleQuality: "high",
-      subsurfaceScatterQuality: "high",
-      globalIlluminationQuality: "high",
-      reflectionQuality: "high",
-      mirrorQuality: "high",
-      directionalShadowQuality: "low",
-      localShadowQuality: "low",
+      rrRtBlend: "auto",
+      gameSettings: {
+        motion_blur: "on",
+        particle_quality: "ultra",
+        subsurface_scatter_quality: "ultra",
+        directional_shadow_quality: "medium",
+        global_illumination_quality: "high",
+        lighting_quality: "high",
+        reflection_quality: "high",
+        mirror_quality: "high",
+      },
     },
   },
-  "low-end-6gb": {
-    settings: {
-      resolution: "1920x1080",
-      fpsCap: "30",
-      upscaler: "dlss",
-      upscalerMode: "performance",
-      dlssPreset: "k",
-      streamline: true,
-      frameGen: "off",
-      frameGenerator: "dlss",
-      reflex: "on",
-      vramLimit: "off",
-      rtUltra: "off",
-      rtExperimental: "off",
-      weatherFix: true,
-      hairShadows: true,
-      aniso16: true,
-      streamBudgetMb: null,
-      cardBudgetMb: null,
-    },
-    gameSettings: { ...DEFAULT_GAME_TIERS },
-  },
-  "high-end-pc": {
-    settings: {
-      resolution: "3840x2160",
-      fpsCap: "60",
-      upscaler: "dlss-rr",
-      upscalerMode: "balanced",
-      upscalerSharpening: "0.2",
-      dlssPreset: "m",
-      rrMode: "balanced",
-      rrPreset: "default",
-      rrRtBlend: "off",
-      streamline: true,
-      frameGen: "2x",
-      frameGenerator: "dlss",
-      reflex: "boost",
-      vramLimit: "off",
-      rtUltra: "off",
-      rtExperimental: "off",
-      weatherFix: true,
-      hairShadows: true,
-      aniso16: true,
-      streamBudgetMb: null,
-      cardBudgetMb: null,
-    },
-    gameSettings: {
-      ...DEFAULT_GAME_TIERS,
-      motionBlur: "on",
-      particleQuality: "ultra",
-      subsurfaceScatterQuality: "ultra",
-      directionalShadowQuality: "medium",
-    },
-  },
-};
+];

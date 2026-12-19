@@ -1,5 +1,5 @@
-import { ReactNode } from "react";
-import { RotateCcw } from "lucide-react";
+import { ReactNode, useState } from "react";
+import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
 
 export interface ChoiceOption {
   value: string;
@@ -23,36 +23,77 @@ export function SectionCard({
   title,
   description,
   badge,
+  scope,
+  collapsible,
+  defaultCollapsed = false,
   dimmed,
   children,
 }: {
   title: string;
   description?: string;
   badge?: string;
+  scope?: "preset" | "rig";
+  collapsible?: boolean;
+  defaultCollapsed?: boolean;
   dimmed?: boolean;
   children: ReactNode;
 }) {
+  const [collapsed, setCollapsed] = useState(defaultCollapsed);
+  const isPreset = scope === "preset";
+  const accentBorder = isPreset
+    ? "border-l-[3px] border-l-[#E4B86A]"
+    : scope === "rig"
+      ? "border-l-[3px] border-l-emerald-400/75"
+      : "border-l-[3px] border-l-[#E4B86A]/60";
+
   return (
-    <div
-      className={`noir-panel rounded-2xl overflow-hidden transition-opacity ${
+    <section
+      className={`noir-panel rounded-xl overflow-hidden transition-opacity ${
         dimmed ? "opacity-65 hover:opacity-100" : ""
       }`}
     >
-      <div className="px-6 py-4 border-b border-[#F5E8D0]/[0.08] flex items-center justify-between gap-4 bg-[#14120F]/55">
-        <div>
-          <h3 className="text-[14px] font-semibold text-[#F5F1EB]">{title}</h3>
-          {description && (
-            <p className="text-[12px] text-[#A39A8E] mt-0.5">{description}</p>
+      <div
+        onClick={collapsible ? () => setCollapsed((v) => !v) : undefined}
+        className={`px-5 py-3 border-b border-[#F5E8D0]/[0.12] flex items-center justify-between gap-4 bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] ${accentBorder} ${
+          collapsible ? "cursor-pointer hover:brightness-110" : ""
+        }`}
+      >
+        <div className="min-w-0 flex items-center gap-2.5">
+          {collapsible && (
+            <span className="text-[#A39A8E] shrink-0">
+              {collapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </span>
           )}
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              {scope && (
+                <span
+                  className={`text-[9.5px] font-mono uppercase tracking-[0.16em] px-1.5 py-0.5 rounded font-semibold ${
+                    isPreset
+                      ? "bg-[#E4B86A]/18 text-[#F3D59B] border border-[#E4B86A]/35"
+                      : "bg-emerald-500/12 text-emerald-300 border border-emerald-400/25"
+                  }`}
+                >
+                  {isPreset ? "Preset" : "PC Rig"}
+                </span>
+              )}
+              <h3 className="text-[14.5px] font-semibold tracking-tight text-[#FBF7F0]">
+                {title}
+              </h3>
+            </div>
+            {description && (
+              <p className="text-[11.5px] text-[#9E9589] mt-0.5 truncate">{description}</p>
+            )}
+          </div>
         </div>
         {badge && (
-          <span className="text-[10.5px] font-mono px-2.5 py-1 rounded-full bg-[#E4B86A]/10 border border-[#E4B86A]/25 text-[#F3D59B] shrink-0">
+          <span className="text-[10px] font-mono uppercase tracking-wider px-2.5 py-1 rounded-full bg-[#0F0E0C]/80 border border-[#F5E8D0]/12 text-[#C8BFB3] shrink-0">
             {badge}
           </span>
         )}
       </div>
-      <div className="divide-y divide-[#F5E8D0]/[0.06]">{children}</div>
-    </div>
+      {!collapsed && <div className="divide-y divide-[#F5E8D0]/[0.05]">{children}</div>}
+    </section>
   );
 }
 
@@ -65,6 +106,7 @@ export function SettingRow({
   onReset,
   defaultLabel,
   dimmed,
+  stacked,
   children,
 }: {
   label: string;
@@ -75,67 +117,64 @@ export function SettingRow({
   onReset?: () => void;
   defaultLabel?: string;
   dimmed?: boolean;
+  stacked?: boolean;
   children: ReactNode;
 }) {
   return (
     <div
       title={tooltip}
-      className={`px-6 py-4 flex flex-col gap-3 transition-colors border-l-2 ${
+      className={`px-5 py-2.5 transition-colors border-l-2 ${
+        stacked
+          ? "flex flex-col gap-2"
+          : "flex items-center justify-between gap-5"
+      } ${
         isModified
-          ? "border-l-[#E4B86A] bg-[#E4B86A]/[0.04]"
+          ? "border-l-[#E4B86A] bg-[#E4B86A]/[0.045]"
           : "border-l-transparent hover:bg-[#F5E8D0]/[0.02]"
-      } ${dimmed ? "opacity-55 hover:opacity-95" : ""}`}
+      } ${dimmed ? "opacity-50 hover:opacity-95" : ""}`}
     >
-      <div className="flex items-start justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 flex-wrap">
-            <span className="text-[13.5px] font-medium text-[#F5F1EB]">
-              {label}
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-[13px] font-medium text-[#EFEAE2]">{label}</span>
+          {f10Live && (
+            <span
+              title="Two-way synced with settings.ini — live edits in-game via F10 stay in sync"
+              className="text-[9.5px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300"
+            >
+              F10
             </span>
-            {f10Live && (
-              <span
-                title="Synced to settings.ini on launch — still editable live in-game via the F10 menu"
-                className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300"
-              >
-                F10 Live
-              </span>
-            )}
-            {isModified && (
-              <span
-                title={
-                  defaultLabel
-                    ? `Changed from preset default (${defaultLabel})`
-                    : "Changed from preset default"
-                }
-                className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/18 border border-[#E4B86A]/45 text-[#F3D59B]"
-              >
-                Modified
-              </span>
-            )}
-          </div>
-          <p className="text-[12px] text-[#A39A8E] mt-0.5 leading-relaxed">
-            {description}
-          </p>
+          )}
+          {isModified && (
+            <span
+              title={
+                defaultLabel
+                  ? `Modified from default (${defaultLabel})`
+                  : "Modified from default"
+              }
+              className="w-1.5 h-1.5 rounded-full bg-[#E4B86A] shrink-0"
+            />
+          )}
         </div>
+        <p className="text-[11.5px] text-[#8E8579] leading-snug mt-0.5">{description}</p>
+      </div>
 
+      <div className={`flex items-center gap-2 ${stacked ? "w-full" : "shrink-0"}`}>
         {isModified && onReset && (
           <button
             type="button"
             onClick={onReset}
             title={
               defaultLabel
-                ? `Reset to preset default (${defaultLabel})`
-                : "Reset to preset default"
+                ? `Reset to ${defaultLabel}`
+                : "Reset to default"
             }
-            className="shrink-0 px-2.5 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#E4B86A]/30 text-[11px] text-[#F3D59B] flex items-center gap-1 cursor-pointer transition-colors"
+            className="p-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#E4B86A]/30 text-[#F3D59B] cursor-pointer transition-colors shrink-0"
           >
             <RotateCcw className="w-3 h-3" />
-            Reset
           </button>
         )}
+        {children}
       </div>
-
-      <div>{children}</div>
     </div>
   );
 }
@@ -146,63 +185,80 @@ export function ChoicePills({
   options,
   onChange,
   disabled,
+  forceSelect,
 }: {
   value: string;
   defaultValue?: string;
   options: ChoiceOption[];
   onChange: (val: string) => void;
   disabled?: boolean;
+  forceSelect?: boolean;
 }) {
   const cur = value.toLowerCase();
   const def = defaultValue?.toLowerCase();
   const selectedOpt = options.find((o) => o.value.toLowerCase() === cur);
+  const totalChars = options.reduce((acc, o) => acc + o.label.length, 0);
+  const useSegmented = !forceSelect && options.length <= 4 && totalChars <= 36;
 
-  return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap gap-1.5">
+  if (useSegmented) {
+    return (
+      <div className="inline-flex items-center rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
         {options.map((opt) => {
           const optLc = opt.value.toLowerCase();
           const selected = cur === optLc;
-          const isPresetDefault = def !== undefined && def === optLc;
-          const tip = [
-            opt.tooltip,
-            isPresetDefault ? "Preset default option" : undefined,
-          ]
-            .filter(Boolean)
-            .join(" · ");
-
+          const isDef = def !== undefined && def === optLc;
           return (
             <button
               key={opt.value}
               type="button"
               disabled={disabled}
-              title={tip || undefined}
+              title={opt.tooltip || undefined}
               onClick={() => onChange(opt.value)}
-              className={`group relative px-3 py-1.5 rounded-lg text-[12px] border transition-all flex items-center gap-1.5 disabled:opacity-40 cursor-pointer ${
+              className={`px-2.5 py-1 rounded-md text-[11.5px] transition-all flex items-center gap-1 disabled:opacity-40 cursor-pointer whitespace-nowrap ${
                 selected
-                  ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold shadow-[0_2px_12px_-3px_rgba(228,184,106,0.55)]"
-                  : isPresetDefault
-                    ? "bg-[#191612] text-[#F3D59B] border-[#E4B86A]/35 border-dashed hover:bg-[#241F19]"
-                    : "bg-[#0F0E0C] text-[#C8BFB3] border-[#F5E8D0]/10 hover:border-[#F5E8D0]/28 hover:text-[#F5F1EB] hover:bg-[#181512]"
+                  ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
+                  : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
               }`}
             >
-              {isPresetDefault && (
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    selected ? "bg-[#0B0A09]" : "bg-[#E4B86A]"
-                  }`}
-                />
+              {isDef && !selected && (
+                <span className="w-1 h-1 rounded-full bg-[#E4B86A]/80 shrink-0" />
               )}
               <span>{opt.label}</span>
             </button>
           );
         })}
       </div>
-      {selectedOpt?.tooltip && (
-        <div className="text-[11px] text-[#8E8579] pl-0.5">
-          {selectedOpt.tooltip}
-        </div>
-      )}
+    );
+  }
+
+  return (
+    <div className="relative" title={selectedOpt?.tooltip}>
+      <select
+        value={selectedOpt ? selectedOpt.value : value}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.value)}
+        className="appearance-none min-w-[185px] max-w-[240px] pl-3 pr-8 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 hover:border-[#E4B86A]/45 focus:border-[#E4B86A] focus:outline-none text-[12px] font-medium text-[#F5F1EB] cursor-pointer disabled:opacity-40 transition-colors"
+      >
+        {!selectedOpt && value && (
+          <option value={value} className="bg-[#14120F] text-[#F5F1EB]">
+            {value}
+          </option>
+        )}
+        {options.map((opt) => {
+          const isDef = def !== undefined && def === opt.value.toLowerCase();
+          return (
+            <option
+              key={opt.value}
+              value={opt.value}
+              className="bg-[#14120F] text-[#F5F1EB]"
+            >
+              {opt.label}
+              {isDef ? " •" : ""}
+            </option>
+          );
+        })}
+      </select>
+      <ChevronDown className="w-3.5 h-3.5 text-[#A39A8E] pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
     </div>
   );
 }
@@ -228,97 +284,41 @@ export function ToggleSettingRow({
 }) {
   const isModified = checked !== defaultValue;
   return (
-    <div
-      title={tooltip}
-      className={`px-6 py-4 flex items-center justify-between gap-6 transition-colors border-l-2 ${
-        isModified
-          ? "border-l-[#E4B86A] bg-[#E4B86A]/[0.04]"
-          : "border-l-transparent hover:bg-[#F5E8D0]/[0.02]"
-      } ${dimmed ? "opacity-55 hover:opacity-95" : ""}`}
+    <SettingRow
+      label={label}
+      description={description}
+      tooltip={tooltip}
+      f10Live={f10Live}
+      isModified={isModified}
+      defaultLabel={defaultValue ? "On" : "Off"}
+      onReset={() => onChange(defaultValue)}
+      dimmed={dimmed}
     >
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 flex-wrap">
-          <span className="text-[13.5px] font-medium text-[#F5F1EB]">
-            {label}
-          </span>
-          {f10Live && (
-            <span
-              title="Synced to settings.ini on launch — still editable live in-game via the F10 menu"
-              className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300"
-            >
-              F10 Live
-            </span>
-          )}
-          <span
-            title="Preset default state"
-            className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#F5E8D0]/[0.05] text-[#8E8579]"
-          >
-            Preset: {defaultValue ? "ON" : "OFF"}
-          </span>
-          {isModified && (
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/18 border border-[#E4B86A]/45 text-[#F3D59B]">
-              Modified
-            </span>
-          )}
-        </div>
-        <p className="text-[12px] text-[#A39A8E] mt-0.5 leading-relaxed">
-          {description}
-        </p>
+      <div className="inline-flex items-center rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
+        <button
+          type="button"
+          onClick={() => onChange(false)}
+          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+            !checked
+              ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+              : "text-[#A39A8E] hover:text-[#F5F1EB]"
+          }`}
+        >
+          Off
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange(true)}
+          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+            checked
+              ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+              : "text-[#A39A8E] hover:text-[#F5F1EB]"
+          }`}
+        >
+          On
+        </button>
       </div>
-
-      <div className="flex items-center gap-2.5 shrink-0">
-        {isModified && (
-          <button
-            type="button"
-            onClick={() => onChange(defaultValue)}
-            title={`Reset to preset default (${defaultValue ? "ON" : "OFF"})`}
-            className="px-2 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#E4B86A]/30 text-[11px] text-[#F3D59B] flex items-center gap-1 cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3" />
-          </button>
-        )}
-        <div className="flex items-center rounded-lg p-0.5 bg-[#0F0E0C] border border-[#F5E8D0]/12">
-          <button
-            type="button"
-            onClick={() => onChange(false)}
-            title={!defaultValue ? "Preset default" : undefined}
-            className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors flex items-center gap-1 cursor-pointer ${
-              !checked
-                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                : "text-[#A39A8E] hover:text-[#F5F1EB]"
-            }`}
-          >
-            {!defaultValue && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  !checked ? "bg-[#0B0A09]" : "bg-[#E4B86A]"
-                }`}
-              />
-            )}
-            Off
-          </button>
-          <button
-            type="button"
-            onClick={() => onChange(true)}
-            title={defaultValue ? "Preset default" : undefined}
-            className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors flex items-center gap-1 cursor-pointer ${
-              checked
-                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                : "text-[#A39A8E] hover:text-[#F5F1EB]"
-            }`}
-          >
-            {defaultValue && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full ${
-                  checked ? "bg-[#0B0A09]" : "bg-[#E4B86A]"
-                }`}
-              />
-            )}
-            On
-          </button>
-        </div>
-      </div>
-    </div>
+    </SettingRow>
   );
 }
 
@@ -355,7 +355,7 @@ export function SliderSettingRow({
       onReset={() => onChange(defaultValue)}
       dimmed={dimmed}
     >
-      <div className="flex items-center gap-4 max-w-xl">
+      <div className="flex items-center gap-3 w-[235px]">
         <input
           type="range"
           min={min}
@@ -365,11 +365,8 @@ export function SliderSettingRow({
           onChange={(e) => onChange(Number(e.target.value))}
           className="flex-1 accent-[#E4B86A] cursor-pointer"
         />
-        <span className="min-w-[82px] text-right font-mono text-[12.5px] text-[#F3D59B] px-2.5 py-1 rounded-lg bg-[#0F0E0C] border border-[#F5E8D0]/12">
+        <span className="min-w-[62px] text-right font-mono text-[12px] text-[#F3D59B] px-2 py-1 rounded-md bg-[#0C0B09] border border-[#F5E8D0]/12">
           {formatValue(value)}
-        </span>
-        <span className="text-[11px] font-mono text-[#8E8579] shrink-0">
-          Preset: {formatValue(defaultValue)}
         </span>
       </div>
     </SettingRow>
