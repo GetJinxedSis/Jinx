@@ -666,6 +666,8 @@ fn shift_only_stage_copy_reused_with_promotions() {
         .put_tail(&list, heap_key, host, &words, 0, true)
         .unwrap();
     state.table_slots[0].push(SlotTable {
+        native: None,
+        by_place: Vec::new(),
         table: address,
         described: Described::Transient(0),
         built: Box::new(Built {
@@ -1081,6 +1083,8 @@ impl<'a> Recorder<'a> {
         state.heaps[0] = rig.heap_key();
         state.graphics.push(Root::Table(rig.table()));
         state.table_slots[0].push(SlotTable {
+            native: None,
+            by_place: Vec::new(),
             table: rig.table(),
             described: Described::Transient(FOUR_VIEWS.as_ptr() as u64),
             built: Box::default(),
@@ -1619,6 +1623,8 @@ fn split_execute_indirect_2688x1560_matches_across_all_w4_levers() {
         state.compute.push(Root::Table(table_addr));
         state.compute.push(Root::Table(table_addr));
         state.table_slots[1].push(SlotTable {
+            native: None,
+            by_place: Vec::new(),
             table: table_addr,
             described: Described::Transient(FOUR_VIEWS.as_ptr() as u64),
             built: Box::default(),
