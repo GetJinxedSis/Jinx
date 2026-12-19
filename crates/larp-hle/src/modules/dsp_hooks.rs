@@ -36,8 +36,8 @@ use std::sync::Mutex;
 /// Whether this module stands in for `super::dsp` (read once, when the modules are listed): `LARP_DSP_AHEAD=1` or
 /// `LARP_CONV_SIMD` set to `1` or `check`.
 pub(crate) fn selected() -> bool {
-    std::env::var("LARP_DSP_AHEAD").is_ok_and(|v| v.trim() == "1")
-        || matches!(std::env::var("LARP_CONV_SIMD").unwrap_or_default().trim(), "1" | "check")
+    !matches!(std::env::var("LARP_DSP_AHEAD").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
+        || !matches!(std::env::var("LARP_CONV_SIMD").ok().as_deref().map(str::trim), Some("0" | "off" | "false"))
 }
 
 /// `LARP_AUDIO_REVERB`: `0` takes the title's reverb out (the convolutions are
@@ -131,11 +131,11 @@ pub mod conv {
     fn simd() -> u8 {
         static ON: OnceLock<u8> = OnceLock::new();
         *ON.get_or_init(|| {
-            let want = match std::env::var("LARP_CONV_SIMD").unwrap_or_default().trim() {
-                "1" => 1,
-                "check" => 2,
-                _ => 0,
-            };
+            let want = match std::env::var("LARP_CONV_SIMD").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => 0,
+            Some("check") => 2,
+            _ => 1,
+        };
             if want == 0 {
                 return 0;
             }
@@ -811,7 +811,7 @@ mod ahead {
     pub(super) fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_DSP_AHEAD").is_ok_and(|v| v.trim() == "1");
+            let on = !matches!(std::env::var("LARP_DSP_AHEAD").ok().as_deref().map(str::trim), Some("0" | "off" | "false"));
             if on {
                 tracing::info!(
                     "audio DSP: convolutions computed after the submit on a thread of the layer's, below normal priority, \

@@ -1578,7 +1578,7 @@ mod abi {
 pub(crate) fn helper_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_AUDIO_HELPER").is_ok_and(|v| v.trim() == "fast");
+        let on = !matches!(std::env::var("LARP_AUDIO_HELPER").ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "default"));
         if on {
             tracing::info!("audio: audio helper threads run as Pro Audio (LARP_AUDIO_HELPER=fast)");
         }

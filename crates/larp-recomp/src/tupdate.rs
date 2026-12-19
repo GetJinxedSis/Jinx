@@ -41,7 +41,7 @@ fn requested(raw: Option<&std::ffi::OsStr>) -> bool {
 /// The entire image at `base` and of length `size` must be readable, and no
 /// guest code may run until this function returns.
 pub unsafe fn install(base: usize, size: usize) {
-    if !requested(std::env::var_os("LARP_RECOMP_TUPDATE_OPT").as_deref()) {
+    if std::env::var_os("LARP_RECOMP_TUPDATE_OPT").is_some_and(|v| !requested(Some(v.as_os_str()))) {
         return;
     }
     if size < BODY + BODY_LEN {
