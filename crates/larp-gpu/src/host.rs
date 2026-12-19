@@ -18527,6 +18527,7 @@ impl Meter {
         crate::descriptor::host::drawstat::line(frames);
         #[cfg(feature = "diagnostics")]
         crate::descriptor::stage::line(frames);
+        crate::defer::report(frames);
         #[cfg(feature = "diagnostics")]
         crate::list::dispatch_x_line(frames);
         #[cfg(feature = "diagnostics")]

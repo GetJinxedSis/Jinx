@@ -4488,6 +4488,30 @@ impl State {
 
     /// The targets the title set last, set on `list`: host views of the
     /// views its handles named then.
+    pub(crate) fn set_targets_recorded(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        depth: u64,
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        self.target_views.extend(views.iter().flatten().copied());
+        self.depth_view = depth_view;
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        self.targets_viewed(list);
+    }
+
     fn targets_viewed(&mut self, list: &HostList) {
         let Some(host) = crate::host::host() else {
             return;

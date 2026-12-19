@@ -266,6 +266,30 @@ fn persistent() -> Option<&'static Persistent> {
     Some(p)
 }
 
+pub(crate) fn persistent_at(table: u64) -> Option<u32> {
+    let p = persistent()?;
+    if table < p.low || table >= p.high {
+        return None;
+    }
+    p.at(table)
+}
+
+pub(crate) fn persistent_in(dst: u64, len: u64, mut f: impl FnMut(u32)) {
+    let Some(p) = PERSISTENT.get() else {
+        return;
+    };
+    let end = dst + len;
+    if end <= p.low || dst >= p.high {
+        return;
+    }
+    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
+        if t.end > dst {
+            f(t.index);
+        }
+    }
+}
+
 static ANY_WRITES: AtomicU64 = AtomicU64::new(0);
 
 /// Global monotonic count of writes into any persistent descriptor table.
