@@ -1,62 +1,72 @@
 # Jinx Engineering Changelog & Findings
 
-This document is the canonical technical changelog for the **Jinx (`v0.5.1`-based)** runtime line.
+This document is the canonical technical changelog for the **Jinx (`v0.5.1`-based)** runtime and desktop launcher.
 
 ## Reference Environment & Guardrails
 
-- **Baseline**: Fork of [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) v0.5.1 (upstream engine commit `09feacdc11b6d36702fc414a8f4ec00280c3ba21`).
-- **Build Profile**: Always `--release` (Thin LTO) with `DXC=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe`. Fat LTO (`--profile dist`) regressed frametime by `+3 ms` and is prohibited.
-- **Key Invariants**:
+- **Baseline**: Fork of [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) v0.5.1 (upstream commit `09feacdc11b6d36702fc414a8f4ec00280c3ba21`).
+- **Build Profile**: Always `--release` (Thin LTO) with `DXC=C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe`. Fat LTO (`--profile dist`) regressed frametimes by `+3 ms` and is prohibited.
+- **Reference 6 GB Test Rig**: Windows 11 x64, Intel Core i5-13420H (4 P-cores + 4 E-cores, 16 GB RAM), NVIDIA RTX 4050 Laptop 6 GB (`5,152 MB` DXGI local budget, `4,830 MB` target, Resizable BAR).
+- **Hard Invariants**:
   - Preserve `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` (`crates/larp-gpu/src/pipeline/blobs.rs`).
   - Preserve unfused RDNA2 `v_mac_f32` / `v_mad*_f32` semantics and `memo.find(...) && shadow.fed()` in `table_constants` (`draw.rs`).
-  - Preserve the 6 GB auto stream pool (`>= 2,576 MB` / `50%`) and `texheap`/`mips` compaction floors (`SPARSE_MILLI = 500`, `COMPACT_EVERY = 24`, `20% / 12.5%`).
+  - Preserve the 6 GB auto stream pool floor (`>= 2,576 MB` / `50%`) in `pager.rs`.
 
 ---
 
 ## Release & Optimization History
 
+### 6 GB VRAM Budgeting, Lazy Depth Twins, Off-Thread Heap Reaper & Pager/FG Stability (`d936d7c`)
+Comprehensive VRAM reduction and stability overhaul targeting steady-state `<= 4,700–4,850 MB` on 6 GB discrete GPUs with lossless visuals and zero frametime regression:
+
+- **Lazy-on-UAV Depth Twins & Disjoint Aliasing (`resource.rs`, `barriers.rs`, `descriptor.rs`, `poolheap.rs`)**:
+  - Deferred non-MSAA depth UAV twin creation until a real UAV write activation occurs, and aliased disjoint twins inside `TwinHeap`.
+  - **Measured impact**: `100%` precision (`51/51` activated twins touched, `0` wasted), reclaiming **`-194 MB`** in `tex_sub[twin]`.
+- **Low-VRAM Heap & Pool Sizing (`heaps.rs`, `host.rs`, `pieces.rs`, `rt.rs`, `port.rs`, `allocators.rs`, `card_pool.rs`)**:
+  - Sized `< 7 GiB` heaps to `2 MiB` (`Kind::Card`), `16 MiB` (`Kind::Upload`, with `5 s / 0 s` VRAM-pressure trim), `512 KiB` (`CardCompactSlabs`), and `256 KiB` (`CardTiles`, `CardRtTiles`, `CardRtStructTiles`).
+  - Added VRAM-tiered `UPLOAD_POOL` caps (`48 MiB` cap / `24 MiB` soft / `120` idle frames on `< 7 GiB`) while retaining native write-combined `D3D12_HEAP_TYPE_UPLOAD` (A/B testing proved `CUSTOM + WRITE_BACK + L0` caused `+4.4 ms` median / `+11.5 ms` p95 PCIe snoop stalls on ReBAR GPUs and was removed).
+  - Implemented 3-bucket + `4 MiB` arena-locality packing in `pieces.rs`, top-down TLAS array segregation in `rt.rs`, `port::VERSIONS = 5` + `INDIRECT_ARGS_SPARE` pooling (locking `Pool::Bind` at **`49 MB`** with zero creep), and low-end command-allocator caps.
+- **Off-Thread WDDM Heap Reaper (`heaps.rs`)**:
+  - Moved `ID3D12Heap::Release()` in `put_back()` onto a dedicated `larp-heap-reaper` thread and retained 16 transient dwell spares (`4 MiB` max per kind) for `256 KiB` tile heaps, cutting submit-thread `small_send` / `most` spikes by `49–95%`.
+- **Dynamic Kept-Mip Policy & Adaptive Compaction (`mips.rs`, `keptagain.rs`, `texheap.rs`)**:
+  - Added `effective_kept_limit` (`192 MiB` normal → `128 MiB` over target → `48 MiB` at critical budget) preserving the `48 MiB` `LARP_KEPT_AGAIN` hot working set, fragmentation-aware critical trim (`trim_free_bytes`), immediate over-target empty-block drain in `texheap.rs`, and calm `64`-submit compaction that boosts to `24`-submit only when over budget with `>= 160 MiB` fragmentation.
+- **Undispatched Compute PSO Skip (`pipeline/blobs.rs`, `pipeline/make.rs`)**:
+  - Skipped hydrating undispatched cached compute PSO blobs during startup warmup on `< 10 GiB` GPUs (`1,362` unused compute PSOs skipped; opt out via `LARP_KEEP_ALL_COMPUTE=1`).
+- **Streaming Pager Self-Stall Fix & Console-Invariant Categories (`pager.rs`)**:
+  - IDA inspection of `xmem_set_stream_budgets` (`sub_142479690`) showed categories `[3, 4, 6, 8]` (`80 / 100 / 8 / 1 MiB`) are identical on Series S and Series X; `pager.rs` now preserves them intact instead of slashing them to `46%` on Series X.
+  - IDA inspection of `sub_142590E60` proved RAGE runs `free_map` and `alloc_map` sequentially on the same streaming thread; replaced the `1 ms` per-refusal sleep with non-blocking yields plus a `256`-refusal breather (reset on `free_map`) and added `[cpu=...MB gpu=...MB]` telemetry.
+- **Cutscene DLSS Frame Generation Stability (`slfg.rs`)**:
+  - Changed `LARP_SL_TAG_DROP_GRACE` default from `2 → 0` so untagged cutscene/menu frames toggle `DLSSG_OFF` cleanly in `~0.1 ms` instead of passing nulled depth/motion-vector tags into `dlfgPresent`.
+- **Verified End-to-End Hardware Results (Series X on 6 GB RTX 4050)**:
+  - **Steady-state `dxgi_local` (FG off)**: `5,267 MB` baseline (`100%` OB) → **`4,828 MB`** (`-439 MB` median, `1/31` brief OB tick).
+  - **Full-mission `layer_card`**: `4,463 MB` baseline → **`4,117–4,124 MB`** (`3,998 MB` at mission completion).
+  - **Multi-second stalls (`> 1,000 ms`)**: `13.6–15.8%` (`2.4–5.8 s` worst) → **`0.0%` (`0` stalls `> 1 s`)** across full 19.5-minute (FG off) and 23.8-minute (DLSS-RR + FG 2x) mission runs, with `0` crashes, `0` GPU/Streamline errors, and `0` softlocked cutscenes/sequences (`to_phases` max dropped from `936 ms` to `18.5–37.1 ms`).
+
+### Jinx Launcher Desktop App & Smart Save Finder (`a495518` – `7d7a270`)
+- Built the native Tauri v2 + React 19 + Tailwind v4 **Jinx Launcher** (`launcher/`) with `Play`, `Configure`, `Telemetry`, `Library`, and `Settings` tabs.
+- Added curated Series S, Series X, and PS5 Pro presets with JSON import/export and bidirectional `settings.ini` / `F10` menu sync.
+- Added guided DLL & runtime component installers/status checks and system health diagnostics.
+- Added an **Advanced CPU & Runtime Flags** section with non-destructive env toggles, bulk `KEY=VALUE` paste/edit, and Reset to Defaults controls.
+- Added **Smart Save Finder** (`launcher/src-tauri/src/saves.rs`, `SavesPanel.tsx`): auto-discovers extracted save folders, ranks candidates by progression and timestamp, displays the active save pill on the `Play` tab, and supports one-click save switching.
+
+### CPU Render-Layer Remake, Native Tables, Async SIMD DSP & Default Enablement (`37be305` – `7623778`)
+- Added `tupdate` prefetching, render-record pool expansion, and `poolfull` guard (`larp-recomp`).
+- Ported title render-layer remake and direct GPU state bridge (`apps/larp/src/remake.rs`), per-PSO bind plans (`LARP_BIND_PLAN`), render-target deduplication (`LARP_HOST_DEDUPE`), plain/ported views (`LARP_PLAIN_VIEWS`, `LARP_PORT_FILL`, `LARP_ONCE_WIDE`, `LARP_REMAKE_WORDS`), and native descriptor tables (`LARP_BUFFER_SEQ_ISOLATE`, `LARP_TABLE_NATIVE`, `LARP_FLAT_NATIVE`, `LARP_FLAT_MEMO`).
+- Ported parallel deferred command-list recording (`LARP_DEFER`) and hybrid slow-first worker placement (`LARP_XLATE_PLACE`).
+- Ported async SIMD audio convolver (`LARP_CONV_SIMD`, `LARP_DSP_AHEAD`) and subrender LPT / head-first / early-wake / unlock-wake scheduling (`apps/larp/src/subrender.rs`).
+- Enabled the verified CPU-layer, native-table, SIMD DSP, and unlock-wake optimizations by default (`7623778`).
+
+### Tiled Alias-Pool Buffers & Low-End Heap Foundations (`47fef9e` – `5a9441d`)
+- Implemented tiled alias-pool buffers in a shared tile heap (`poolheap.rs`) synchronized behind `tiles_fence`, enabled by default (`LARP_ALIAS_TILED_BUFFERS=1`).
+- Tightened initial `< 7 GiB` `Kind::Card` and `CardRtTiles` heap sizing to prepare for the full 6 GB VRAM budgeting pass.
+
 ### Standalone Jinx Repository & `jinx.exe` Branding (`v0.5.1`)
-- Established the standalone Jinx repository from the verified `v0.5.1` CPU/submit-optimized baseline (`aa21c90`, built cleanly on top of the `b159343` foundation with zero streaming-pool or compaction cuts).
+- Established the standalone Jinx repository from the verified `v0.5.1` CPU/submit-optimized baseline (`aa21c90`, built cleanly on `b159343`).
 - Renamed the output executable and CLI identity to **`jinx`** (`jinx.exe`) via `[[bin]] name = "jinx"` in `apps/larp/Cargo.toml`, keeping internal `larp-*` workspace crates unchanged.
 - Added `scripts/build-deploy.ps1`, consolidated documentation, and codified engineering guardrails in `AGENTS.md` and `CONTRIBUTING.md`.
 
-### Clean CPU & Submit-Thread Speedup Pass (Zero Streaming/Compaction Cuts)
-- Kept all data-proven CPU recording and submit-thread optimizations on top of the clean `b159343` baseline while excluding any 6 GB stream-pool or sparse-heap compaction cuts.
-- Touched strictly 8 GPU runtime files: `descriptor.rs`, `descriptor/host.rs`, `draw.rs`, `host.rs`, `keptagain.rs`, `mips.rs`, `queues.rs`, and `texevents.rs`.
-- **Key wins retained**:
-  - Batched `mips::sent` / `mirror_now` / `tried`, zero-clone `mips_send`, `card_before` fast-path, and $O(\log N)$ `keptagain` lookups.
-  - Async-compute prelude fence split, zero-duplicate `heap_pass`, and zero-clone event views.
-  - Eliminated false-positive streaming `g:un` stalls and release-mode `meet()` dead scans.
-
-### Zero-Allocation Range Promotion & Release Telemetry Baseline (`b159343`)
-- Converted `PromoReaches` to zero-allocation storage and bounded the `input_buffers` vertex loop in `draw.rs`.
-- Added low-overhead release-mode cross-queue wait (`qwait`) telemetry to isolate GPU queue serialization vs. CPU recording overhead.
-
-### Submit-Thread Coalescing, Lock-Shrunk `card_before` & Spike Profiler
-- Reclaimed `execute` batch coalescing, shrank critical sections in `card_before`, and added a `>15 ms` spike profiler to capture worst-case stalls in live gameplay.
-
-### Async-Compute Overlap Unlock & Non-Blocking Mip Trim
-- **Root cause**: When `gfx_batch_sends` inlined tiny buffer copies into the heavy graphics pass, `sends_at` tracked the end of the entire graphics pass, forcing independent async-compute passes to stall for up to `25.7 ms/frame`.
-- **Fix**: Submitted and signaled `gfx_batch` immediately before graphics lists so async compute overlaps right after the `~0.05 ms` copy prelude while preserving `WHY_SHARED` ordering.
-- **Non-blocking mip trim**: Eliminated the `21.88 ms` / `353.3 ms` single-frame hitch caused by `MIPS.lock()` contention during periodic VRAM trim checks (`sub_tex(sub)` dropped to a steady `0.09–0.15 ms`).
-
-### Single-Pass Descriptor Staging & Per-List PSO Caching
-- Replaced two-pass descriptor lookup with single-pass `stage::take_or_quick` and added per-list `kept_psos` caching.
-- **Measured impact**:
-  - `rec(bind)` dropped from `23–34 ms` to `17.5–21.9 ms`.
-  - `rec2(stand)` dropped below `10 ms` (`9.6–11.9 ms`).
-  - `rec2(pso)` dropped from `4.1–6.0 ms` to `3.25–4.26 ms`.
-  - Submit-thread total dropped to `6.70–8.11 ms/frame` (`max_submit = 1.2–1.6 ms`).
-
-### Lock-Free ReBAR Fed-Heap Submit Path (`heapfeed.rs`) & `pieces.rs` Lock Split
-- **Root cause**: On ReBAR `GPU_UPLOAD` systems (`MAPPED_BASE != 0`), synchronous BAR1 writes were still acquiring `DRAIN_LOCK` and blocking in `wait_in_flight(slot)` on unrelated title writes, stalling the submit thread for `1.03–3.36 ms/frame`.
-- **Fix**: Bypassed staging/drain waits on direct BAR1 writes with `_mm_sfence()`, and split `copies`/`bytes` out of `STATE` in `pieces.rs` with `try_lock()`.
-- **Measured impact**:
-  - `sub_small(heap)` dropped from `1.03–3.36 ms` to **`0.00 ms`** across every window.
-  - `sub_small(pcs)` dropped by >95% (`0.35–1.84 ms` → `0.00–0.10 ms`, `heap_pieces_lost = 0`).
-  - `max_submit` tail stalls cut by ~65% (`5.0–11.1 ms` → `1.7–3.7 ms`).
-  - Steady city `submit_span` dropped by ~7–10 ms wall-clock; worst-case driving spikes dropped by ~20 ms; `1s+` gameplay streaming pauses reduced to `0`.
-
-### Foundation, Descriptor Mirroring & Sub-Stage Telemetry
-- Implemented `descriptor::remake_batch` with single `SHADER_HEAPS_READ` load and cached heap metadata.
-- Added granular recording-thread (`rec`, `rec2`, `rec3`) and submit-thread (`sub_small`, `sub_tex`, `execute`, `preludes`) telemetry buckets to guide all subsequent optimizations strictly by measurement.
+### Early Submit-Thread, Descriptor Staging & ReBAR Optimizations (`b159343` – `aa21c90`)
+- **Lock-Free ReBAR Fed-Heap Submit Path (`heapfeed.rs`) & `pieces.rs` Lock Split**: Dropped `sub_small(heap)` from `1.03–3.36 ms` to `0.00 ms` and `sub_small(pcs)` by `>95%`.
+- **Single-Pass Descriptor Staging & Per-List PSO Caching**: Replaced two-pass lookup with `stage::take_or_quick` and per-list `kept_psos` caching, cutting `rec(bind)` from `23–34 ms` to `17.5–21.9 ms`.
+- **Async-Compute Prelude Fence Split & Non-Blocking Mip Trim**: Submitted copy preludes immediately before heavy graphics lists to eliminate `25.7 ms` async-compute waits, and removed `MIPS.lock()` contention spikes (`>350 ms` → `0.09–0.15 ms`).
+- **Zero-Allocation Range Promotion & Release Telemetry**: Zero-allocation `PromoReaches`, bounded vertex buffer loops, and release-mode spike / cross-queue wait telemetry.
