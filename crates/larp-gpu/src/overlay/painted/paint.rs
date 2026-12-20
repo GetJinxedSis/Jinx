@@ -1,23 +1,46 @@
-// Ported from the author's own panels for VIctory and Darner (their `hud.rs`): the palette.
-//! What a painted panel is drawn from: the figures of the moment ([`Snapshot`]) and the palette.
+//! Telemetry snapshots for the Jinx Warm Noir & Champagne Gold F9 performance HUD.
 
-/// The figures a painted panel is drawn from, taken every half second.
+/// Live snapshot for the F9 compact pill (updated every 500 ms).
 #[derive(Clone)]
 pub(super) struct Snapshot {
-    /// The title's frame rate, its frame time and the 1 % low's rate.
     pub(super) fps: f64,
     pub(super) frame_ms: f64,
     pub(super) low1_fps: f64,
     /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
     pub(super) generation: (u32, bool),
-    /// The frames a second the screen shows (generated ones included).
+    /// Frames per second shown on screen (generated ones included).
     pub(super) screen_fps: f64,
-    /// Whether any frame counts yet (until then the figures show "--").
+    /// Whether enough frames were counted for 1 % low.
     pub(super) counted: bool,
+    /// Active upscaler + FG badge (e.g. "DLSS · K" or "XeFG 2x").
+    pub(super) badge: String,
+    /// Current DXGI local VRAM used / budget in MB (if available).
+    pub(super) vram_mb: Option<(u64, u64)>,
     pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
-pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
-pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
-pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+/// Live snapshot for the F9 Telemetry Deck (updated every 250 ms).
+#[derive(Clone)]
+pub struct DeckSnapshot {
+    pub fps: f32,
+    pub screen_fps: Option<f32>,
+    pub frame_ms: f32,
+    pub low1_ms: Option<f32>,
+    pub low01_ms: Option<f32>,
+    pub longest_ms: Option<f32>,
+    /// Up to 120 recent frame times (ms), oldest first.
+    pub sparkline: Vec<f32>,
+    pub upscaler_badge: String,
+    pub fg_badge: Option<String>,
+    pub framewarp_status: Option<String>,
+    pub gpu_busy_pct: Option<f32>,
+    pub copied_mb_per_frame: Option<f32>,
+    pub commit_bytes: u64,
+    /// (used_bytes, target_bytes, budget_bytes)
+    pub vram: Option<(u64, u64, u64)>,
+    /// Top VRAM pools: (name, bytes, rgb)
+    pub pools: Vec<(String, u64, [u8; 3])>,
+    pub shared_vram: Option<(u64, u64)>,
+    pub pipelines_ready: u64,
+    pub pipelines_compiling: (u64, u64),
+}

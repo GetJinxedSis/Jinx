@@ -138,6 +138,10 @@ fn session(t: u32) -> u32 {
 /// AMD's (one added to each), and whether Streamline presents the generated frames (our presents
 /// then count only the title's).
 pub(super) fn generation() -> (u32, &'static str, bool, bool) {
+    if crate::xefg::presents() {
+        let shown = crate::xefg::shown_each();
+        return if shown > 1 { (shown, "XeFG", false, true) } else { (0, "", false, true) };
+    }
     if crate::dlssfg::running() == Some(crate::dlssfg::Generator::Skodar) {
         let shown = crate::skodar::shown_each();
         return if shown > 1 { (shown, "Skodar", false, true) } else { (0, "", false, true) };
@@ -323,9 +327,8 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
-        s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        let deck = s.deck_snapshot();
+        super::super::painted::push_deck(deck);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -446,6 +449,68 @@ mod sampler {
     }
 
     impl Sampler {
+        fn deck_snapshot(&self) -> super::super::painted::paint::DeckSnapshot {
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            let fps = if n > 0 && sum > 0.0 { n as f32 * 1000.0 / sum } else { 0.0 };
+            let frame_ms = if n > 0 { sum / n as f32 } else { 0.0 };
+            let (each, _, _, streamline) = super::generation();
+            let screen_fps = if streamline {
+                (each > 1 && n > 0).then(|| fps * each as f32)
+            } else {
+                match (self.presents.front(), self.presents.back()) {
+                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
+                        Some(((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64()) as f32)
+                    }
+                    _ => None,
+                }
+            };
+            let lows = super::frame_lows(self.minute.iter().copied());
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let vram_groups = crate::host::host().and_then(|h| h.video_memory_groups());
+            let vram = vram_groups.map(|g| {
+                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                (g[0][1], target, g[0][0])
+            });
+            let mut pools: Vec<(String, u64, [u8; 3])> = crate::hostmem::now()
+                .largest(Place::Card)
+                .into_iter()
+                .filter(|&(_, b)| b >= ROW_LEAST)
+                .map(|(p, b)| (p.name().to_owned(), b, colour(p)))
+                .collect();
+            pools.sort_by_key(|&(_, b, _)| std::cmp::Reverse(b));
+            let shared_vram = vram_groups
+                .filter(|g| g[1][1] >= (1 << 29))
+                .map(|g| (g[1][1], g[1][0]));
+            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            super::super::painted::paint::DeckSnapshot {
+                fps,
+                screen_fps,
+                frame_ms,
+                low1_ms: lows.map(|[a, _, _]| a),
+                low01_ms: lows.map(|[_, b, _]| b),
+                longest_ms: lows.map(|[_, _, c]| c),
+                sparkline: self.times.iter().copied().collect(),
+                upscaler_badge: crate::dlss::active_badge(),
+                fg_badge: crate::dlssfg::active_badge(),
+                framewarp_status: crate::framewarp::status(),
+                gpu_busy_pct: (!copied.is_nan()).then_some(busy),
+                copied_mb_per_frame: (!copied.is_nan()).then_some(copied),
+                commit_bytes: crate::host::private_bytes(),
+                vram,
+                pools,
+                shared_vram,
+                pipelines_ready: made + loaded,
+                pipelines_compiling: (making, waiting.saturating_sub(making)),
+            }
+        }
+
+        #[allow(dead_code)]
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain

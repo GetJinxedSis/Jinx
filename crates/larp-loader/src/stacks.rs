@@ -224,3 +224,52 @@ fn name_of(thread: HANDLE) -> String {
         text
     }
 }
+
+/// Captures every other thread's stack as formatted text for crash bundles.
+pub fn capture_all_threads_text() -> String {
+    let (me, process, snapshot) = unsafe {
+        (
+            GetCurrentThreadId(),
+            GetCurrentProcessId(),
+            CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0),
+        )
+    };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return String::new();
+    }
+    let mut ids = Vec::new();
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = size_of::<THREADENTRY32>() as u32;
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32OwnerProcessID == process && entry.th32ThreadID != me {
+            ids.push(entry.th32ThreadID);
+        }
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    let mut out = format!("{} other thread(s)\n", ids.len());
+    for id in ids.into_iter().take(64) {
+        let thread = unsafe {
+            OpenThread(
+                THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                0,
+                id,
+            )
+        };
+        if thread.is_null() {
+            continue;
+        }
+        let (frames, (priority, base)) = frames_of(thread);
+        out.push_str(&format!(
+            "thread {id} \"{}\" start {} prio {priority} (base {base})\n",
+            name_of(thread),
+            locate(start_of(thread))
+        ));
+        for (i, pc) in frames.into_iter().take(24).enumerate() {
+            out.push_str(&format!("  #{i:<2} {}\n", locate(pc as usize)));
+        }
+        unsafe { CloseHandle(thread) };
+    }
+    out
+}

@@ -3904,7 +3904,11 @@ fn record_twin_copy(
 /// the card stood in.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DRED").is_some())
+    *ON.get_or_init(|| {
+        std::env::var("LARP_D3D12_DRED")
+            .ok()
+            .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false"))
+    })
 }
 
 fn budget_immediate_zeros(at: u64) -> [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER; bubbles::BUDGET_WORDS] {

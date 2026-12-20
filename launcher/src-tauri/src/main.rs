@@ -12,8 +12,9 @@ use std::os::windows::process::CommandExt;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
+mod crash_bundle;
 mod diagnostics;
 mod features;
 mod presets_io;
@@ -1034,8 +1035,8 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     if !s.texture_bias.is_empty() {
         f10_ini.push(("picture", "texture_bias", s.texture_bias.clone()));
     }
-    if s.dlss_preset != "default" {
-        cmd.env("LARP_DLSS_PRESET", s.dlss_preset.to_ascii_lowercase());
+    if !s.dlss_preset.is_empty() {
+        f10_ini.push(("picture", "dlss_preset", s.dlss_preset.to_ascii_lowercase()));
     }
     if upscaler_lc == "dlss-rr" {
         cmd.env("LARP_RR_HIT_DISTANCE", "1");
@@ -1050,20 +1051,31 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
     let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
-    let xess_fg_active = !warp_active && fg_gen_lc == "xess" && matches!(s.frame_gen.as_str(), "2x" | "3x" | "4x");
-    if xess_fg_active {
-        let mult = s.frame_gen.trim_end_matches(['x', 'X']);
-        cmd.env("LARP_XESS_FG", mult);
-    } else if !s.frame_generator.is_empty() {
+    let xess_fg_active = !warp_active && fg_gen_lc == "xess";
+    if !s.frame_generator.is_empty() {
         let fg = if warp_active && matches!(fg_gen_lc.as_str(), "skodar" | "xess") {
             "dlss"
-        } else if fg_gen_lc == "xess" {
-            "default"
         } else {
             s.frame_generator.as_str()
         };
         f10_ini.push(("picture", "frame_generator", fg.to_owned()));
     }
+    // Sync unified [jinx] section keys so F10 overlay and launcher share one source of truth.
+    f10_ini.push(("jinx", "fg_hudless", s.fg_hudless.clone()));
+    f10_ini.push(("jinx", "fg_target", s.fg_target.clone()));
+    f10_ini.push(("jinx", "fg_min_fps", s.fg_min_fps.clone()));
+    f10_ini.push(("jinx", "frame_warp", if warp_active { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hdr", if s.hdr { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hdr_paper_white", s.hdr_paper_white.to_string()));
+    f10_ini.push(("jinx", "hdr_max_nits", s.hdr_max_nits.clone()));
+    f10_ini.push(("jinx", "rt_ultra", s.rt_ultra.clone()));
+    f10_ini.push(("jinx", "rt_experimental", s.rt_experimental.clone()));
+    f10_ini.push(("jinx", "rt_probes", s.rt_probes.to_string()));
+    f10_ini.push(("jinx", "aniso_16", if s.aniso_16 { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hair_shadows", if s.hair_shadows { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "weather_fix", if s.weather_fix { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "console", console_arg.to_owned()));
     match s.fg_hudless.as_str() {
         "on" => {
             cmd.env("LARP_FG_HUDLESS", "1");
@@ -1228,7 +1240,11 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         }
     }
 
-    let child = cmd
+    cmd.env("JINX_LAUNCHER_WATCH", "1");
+    let launch_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn runtime: {e}"))?;
     let pid = child.id();
@@ -1238,6 +1254,23 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(450));
             app_clone.exit(0);
+        });
+    } else {
+        let app_watch = app.clone();
+        let rt_dir = cfg.runtime_dir.clone();
+        std::thread::spawn(move || {
+            let status = match child.wait() {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let code = status.code().unwrap_or(-1);
+            if code == crash_bundle::EXIT_RELAUNCH {
+                let _ = app_watch.emit("jinx-relaunch-requested", ());
+            } else if code != 0 {
+                if let Some(bundle) = crash_bundle::synthesize_hard_crash_bundle(&rt_dir, code, launch_unix) {
+                    let _ = app_watch.emit("jinx-crash-detected", bundle);
+                }
+            }
         });
     }
 
@@ -1635,6 +1668,11 @@ fn main() {
             updater::install_update,
             diagnostics::get_crash_diagnosis,
             diagnostics::build_redacted_diagnostics,
+            crash_bundle::list_crash_bundles,
+            crash_bundle::get_latest_crash_bundle,
+            crash_bundle::export_crash_bundle_zip,
+            crash_bundle::submit_crash_bundle,
+            crash_bundle::open_crash_folder,
             vram_budget::estimate_vram_fit,
             features::add_defender_exclusion,
             features::create_desktop_shortcut,

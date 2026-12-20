@@ -46,7 +46,7 @@ fn is_rig_game_key(key: &str) -> bool {
             | "desired_fps"
             | "upscaler"
             | "upscaler_mode"
-            | "upscaler_sharpening"
+            | "dlss_preset" | "upscaler_sharpening"
             | "texture_bias"
             | "frame_generation"
             | "frame_generator"
@@ -237,6 +237,9 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "rr_mode" => {
                 runtime_patch.insert("rrMode".into(), serde_json::Value::String(val_lc));
             }
+            "dlss_preset" => {
+                runtime_patch.insert("dlssPreset".into(), serde_json::Value::String(val_lc));
+            }
             "rr_preset" => {
                 runtime_patch.insert("rrPreset".into(), serde_json::Value::String(val_lc));
             }
@@ -245,6 +248,64 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             }
             "frame_generator" => {
                 runtime_patch.insert("frameGenerator".into(), serde_json::Value::String(val_lc));
+            }
+            "hdr" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("hdr".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "hdr_paper_white" => {
+                if let Ok(n) = val_lc.parse::<u32>() {
+                    runtime_patch.insert("hdrPaperWhite".into(), serde_json::Value::Number(n.into()));
+                }
+            }
+            "hdr_max_nits" => {
+                runtime_patch.insert("hdrMaxNits".into(), serde_json::Value::String(val_lc));
+            }
+            "fg_hudless" => {
+                runtime_patch.insert("fgHudless".into(), serde_json::Value::String(val_lc));
+            }
+            "fg_target" => {
+                runtime_patch.insert("fgTarget".into(), serde_json::Value::String(val_lc));
+            }
+            "fg_min_fps" => {
+                runtime_patch.insert("fgMinFps".into(), serde_json::Value::String(val_lc));
+            }
+            "frame_warp" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("frameWarp".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "rt_ultra" => {
+                runtime_patch.insert("rtUltra".into(), serde_json::Value::String(val_lc));
+            }
+            "rt_experimental" => {
+                runtime_patch.insert("rtExperimental".into(), serde_json::Value::String(val_lc));
+            }
+            "rt_probes" => {
+                if let Ok(n) = val_lc.parse::<u32>() {
+                    runtime_patch.insert("rtProbes".into(), serde_json::Value::Number(n.into()));
+                }
+            }
+            "aniso_16" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("aniso16".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "hair_shadows" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("hairShadows".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "weather_fix" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("weatherFix".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "crash_dred" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("gpuDebug".into(), serde_json::Value::Bool(b));
+                }
             }
             "reflex" => {
                 runtime_patch.insert("reflex".into(), serde_json::Value::String(val_lc));

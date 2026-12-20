@@ -100,6 +100,7 @@ import { PresetImportModal } from "./components/PresetImportModal";
 import { PresetExportModal } from "./components/PresetExportModal";
 import { VramFitBar } from "./components/VramFitBar";
 import { CrashCard } from "./components/CrashCard";
+import { CrashReporterModal, type CrashBundleInfo } from "./components/CrashReporterModal";
 import { UpdatesPanel } from "./components/UpdatesPanel";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
@@ -242,6 +243,8 @@ export default function App() {
   const [vramFit, setVramFit] = useState<VramEstimate | null>(null);
   const [trimUndoSettings, setTrimUndoSettings] = useState<RuntimeSettings | null>(null);
   const [crashDiag, setCrashDiag] = useState<CrashDiagnosis | null>(null);
+  const [activeCrashBundle, setActiveCrashBundle] = useState<CrashBundleInfo | null>(null);
+  const [latestCrashBundle, setLatestCrashBundle] = useState<CrashBundleInfo | null>(null);
   const [copyingDiag, setCopyingDiag] = useState(false);
   const [latestUpdate, setLatestUpdate] = useState<UpdateInfo | null>(null);
   const [releaseHistory, setReleaseHistory] = useState<UpdateInfo[]>([]);
@@ -330,6 +333,7 @@ export default function App() {
             if (!silent) {
               notify("Synced latest in-game F10 changes from settings.ini");
             }
+            return updated;
           } else if (!silent) {
             notify("Pulled latest settings.ini");
           }
@@ -339,6 +343,7 @@ export default function App() {
       } catch (e) {
         if (!silent) notify(String(e), "err");
       }
+      return targetCfg;
     },
     [notify]
   );
@@ -392,11 +397,53 @@ export default function App() {
       .catch(() => {});
     invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
     invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: c }).then(setCrashDiag).catch(() => {});
+    invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg: c }).then(setLatestCrashBundle).catch(() => {});
     invoke<ViseItem[]>("list_vise_items", { cfg: c }).then(setViseItems).catch(() => {});
   }, []);
 
   const cfgRef = useRef<JinxConfig | null>(null);
   cfgRef.current = cfg;
+
+  useEffect(() => {
+    let unlistenRelaunch: (() => void) | null = null;
+    let unlistenCrash: (() => void) | null = null;
+
+    listen("jinx-relaunch-requested", async () => {
+      const current = cfgRef.current;
+      if (!current) return;
+      notify("Syncing in-game F10 changes & relaunching...", "ok");
+      const updated = await syncFromIni(current, true);
+      try {
+        await new Promise((r) => setTimeout(r, 350));
+        const msg = await invoke<string>("launch_game", { cfg: updated });
+        notify(msg, "ok");
+      } catch (e) {
+        notify(`Relaunch failed: ${String(e)}`, "err");
+      }
+    }).then((fn) => {
+      unlistenRelaunch = fn;
+    });
+
+    listen<CrashBundleInfo>("jinx-crash-detected", (event) => {
+      const bundle = event.payload;
+      setLatestCrashBundle(bundle);
+      setActiveCrashBundle(bundle);
+      const current = cfgRef.current;
+      if (current) {
+        invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: current })
+          .then(setCrashDiag)
+          .catch(() => {});
+      }
+      notify(`Crash captured (${bundle.exceptionCode}) — bundle ready to export.`, "err");
+    }).then((fn) => {
+      unlistenCrash = fn;
+    });
+
+    return () => {
+      if (unlistenRelaunch) unlistenRelaunch();
+      if (unlistenCrash) unlistenCrash();
+    };
+  }, [notify, syncFromIni]);
 
   const rescanSaves = useCallback(
     async (silent = true) => {
@@ -2093,8 +2140,26 @@ export default function App() {
                 diagnosis={crashDiag}
                 copying={copyingDiag}
                 onCopyDiagnostics={handleCopyDiagnostics}
-                onRefresh={() => invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag)}
+                onRefresh={() => {
+                  invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag);
+                  invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg }).then(setLatestCrashBundle);
+                }}
               />
+              {latestCrashBundle && (
+                <div className="rounded-xl bg-[#191412] border border-[#E4B86A]/25 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
+                  <div className="text-[12px] min-w-0">
+                    <span className="text-[#E4B86A] font-semibold">Latest Crash Bundle:</span>{" "}
+                    <span className="font-mono text-[#F5F1EB]">{latestCrashBundle.exceptionCode}</span>{" "}
+                    <span className="text-[#9C9388] truncate">· {latestCrashBundle.faultSite}</span>
+                  </div>
+                  <button
+                    onClick={() => setActiveCrashBundle(latestCrashBundle)}
+                    className="gold-cta px-3 py-1.5 rounded-lg text-[11.5px] font-semibold shrink-0 cursor-pointer"
+                  >
+                    Open Crash Reporter
+                  </button>
+                </div>
+              )}
               {consoleOut && (
                 <div className="relative rounded-xl bg-[#0A0908] border border-[#E4B86A]/30 px-3.5 py-2.5 text-[11.5px] font-mono text-[#E4B86A] flex items-start justify-between gap-3 shrink-0">
                   <pre className="whitespace-pre-wrap max-h-20 overflow-y-auto flex-1">{consoleOut}</pre>
@@ -2687,6 +2752,29 @@ export default function App() {
           onConfirm={handleConfirmExportIni}
         />
       )}
+
+      <CrashReporterModal
+        bundle={activeCrashBundle}
+        onClose={() => setActiveCrashBundle(null)}
+        onOpenFolder={(path) => {
+          invoke("open_crash_folder", { path }).catch((e) => notify(String(e), "err"));
+        }}
+        onExportZip={async (bundleDir, includeMinidump) => {
+          if (!cfg) return null;
+          try {
+            const zipPath = await invoke<string>("export_crash_bundle_zip", {
+              cfg,
+              bundleDir,
+              includeMinidump,
+            });
+            notify(`Exported crash bundle zip`, "ok");
+            return zipPath;
+          } catch (e) {
+            notify(String(e), "err");
+            return null;
+          }
+        }}
+      />
 
       {/* Top-Right Dismissible Toast Stack (never covers Dirty Bar or Play controls) */}
       {toasts.length > 0 && (

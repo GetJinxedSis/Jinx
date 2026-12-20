@@ -1,27 +1,38 @@
-// Ported from the author's own panel (crates/darner-gpu/src/host/blend.rs, their Darner branch).
-//! Our F3 panel as the user drew it: two translucent bars over the picture, Windows'
-//! own fonts (Segoe UI, and a narrow Bahnschrift where asked for, smoothed), drawn into a premultiplied RGBA picture on the processor and
-//! blended over the swap chain's buffer by a small pixel program (the panel of `hud.rs` used to
-//! be copied over the picture, which cannot be translucent).
+//! Warm Noir & Champagne Gold premultiplied RGBA canvas with SDF shapes,
+//! sparklines, progress bars, and supersampled GDI typography.
 
 use std::cell::RefCell;
 
-/// How much larger the figures (Bahnschrift) are drawn than the size asked.
-pub(crate) const FIGURES: f32 = 1.18;
+/// How much larger condensed figures are drawn than the size asked.
+pub(crate) const FIGURES: f32 = 1.16;
+
+/// Shared Warm Noir & Champagne Gold palette (sRGB 0..255).
+#[allow(dead_code)]
+pub mod noir {
+    pub const BG_TOP: [u8; 3] = [20, 18, 22];
+    pub const BG_BOT: [u8; 3] = [11, 10, 13];
+    pub const SURFACE: [u8; 3] = [28, 24, 30];
+    pub const GOLD: [u8; 3] = [228, 184, 106];
+    pub const GOLD_BRIGHT: [u8; 3] = [245, 214, 152];
+    pub const GOLD_DIM: [u8; 3] = [150, 118, 66];
+    pub const IVORY: [u8; 3] = [245, 241, 235];
+    pub const MUTED: [u8; 3] = [156, 147, 136];
+    pub const BORDER: [u8; 3] = [66, 58, 48];
+    pub const TRACK: [u8; 3] = [44, 39, 46];
+    pub const MINT: [u8; 3] = [138, 212, 160];
+    pub const AMBER: [u8; 3] = [238, 168, 76];
+    pub const CORAL: [u8; 3] = [235, 106, 98];
+}
 
 /// A premultiplied RGBA picture (bytes R, G, B, A).
 pub(crate) struct Canvas {
     pub w: u32,
     pub h: u32,
     pub px: Vec<u8>,
-    /// The face of the texts from here on.
     pub face: Face,
-    /// The layout's scale (pixels a reference unit): figures up to 21 units are drawn larger.
     pub k: f32,
 }
 
-/// A text's face: Segoe UI, or Windows' own Bahnschrift, semibold and a little narrow (Segoe UI
-/// where Windows has not got it).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum Face {
     #[default]
@@ -30,23 +41,26 @@ pub(crate) enum Face {
 }
 
 impl Face {
-    /// The name Windows knows it by, and gives back.
     fn name(self) -> &'static str {
         match self {
-            Face::Plain => "Verdana",
+            Face::Plain => "Segoe UI",
             Face::Names => "Bahnschrift SemiBold Condensed",
         }
     }
 }
 
-/// Horizontal placement of a text.
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub(crate) enum Align {
     Left,
+    Right,
+    Center,
 }
 
 impl Canvas {
     pub fn new(w: u32, h: u32) -> Canvas {
+        let w = w.max(1);
+        let h = h.max(1);
         Canvas {
             w,
             h,
@@ -56,8 +70,9 @@ impl Canvas {
         }
     }
 
-    /// `color` at `alpha` over what is there, at one pixel.
-    fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
+    /// Porter-Duff source-over composite in premultiplied RGBA.
+    #[inline]
+    pub fn put(&mut self, x: i32, y: i32, [r, g, b]: [u8; 3], alpha: f32) {
         if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || alpha <= 0.0 {
             return;
         }
@@ -65,15 +80,123 @@ impl Canvas {
         let i = ((y as u32 * self.w + x as u32) * 4) as usize;
         let keep = 1.0 - a;
         let p = &mut self.px[i..i + 4];
-        p[0] = (f32::from(r) * a + f32::from(p[0]) * keep).round() as u8;
-        p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
-        p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
-        p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+        p[0] = (f32::from(r) * a + f32::from(p[0]) * keep).round().min(255.0) as u8;
+        p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round().min(255.0) as u8;
+        p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round().min(255.0) as u8;
+        p[3] = (255.0 * a + f32::from(p[3]) * keep).round().min(255.0) as u8;
     }
 
-    /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
-    /// its cell's top at `y`; returns its width.
+    /// Filled rounded rectangle with vertical gradient and optional hairline border.
     #[allow(clippy::too_many_arguments)]
+    pub fn rounded_card(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        top_col: [u8; 3],
+        bot_col: [u8; 3],
+        alpha: f32,
+        border_col: Option<[u8; 3]>,
+        border_alpha: f32,
+        border_w: f32,
+    ) {
+        let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+        let x0 = (x.floor() as i32 - 1).max(0);
+        let y0 = (y.floor() as i32 - 1).max(0);
+        let x1 = ((x + w).ceil() as i32 + 1).min(self.w as i32);
+        let y1 = ((y + h).ceil() as i32 + 1).min(self.h as i32);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let hx = w * 0.5 - r;
+        let hy = h * 0.5 - r;
+        let inv_h = 1.0 / h.max(1.0);
+        for py in y0..y1 {
+            let fy = py as f32 + 0.5;
+            let ty = ((fy - y) * inv_h).clamp(0.0, 1.0);
+            let fill = [
+                lerp_u8(top_col[0], bot_col[0], ty),
+                lerp_u8(top_col[1], bot_col[1], ty),
+                lerp_u8(top_col[2], bot_col[2], ty),
+            ];
+            let dy = (fy - cy).abs() - hy;
+            for px in x0..x1 {
+                let fx = px as f32 + 0.5;
+                let dx = (fx - cx).abs() - hx;
+                let out_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                let in_d = dx.max(dy).min(0.0);
+                let sdf = out_d + in_d - r;
+                let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                if fill_cov > 0.0 {
+                    self.put(px, py, fill, alpha * fill_cov);
+                    if let Some(bc) = border_col {
+                        let inner_cov = (0.5 - (sdf + border_w)).clamp(0.0, 1.0);
+                        let ring = (fill_cov - inner_cov).clamp(0.0, 1.0);
+                        if ring > 0.0 {
+                            self.put(px, py, bc, border_alpha * ring);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3], alpha: f32) {
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let x1 = (x + w).ceil() as i32;
+        let y1 = (y + h).ceil() as i32;
+        for py in y0.max(0)..y1.min(self.h as i32) {
+            let cy = ((y + h).min(py as f32 + 1.0) - y.max(py as f32)).clamp(0.0, 1.0);
+            for px in x0.max(0)..x1.min(self.w as i32) {
+                let cx = ((x + w).min(px as f32 + 1.0) - x.max(px as f32)).clamp(0.0, 1.0);
+                self.put(px, py, color, alpha * cx * cy);
+            }
+        }
+    }
+
+    /// Antialiased line segment with thickness `t`.
+    pub fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, color: [u8; 3], alpha: f32) {
+        let (dx, dy) = (bx - ax, by - ay);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        let r = t * 0.5;
+        let x0 = (ax.min(bx) - r - 1.0).floor() as i32;
+        let y0 = (ay.min(by) - r - 1.0).floor() as i32;
+        let x1 = (ax.max(bx) + r + 1.0).ceil() as i32;
+        let y1 = (ay.max(by) + r + 1.0).ceil() as i32;
+        for py in y0.max(0)..y1.min(self.h as i32) {
+            for px in x0.max(0)..x1.min(self.w as i32) {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let s = (((fx - ax) * dx + (fy - ay) * dy) / len2).clamp(0.0, 1.0);
+                let dist = ((fx - ax - s * dx).powi(2) + (fy - ay - s * dy).powi(2)).sqrt() - r;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    self.put(px, py, color, alpha * cov);
+                }
+            }
+        }
+    }
+
+    /// Measures `text` width in pixels at `(size, weight)`.
+    pub fn measure(&self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            g.choose(if weight >= 600 { Face::Names } else { self.face });
+            g.cached(size, weight, text).map_or(0.0, |f| f.0 as f32)
+        })
+    }
+
+    /// Draws `text` with optional shadow halo; returns its pixel width.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn text(
         &mut self,
         x: f32,
@@ -85,7 +208,37 @@ impl Canvas {
         align: Align,
         text: &str,
     ) -> f32 {
-        // (Bahnschrift's condensed figures look smaller than Verdana's labels at one size.)
+        self.text_with_halo(x, y, size, weight, color, alpha, align, text, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_clean(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        self.text_with_halo(x, y, size, weight, color, alpha, align, text, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_with_halo(
+        &mut self,
+        x: f32,
+        y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+        halo: bool,
+    ) -> f32 {
         let size = if weight >= 600 && size <= 18.0 * self.k {
             size * FIGURES
         } else {
@@ -94,12 +247,7 @@ impl Canvas {
         let Some(found) = GDI.with(|g| {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
-            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
-            g.choose(if weight >= 600 {
-                Face::Names
-            } else {
-                self.face
-            });
+            g.choose(if weight >= 600 { Face::Names } else { self.face });
             g.cached(size, weight, text)
         }) else {
             return 0.0;
@@ -107,75 +255,81 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
+            Align::Center => x - (w as f32) * 0.5,
         }
         .round() as i32;
-        // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
-        let lower = if narrow_here(if weight >= 600 {
-            Face::Names
-        } else {
-            self.face
-        }) {
-            size * 0.08
+        let lower = if narrow_here(if weight >= 600 { Face::Names } else { self.face }) {
+            size * 0.06
         } else {
             0.0
         };
         let y0 = (y + lower).round() as i32;
-        // A dark halo first (below and to the right, and a lighter one on the other sides), so that
-        // small text reads over a bright picture and over a grey one (no backdrop).
-        let off = (size / 14.0).round().max(1.0) as i32;
-        for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
-            (0, 0, color, alpha),
-        ] {
-            for yy in 0..h {
-                for xx in 0..w {
-                    let m = mask[(yy * w + xx) as usize];
-                    if m > 0 {
-                        self.put(
-                            x0 + xx as i32 + dx,
-                            y0 + yy as i32 + dy,
-                            c,
-                            a * f32::from(m) / 255.0,
-                        );
+        if halo {
+            let off = (size / 16.0).round().max(1.0) as i32;
+            for (dx, dy, a) in [(off, off, 0.55 * alpha), (0, off, 0.35 * alpha)] {
+                for yy in 0..h {
+                    for xx in 0..w {
+                        let m = mask[(yy * w + xx) as usize];
+                        if m > 0 {
+                            self.put(x0 + xx as i32 + dx, y0 + yy as i32 + dy, [0, 0, 0], a * f32::from(m) / 255.0);
+                        }
                     }
+                }
+            }
+        }
+        for yy in 0..h {
+            for xx in 0..w {
+                let m = mask[(yy * w + xx) as usize];
+                if m > 0 {
+                    self.put(x0 + xx as i32, y0 + yy as i32, color, alpha * f32::from(m) / 255.0);
                 }
             }
         }
         w as f32
     }
+
+    /// Converts premultiplied RGBA bytes into straight-alpha `[u8; 4]` pixels for `overlay::blend`.
+    pub fn into_straight(self) -> (u32, u32, Vec<[u8; 4]>) {
+        let pixels = self
+            .px
+            .chunks_exact(4)
+            .map(|p| {
+                let a = p[3];
+                if a == 0 {
+                    [0, 0, 0, 0]
+                } else {
+                    let un = |c: u8| ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                    [un(p[0]), un(p[1]), un(p[2]), a]
+                }
+            })
+            .collect();
+        (self.w, self.h, pixels)
+    }
 }
 
-/// Whether this thread's GDI draws `face` in one of Bahnschrift's.
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
+}
+
 fn narrow_here(face: Face) -> bool {
     face != Face::Plain
-        && GDI.with(|g| {
-            g.borrow()
-                .as_ref()
-                .is_some_and(|g| g.found.get(&face) == Some(&true))
-        })
+        && GDI.with(|g| g.borrow().as_ref().is_some_and(|g| g.found.get(&face) == Some(&true)))
 }
 
 fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
 fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
-        && wide.iter().any(|&u| is_digit(u))
-        && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
+    weight == 600 && wide.iter().any(|&u| is_digit(u)) && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
 
 thread_local! {
     static GDI: RefCell<Option<Gdi>> = const { RefCell::new(None) };
 }
 
-/// A memory device context with a 32-bit picture to draw text into, and the fonts made so far.
 struct Gdi {
     dc: windows_sys::Win32::Graphics::Gdi::HDC,
     bits: *mut u8,
@@ -183,19 +337,14 @@ struct Gdi {
     bw: u32,
     bh: u32,
     fonts: Vec<((Face, u32, i32), windows_sys::Win32::Graphics::Gdi::HFONT)>,
-    /// The face of the texts now, and which of the narrow ones Windows has (each asked once).
     face: Face,
     found: std::collections::HashMap<Face, bool>,
-    /// Texts drawn before (labels repeat every picture; numbers often do).
     cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
 }
 
 impl Drop for Gdi {
-    /// The painting thread ends with its panel: what it made is given back.
     fn drop(&mut self) {
         use windows_sys::Win32::Graphics::Gdi::{DeleteDC, DeleteObject};
-        // SAFETY: our DC, deleted first so that nothing of ours is selected into a live one,
-        // then the bitmap and the fonts we made; none is used after.
         unsafe {
             DeleteDC(self.dc);
             DeleteObject(self.bitmap);
@@ -210,7 +359,6 @@ impl Gdi {
     fn new() -> Gdi {
         use windows_sys::Win32::Graphics::Gdi::*;
         let (bw, bh) = (4096u32, 512u32);
-        // SAFETY: a memory DC and a DIB section of our own, selected into it for the run.
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -239,19 +387,15 @@ impl Gdi {
         }
     }
 
-    /// The face for the texts from here on: `face` if Windows gives it (it gives another for a
-    /// name it has not got, which is asked back), else Segoe UI.
     fn choose(&mut self, face: Face) {
         use windows_sys::Win32::Graphics::Gdi::GetTextFaceW;
         if face != Face::Plain && !self.found.contains_key(&face) {
             self.face = face;
             self.font(20.0, 400);
             let mut name = [0u16; 64];
-            // SAFETY: our DC, with the font just selected; the buffer and its length.
             let n = unsafe { GetTextFaceW(self.dc, name.len() as i32, name.as_mut_ptr()) };
             let got = String::from_utf16_lossy(&name[..(n.max(0) as usize).min(name.len())]);
-            self.found
-                .insert(face, got.trim_end_matches('\0') == face.name());
+            self.found.insert(face, got.trim_end_matches('\0') == face.name());
         }
         let here = self.found.get(&face) == Some(&true);
         self.face = if here { face } else { Face::Plain };
@@ -264,7 +408,6 @@ impl Gdi {
             Some(f) => f.1,
             None => {
                 let face: Vec<u16> = self.face.name().encode_utf16().chain([0]).collect();
-                // SAFETY: a plain font creation; kept for the run.
                 let f = unsafe {
                     CreateFontW(
                         -(key.1 as i32),
@@ -287,32 +430,21 @@ impl Gdi {
                 f
             }
         };
-        // SAFETY: our DC and a font of ours.
         unsafe { SelectObject(self.dc, font) };
     }
 
-    /// How many times as large a text of `size` is drawn before it is brought down: GDI fits
-    /// small letters to the pixels, which opened holes in words ("Tem p"); drawn large and
-    /// averaged down they keep their shapes. Less for a text too tall for the picture.
     fn times(&self, size: f32) -> u32 {
         (self.bh / (size.round().max(1.0) as u32 * 2)).clamp(1, 4)
     }
 
-    /// Where each character of `wide` goes in the font selected when every digit takes the same
-    /// room (a narrower one in its middle), and the whole width: a live figure
-    /// keeps its size and place as it changes.
     fn places(&self, wide: &[u16]) -> (Vec<i32>, u32) {
         use windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W;
         let width = |unit: u16| {
             let mut sz = windows_sys::Win32::Foundation::SIZE::default();
-            // SAFETY: our DC; one character.
             unsafe { GetTextExtentPoint32W(self.dc, &unit, 1, &mut sz) };
             sz.cx.max(0)
         };
-        let cell = (u16::from(b'0')..=u16::from(b'9'))
-            .map(width)
-            .max()
-            .unwrap_or(0);
+        let cell = (u16::from(b'0')..=u16::from(b'9')).map(width).max().unwrap_or(0);
         let mut x = 0;
         let places = wide
             .iter()
@@ -327,23 +459,12 @@ impl Gdi {
         (places, x.max(0) as u32)
     }
 
-    /// [`Gdi::draw`], kept: a text drawn before is not drawn again.
-    fn cached(
-        &mut self,
-        size: f32,
-        weight: i32,
-        text: &str,
-    ) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
-        let key = (
-            self.face,
-            (size * 4.0).round() as u32,
-            weight,
-            text.to_owned(),
-        );
+    fn cached(&mut self, size: f32, weight: i32, text: &str) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
+        let key = (self.face, (size * 4.0).round() as u32, weight, text.to_owned());
         if let Some(found) = self.cache.get(&key) {
             return Some(found.clone());
         }
-        if self.cache.len() > 2000 {
+        if self.cache.len() > 2500 {
             self.cache.clear();
         }
         let made = std::rc::Rc::new(self.draw(size, weight, text)?);
@@ -351,7 +472,6 @@ impl Gdi {
         Some(made)
     }
 
-    /// The text's coverage, one byte a pixel: (width, height, mask).
     fn draw(&mut self, size: f32, weight: i32, text: &str) -> Option<(u32, u32, Vec<u8>)> {
         use windows_sys::Win32::Graphics::Gdi::*;
         if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
@@ -361,27 +481,19 @@ impl Gdi {
         self.font(size.round() * times as f32, weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = windows_sys::Win32::Foundation::SIZE::default();
-        // SAFETY: our DC, its DIB's memory (bw x bh x 4 bytes), the string and its length.
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
-            let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+            let places = (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }
-            // The picture's size once brought down (a little room right and under for what
-            // reaches past the text's own), and the large one that gives it.
             let (w, h) = (
                 ((sz.cx.max(1) as u32).div_ceil(times) + 4).min(self.bw / times),
                 ((sz.cy.max(1) as u32).div_ceil(times) + 2).min(self.bh / times),
             );
             let (lw, lh) = (w * times, h * times);
             for row in 0..lh {
-                std::ptr::write_bytes(
-                    self.bits.add((row * self.bw * 4) as usize),
-                    0,
-                    (lw * 4) as usize,
-                );
+                std::ptr::write_bytes(self.bits.add((row * self.bw * 4) as usize), 0, (lw * 4) as usize);
             }
             if let Some((places, _)) = &places {
                 for (unit, &at) in wide.iter().zip(places) {
@@ -399,7 +511,6 @@ impl Gdi {
                     sum[((row / times) * w + col / times) as usize] += u32::from(cover);
                 }
             }
-            // (Thin strokes averaged down look faint: lifted a little.)
             let whole = (times * times * 255) as f32;
             let mask = sum
                 .iter()

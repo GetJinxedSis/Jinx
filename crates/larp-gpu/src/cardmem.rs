@@ -377,6 +377,14 @@ pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
+/// Current DXGI local VRAM (used_mb, budget_mb) for lightweight flight telemetry.
+pub fn vram_used_budget_mb() -> (u32, u32) {
+    crate::host::host()
+        .and_then(|h| h.video_memory_groups())
+        .map(|g| ((g[0][1] >> 20) as u32, (g[0][0] >> 20) as u32))
+        .unwrap_or((0, 0))
+}
+
 pub(crate) fn figures() -> Option<Figures> {
     let (l, refreshed) = look();
     let figures = l.figures;

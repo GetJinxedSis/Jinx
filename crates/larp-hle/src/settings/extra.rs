@@ -147,6 +147,108 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    Start {
+        key: "overlay_mode",
+        store: Store::Menu,
+        values: &[("basic", "Basic"), ("advanced", "Advanced")],
+        first: None,
+    },
+    Start {
+        key: "drawer_side",
+        store: Store::Menu,
+        values: &[("right", "Right"), ("left", "Left")],
+        first: None,
+    },
+    Start {
+        key: "fg_hudless",
+        store: Store::Menu,
+        values: &[("auto", "Auto"), ("on", "On"), ("off", "Off")],
+        first: Some("LARP_FG_HUDLESS"),
+    },
+    Start {
+        key: "fg_target",
+        store: Store::Menu,
+        values: &[("off", "Off"), ("60", "60 fps"), ("90", "90 fps"), ("120", "120 fps"), ("144", "144 fps"), ("165", "165 fps"), ("240", "240 fps")],
+        first: Some("LARP_FG_TARGET"),
+    },
+    Start {
+        key: "fg_min_fps",
+        store: Store::Menu,
+        values: &[("off", "Off"), ("20", "20 fps"), ("25", "25 fps"), ("30", "30 fps"), ("35", "35 fps"), ("40", "40 fps"), ("45", "45 fps"), ("50", "50 fps"), ("60", "60 fps")],
+        first: Some("LARP_FG_MIN_FPS"),
+    },
+    Start {
+        key: "frame_warp",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_FRAME_WARP"),
+    },
+    Start {
+        key: "hdr",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_HDR"),
+    },
+    Start {
+        key: "hdr_paper_white",
+        store: Store::Menu,
+        values: &[("200", "200 nits"), ("100", "100 nits"), ("150", "150 nits"), ("250", "250 nits"), ("300", "300 nits"), ("350", "350 nits"), ("400", "400 nits"), ("500", "500 nits")],
+        first: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Start {
+        key: "hdr_max_nits",
+        store: Store::Menu,
+        values: &[("display", "Display"), ("400", "400 nits"), ("600", "600 nits"), ("800", "800 nits"), ("1000", "1000 nits"), ("1500", "1500 nits"), ("2000", "2000 nits")],
+        first: Some("LARP_HDR_MAX_NITS"),
+    },
+    Start {
+        key: "rt_ultra",
+        store: Store::Menu,
+        values: &[("off", "Off"), ("on", "On"), ("high", "High")],
+        first: Some("LARP_RT_ULTRA"),
+    },
+    Start {
+        key: "rt_experimental",
+        store: Store::Menu,
+        values: &[("off", "Off"), ("on", "On")],
+        first: Some("LARP_RT_EXPERIMENTAL"),
+    },
+    Start {
+        key: "rt_probes",
+        store: Store::Menu,
+        values: &[("0", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")],
+        first: Some("LARP_RT_Q3_PROBES"),
+    },
+    Start {
+        key: "aniso_16",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_ANISO_16"),
+    },
+    Start {
+        key: "hair_shadows",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_HAIR_TILE_SHADOWS"),
+    },
+    Start {
+        key: "weather_fix",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_WEATHER_FIX"),
+    },
+    Start {
+        key: "crash_dred",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_D3D12_DRED"),
+    },
+    Start {
+        key: "crash_minidump",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_CRASH_MINIDUMP"),
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {
@@ -399,6 +501,7 @@ pub(super) fn restore_performance_preset(s: &mut State) {
     s.menu.note = Some(larp_core::i18n::text("look.preset.performance.restored").to_owned());
 }
 
+#[allow(dead_code)]
 pub(super) fn toggle_performance_preset(s: &mut State) {
     if performance_backup_available(s) {
         restore_performance_preset(s);
@@ -409,10 +512,18 @@ pub(super) fn toggle_performance_preset(s: &mut State) {
 
 // ---------------------------------------------------------------- restart
 
-/// Starts larp again with the same command line and ends this run. The
-/// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
+/// Exit code returned when the user clicks "Apply & Relaunch" while running under Jinx Launcher.
+pub const EXIT_RELAUNCH: i32 = 42;
+
+/// Starts larp again with the same command line (or exits with [`EXIT_RELAUNCH`]
+/// when managed by Jinx Launcher so the launcher reloads `settings.ini` and relaunches cleanly).
 pub(super) fn restart() -> bool {
+    if std::env::var("JINX_LAUNCHER_WATCH").is_ok_and(|v| v.trim() == "1") {
+        println!("settings       menu: requesting launcher relaunch (exit {EXIT_RELAUNCH})");
+        crate::modules::gameinput::shutdown();
+        larp_core::logging::flush(larp_core::logging::FLUSH_LIMIT);
+        std::process::exit(EXIT_RELAUNCH);
+    }
     let Ok(exe) = std::env::current_exe() else { return false };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
@@ -623,12 +734,12 @@ mod tests {
         let kept = |s: &State| menu::value(s, "display_mode");
         alt_enter_switched(&mut s, true);
         let after_on = kept(&s);
-        let file_on = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let file_on = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
         alt_enter_switched(&mut s, true);
         let after_again = kept(&s);
         alt_enter_switched(&mut s, false);
         let after_off = kept(&s);
-        let file_off = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        let file_off = std::fs::read_to_string(dir.join("settings.ini")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after_on.as_deref(), Some("borderless"));
         assert!(file_on.contains("display_mode = borderless"), "{file_on:?}");
