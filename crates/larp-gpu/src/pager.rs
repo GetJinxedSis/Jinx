@@ -392,6 +392,19 @@ fn scaled_category_budget(category: u64, asked: u64, own: u64) -> u64 {
     scaled.max(category.min(KEEP_CATEGORY_AT_OR_UNDER))
 }
 
+/// Categories `[3, 4, 6, 8]` (`80 / 100 / 8 / 1 MiB`) are identical between Xbox
+/// Series S and Series X in `xmem_set_stream_budgets` (`sub_142479690`). Scaling
+/// them down to 46% on Series X starves non-texture engine budgets and trips
+/// `sub_143E439F0` fit-loop evictions without saving VRAM (total pool stays
+/// capped at `asked`). Preserve their native budget (capped at `asked / 16`).
+fn scaled_category_budget_for(index: usize, category: u64, asked: u64, own: u64) -> u64 {
+    if matches!(index, 3 | 4 | 6 | 8) && own != 0 && asked < own {
+        let cap = (asked / 16) & !0xFFFF;
+        return category.min(cap).max(scaled_category_budget(category, asked, own));
+    }
+    scaled_category_budget(category, asked, own)
+}
+
 fn lower_budget() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
     let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
@@ -479,7 +492,7 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = scaled_category_budget(c[0], asked, own);
+            c[1] = scaled_category_budget_for(i, c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -506,6 +519,8 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
+    LIVE_CPU_BYTES.store(0, Relaxed);
+    LIVE_GPU_BYTES.store(0, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
     tracing::debug!(
@@ -1117,8 +1132,10 @@ impl State {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
+        let charged = round64k(bytes);
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
-        self.counted += round64k(bytes);
+        self.counted += charged;
+        add_live_class(kind == Kind::Gpu, charged);
         Some(self.address(page))
     }
 
@@ -1139,9 +1156,11 @@ impl State {
             ));
             return None;
         }
+        let freed = round64k(bytes);
         self.blocks.remove(&page);
         self.give(page, b.order as usize, b.committed);
-        self.counted = self.counted.saturating_sub(round64k(bytes));
+        self.counted = self.counted.saturating_sub(freed);
+        sub_live_class(kind == Kind::Gpu, freed);
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
         crate::pieces::released(address, PAGE << b.order);
@@ -1205,6 +1224,7 @@ impl State {
         }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
+        add_live_class(gpu, PAGE as u64);
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
         add(SMALL_PAGES, 1);
         Some(self.address(page))
@@ -1267,6 +1287,7 @@ impl State {
         self.give(page, 0, 1);
         t.set_used(t.used().wrapping_sub(PAGE as u64));
         self.counted = self.counted.saturating_sub(PAGE as u64);
+        sub_live_class(s.gpu, PAGE as u64);
         add(SMALL_EMPTIED, 1);
         // The title's pager unmaps it for both processors.
         let at = self.address(page);
@@ -1443,12 +1464,80 @@ impl RefusalKind {
     }
 }
 
-/// Consecutive refusals on one thread before parking. Short bursts
-/// (e.g. probing candidate LOD/mip sizes) return
-/// immediately with zero wait.
+/// Consecutive refusals on one thread before yielding/parking. Short bursts
+/// (e.g. probing candidate LOD/mip sizes) return immediately with zero wait.
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-/// Upper bound on a single refusal park if no matching [`free_map`] arrives sooner.
-const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+/// Consecutive refusals without any successful allocation or `free_map` before
+/// taking a single 1 ms breather park (woken early by any concurrent free).
+/// Lets an entire `sub_142590E60` free->alloc streaming pass finish with zero
+/// sleeps while preventing 1-core hot spinning (~18M refusals/min) when the
+/// pool stays full between frames.
+const REFUSAL_BREATHER_STRIDE: u32 = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RefusalAction {
+    None,
+    Yield,
+    Park(Duration),
+}
+
+/// Optional override (`LARP_PAGER_REFUSAL_SLEEP_MS`, `0..=10`):
+/// - unset (`None`): default anti-spin breather (yield every 16th, 1 ms park every 256th).
+/// - `0`: pure yield mode (never parks).
+/// - `1..=10`: legacy park for `N` ms on every refusal past `REFUSAL_SPIN_THRESHOLD`.
+fn parse_refusal_sleep_ms(raw: Option<&str>) -> Option<u64> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map(|ms| ms.min(10))
+}
+
+fn refusal_sleep_override() -> Option<u64> {
+    static MS: OnceLock<Option<u64>> = OnceLock::new();
+    *MS.get_or_init(|| parse_refusal_sleep_ms(std::env::var("LARP_PAGER_REFUSAL_SLEEP_MS").ok().as_deref()))
+}
+
+#[inline]
+fn refusal_action(streak: u32, sleep_override: Option<u64>) -> RefusalAction {
+    match sleep_override {
+        Some(ms) if ms > 0 => {
+            if streak > REFUSAL_SPIN_THRESHOLD {
+                RefusalAction::Park(Duration::from_millis(ms))
+            } else {
+                RefusalAction::None
+            }
+        }
+        Some(0) => {
+            if streak > REFUSAL_SPIN_THRESHOLD && streak % REFUSAL_SPIN_THRESHOLD == 0 {
+                RefusalAction::Yield
+            } else {
+                RefusalAction::None
+            }
+        }
+        None => {
+            if streak >= REFUSAL_BREATHER_STRIDE && streak % REFUSAL_BREATHER_STRIDE == 0 {
+                RefusalAction::Park(Duration::from_millis(1))
+            } else if streak > REFUSAL_SPIN_THRESHOLD && streak % REFUSAL_SPIN_THRESHOLD == 0 {
+                RefusalAction::Yield
+            } else {
+                RefusalAction::None
+            }
+        }
+        Some(_) => unreachable!(),
+    }
+}
+
+static LIVE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+static LIVE_GPU_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn add_live_class(gpu: bool, bytes: u64) {
+    let target = if gpu { &LIVE_GPU_BYTES } else { &LIVE_CPU_BYTES };
+    target.fetch_add(bytes, Relaxed);
+}
+
+#[inline]
+fn sub_live_class(gpu: bool, bytes: u64) {
+    let target = if gpu { &LIVE_GPU_BYTES } else { &LIVE_CPU_BYTES };
+    let _ = target.fetch_update(Relaxed, Relaxed, |cur| Some(cur.saturating_sub(bytes)));
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1486,6 +1575,7 @@ fn reset_refusal_spin() {
 
 /// Called after releasing the title lock and arena state. The epoch is
 /// captured with the refusal so a concurrent free before the wait is seen.
+#[cfg(test)]
 fn backoff_refusal(kind: RefusalKind, epoch: u64, timeout: Duration, on_wait: impl FnOnce()) -> Option<WaitEnd> {
     REFUSAL_SPIN.with(|spin| {
         let streak = spin.get().saturating_add(1);
@@ -1508,10 +1598,22 @@ fn backoff_refusal(kind: RefusalKind, epoch: u64, timeout: Duration, on_wait: im
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
+    let sleep_override = refusal_sleep_override();
     // SAFETY: by the contract.
     unsafe {
         alloc_map_with_backoff(map, |kind, epoch| {
-            let _ = backoff_refusal(kind, epoch, REFUSAL_BACKOFF, || {});
+            let streak = REFUSAL_SPIN.with(|spin| {
+                let next = spin.get().saturating_add(1);
+                spin.set(next);
+                next
+            });
+            match refusal_action(streak, sleep_override) {
+                RefusalAction::None => {}
+                RefusalAction::Yield => std::thread::yield_now(),
+                RefusalAction::Park(dur) => {
+                    let _ = kind.wait_timeout_with_hook(epoch, dur, || {});
+                }
+            }
         })
     }
 }
@@ -1688,6 +1790,9 @@ pub unsafe fn free_map(map: *mut u8) {
     drop(g);
     let settled = t.1.replace(false);
     drop(t);
+    if freed_budget || settled {
+        reset_refusal_spin();
+    }
     notify_freed(freed_budget || settled, freed_slots);
 }
 
@@ -1972,7 +2077,12 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = BUDGET_FROM.load(Relaxed);
         let words = budget_from(from);
-        tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        tracing::info!(
+            "{} [cpu={:.1}MB gpu={:.1}MB]",
+            refusals_line(r, since, used, budget, words),
+            mb(LIVE_CPU_BYTES.load(Relaxed)),
+            mb(LIVE_GPU_BYTES.load(Relaxed)),
+        );
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
         }
@@ -2069,6 +2179,32 @@ mod tests {
         assert_eq!(scaled_category_budget(17 << 20, 2 << 30, 4 << 30), 16 << 20);
         assert_eq!(scaled_category_budget(32 << 20, 2 << 30, 4 << 30), 16 << 20);
         assert_eq!(scaled_category_budget(34 << 20, 2 << 30, 4 << 30), 17 << 20);
+        // Console-invariant categories (3=80 MiB, 4=100 MiB, 6=8 MiB, 8=1 MiB) stay intact on Series X -> 2880 MiB.
+        assert_eq!(scaled_category_budget_for(3, 80 << 20, 2880 << 20, 6236 << 20), 80 << 20);
+        assert_eq!(scaled_category_budget_for(4, 100 << 20, 2880 << 20, 6236 << 20), 100 << 20);
+        assert_eq!(scaled_category_budget_for(6, 8 << 20, 2880 << 20, 6236 << 20), 8 << 20);
+        assert_eq!(scaled_category_budget_for(8, 1 << 20, 2880 << 20, 6236 << 20), 1 << 20);
+        // Texture/VRAM-scaled categories (0, 1, 2, 5, 7) continue scaling proportionally.
+        assert_eq!(
+            scaled_category_budget_for(0, 1855 << 20, 2880 << 20, 6236 << 20),
+            scaled_category_budget(1855 << 20, 2880 << 20, 6236 << 20)
+        );
+        assert_eq!(parse_refusal_sleep_ms(None), None);
+        assert_eq!(parse_refusal_sleep_ms(Some("0")), Some(0));
+        assert_eq!(parse_refusal_sleep_ms(Some("1")), Some(1));
+        assert_eq!(parse_refusal_sleep_ms(Some("50")), Some(10));
+        // Default breather: no sleep on short bursts, yields every 16th past 16, parks 1 ms every 256th.
+        assert_eq!(refusal_action(16, None), RefusalAction::None);
+        assert_eq!(refusal_action(32, None), RefusalAction::Yield);
+        assert_eq!(refusal_action(240, None), RefusalAction::Yield);
+        assert_eq!(refusal_action(255, None), RefusalAction::None);
+        assert_eq!(refusal_action(256, None), RefusalAction::Park(Duration::from_millis(1)));
+        assert_eq!(refusal_action(512, None), RefusalAction::Park(Duration::from_millis(1)));
+        // Explicit 0: pure yield mode never parks.
+        assert_eq!(refusal_action(256, Some(0)), RefusalAction::Yield);
+        // Explicit > 0: legacy park past 16.
+        assert_eq!(refusal_action(16, Some(2)), RefusalAction::None);
+        assert_eq!(refusal_action(17, Some(2)), RefusalAction::Park(Duration::from_millis(2)));
     }
 
     #[test]

@@ -4584,6 +4584,7 @@ impl State {
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
+            crate::resource::note_make_reason(record.resource, crate::resource::MAKE_DSV);
             let texture = crate::resource::host_resource(record.resource)?;
             let depth_desc = record.depth_desc();
             let handle = host.dsv(texture, depth_desc.as_ref())?;
@@ -12597,7 +12598,10 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        twin.note_uav_event(crate::resource::TWIN_EV_DRAW_BIND);
+                        list.holds_twin(twin);
+                    }
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }

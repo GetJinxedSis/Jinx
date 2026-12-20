@@ -255,13 +255,31 @@ fn a_blob_the_memory_cache_cannot_hold_is_reported_unkept() {
 }
 
 #[test]
-fn a_compute_warmup_created_from_its_stored_blob_counts_as_kept() {
+fn a_compute_warmup_passes_over_stored_blobs_when_blob_only_and_hydrates_when_resident() {
     let scratch = Scratch::new();
     let store = Store::new_with_packfile(&scratch.0, Scope::NativeWindows(Some(A)), true);
     let kept = Warmed { passed: false, kept: 1, refused: 0 };
     assert_eq!(warm_kind(Some(&store), "compute", |pso| Ok(pso.clone())), kept);
+    // In blob-only warmup (`unless_on_disk(true)`), an already-cached compute
+    // blob is skipped rather than hydrated into a live D3D12 PSO object.
+    let (res, warmed) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(&store),
+            PSO,
+            "compute",
+            |_| panic!("should not create compute PSO when blob is already on disk"),
+            |pso: &Arc<[u8]>| Ok(pso.clone()),
+        )
+    });
+    assert!(res.is_err());
+    assert_eq!(warmed, Warmed { passed: true, kept: 0, refused: 0 });
+    // In resident mode (`unless_on_disk(false)`), the stored blob hydrates normally.
     let unused = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
-    assert_eq!(warm_kind(Some(&store), "compute", |_| Err(unused)), kept);
+    let (made, hydrated) = unless_on_disk(false, || {
+        pipeline_in(Some(&store), PSO, "compute", |_| Ok(Arc::<[u8]>::from(BLOB_A)), |_| Err(unused.clone()))
+    });
+    assert_eq!(&*made.unwrap(), BLOB_A);
+    assert_eq!(hydrated, kept);
 }
 
 #[test]

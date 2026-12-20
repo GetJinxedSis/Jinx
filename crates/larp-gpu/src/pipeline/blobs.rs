@@ -1199,7 +1199,7 @@ fn pipeline_with_blob<T, B: AsRef<[u8]>>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<B>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, Warmed { passed: true, ..WARMING.get().1 }));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));

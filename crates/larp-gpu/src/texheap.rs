@@ -396,9 +396,13 @@ pub(crate) fn trim_reserve(limit: u64, empty: u64, room: Option<u64>) {
     let floor = crate::cardmem::spare_least();
     let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let eligible = state.sample(now, empty, room, block, floor);
-    if empty > limit {
+    // Under target pressure (`room == 0`, i.e. `used >= target()`), do not hold
+    // excess empty texture blocks for 5 s of streaming quiet: drain immediately
+    // down to `floor` (`spare_least()`) so empty heaps never push DXGI over budget.
+    let tight_cap = if room == 0 { limit.min(floor) } else { limit };
+    if empty > tight_cap {
         drop(state);
-        keep_empty(limit);
+        keep_empty(tight_cap);
         return;
     }
     EMPTY_CEILING.store(limit, Ordering::Relaxed);

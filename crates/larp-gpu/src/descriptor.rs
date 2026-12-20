@@ -1362,6 +1362,16 @@ impl View {
             _ => None,
         }
     }
+
+    /// The depth+UAV texture object this UAV view targets when its twin is still
+    /// deferred (`crate::resource::twin_waits`): the slot stays null until first
+    /// UAV barrier or draw/dispatch bind.
+    fn waiting_twin(&self) -> Option<usize> {
+        match *self {
+            View::Unordered(r, _, _) if crate::resource::twin_waits(r as This) => Some(r),
+            _ => None,
+        }
+    }
 }
 
 /// Title slots (their handles) written with a view of a texture object
@@ -1379,9 +1389,18 @@ impl View {
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Title UAV slots (their handles) waiting for a depth+UAV texture's twin to
+/// activate (`resource::activate_twin` or draw/dispatch UAV bind).
+static WAITING_TWINS: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 static MADE_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Depth+UAV textures whose twin activated via `By::Draw` since [`make_waiting`] last ran.
+static TWIN_MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static TWIN_MADE_LATE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Textures the title fills and has stated written whose view a slot made
 /// inside a submission's drain was found to hold, with no host copy
@@ -1452,6 +1471,59 @@ pub(crate) fn texture_made(resource: usize) {
     MADE_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Queues deferred UAV slot patching for depth+UAV texture `resource` (safe to
+/// call while holding a descriptor heap stripe lock).
+pub(crate) fn twin_made(resource: usize) {
+    TWIN_MADE_LATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(resource);
+    TWIN_MADE_LATE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Records UAV slot `handle` as waiting for `resource`'s deferred depth twin.
+/// Returns `true` if the slot should stay null for now, or `false` if another
+/// thread already activated the twin concurrently (caller should materialize now).
+fn wait_for_twin(resource: usize, handle: u64) -> bool {
+    {
+        let mut waiting = WAITING_TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = waiting.entry(resource).or_default();
+        if !slots.contains(&handle) {
+            slots.push(handle);
+        }
+    }
+    if !crate::resource::twin_waits(resource as This) {
+        let mut waiting = WAITING_TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slots) = waiting.get_mut(&resource) {
+            slots.retain(|&h| h != handle);
+            if slots.is_empty() {
+                waiting.remove(&resource);
+            }
+        }
+        return false;
+    }
+    true
+}
+
+/// Materializes all waiting UAV descriptor slots for depth+UAV texture `resource`
+/// synchronously (called outside descriptor stripe locks on first UAV barrier).
+pub(crate) fn make_twin_waiting(resource: usize) {
+    let handles = WAITING_TWINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
+    let Some(handles) = handles else { return };
+    for handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let same = matches!(view(handle), Some(View::Unordered(r, _, _)) if r == resource);
+        if same && let Some(Some(host)) = heap.host.get() {
+            host.mirror(index, handle, true);
+        }
+    }
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 fn wait_for(resource: usize, handle: u64) {
@@ -1491,6 +1563,17 @@ pub(crate) fn make_waiting() {
         };
         for resource in stated {
             crate::resource::host_copy_stated(resource as This);
+        }
+    }
+    if TWIN_MADE_LATE_PENDING.load(std::sync::atomic::Ordering::Acquire) {
+        let twin_made_list = {
+            let mut guard = TWIN_MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+            let items = std::mem::take(&mut *guard);
+            TWIN_MADE_LATE_PENDING.store(false, std::sync::atomic::Ordering::Release);
+            items
+        };
+        for resource in twin_made_list {
+            make_twin_waiting(resource);
         }
     }
     if !MADE_LATE_PENDING.load(std::sync::atomic::Ordering::Acquire) {
@@ -2282,6 +2365,10 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
 /// The title released `resource`: the views naming it go stale.
 pub(crate) fn forget(resource: usize) {
     WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&resource);
+    WAITING_TWINS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);

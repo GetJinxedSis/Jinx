@@ -170,6 +170,16 @@ impl Pool {
     }
 }
 
+/// `(blocks, total_bytes, used_bytes)` for `LARP_VRAM_AUDIT=1`.
+pub(crate) fn audit_stats() -> (usize, u64, u64) {
+    let Ok(guard) = POOL.try_lock() else { return (0, 0, 0) };
+    let Some(pool) = guard.as_ref() else { return (0, 0, 0) };
+    let blocks = pool.blocks.len();
+    let total = blocks as u64 * BLOCK;
+    let used: u64 = pool.blocks.iter().map(|b| u64::from(b.used.count_ones()) * SLOT).sum();
+    (blocks, total, used)
+}
+
 /// Reclaims dropped buffers and retires empty 4 MiB heaps beyond `keep_empty`.
 pub(crate) fn trim(keep_empty: usize) {
     let (dropped, remaining) = {

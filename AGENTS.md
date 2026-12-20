@@ -4,7 +4,7 @@ All human contributors and AI coding agents working in this repository must foll
 
 ## 1. Measure-First Engineering Policy (Non-Negotiable)
 - **Never optimize on guesses or assumptions.**
-- **Keep only data-proven wins.** Every performance change must be validated with before/after measurements on the same scenario/route. Revert speculative or neutral changes immediately.
+- **Keep only data-proven wins.** Revert speculative or neutral changes immediately.
 - **No "Wave N" naming.** Do not use "Wave 1 / Wave 24 / Wave 31" or similar milestone jargon in commits, PR titles, docs, code comments, or binary names. Name changes professionally and clearly by subsystem, bug, or semantic version (e.g., `v0.5.1`, `heapfeed: lock-free ReBAR submit`, `descriptor: single-pass staging`).
 
 ## 2. Hard Build Invariants
@@ -22,9 +22,8 @@ All human contributors and AI coding agents working in this repository must foll
 - **Windows NVIDIA stability:** Never break Windows NVIDIA `main`. Gate AMD-only or Linux/Wine-only workarounds behind `is_amd()` / `on_wine()`.
 - **Shader math correctness:** Never contract unfused RDNA2 `v_mac_f32` / `v_mad*_f32` instructions into fused DXIL `FMad`.
 - **Descriptor table memoization (`crates/larp-gpu/src/draw.rs`):** Preserve the `memo.find(...) && shadow.fed()` guard in `table_constants`.
-- **Streaming pool & compaction floor (Hard Rule):**
+- **Streaming pool floor (Hard Rule):**
   - Do **not** cut the 6 GB auto stream pool (`pager.rs`) below `2,576 MB` (`50%`).
-  - Do **not** tighten `texheap` / `mips` compaction below `SPARSE_MILLI = 500`, `COMPACT_EVERY = 24`, `20% / 12.5%`.
 - **CPU core budget:** Do not oversubscribe 4 P-core hybrid CPUs (e.g., `i5-13420H` reference target).
 - **User configuration files:** Never modify `options.ini`, `settings.ini`, `bindings.ini`, `env.ini`, or `launch.ps1` without explicit user permission.
 

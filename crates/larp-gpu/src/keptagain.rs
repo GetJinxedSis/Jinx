@@ -146,6 +146,10 @@ impl Guard {
         true
     }
 
+    pub(crate) fn is_protected(&self, name: Key) -> bool {
+        self.protected.contains_key(&name)
+    }
+
     pub(crate) fn holding(&self) -> usize {
         self.protected.len()
     }

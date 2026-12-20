@@ -1770,7 +1770,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             if b.flags & BEGIN_ONLY != 0 {
                 return None;
             }
-            if crate::resource::host_side(b.first).is_some() {
+            if crate::resource::is_texture(b.first) {
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -1801,6 +1801,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
+                crate::resource::note_twin_legacy_uav(b.first);
+                crate::resource::activate_twin(b.first);
                 match crate::resource::twin_resource(b.first) {
                     Some(twin) => Some(twin.clone()),
                     None => host(b.first)?,
@@ -2507,8 +2509,14 @@ extern "system" fn resolve(
     let _zone = larp_tracy::zone_fine!("list: resolve");
     if let Some(list) = host_list(this)
         && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
+            {
+                crate::resource::note_make_reason(dst, crate::resource::MAKE_COPY);
+                crate::resource::host_resource(dst)
+            },
+            {
+                crate::resource::note_make_reason(src, crate::resource::MAKE_COPY);
+                crate::resource::host_resource(src)
+            },
         )
     {
         use windows::Win32::Foundation::RECT;
@@ -2662,6 +2670,7 @@ fn clear_dsv_now(
     let (Some(list), Some(record)) = (host_list(this), record) else {
         return;
     };
+    crate::resource::note_make_reason(record.resource, crate::resource::MAKE_CLEAR);
     let (Some(texture), Some(host)) = (
         crate::resource::host_resource(record.resource),
         crate::host::host(),

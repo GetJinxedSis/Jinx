@@ -2423,7 +2423,14 @@ impl Shadow {
         } else {
             let buffer = match pooled {
                 Some(buffer) => buffer,
-                None => host()?.owned_title_buffer(size, None)?,
+                None => {
+                    let b = host()?.owned_title_buffer(size, None)?;
+                    crate::hostmem::note_copy_origin(&b, || {
+                        let kind = if taken { "taken" } else if window { "win" } else { "owned" };
+                        format!("{kind}@{start:#x}")
+                    });
+                    b
+                }
             };
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
             // SAFETY: a live buffer.
@@ -2615,6 +2622,7 @@ impl Shadow {
         } else {
             let size = len.next_multiple_of(1 << 16);
             let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+            crate::hostmem::note_copy_origin(&buffer, || format!("up@{start:#x}"));
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };

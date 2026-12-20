@@ -2419,7 +2419,14 @@ impl HostHeap {
             // whose lists that fill would be sent behind: there the slot
             // waits and the next submission makes copy and slot
             // (`super::stated_late`).
-            let waiting = if for_draw { None } else { view.waiting_texture() };
+            let waiting_twin = if for_draw {
+                false
+            } else if let Some(texture) = view.waiting_twin() {
+                super::wait_for_twin(texture, handle)
+            } else {
+                false
+            };
+            let waiting = if for_draw || waiting_twin { None } else { view.waiting_texture() };
             let waiting = waiting.filter(|&texture| {
                 let object = texture as crate::object::This;
                 if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
@@ -2444,7 +2451,7 @@ impl HostHeap {
                     super::stated_late(texture);
                 }
             }
-            let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            let later = !for_draw && (view.is_buffer() || waiting_twin || waiting.is_some());
             if later
                 && view.is_buffer()
                 && crate::bufahead::on()
@@ -4410,6 +4417,7 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
+            crate::resource::note_make_reason(resource, crate::resource::MAKE_SRV);
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
                 #[cfg(feature = "diagnostics")]
@@ -4460,6 +4468,7 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
+            crate::resource::note_make_reason(resource, crate::resource::MAKE_UAV);
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {

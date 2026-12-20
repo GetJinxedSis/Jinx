@@ -134,7 +134,7 @@ const POOL_CHUNK: u64 = 1 << 20;
 /// Smaller positions-pool chunk on `< 7 GiB` GPUs, matched 1:1 to `Kind::CardRtTiles`
 /// heaps so freed position chunks release their heap immediately and 64 KiB structure
 /// chunks fragment across 512 KiB instead of 2 MiB heaps.
-pub(crate) const TINY_CARD_POOL_CHUNK: u64 = 512 << 10;
+pub(crate) const TINY_CARD_POOL_CHUNK: u64 = 256 << 10;
 
 fn pool_chunk_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < (7 << 30) {
@@ -476,6 +476,21 @@ impl Runs {
         Some(at)
     }
 
+    /// The highest free run of `len` bytes, carved from its upper end so
+    /// transient TLAS instance arrays stay segregated from bottom-up static
+    /// BLAS position copies and never pin freed low-offset sparse chunks.
+    fn take_back(&mut self, len: u64) -> Option<u64> {
+        let (&at, &free) = self.0.iter().rev().find(|e| *e.1 >= len)?;
+        self.0.remove(&at);
+        if free > len {
+            let rem = free - len;
+            self.0.insert(at, rem);
+            Some(at + rem)
+        } else {
+            Some(at)
+        }
+    }
+
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
@@ -525,9 +540,10 @@ impl Pool {
         }
     }
 
-    /// The first free range of `len` bytes (a multiple of 16).
+    /// A free range of `len` bytes (a multiple of 16): bottom-up for static
+    /// BLAS triangle copies, top-down for transient TLAS instance arrays.
     fn take(&mut self, len: u64, triangles: u64, array: bool) -> Option<Range> {
-        let at = self.free.take(len)?;
+        let at = if array { self.free.take_back(len)? } else { self.free.take(len)? };
         self.used += len;
         self.most = self.most.max(self.used);
         if array {
@@ -753,6 +769,45 @@ const TRANSIENT_SPARES_MAX_BYTES: u64 = 64 << 20;
 static TRANSIENT_SRV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
 static TRANSIENT_UAV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
 
+#[inline]
+fn transient_cap(need: u64) -> u64 {
+    let need = need.max(64 << 10);
+    if need <= (256 << 10) {
+        need.next_multiple_of(64 << 10)
+    } else if need <= (2 << 20) {
+        need.next_multiple_of(256 << 10)
+    } else {
+        need.next_multiple_of(512 << 10)
+    }
+}
+
+#[inline]
+fn transient_max_cap(need: u64) -> u64 {
+    need.saturating_mul(2).max(256 << 10)
+}
+
+#[inline]
+fn transient_spare_limits(dedicated: u64) -> (usize, u64, u64) {
+    if dedicated != 0 && dedicated < (7 << 30) {
+        (16, 16 << 20, 8 << 20)
+    } else if crate::heaps::low_end(dedicated) {
+        (24, 24 << 20, 16 << 20)
+    } else {
+        (TRANSIENT_SPARES_MAX, TRANSIENT_SPARES_MAX_BYTES, 32 << 20)
+    }
+}
+
+#[inline]
+fn live_spares_max(dedicated: u64) -> usize {
+    if dedicated != 0 && dedicated < (7 << 30) {
+        4
+    } else if crate::heaps::low_end(dedicated) {
+        5
+    } else {
+        LIVE_SPARES_MAX
+    }
+}
+
 impl Drop for PooledUav {
     fn drop(&mut self) {
         let Some(resource) = self.resource.take() else { return };
@@ -760,10 +815,11 @@ impl Drop for PooledUav {
             drop(resource);
             return;
         }
+        let (max_count, max_bytes, _) = transient_spare_limits(crate::heaps::dedicated());
         let pool = if self.srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
         let excess = {
             let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
-            if g.0.len() < TRANSIENT_SPARES_MAX && g.1.saturating_add(self.cap) <= TRANSIENT_SPARES_MAX_BYTES {
+            if g.0.len() < max_count && g.1.saturating_add(self.cap) <= max_bytes {
                 g.1 += self.cap;
                 g.0.push(SpareUav { resource, gpu: self.gpu, cap: self.cap });
                 None
@@ -786,7 +842,7 @@ fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<
         let gpu = unsafe { res.GetGPUVirtualAddress() };
         return Some(PooledUav { resource: Some(res), gpu, cap: need, srv_decay, poolable: false });
     }
-    let max_cap = need.saturating_mul(4).max(256 << 10);
+    let max_cap = transient_max_cap(need);
     let pool = if srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
     let reused = {
         let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -806,8 +862,9 @@ fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<
     if let Some(s) = reused {
         return Some(PooledUav { resource: Some(s.resource), gpu: s.gpu, cap: s.cap, srv_decay, poolable: true });
     }
-    let poolable = need <= (32 << 20);
-    let cap = if poolable { need.next_power_of_two().max(64 << 10) } else { need };
+    let (_, _, poolable_max) = transient_spare_limits(crate::heaps::dedicated());
+    let poolable = need <= poolable_max;
+    let cap = if poolable { transient_cap(need) } else { need };
     let initial = if srv_decay { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
     let res = buffer(cap, initial, what)?;
     // SAFETY: live buffer.
@@ -921,6 +978,24 @@ static C: [AtomicU64; C_PREBUILD_ZERO + Refusal::ALL.len()] = [const { AtomicU64
 const DRIVING: [usize; 6] = [C_BUILDS, C_UPDATES, C_REHYDRATES, C_COMPACTED, C_SLABS_MADE, C_DECODED];
 static REPORTED: [AtomicU64; DRIVING.len()] = [const { AtomicU64::new(0) }; DRIVING.len()];
 static REPORTING: Mutex<()> = Mutex::new(());
+
+/// Opt-in `LARP_VRAM_AUDIT=1` live-vs-total snapshot of RT positions pool and BLAS slabs:
+/// `(pos_copy_bytes, pos_array_bytes, stg_leased, stg_total, cmp_leased, cmp_total)`.
+pub(crate) fn audit_stats() -> (u64, u64, u64, u64, u64, u64) {
+    let (pos_copy, pos_arr) = POOL
+        .try_lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|p| (p.copy_bytes, p.array_bytes)))
+        .unwrap_or((0, 0));
+    let slab_pair = |m: &Mutex<Slabs>| -> (u64, u64) {
+        let Ok(s) = m.try_lock() else { return (0, 0) };
+        let tot: u64 = s.by_id.values().chain(&s.spares).chain(&s.oversized_spares).map(|b| b.len).sum();
+        (s.leased, tot)
+    };
+    let (stg_u, stg_t) = slab_pair(&SLABS_STAGING);
+    let (cmp_u, cmp_t) = slab_pair(&SLABS_COMPACT);
+    (pos_copy, pos_arr, stg_u, stg_t, cmp_u, cmp_t)
+}
 
 /// Lock-free cumulative RT compaction count for per-present flight-recorder deltas
 /// (avoids acquiring `REPORTING` mutex on the present hot path).
@@ -1486,7 +1561,7 @@ fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usi
         return None;
     }
     let (offsets_at, need) = live_upload_layout(total_entries * 2, total_entries);
-    let max_cap = need.saturating_mul(4).max(256 << 10);
+    let max_cap = transient_max_cap(need);
     let reused = {
         let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
         let idx = spares
@@ -1501,7 +1576,7 @@ fn upload_live_chunks(chunks: &BTreeMap<u64, Arc<LiveChunk>>, total_entries: usi
         Some(s) => s,
         None => {
             let host = host()?;
-            let cap = need.next_power_of_two().max(64 << 10);
+            let cap = transient_cap(need);
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -1732,9 +1807,10 @@ static LIVE_SPARES: Mutex<Vec<SpareLiveBuffer>> = Mutex::new(Vec::new());
 impl Drop for LiveBuffer {
     fn drop(&mut self) {
         let Some(resource) = self.resource.take() else { return };
+        let max_spares = live_spares_max(crate::heaps::dedicated());
         let excess = {
             let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
-            if spares.len() < LIVE_SPARES_MAX {
+            if spares.len() < max_spares {
                 spares.push(SpareLiveBuffer {
                     resource,
                     gpu: self.gpu,
@@ -1767,7 +1843,7 @@ pub(super) fn upload_live(table: &[u64], offsets: &[u32]) -> Option<(Arc<LiveBuf
         return None;
     }
     let (offsets_at, need) = live_upload_layout(table.len(), offsets.len());
-    let max_cap = need.saturating_mul(4).max(256 << 10);
+    let max_cap = transient_max_cap(need);
     let reused = {
         let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
         let idx = spares
@@ -1782,7 +1858,7 @@ pub(super) fn upload_live(table: &[u64], offsets: &[u32]) -> Option<(Arc<LiveBuf
         Some(s) => s,
         None => {
             let host = host()?;
-            let cap = need.next_power_of_two().max(64 << 10);
+            let cap = transient_cap(need);
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -2082,9 +2158,22 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 const LOW_END_SLAB: u64 = 2 << 20;
+/// Compacted static BLAS slab size on `< 7 GiB` GPUs, matched 1:1 to `Kind::CardCompactSlabs`
+/// so slowly evicted static BLASes do not pin sparse `2 MiB` slabs.
+pub(crate) const TINY_CARD_COMPACT_SLAB: u64 = 512 << 10;
 
-fn slab_size() -> u64 {
-    if crate::heaps::low_end(crate::heaps::dedicated()) { LOW_END_SLAB } else { SLAB }
+fn slab_size_for_dedicated(pool: SlabPool, dedicated: u64) -> u64 {
+    if pool == SlabPool::Compact && dedicated != 0 && dedicated < (7 << 30) {
+        TINY_CARD_COMPACT_SLAB
+    } else if crate::heaps::low_end(dedicated) {
+        LOW_END_SLAB
+    } else {
+        SLAB
+    }
+}
+
+fn slab_size_for(pool: SlabPool) -> u64 {
+    slab_size_for_dedicated(pool, crate::heaps::dedicated())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2175,7 +2264,7 @@ struct Slabs {
 
 impl Slabs {
     fn lease_in_place(&mut self, pool: SlabPool, len: u64) -> Option<Lease> {
-        let regular = slab_size();
+        let regular = slab_size_for(pool);
         if len > regular / 2 {
             // Compacted BLAS copies allocate exact dedicated slabs and never consume
             // oversized staging spares or regular full-size spares.
@@ -2223,7 +2312,7 @@ impl Slabs {
 
     fn keep_spare(&mut self, pool: SlabPool, slab: Slab) -> Option<Slab> {
         let in_window = self.window.is_some_and(|(base, len)| meets(slab.gpu, slab.len, base, len));
-        if !slab.dedicated && slab_size() == SLAB && slab.len == SLAB && !in_window && self.spares.len() < spare_slabs() {
+        if !slab.dedicated && slab_size_for(pool) == SLAB && slab.len == SLAB && !in_window && self.spares.len() < spare_slabs() {
             self.spares.push(slab);
             None
         } else if pool == SlabPool::Staging
@@ -2296,6 +2385,32 @@ pub(crate) fn trim_spare_slabs() {
             crate::host::retire(b.resource);
         }
     }
+    let (_, max_bytes, _) = transient_spare_limits(crate::heaps::dedicated());
+    // Keep a small active working floor (4 MiB per pool, 1 live table) even when
+    // over budget so 1 Hz sweep never destroys and recreates hot per-frame RT scratch.
+    let transient_cap_bytes = if over_budget { (4 << 20).min(max_bytes) } else { max_bytes / 2 };
+    for pool in [&TRANSIENT_SRV_SPARES, &TRANSIENT_UAV_SPARES] {
+        let mut freed = Vec::new();
+        {
+            let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+            while g.1 > transient_cap_bytes {
+                let Some(s) = g.0.pop() else { break };
+                g.1 = g.1.saturating_sub(s.cap);
+                freed.push(s.resource);
+            }
+        }
+        drop(freed);
+    }
+    let live_keep = if over_budget { 1 } else { 2 };
+    let freed_live: Vec<SpareLiveBuffer> = {
+        let mut spares = LIVE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        if spares.len() > live_keep {
+            spares.split_off(live_keep)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(freed_live);
 }
 
 fn meets(gpu: u64, width: u64, base: u64, len: u64) -> bool {
@@ -2380,9 +2495,14 @@ impl Lease {
         if let Some(lease) = slabs(pool).lease_in_place(pool, len) {
             return Some(lease);
         }
-        let regular = slab_size();
+        let regular = slab_size_for(pool);
         let (whole, oversized) = slab_alloc_size(pool, len, regular);
-        let Some((resource, _)) = structure_buffer_in(whole, "ray tracing prebuilt structures", false, crate::heaps::Kind::CardSlabs) else {
+        let heap_kind = if pool == SlabPool::Compact {
+            crate::heaps::Kind::CardCompactSlabs
+        } else {
+            crate::heaps::Kind::CardSlabs
+        };
+        let Some((resource, _)) = structure_buffer_in(whole, "ray tracing prebuilt structures", false, heap_kind) else {
             return slabs(pool).lease_in_place(pool, len);
         };
         crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
@@ -2443,7 +2563,7 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
         counts.1 += s.leased;
         counts.2 += all().count();
         counts.3 += all().map(|b| b.len).sum::<u64>();
-        counts.4 += s.by_id.values().filter(|b| b.len != slab_size()).count();
+        counts.4 += s.by_id.values().filter(|b| b.len != slab_size_for(pool)).count();
     }
     counts
 }
@@ -9355,11 +9475,20 @@ mod live_parts_tests {
         // Compact pool uses exact length with zero padding on both low-end (2 MiB) and 5090 (4 MiB).
         let compact_low = (1536u64 << 10).next_multiple_of(256);
         assert_eq!(slab_alloc_size(SlabPool::Compact, compact_low, LOW_END_SLAB), (compact_low, true));
+        assert_eq!(super::slab_size_for_dedicated(SlabPool::Compact, 6 << 30), super::TINY_CARD_COMPACT_SLAB);
+        assert_eq!(super::slab_size_for_dedicated(SlabPool::Staging, 6 << 30), LOW_END_SLAB);
+        assert_eq!(super::slab_size_for_dedicated(SlabPool::Compact, 8 << 30), LOW_END_SLAB);
+        assert_eq!(super::slab_size_for_dedicated(SlabPool::Compact, 16 << 30), SLAB);
         let compact_hi = (5u64 << 20).next_multiple_of(256);
         assert_eq!(slab_alloc_size(SlabPool::Compact, compact_hi, SLAB), (compact_hi, true));
         // Low-end (<10 GiB) retains zero oversized spares (matches ebe9722); >=10 GiB keeps up to 4.
         assert_eq!(oversized_spare_cap_for(8 << 30), 0);
         assert_eq!(oversized_spare_cap_for(16 << 30), 4);
+        assert_eq!(super::transient_cap(1024), 64 << 10);
+        assert_eq!(super::transient_cap((4 << 20) + 1), (4 << 20) + (512 << 10));
+        assert_eq!(super::transient_cap((8 << 20) + 1), (8 << 20) + (512 << 10));
+        assert_eq!(super::transient_spare_limits(6 << 30), (16, 16 << 20, 8 << 20));
+        assert_eq!(super::live_spares_max(6 << 30), 4);
         // Keeping Lease.len exact (separate from Lease.room) preserves compaction eligibility
         // for 14.3-16 MiB staging BLASes even though their padded backing room exceeds 16 MiB.
         let near_cap_req = 15u64 << 20;
@@ -10149,5 +10278,28 @@ mod static_compaction_hardware_tests {
                 }
             },
         );
+    }
+}
+
+
+#[cfg(test)]
+mod runs_segregation_tests {
+    use super::Runs;
+
+    #[test]
+    fn take_back_segregates_top_down_arrays_from_bottom_up_copies_and_coalesces() {
+        let mut r = Runs::new(1024);
+        assert_eq!(r.take(128), Some(0));
+        assert_eq!(r.take_back(64), Some(960));
+        assert_eq!(r.take_back(128), Some(832));
+        assert_eq!(r.take(128), Some(128));
+        // Freeing the two top-down ranges coalesces back into a single upper range.
+        r.give(960, 64);
+        r.give(832, 128);
+        assert_eq!(r.take_back(192), Some(832));
+        // Remaining space is [256, 832) = 576 bytes.
+        assert_eq!(r.take(576), Some(256));
+        assert_eq!(r.take(16), None);
+        assert_eq!(r.take_back(16), None);
     }
 }

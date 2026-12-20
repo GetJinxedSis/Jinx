@@ -221,10 +221,13 @@ pub(crate) fn buffers() -> u32 {
 /// Consecutive transient untagged frames to hold `DLSSG_ON` (while still clearing
 /// invalid depth/mvec tags via null `slSetTagForFrame` and forcing `constants.reset`
 /// on the next valid frame) before switching `DLSSG_OFF`.
-/// LARP_SL_TAG_DROP_GRACE (0..=8, default 2).
+/// LARP_SL_TAG_DROP_GRACE (0..=8, default 0).
+/// Default 0 switches `DLSSG_OFF` immediately (~0.09 ms with
+/// `DLSSG_RETAIN_RESOURCES_WHEN_OFF`) on untagged cutscene/video/menu frames so
+/// Streamline never runs `dlfgPresent` with nulled depth/mvec tags and skipped presents.
 /// Zero effect when Streamline FG is OFF.
 fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
-    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(2, |n| n.min(8))
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |n| n.min(8))
 }
 
 fn tag_drop_grace() -> u32 {
@@ -1495,7 +1498,7 @@ mod tests {
         assert_eq!(parse_sl_buffers(Some("8")), 8);
         assert_eq!(parse_sl_buffers(Some("9")), 2);
 
-        assert_eq!(parse_tag_drop_grace(None), 2);
+        assert_eq!(parse_tag_drop_grace(None), 0);
         assert_eq!(parse_tag_drop_grace(Some("0")), 0);
         assert_eq!(parse_tag_drop_grace(Some("2")), 2);
         assert_eq!(parse_tag_drop_grace(Some("99")), 8);
