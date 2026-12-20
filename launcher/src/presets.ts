@@ -42,6 +42,8 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   mfgUnlocker: false,
   reflex: "default",
   frameWarp: false,
+  frameWarpBackend: "auto",
+  frameWarpMaxDeg: 1.9,
   hdr: false,
   hdrAuto: true,
   hdrPaperWhite: 150,
@@ -206,6 +208,8 @@ export const TAB_SETTING_KEYS: Record<
     "streamline",
     "mfgUnlocker",
     "frameWarp",
+    "frameWarpBackend",
+    "frameWarpMaxDeg",
   ],
   startup: [
     "skipToIis",

@@ -1,6 +1,6 @@
 # Jinx Releases
 
-Jinx publishes tagged Windows x64 builds on [GitHub Releases](https://github.com/JinxedYaBabe/Jinx/releases).
+Jinx publishes tagged Windows x64 builds on [GitHub Releases](https://github.com/GetJinxedSis/Jinx/releases) and mirrors them on [git.gtahub.st](https://git.gtahub.st/GetJinxedSis/Jinx/releases).
 
 ## Versioning
 

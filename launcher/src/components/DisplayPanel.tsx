@@ -407,7 +407,14 @@ const FG_GEN_OPTS: ChoiceOption[] = [
   { value: "dlss", label: "NVIDIA DLSS" },
   { value: "skodar", label: "Skodar (NV)" },
   { value: "fsr", label: "AMD FSR" },
+  { value: "xess", label: "Intel XeSS FG" },
   { value: "mvfg", label: "MVFG (Any)" },
+];
+
+const WARP_BACKEND_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto (NGX ? Native)" },
+  { value: "ngx", label: "NVIDIA NGX Latewarp" },
+  { value: "native", label: "Native HLSL Compute" },
 ];
 
 const REFLEX_OPTS: ChoiceOption[] = [
@@ -456,10 +463,16 @@ export function UpscalingPanel({
   mfgDllInstalled = true,
   mfgInstalling = false,
   onInstallMfg,
+  latewarpDllInstalled = true,
+  latewarpInstalling = false,
+  onInstallLatewarp,
 }: Omit<DisplayProps, "monitors"> & {
   mfgDllInstalled?: boolean;
   mfgInstalling?: boolean;
   onInstallMfg?: () => void;
+  latewarpDllInstalled?: boolean;
+  latewarpInstalling?: boolean;
+  onInstallLatewarp?: () => void;
 }) {
   const upscalerLc = s.upscaler.toLowerCase();
   const isDlss = upscalerLc === "dlss" || upscalerLc === "dlss-rr" || upscalerLc === "default";
@@ -766,13 +779,67 @@ export function UpscalingPanel({
           </div>
         )}
 
-        {show("frameWarp", "Reflex 2 Frame Warp", "experimental latency") && (
-          <ToggleSettingRow
-            label="Frame Warp (Reflex 2)"
-            description="Experimental native frame warp for lower perceived latency."
-            checked={s.frameWarp}
-            defaultValue={base.frameWarp}
-            onChange={(v) => updateSettings({ frameWarp: v })}
+        {show("frameWarp", "Reflex 2 Frame Warp", "experimental latency latewarp") && (
+          <div>
+            <ToggleSettingRow
+              label="Frame Warp (Reflex 2)"
+              description="Experimental late-latched camera warp before display. Auto tries NVIDIA NGX Latewarp (nvngx_latewarp.dll) and falls back to native HLSL compute."
+              checked={s.frameWarp}
+              defaultValue={base.frameWarp}
+              onChange={(v) => updateSettings({ frameWarp: v })}
+            />
+            {s.frameWarp && s.frameWarpBackend !== "native" && !latewarpDllInstalled && (
+              <div className="mx-5 mb-3 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-[11.5px] text-amber-200">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-300" />
+                  <span>
+                    NVIDIA Reflex 2 DLL (<span className="font-mono">nvngx_latewarp.dll</span>) is not installed — Auto falls back to native HLSL compute until installed.
+                  </span>
+                </div>
+                {onInstallLatewarp && (
+                  <button
+                    type="button"
+                    disabled={latewarpInstalling}
+                    onClick={onInstallLatewarp}
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {latewarpInstalling ? "Installing..." : "Download Reflex 2 DLL"}
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {s.frameWarp && show("frameWarpBackend", "Frame Warp Backend", "ngx latewarp native") && (
+          <SettingRow
+            label="Frame Warp Backend"
+            description="Select NVIDIA NGX Latewarp or native HLSL compute."
+            isModified={diff("frameWarpBackend")}
+            defaultLabel={base.frameWarpBackend}
+            onReset={() => updateSettings({ frameWarpBackend: base.frameWarpBackend })}
+          >
+            <ChoicePills
+              value={s.frameWarpBackend}
+              defaultValue={base.frameWarpBackend}
+              options={WARP_BACKEND_OPTS}
+              onChange={(v) => updateSettings({ frameWarpBackend: v })}
+            />
+          </SettingRow>
+        )}
+
+        {s.frameWarp && show("frameWarpMaxDeg", "Frame Warp Reach", "degrees warp clamp") && (
+          <SliderSettingRow
+            label="Frame Warp Reach (Max Degrees)"
+            description="Caps camera reprojection per frame (1.9? stays inside NGX's clean single-pass kernel)."
+            value={s.frameWarpMaxDeg}
+            defaultValue={base.frameWarpMaxDeg}
+            min={0.5}
+            max={4.0}
+            step={0.1}
+            formatValue={(v) => `${v.toFixed(1)}?`}
+            onChange={(v) => updateSettings({ frameWarpMaxDeg: v })}
           />
         )}
       </SectionCard>

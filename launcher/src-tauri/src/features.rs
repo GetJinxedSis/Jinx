@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::{
     copy_dir_recursive, encode_base64, hidden_cmd, list_save_backups_inner, resolve_runtime_exe,
@@ -20,16 +21,138 @@ pub struct ScreenshotEntry {
     pub data_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct GpuDetails {
+    pub vram_gb: f64,
+    pub driver_version: String,
+    pub vendor: String,
+    pub arch: String,
+    pub hags_enabled: bool,
+}
+
+static GPU_DETAILS_CACHE: OnceLock<GpuDetails> = OnceLock::new();
+
+fn infer_gpu_arch(name: &str) -> (&'static str, &'static str) {
+    let lc = name.to_ascii_lowercase();
+    if lc.contains("nvidia") || lc.contains("geforce") || lc.contains("rtx") || lc.contains("gtx") {
+        let arch = if lc.contains("5090") || lc.contains("5080") || lc.contains("5070") || lc.contains("5060") || lc.contains("5050") {
+            "blackwell"
+        } else if lc.contains("4090") || lc.contains("4080") || lc.contains("4070") || lc.contains("4060") || lc.contains("4050") {
+            "ada"
+        } else if lc.contains("3090") || lc.contains("3080") || lc.contains("3070") || lc.contains("3060") || lc.contains("3050") {
+            "ampere"
+        } else if lc.contains("2080") || lc.contains("2070") || lc.contains("2060") || lc.contains("1660") || lc.contains("1650") {
+            "turing"
+        } else {
+            "nvidia"
+        };
+        ("nvidia", arch)
+    } else if lc.contains("amd") || lc.contains("radeon") {
+        let arch = if lc.contains("9070") || lc.contains("9060") {
+            "rdna4"
+        } else if lc.contains("7900") || lc.contains("7800") || lc.contains("7700") || lc.contains("7600") {
+            "rdna3"
+        } else {
+            "rdna2"
+        };
+        ("amd", arch)
+    } else if lc.contains("intel") || lc.contains("arc") {
+        ("intel", "arc")
+    } else {
+        ("unknown", "unknown")
+    }
+}
+
+pub fn cached_gpu_details() -> &'static GpuDetails {
+    GPU_DETAILS_CACHE.get_or_init(|| {
+        let (_, gpu_name) = crate::cached_hardware_names();
+        let (vendor, arch) = infer_gpu_arch(gpu_name);
+        let script = r#"
+$vram = 0
+$drv = ''
+$regs = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue
+foreach ($r in $regs) {
+  $desc = '' + $r.DriverDesc
+  if ($desc -match 'NVIDIA|AMD|Radeon|Arc') {
+    $q = $r.'HardwareInformation.qwMemorySize'
+    if ($q -and [uint64]$q -gt $vram) {
+      $vram = [uint64]$q
+      if ($r.DriverVersion) { $drv = '' + $r.DriverVersion }
+    }
+  }
+}
+if ($vram -eq 0) {
+  $vc = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Arc' } | Select-Object -First 1
+  if ($vc) {
+    if ($vc.AdapterRAM) { $vram = [uint64]$vc.AdapterRAM }
+    if (-not $drv -and $vc.DriverVersion) { $drv = '' + $vc.DriverVersion }
+  }
+}
+$hags = 0
+try {
+  $gd = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers' -Name HwSchMode -ErrorAction SilentlyContinue
+  if ($gd -and $gd.HwSchMode -eq 2) { $hags = 1 }
+} catch {}
+Write-Output ("{0:F2}|{1}|{2}" -f ($vram / 1GB), $drv, $hags)
+"#;
+        let mut vram_gb = 0.0;
+        let mut driver_version = "Unknown".to_owned();
+        let mut hags_enabled = false;
+        if let Ok(out) = hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+        {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let parts: Vec<&str> = line.split('|').collect();
+            if parts.len() == 3 {
+                vram_gb = parts[0].parse().unwrap_or(0.0);
+                let raw_drv = parts[1].trim();
+                if !raw_drv.is_empty() {
+                    let segs: Vec<&str> = raw_drv.split('.').collect();
+                    if vendor == "nvidia" && segs.len() == 4 && segs[3].len() == 4 {
+                        let d_tail = segs[2].chars().last().unwrap_or('5');
+                        driver_version = format!("{}{}.{}", d_tail, &segs[3][..2], &segs[3][2..]);
+                    } else {
+                        driver_version = raw_drv.to_owned();
+                    }
+                }
+                hags_enabled = parts[2].trim() == "1";
+            }
+        }
+        GpuDetails {
+            vram_gb,
+            driver_version,
+            vendor: vendor.to_owned(),
+            arch: arch.to_owned(),
+            hags_enabled,
+        }
+    })
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemHealth {
     pub ram_total_gb: f64,
     pub commit_limit_gb: f64,
     pub cache_free_gb: f64,
+    pub vram_gb: f64,
+    pub driver_version: String,
+    pub gpu_vendor: String,
+    pub gpu_arch: String,
+    pub hags_enabled: bool,
     pub nv_shader_heap_mb: Option<u32>,
     pub nv_shader_heap_status: String,
     pub game_running: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViseItem {
+    pub kind: String,
+    pub name: String,
+    pub enabled: bool,
+    pub size_kb: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,119 +479,222 @@ pub fn open_file(path: String) -> Result<(), String> {
 // Pack 2: System Health Check (RAM, Pagefile/Commit, Cache Disk, Live NV Heap)
 // ---------------------------------------------------------------------------
 
-#[tauri::command]
-pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut ram_total_gb = 0.0_f64;
-        let mut commit_limit_gb = 0.0_f64;
-        let mut cache_free_gb = 0.0_f64;
+pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
+    let mut ram_total_gb = 0.0_f64;
+    let mut commit_limit_gb = 0.0_f64;
+    let mut cache_free_gb = 0.0_f64;
 
-        let drive_root = Path::new(&cfg.runtime_dir)
-            .ancestors()
-            .last()
-            .map(|p| p.to_string_lossy().replace('\'', "''"))
-            .unwrap_or_else(|| "C:\\".into());
+    let drive_root = Path::new(&cfg.runtime_dir)
+        .ancestors()
+        .last()
+        .map(|p| p.to_string_lossy().replace('\'', "''"))
+        .unwrap_or_else(|| "C:\\".into());
 
-        let ps_mem = format!(
-            "$os = Get-CimInstance Win32_OperatingSystem; \
-             $di = [IO.DriveInfo]::new('{drive_root}'); \
-             Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB))"
-        );
-        if let Ok(out) = hidden_cmd("powershell")
-            .args(["-NoProfile", "-Command", &ps_mem])
-            .output()
-        {
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            let parts: Vec<&str> = line.split('|').collect();
-            if parts.len() == 3 {
-                ram_total_gb = parts[0].parse().unwrap_or(0.0);
-                commit_limit_gb = parts[1].parse().unwrap_or(0.0);
-                cache_free_gb = parts[2].parse().unwrap_or(0.0);
-            }
+    let ps_mem = format!(
+        "$os = Get-CimInstance Win32_OperatingSystem; \
+         $di = [IO.DriveInfo]::new('{drive_root}'); \
+         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB))"
+    );
+    if let Ok(out) = hidden_cmd("powershell")
+        .args(["-NoProfile", "-Command", &ps_mem])
+        .output()
+    {
+        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() == 3 {
+            ram_total_gb = parts[0].parse().unwrap_or(0.0);
+            commit_limit_gb = parts[1].parse().unwrap_or(0.0);
+            cache_free_gb = parts[2].parse().unwrap_or(0.0);
         }
+    }
 
-        // Read-only NVIDIA shader heap check (no UAC required!)
-        let mut nv_shader_heap_mb: Option<u32> = None;
-        let mut nv_shader_heap_status = "Not checked".to_owned();
-        if let Some(exe) = resolve_runtime_exe(&cfg) {
-            let exe_name = exe
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("jinx.exe")
-                .to_ascii_lowercase();
-            if let Ok(out) = hidden_cmd(&exe).arg("nv-profile").output() {
-                let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-                let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-                let combined = format!("{stdout}\n{stderr}");
-                if combined.contains("no nvidia") || combined.contains("not nvidia") {
-                    nv_shader_heap_status = "N/A (Non-NVIDIA)".into();
-                } else {
-                    // Prefer the line specifically matching the active executable (e.g. "jinx.exe:")
-                    let prefix = format!("{exe_name}:");
-                    let target_line = stdout
-                        .lines()
-                        .find(|l| l.trim_start().starts_with(&prefix))
-                        .or_else(|| stdout.lines().find(|l| l.contains("mib") || l.contains("mb")))
-                        .unwrap_or(&combined);
-                    for token_pair in target_line.split_whitespace().collect::<Vec<_>>().windows(2) {
-                        if matches!(token_pair[1].trim_matches(|c: char| !c.is_alphanumeric()), "mib" | "mb") {
-                            if let Ok(mb) = token_pair[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>() {
-                                nv_shader_heap_mb = Some(mb);
-                                break;
-                            }
+    let gpu = cached_gpu_details();
+
+    let mut nv_shader_heap_mb: Option<u32> = None;
+    let mut nv_shader_heap_status = "Not checked".to_owned();
+    if let Some(exe) = resolve_runtime_exe(cfg) {
+        let exe_name = exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("jinx.exe")
+            .to_ascii_lowercase();
+        if let Ok(out) = hidden_cmd(&exe).arg("nv-profile").output() {
+            let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
+            let combined = format!("{stdout}\n{stderr}");
+            if combined.contains("no nvidia") || combined.contains("not nvidia") {
+                nv_shader_heap_status = "N/A (Non-NVIDIA)".into();
+            } else {
+                let prefix = format!("{exe_name}:");
+                let target_line = stdout
+                    .lines()
+                    .find(|l| l.trim_start().starts_with(&prefix))
+                    .or_else(|| stdout.lines().find(|l| l.contains("mib") || l.contains("mb")))
+                    .unwrap_or(&combined);
+                for token_pair in target_line.split_whitespace().collect::<Vec<_>>().windows(2) {
+                    if matches!(token_pair[1].trim_matches(|c: char| !c.is_alphanumeric()), "mib" | "mb") {
+                        if let Ok(mb) = token_pair[0].trim_matches(|c: char| !c.is_ascii_digit()).parse::<u32>() {
+                            nv_shader_heap_mb = Some(mb);
+                            break;
                         }
                     }
-                    nv_shader_heap_status = match nv_shader_heap_mb {
-                        Some(mb) if mb >= 1024 => format!("{exe_name} · {mb} MiB (Healthy)"),
-                        Some(mb) => format!("{exe_name} · {mb} MiB (Below 1024 MiB)"),
-                        None => format!("{exe_name} · Driver default (~512 MiB)"),
-                    };
                 }
+                nv_shader_heap_status = match nv_shader_heap_mb {
+                    Some(mb) if mb >= 1024 => format!("{exe_name} ? {mb} MiB (Healthy)"),
+                    Some(mb) => format!("{exe_name} ? {mb} MiB (Below 1024 MiB)"),
+                    None => format!("{exe_name} ? Driver default (~512 MiB)"),
+                };
             }
         }
+    }
 
-        let game_running = is_game_running();
-        let mut warnings = Vec::new();
-        if commit_limit_gb > 0.0 && commit_limit_gb < 24.0 {
+    let game_running = is_game_running();
+    let mut warnings = Vec::new();
+    if commit_limit_gb > 0.0 && commit_limit_gb < 24.0 {
+        warnings.push(format!(
+            "Windows commit limit (RAM + pagefile) is {:.1} GB ? recommend ? 24 GB to avoid out-of-memory during shader builds.",
+            commit_limit_gb
+        ));
+    }
+    if cache_free_gb > 0.0 && cache_free_gb < 10.0 {
+        warnings.push(format!(
+            "Only {:.1} GB free on the runtime drive ? shader & DirectStorage caches may throttle.",
+            cache_free_gb
+        ));
+    }
+    if let Some(mb) = nv_shader_heap_mb {
+        if mb < 1024 {
             warnings.push(format!(
-                "Windows commit limit (RAM + pagefile) is {:.1} GB — recommend ≥ 24 GB to avoid out-of-memory during shader builds.",
-                commit_limit_gb
+                "NVIDIA shader heap is {mb} MiB (target ? 1024 MiB on 6?8 GB cards, 2048 MiB on 12 GB+)."
             ));
         }
-        if cache_free_gb > 0.0 && cache_free_gb < 10.0 {
-            warnings.push(format!(
-                "Only {:.1} GB free on the runtime drive — shader & DirectStorage caches may throttle.",
-                cache_free_gb
-            ));
-        }
-        if let Some(mb) = nv_shader_heap_mb {
-            if mb < 1024 {
-                warnings.push(format!(
-                    "NVIDIA shader heap is {mb} MiB (target ≥ 1024 MiB on 6–8 GB cards, 2048 MiB on 12 GB+)."
-                ));
-            }
-        }
+    }
+    if gpu.vendor == "nvidia" && !gpu.hags_enabled {
+        warnings.push(
+            "Hardware-Accelerated GPU Scheduling (HAGS) is OFF ? Windows requires HAGS ON for NVIDIA DLSS Frame Generation.".into(),
+        );
+    }
 
-        SystemHealth {
-            ram_total_gb,
-            commit_limit_gb,
-            cache_free_gb,
-            nv_shader_heap_mb,
-            nv_shader_heap_status,
-            game_running,
-            warnings,
+    SystemHealth {
+        ram_total_gb,
+        commit_limit_gb,
+        cache_free_gb,
+        vram_gb: gpu.vram_gb,
+        driver_version: gpu.driver_version.clone(),
+        gpu_vendor: gpu.vendor.clone(),
+        gpu_arch: gpu.arch.clone(),
+        hags_enabled: gpu.hags_enabled,
+        nv_shader_heap_mb,
+        nv_shader_heap_status,
+        game_running,
+        warnings,
+    }
+}
+
+#[tauri::command]
+pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
+    tauri::async_runtime::spawn_blocking(move || get_system_health_sync(&cfg))
+        .await
+        .unwrap_or(SystemHealth {
+            ram_total_gb: 0.0,
+            commit_limit_gb: 0.0,
+            cache_free_gb: 0.0,
+            vram_gb: 0.0,
+            driver_version: "Unknown".into(),
+            gpu_vendor: "unknown".into(),
+            gpu_arch: "unknown".into(),
+            hags_enabled: false,
+            nv_shader_heap_mb: None,
+            nv_shader_heap_status: "Unavailable".into(),
+            game_running: false,
+            warnings: vec![],
+        })
+}
+
+#[tauri::command]
+pub async fn add_defender_exclusion(cfg: JinxConfig) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if cfg.runtime_dir.trim().is_empty() {
+            return Err("Runtime Directory is not configured.".into());
         }
+        let target = Path::new(&cfg.runtime_dir).join("cache").join("pipelines");
+        let _ = fs::create_dir_all(&target);
+        let target_str = target.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-Command',\"Add-MpPreference -ExclusionPath '{target_str}'\") -Verb RunAs -WindowStyle Hidden -Wait -PassThru; if ($p.ExitCode -ne 0) {{ throw 'Exit ' + $p.ExitCode }}; Write-Output 'Excluded cache\\pipelines from Windows Defender.'"
+        );
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .output()
+            .map_err(|e| format!("Failed to request elevation: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() { "Defender exclusion failed.".into() } else { err });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     })
     .await
-    .unwrap_or(SystemHealth {
-        ram_total_gb: 0.0,
-        commit_limit_gb: 0.0,
-        cache_free_gb: 0.0,
-        nv_shader_heap_mb: None,
-        nv_shader_heap_status: "Unavailable".into(),
-        game_running: false,
-        warnings: vec![],
-    })
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn create_desktop_shortcut() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("locate launcher exe: {e}"))?;
+    let exe_str = exe.to_string_lossy().replace('\'', "''");
+    let work_str = exe.parent().map(|p| p.to_string_lossy().replace('\'', "''")).unwrap_or_default();
+    let script = format!(
+        "$ErrorActionPreference='Stop'; $desk=[Environment]::GetFolderPath('Desktop'); $lnk=Join-Path $desk 'Jinx Launcher.lnk'; $sh=New-Object -ComObject WScript.Shell; $sc=$sh.CreateShortcut($lnk); $sc.TargetPath='{exe_str}'; $sc.WorkingDirectory='{work_str}'; $sc.Description='Launch Jinx Runtime'; $sc.Save(); Write-Output ('Created Desktop shortcut: ' + $lnk)"
+    );
+    let out = hidden_cmd("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .output()
+        .map_err(|e| format!("shortcut error: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[tauri::command]
+pub fn list_vise_items(cfg: JinxConfig) -> Vec<ViseItem> {
+    let vise_root = Path::new(&cfg.runtime_dir).join("bin").join("vise");
+    let mut items = Vec::new();
+    for (kind, sub, exts) in [
+        ("plugin", "plugins", &["asi", "dll"][..]),
+        ("script", "scripts", &["luau", "lua"][..]),
+    ] {
+        let dir = vise_root.join(sub);
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() { continue; }
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let stripped = name.strip_suffix(".disabled").unwrap_or(name);
+            let ext = Path::new(stripped).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if !exts.contains(&ext.as_str()) { continue; }
+            let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
+            items.push(ViseItem { kind: kind.to_owned(), name: name.to_owned(), enabled: !name.ends_with(".disabled"), size_kb });
+        }
+    }
+    items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+    items
+}
+
+#[tauri::command]
+pub fn toggle_vise_item(cfg: JinxConfig, kind: String, name: String) -> Result<Vec<ViseItem>, String> {
+    if name.contains("..") || name.contains('\\') || name.contains('/') {
+        return Err("Invalid VISE item name.".into());
+    }
+    let sub = match kind.as_str() {
+        "plugin" => "plugins",
+        "script" => "scripts",
+        _ => return Err(format!("Unknown VISE kind: {kind}")),
+    };
+    let dir = Path::new(&cfg.runtime_dir).join("bin").join("vise").join(sub);
+    let from = dir.join(&name);
+    let to_name = if let Some(stripped) = name.strip_suffix(".disabled") { stripped.to_owned() } else { format!("{name}.disabled") };
+    fs::rename(&from, dir.join(&to_name)).map_err(|e| format!("toggle VISE item: {e}"))?;
+    Ok(list_vise_items(cfg))
 }
 
 // ---------------------------------------------------------------------------
