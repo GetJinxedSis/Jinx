@@ -16,6 +16,19 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### v0.4.0 — Warm Noir F10/F9 Overlay, First-Class XeSS FG, Live DLSS Preset Sync & Crash Bundler (`56faa38`)
+- **Warm Noir & Champagne Gold In-Game Overlay (`crates/larp-gpu/src/overlay/`, `crates/larp-hle/src/settings/look.rs`, `modules/gameinput/mouse.rs`)**:
+  - Retired the legacy Darner plum screen and ASCII monospace medium panel in favor of a docked right/left **F10 Side-Drawer** with **Basic / Advanced** toggle (DLSS quality, live `dlss_preset`, RR mode/preset, sharpening, and frame generation in Basic), active pipeline header badge, non-Intel XeFG 2x cap note, one-click **Apply & Relaunch** banner, and full mouse + keyboard + gamepad input capture.
+  - Upgraded **F9** to an obsidian-glass **Compact Pill** (FPS, FG screen FPS, frametime, 1% low, active badge, embedded VRAM bar) and **Telemetry Deck** (120-frame rolling frametime sparkline with 16.6 ms guide line, 1%/0.1%/Max lows, GPU busy + copy bandwidth, Commit RAM, stacked VRAM gauge vs. target/budget with pool breakdown, shared sysmem row, and pipeline compile counts).
+  - Added non-blocking **Top-Right Status Toasts** (auto-repositioning top-left when the right F10 drawer is open) and a slim Warm Noir shader compilation progress strip (`toasts::show_pipeline_progress`).
+- **Unified `settings.ini`, First-Class XeSS FG & Live DLSS Preset (`crates/larp-game/src/settings.rs`, `crates/larp-gpu/src/{xefg.rs, dlssfg.rs, dlss.rs, host.rs}`, `crates/larp-hle/src/settings/`, `apps/larp/src/run.rs`)**:
+  - Added `frame_generator = xess` (`6.0`) and live `dlss_preset = auto | a..o` (`When::Now`). Replaced the disconnected `LARP_XESS_FG` boot lock with live `Off / 2x / 3x / 4x` toggling (`xefgSwapChainSetEnabled` + `xefgSwapChainSetNumInterpolatedFrames`), history reset, and 2x cap tracking.
+  - Unified runtime/overlay start options inside `settings.ini` `[jinx]` with `EXIT_RELAUNCH = 42` for launcher-managed relaunches, and updated `dred_on()` so `LARP_D3D12_DRED=0` cleanly disables DRED.
+- **Remote-Ready Crash Logger & Launcher Crash Reporter (`crates/larp-loader/src/{crash_bundle.rs, crash.rs, stacks.rs}`, `launcher/src-tauri/src/crash_bundle.rs`, `launcher/src/components/CrashReporterModal.tsx`, `launcher/src/App.tsx`)**:
+  - Added a fixed 256 KB zero-allocation `flight.mmap` ring buffer (`JNXFLGT1`) recording PID, heartbeat, VRAM used/budget, active upscaler/FG badges, phase, last 64 title lines, and 512 event records.
+  - Unhandled exceptions, panics, and fatal GPU/OOM failures write `data/<title_id>/crashes/crash-<unix>-<hash>/` with PII-redacted `crash-report.md` & `crash.json`, registers, 32 instruction bytes at `RIP`, all-thread stack traces, loaded DLL table, `play-tail.log`, optional Aftermath dumps, and `crash.dmp` (`MiniDumpWriteDump`, toggleable via `LARP_CRASH_MINIDUMP=0`).
+  - Added a launcher child-process watcher that auto-syncs `settings.ini` and relaunches on exit code `42`, synthesizes crash bundles from `flight.mmap` + `play.log` on hard exits bypassing VEH (e.g., `0xC0000409`), and opens a Warm Noir **Crash Reporter Modal** with toggleable `crash.dmp` inclusion in shareable ZIP exports plus a pluggable `CrashUploadTransport` interface.
+
 ### 6 GB VRAM Budgeting, Lazy Depth Twins, Off-Thread Heap Reaper & Pager/FG Stability (`d936d7c`)
 Comprehensive VRAM reduction and stability overhaul targeting steady-state `<= 4,700–4,850 MB` on 6 GB discrete GPUs with lossless visuals and zero frametime regression:
 
