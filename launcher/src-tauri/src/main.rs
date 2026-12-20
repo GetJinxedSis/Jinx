@@ -14,9 +14,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::Manager;
 
+mod diagnostics;
 mod features;
 mod presets_io;
+mod runtimes;
 mod saves;
+mod updater;
+mod vram_budget;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -92,7 +96,7 @@ fn save_disk_cache(cache: &LauncherCache) {
 static HW_CACHE: OnceLock<(String, String)> = OnceLock::new();
 static SHA_CACHE: OnceLock<Mutex<Option<(PathBuf, u64, String)>>> = OnceLock::new();
 
-fn cached_hardware_names() -> &'static (String, String) {
+pub(crate) fn cached_hardware_names() -> &'static (String, String) {
     HW_CACHE.get_or_init(|| {
         // Fast path: reuse CPU/GPU names from jinx-cache.json beside the launcher exe.
         let disk = load_disk_cache();
@@ -127,7 +131,7 @@ fn cached_hardware_names() -> &'static (String, String) {
     })
 }
 
-fn cached_sha256_short(path: &Path, size: u64) -> String {
+pub(crate) fn cached_sha256_short(path: &Path, size: u64) -> String {
     let lock = SHA_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
         if let Some((ref p, s, ref h)) = *guard {
@@ -242,6 +246,8 @@ pub struct RuntimeSettings {
     pub mfg_unlocker: bool,
     pub reflex: String,
     pub frame_warp: bool,
+    pub frame_warp_backend: String,
+    pub frame_warp_max_deg: f32,
     pub reflex2: String,
     pub hdr: bool,
     pub hdr_auto: bool,
@@ -324,6 +330,8 @@ impl Default for RuntimeSettings {
             mfg_unlocker: false,
             reflex: "default".into(),
             frame_warp: false,
+            frame_warp_backend: "auto".into(),
+            frame_warp_max_deg: 1.9,
             reflex2: "off".into(),
             hdr: false,
             hdr_auto: true,
@@ -518,17 +526,6 @@ pub struct SaveBackup {
     pub name: String,
     pub created: String,
     pub size_mb: f64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RuntimeComponent {
-    id: String,
-    name: String,
-    required: bool,
-    installed: bool,
-    source_label: String,
-    detail: String,
 }
 
 fn config_path() -> PathBuf {
@@ -1052,9 +1049,16 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         f10_ini.push(("picture", "frame_generation", s.frame_gen.clone()));
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
-    if !s.frame_generator.is_empty() {
-        let fg = if warp_active && s.frame_generator == "skodar" {
+    let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
+    let xess_fg_active = !warp_active && fg_gen_lc == "xess" && matches!(s.frame_gen.as_str(), "2x" | "3x" | "4x");
+    if xess_fg_active {
+        let mult = s.frame_gen.trim_end_matches(['x', 'X']);
+        cmd.env("LARP_XESS_FG", mult);
+    } else if !s.frame_generator.is_empty() {
+        let fg = if warp_active && matches!(fg_gen_lc.as_str(), "skodar" | "xess") {
             "dlss"
+        } else if fg_gen_lc == "xess" {
+            "default"
         } else {
             s.frame_generator.as_str()
         };
@@ -1064,7 +1068,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         "on" => {
             cmd.env("LARP_FG_HUDLESS", "1");
         }
-        "off" => {
+        "off" if !warp_active => {
             cmd.env("LARP_FG_HUDLESS", "0");
         }
         _ => {}
@@ -1082,10 +1086,17 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         f10_ini.push(("picture", "reflex", s.reflex.clone()));
     }
     if warp_active {
+        let backend = match s.frame_warp_backend.trim().to_ascii_lowercase().as_str() {
+            "native" => "native",
+            "ngx" => "ngx",
+            _ => "auto",
+        };
         cmd.env("LARP_FRAME_WARP", "on");
-        cmd.env("LARP_FRAME_WARP_BACKEND", "native");
+        cmd.env("LARP_FRAME_WARP_BACKEND", backend);
+        let deg = s.frame_warp_max_deg.clamp(0.5, 4.0);
+        cmd.env("LARP_FRAME_WARP_MAX_DEG", format!("{deg:.1}"));
         cmd.env("LARP_FG_BACKEND", "native");
-    } else if s.streamline && s.frame_generator != "skodar" {
+    } else if s.streamline && fg_gen_lc != "skodar" && !xess_fg_active {
         cmd.env("LARP_FG_BACKEND", "streamline");
     }
 
@@ -1539,297 +1550,13 @@ fn open_folder(cfg: JinxConfig, kind: String) -> Result<(), String> {
     Ok(())
 }
 
-fn runtime_bin_dir(cfg: &JinxConfig) -> Result<PathBuf, String> {
+pub(crate) fn runtime_bin_dir(cfg: &JinxConfig) -> Result<PathBuf, String> {
     if cfg.runtime_dir.trim().is_empty() {
         return Err("Runtime Directory is not configured.".into());
     }
     let bin = Path::new(&cfg.runtime_dir).join("bin");
     fs::create_dir_all(&bin).map_err(|e| format!("create bin dir: {e}"))?;
     Ok(bin)
-}
-
-#[tauri::command]
-fn get_runtime_components(cfg: JinxConfig) -> Vec<RuntimeComponent> {
-    let bin = Path::new(&cfg.runtime_dir).join("bin");
-    let dlss_dir = bin.join("dlss");
-    let dlss_files = ["nvngx_dlss.dll", "nvngx_dlssd.dll", "nvngx_dlssg.dll"];
-    let dlss_present = dlss_files.iter().filter(|f| dlss_dir.join(f).is_file()).count();
-
-    let sl_dir = bin.join("streamline");
-    let sl_files = [
-        "sl.interposer.dll",
-        "sl.common.dll",
-        "sl.dlss.dll",
-        "sl.dlss_g.dll",
-        "sl.pcl.dll",
-        "sl.reflex.dll",
-        "nvngx_dlss.dll",
-        "nvngx_dlssg.dll",
-    ];
-    let sl_present = sl_files.iter().filter(|f| sl_dir.join(f).is_file()).count();
-
-    let mfg_installed = bin.join("version.dll").is_file()
-        || bin.join("MFGUnlocker.dll").is_file()
-        || bin.join("winmm.dll").is_file()
-        || bin.join("mfg").join("winmm.dll").is_file();
-
-    vec![
-        RuntimeComponent {
-            id: "d3d12".into(),
-            name: "Direct3D 12 Agility SDK 1.616".into(),
-            required: true,
-            installed: bin.join("D3D12").join("D3D12Core.dll").is_file(),
-            source_label: "Microsoft NuGet".into(),
-            detail: "bin\\D3D12\\D3D12Core.dll".into(),
-        },
-        RuntimeComponent {
-            id: "sdl3".into(),
-            name: "SDL3 Input Runtime".into(),
-            required: true,
-            installed: bin.join("SDL3.dll").is_file(),
-            source_label: "libsdl-org/SDL".into(),
-            detail: "bin\\SDL3.dll".into(),
-        },
-        RuntimeComponent {
-            id: "dlss".into(),
-            name: "NVIDIA DLSS Suite (SR + RR + FG)".into(),
-            required: false,
-            installed: dlss_present == dlss_files.len(),
-            source_label: "NVIDIA/DLSS + Streamline".into(),
-            detail: format!("bin\\dlss\\ ({dlss_present}/3: dlss, dlssd, dlssg)"),
-        },
-        RuntimeComponent {
-            id: "streamline".into(),
-            name: "NVIDIA Streamline SDK (Full)".into(),
-            required: false,
-            installed: sl_present == sl_files.len(),
-            source_label: "NVIDIA-RTX/Streamline".into(),
-            detail: format!("bin\\streamline\\ ({sl_present}/8 plugins + NGX)"),
-        },
-        RuntimeComponent {
-            id: "mfg_unlocker".into(),
-            name: "MFG Unlocker (3x–6x Frame Gen)".into(),
-            required: false,
-            installed: mfg_installed,
-            source_label: "dashdogy/MFG-Unlocker".into(),
-            detail: "bin\\version.dll (auto-loads beside jinx.exe)".into(),
-        },
-        RuntimeComponent {
-            id: "fsr".into(),
-            name: "AMD FidelityFX FSR".into(),
-            required: false,
-            installed: bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file(),
-            source_label: "GPUOpen FidelityFX".into(),
-            detail: "bin\\fsr\\amd_fidelityfx_*.dll".into(),
-        },
-    ]
-}
-
-#[tauri::command]
-async fn download_component(cfg: JinxConfig, id: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let bin = runtime_bin_dir(&cfg)?;
-        let bin_str = bin.to_string_lossy().replace('\'', "''");
-
-        let script = match id.as_str() {
-            "d3d12" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-d3d12-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $zip = Join-Path $tmp 'agility.zip'
-  Invoke-WebRequest -UseBasicParsing -Uri 'https://www.nuget.org/api/v2/package/Microsoft.Direct3D.D3D12/1.616.0' -OutFile $zip
-  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-  $dst = Join-Path '{bin_str}' 'D3D12'
-  New-Item -ItemType Directory -Path $dst -Force | Out-Null
-  Get-ChildItem (Join-Path $tmp 'ex\build\native\bin\x64') -Filter '*.dll' | Copy-Item -Destination $dst -Force
-  Write-Output 'Installed Direct3D 12 Agility SDK 1.616 into bin\D3D12\'
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            "sdl3" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-sdl3-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/libsdl-org/SDL/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
-  $asset = $rel.assets | Where-Object {{ $_.name -match '^SDL3-.*-win32-x64\.zip$' }} | Select-Object -First 1
-  if (-not $asset) {{ throw 'SDL3 win32-x64 release asset not found.' }}
-  $zip = Join-Path $tmp $asset.name
-  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-  $dll = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'SDL3.dll' -Recurse | Select-Object -First 1
-  if (-not $dll) {{ throw 'SDL3.dll missing in archive.' }}
-  Copy-Item $dll.FullName (Join-Path '{bin_str}' 'SDL3.dll') -Force
-  Write-Output ('Installed ' + $asset.name + ' -> bin\SDL3.dll')
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            "dlss" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-dlss-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $dst = Join-Path '{bin_str}' 'dlss'
-  $sl = Join-Path '{bin_str}' 'streamline'
-  New-Item -ItemType Directory -Path $dst -Force | Out-Null
-  Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
-  try {{ Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlssd.dll' -OutFile (Join-Path $dst 'nvngx_dlssd.dll') }} catch {{}}
-  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
-  $asset = $rel.assets | Where-Object {{ $_.name -match 'streamline-sdk-.*\.zip$' }} | Select-Object -First 1
-  if ($asset) {{
-    $zip = Join-Path $tmp $asset.name
-    Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-    $dlssg = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'nvngx_dlssg.dll' -Recurse | Select-Object -First 1
-    if ($dlssg) {{ Copy-Item $dlssg.FullName (Join-Path $dst 'nvngx_dlssg.dll') -Force }}
-    if (-not (Test-Path (Join-Path $dst 'nvngx_dlssd.dll'))) {{
-      $dlssd = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'nvngx_dlssd.dll' -Recurse | Select-Object -First 1
-      if ($dlssd) {{ Copy-Item $dlssd.FullName (Join-Path $dst 'nvngx_dlssd.dll') -Force }}
-    }}
-  }}
-  if (Test-Path $sl) {{
-    if (Test-Path (Join-Path $dst 'nvngx_dlss.dll')) {{ Copy-Item (Join-Path $dst 'nvngx_dlss.dll') (Join-Path $sl 'nvngx_dlss.dll') -Force }}
-    if (Test-Path (Join-Path $dst 'nvngx_dlssg.dll')) {{ Copy-Item (Join-Path $dst 'nvngx_dlssg.dll') (Join-Path $sl 'nvngx_dlssg.dll') -Force }}
-  }}
-  Write-Output 'Installed NVIDIA DLSS Suite (dlss, dlssd, dlssg) -> bin\dlss\'
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            "streamline" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-sl-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/NVIDIA-RTX/Streamline/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
-  $asset = $rel.assets | Where-Object {{ $_.name -match 'streamline-sdk-.*\.zip$' }} | Select-Object -First 1
-  if (-not $asset) {{ throw 'Streamline SDK zip asset not found.' }}
-  $zip = Join-Path $tmp $asset.name
-  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-  $dst = Join-Path '{bin_str}' 'streamline'
-  $dlssDst = Join-Path '{bin_str}' 'dlss'
-  New-Item -ItemType Directory -Path $dst -Force | Out-Null
-  New-Item -ItemType Directory -Path $dlssDst -Force | Out-Null
-  $want = @('sl.interposer.dll','sl.common.dll','sl.dlss.dll','sl.dlss_g.dll','sl.pcl.dll','sl.reflex.dll','nvngx_dlss.dll','nvngx_dlssg.dll')
-  $x64 = Get-ChildItem (Join-Path $tmp 'ex') -Directory -Recurse | Where-Object {{ $_.FullName -match 'bin\\x64$' }} | Select-Object -First 1
-  if ($x64) {{
-    Get-ChildItem $x64.FullName -Filter '*.dll' | Where-Object {{ $want -contains $_.Name.ToLower() }} | Copy-Item -Destination $dst -Force
-  }}
-  foreach ($w in $want) {{
-    if (-not (Test-Path (Join-Path $dst $w))) {{
-      $found = Get-ChildItem (Join-Path $tmp 'ex') -Filter $w -Recurse | Select-Object -First 1
-      if ($found) {{ Copy-Item $found.FullName (Join-Path $dst $w) -Force }}
-    }}
-  }}
-  if (-not (Test-Path (Join-Path $dst 'nvngx_dlss.dll'))) {{
-    Invoke-WebRequest -UseBasicParsing -Uri 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll' -OutFile (Join-Path $dst 'nvngx_dlss.dll')
-  }}
-  if (Test-Path (Join-Path $dst 'nvngx_dlssg.dll')) {{
-    Copy-Item (Join-Path $dst 'nvngx_dlssg.dll') (Join-Path $dlssDst 'nvngx_dlssg.dll') -Force
-  }}
-  Write-Output ('Installed full ' + $asset.name + ' -> bin\streamline\')
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            "mfg_unlocker" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-mfg-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/dashdogy/MFG-Unlocker/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
-  $asset = $rel.assets | Where-Object {{ $_.name -match 'MFGUnlocker.*\.zip$' }} | Select-Object -First 1
-  if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match '\.zip$' }} | Select-Object -First 1 }}
-  if (-not $asset) {{ throw 'MFG-Unlocker release zip not found.' }}
-  $zip = Join-Path $tmp $asset.name
-  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-  $dll = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'MFGUnlocker.dll' -Recurse | Select-Object -First 1
-  if (-not $dll) {{ throw 'MFGUnlocker.dll missing in release archive.' }}
-  $target = Join-Path '{bin_str}' 'version.dll'
-  $backup = Join-Path '{bin_str}' 'version.dll.original'
-  if ((Test-Path $target) -and (-not (Test-Path $backup))) {{
-    Copy-Item $target $backup -Force
-  }}
-  Copy-Item $dll.FullName $target -Force
-  Write-Output ('Installed ' + $asset.name + ' -> bin\version.dll')
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            "fsr" => format!(
-                r#"$ErrorActionPreference='Stop'
-$tmp = Join-Path $env:TEMP ('jinx-fsr-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-try {{
-  $rel = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases/latest' -Headers @{{'User-Agent'='Jinx-Launcher'}}
-  $asset = $rel.assets | Where-Object {{ $_.name -match '\.zip$' }} | Select-Object -First 1
-  if (-not $asset) {{ throw 'FidelityFX SDK zip asset not found.' }}
-  $zip = Join-Path $tmp $asset.name
-  Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
-  Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'ex') -Force
-  $dst = Join-Path '{bin_str}' 'fsr'
-  New-Item -ItemType Directory -Path $dst -Force | Out-Null
-  $dlls = Get-ChildItem (Join-Path $tmp 'ex') -Filter 'amd_fidelityfx*dx12*.dll' -Recurse
-  if (-not $dlls) {{ throw 'No amd_fidelityfx*dx12*.dll found in release archive.' }}
-  $dlls | Copy-Item -Destination $dst -Force
-  Write-Output ('Installed AMD FidelityFX DLLs -> bin\fsr\')
-}} finally {{ Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }}"#
-            ),
-            _ => return Err(format!("Unknown component: {id}")),
-        };
-
-        let out = hidden_cmd("powershell")
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
-            .output()
-            .map_err(|e| format!("Failed to launch downloader: {e}"))?;
-
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            return Err(if err.is_empty() {
-                "Download failed.".into()
-            } else {
-                err
-            });
-        }
-
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-fn import_components_from_dir(cfg: JinxConfig) -> Result<String, String> {
-    let bin = runtime_bin_dir(&cfg)?;
-    let Some(picked) = rfd::FileDialog::new()
-        .set_title("Select an existing bin/ folder containing D3D12, SDL3.dll, dlss, fsr, streamline")
-        .pick_folder()
-    else {
-        return Ok("Import cancelled.".into());
-    };
-
-    let src_bin = if picked.join("bin").is_dir() {
-        picked.join("bin")
-    } else {
-        picked
-    };
-
-    let mut copied = Vec::new();
-    for dir_name in ["D3D12", "dlss", "fsr", "streamline"] {
-        let s = src_bin.join(dir_name);
-        if s.is_dir() {
-            copy_dir_recursive(&s, &bin.join(dir_name))?;
-            copied.push(dir_name);
-        }
-    }
-    for file_name in ["SDL3.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"] {
-        let s = src_bin.join(file_name);
-        if s.is_file() {
-            fs::copy(&s, bin.join(file_name)).map_err(|e| format!("copy {file_name}: {e}"))?;
-            copied.push(file_name);
-        }
-    }
-
-    if copied.is_empty() {
-        Err("No compatible runtime DLLs found in selected folder.".into())
-    } else {
-        Ok(format!("Imported: {}", copied.join(", ")))
-    }
 }
 
 #[cfg(windows)]
@@ -1850,6 +1577,7 @@ fn apply_win11_corners(hwnd: isize) {
 }
 
 fn main() {
+    updater::cleanup_old_launcher();
     tauri::Builder::default()
         .setup(|app| {
             #[cfg(windows)]
@@ -1898,9 +1626,20 @@ fn main() {
             features::load_controls_ini,
             features::save_controls_ini,
             open_folder,
-            get_runtime_components,
-            download_component,
-            import_components_from_dir,
+            runtimes::get_runtime_components,
+            runtimes::download_component,
+            runtimes::install_recommended_components,
+            runtimes::import_components_from_dir,
+            updater::check_for_update,
+            updater::list_releases,
+            updater::install_update,
+            diagnostics::get_crash_diagnosis,
+            diagnostics::build_redacted_diagnostics,
+            vram_budget::estimate_vram_fit,
+            features::add_defender_exclusion,
+            features::create_desktop_shortcut,
+            features::list_vise_items,
+            features::toggle_vise_item,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jinx Launcher");

@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Play,
@@ -41,6 +42,8 @@ import {
   HardDrive,
   Activity,
   Terminal,
+  CloudDownload,
+  Laptop,
 } from "lucide-react";
 import {
   ControlsConfig,
@@ -59,7 +62,14 @@ import {
   SystemStatus,
   TelemetrySample,
   TelemetrySummary,
+  TrimAction,
+  UpdateInfo,
+  UpdateProgress,
+  RuntimeProgress,
   UserPreset,
+  VramEstimate,
+  CrashDiagnosis,
+  ViseItem,
 } from "./types";
 import {
   applyVisualsToState,
@@ -88,6 +98,9 @@ import {
 } from "./components/ConfigurePanels";
 import { PresetImportModal } from "./components/PresetImportModal";
 import { PresetExportModal } from "./components/PresetExportModal";
+import { VramFitBar } from "./components/VramFitBar";
+import { CrashCard } from "./components/CrashCard";
+import { UpdatesPanel } from "./components/UpdatesPanel";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
 type ConfigSection =
@@ -208,7 +221,7 @@ export default function App() {
   const [cfgSec, setCfgSec] = useState<ConfigSection>("visuals");
   const [telView, setTelView] = useState<"charts" | "log">("charts");
   const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
-  const [setSec, setSetSec] = useState<"health" | "dlls" | "paths">("health");
+  const [setSec, setSetSec] = useState<"health" | "dlls" | "updates" | "paths">("health");
   const [cfg, setCfg] = useState<JinxConfig | null>(null);
   const [draftSettings, setDraftSettings] = useState<RuntimeSettings>(DEFAULT_RUNTIME_SETTINGS);
   const [savedGs, setSavedGs] = useState<GameSettingsIni>(DEFAULT_GAME_SETTINGS);
@@ -225,6 +238,17 @@ export default function App() {
   const [quickImportingSave, setQuickImportingSave] = useState(false);
   const [components, setComponents] = useState<RuntimeComponent[]>([]);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [rtProgress, setRtProgress] = useState<RuntimeProgress | null>(null);
+  const [vramFit, setVramFit] = useState<VramEstimate | null>(null);
+  const [trimUndoSettings, setTrimUndoSettings] = useState<RuntimeSettings | null>(null);
+  const [crashDiag, setCrashDiag] = useState<CrashDiagnosis | null>(null);
+  const [copyingDiag, setCopyingDiag] = useState(false);
+  const [latestUpdate, setLatestUpdate] = useState<UpdateInfo | null>(null);
+  const [releaseHistory, setReleaseHistory] = useState<UpdateInfo[]>([]);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [installingTag, setInstallingTag] = useState<string | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [viseItems, setViseItems] = useState<ViseItem[]>([]);
   const [toasts, setToasts] = useState<{ id: number; text: string; kind: "ok" | "err" }[]>([]);
   const toastIdRef = useRef(1);
   const [consoleOut, setConsoleOut] = useState("");
@@ -367,6 +391,8 @@ export default function App() {
       .then(setTelemetry)
       .catch(() => {});
     invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
+    invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: c }).then(setCrashDiag).catch(() => {});
+    invoke<ViseItem[]>("list_vise_items", { cfg: c }).then(setViseItems).catch(() => {});
   }, []);
 
   const cfgRef = useRef<JinxConfig | null>(null);
@@ -437,6 +463,12 @@ export default function App() {
       setDraftSettings(normalized.settings);
       refreshData(normalized);
       syncFromIni(normalized, true);
+      invoke<UpdateInfo>("check_for_update", { cfg: normalized })
+        .then(setLatestUpdate)
+        .catch(() => {});
+      invoke<UpdateInfo[]>("list_releases", { cfg: normalized })
+        .then(setReleaseHistory)
+        .catch(() => {});
     });
     invoke<MonitorInfo[]>("list_monitors")
       .then(setMonitors)
@@ -921,13 +953,132 @@ export default function App() {
     }
   };
 
-  const handleInstallRequired = async () => {
+  const handleInstallRecommended = async () => {
     if (!cfg) return;
-    const missing = components.filter((c) => c.required && !c.installed);
-    for (const comp of missing) {
-      await handleDownloadComponent(comp.id, comp.name);
+    setDownloadingId("recommended");
+    try {
+      const msg = await invoke<string>("install_recommended_components", { cfg });
+      notify(msg);
+      refreshData(cfg);
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setDownloadingId(null);
+      setRtProgress(null);
     }
   };
+
+  useEffect(() => {
+    if (!cfg) return;
+    invoke<VramEstimate>("estimate_vram_fit", {
+      cfg: { ...cfg, settings: draftSettings },
+      gameSettings: draftGs,
+    })
+      .then(setVramFit)
+      .catch(() => {});
+  }, [cfg, draftSettings, draftGs]);
+
+  useEffect(() => {
+    let unsubUpd: (() => void) | undefined;
+    let unsubRt: (() => void) | undefined;
+    listen<UpdateProgress>("update-progress", (ev) => setUpdateProgress(ev.payload))
+      .then((fn) => {
+        unsubUpd = fn;
+      })
+      .catch(() => {});
+    listen<RuntimeProgress>("runtime-progress", (ev) => {
+      setRtProgress(ev.payload.stage === "done" ? null : ev.payload);
+    })
+      .then((fn) => {
+        unsubRt = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unsubUpd?.();
+      unsubRt?.();
+    };
+  }, []);
+
+  const handleCheckUpdates = useCallback(async () => {
+    const c = cfgRef.current;
+    if (!c) return;
+    setCheckingUpdates(true);
+    try {
+      const [info, list] = await Promise.all([
+        invoke<UpdateInfo>("check_for_update", { cfg: c }),
+        invoke<UpdateInfo[]>("list_releases", { cfg: c }).catch(() => []),
+      ]);
+      setLatestUpdate(info);
+      setReleaseHistory(list);
+      notify(
+        info.updateAvailable
+          ? `Update ${info.latestVersion} available (${info.source})`
+          : `Up to date (${info.currentVersion} · ${info.source})`
+      );
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, [notify]);
+
+  const handleInstallUpdate = useCallback(
+    async (rel: UpdateInfo) => {
+      const c = cfgRef.current;
+      if (!c || !rel.assetUrl || !rel.assetName) return;
+      setInstallingTag(rel.latestVersion);
+      setUpdateProgress({
+        stage: "starting",
+        message: `Preparing ${rel.latestVersion}...`,
+        bytes: 0,
+        total: rel.assetSize,
+      });
+      try {
+        const msg = await invoke<string>("install_update", {
+          cfg: c,
+          tag: rel.latestVersion,
+          assetUrl: rel.assetUrl,
+          assetName: rel.assetName,
+          checksumsUrl: rel.checksumsUrl,
+        });
+        notify(msg);
+        refreshData(c);
+      } catch (e) {
+        notify(String(e), "err");
+      } finally {
+        setInstallingTag(null);
+      }
+    },
+    [notify, refreshData]
+  );
+
+  const handleApplyTrim = useCallback(
+    (act: TrimAction) => {
+      setTrimUndoSettings(draftSettings);
+      if (act.key === "frameWarp") {
+        setDraftSettings((prev) => ({ ...prev, frameWarp: act.value === "true" }));
+      } else {
+        setDraftSettings((prev) => ({ ...prev, [act.key]: act.value }));
+      }
+      notify(`Applied: ${act.label}`);
+    },
+    [draftSettings, notify]
+  );
+
+  const handleCopyDiagnostics = useCallback(async () => {
+    const c = cfgRef.current;
+    if (!c) return;
+    setCopyingDiag(true);
+    try {
+      const report = await invoke<string>("build_redacted_diagnostics", { cfg: c });
+      await navigator.clipboard.writeText(report);
+      notify("Copied redacted diagnostics report to clipboard");
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setCopyingDiag(false);
+    }
+  }, [notify]);
 
   const handleImportLocalDlls = async () => {
     if (!cfg) return;
@@ -968,8 +1119,10 @@ export default function App() {
       : activePresetObj?.summary ?? "";
 
   const ready = Boolean(status?.gameReady && status?.runtimeReady);
-  const missingRequiredDlls = components.filter((c) => c.required && !c.installed);
+  const missingRequiredDlls = components.filter((c) => c.required && !c.verified);
+  const pendingRecommendedDlls = components.filter((c) => c.recommended && !c.verified);
   const mfgDllInstalled = components.find((c) => c.id === "mfg_unlocker")?.installed ?? true;
+  const latewarpDllInstalled = components.find((c) => c.id === "dlss_latewarp")?.installed ?? false;
 
   const patchDraftSettings = useCallback((patch: Partial<RuntimeSettings>) => {
     setDraftSettings((prev) => ({ ...prev, ...patch }));
@@ -1060,6 +1213,18 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2">
+          {latestUpdate?.updateAvailable && (
+            <button
+              type="button"
+              onClick={() => {
+                setTab("settings");
+                setSetSec("updates");
+              }}
+              className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[#E4B86A]/20 hover:bg-[#E4B86A]/30 border border-[#E4B86A]/50 text-[#F3D59B] flex items-center gap-1 cursor-pointer"
+            >
+              <CloudDownload className="w-3 h-3" /> {latestUpdate.latestVersion} Ready
+            </button>
+          )}
           {status && (
             <div className="hidden md:flex items-center gap-2 text-[11px] text-[#A39A8E] px-3 py-1 rounded-full bg-[#F5E8D0]/[0.04] border border-[#F5E8D0]/[0.08]">
               <Cpu className="w-3.5 h-3.5 text-[#E4B86A]" />
@@ -1223,6 +1388,19 @@ export default function App() {
                   </label>
                 </div>
               </div>
+
+              <VramFitBar
+                estimate={vramFit}
+                onApplyTrim={handleApplyTrim}
+                canUndoTrim={trimUndoSettings !== null}
+                onUndoTrim={() => {
+                  if (trimUndoSettings) {
+                    setDraftSettings(trimUndoSettings);
+                    setTrimUndoSettings(null);
+                    notify("Restored settings before VRAM trim");
+                  }
+                }}
+              />
 
               {/* Unified Preset Dock (Shipped + User + Imported + Custom Fork) */}
               <div className="space-y-2 pt-1">
@@ -1616,6 +1794,11 @@ export default function App() {
                       mfgDllInstalled={mfgDllInstalled}
                       mfgInstalling={downloadingId === "mfg_unlocker"}
                       onInstallMfg={() => handleDownloadComponent("mfg_unlocker", "MFG Unlocker")}
+                      latewarpDllInstalled={latewarpDllInstalled}
+                      latewarpInstalling={downloadingId === "dlss_latewarp"}
+                      onInstallLatewarp={() =>
+                        handleDownloadComponent("dlss_latewarp", "NVIDIA Reflex 2 Frame Warp")
+                      }
                     />
                   )}
 
@@ -1906,6 +2089,12 @@ export default function App() {
             </aside>
 
             <div className="flex-1 flex flex-col overflow-hidden p-5 gap-3.5">
+              <CrashCard
+                diagnosis={crashDiag}
+                copying={copyingDiag}
+                onCopyDiagnostics={handleCopyDiagnostics}
+                onRefresh={() => invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag)}
+              />
               {consoleOut && (
                 <div className="relative rounded-xl bg-[#0A0908] border border-[#E4B86A]/30 px-3.5 py-2.5 text-[11.5px] font-mono text-[#E4B86A] flex items-start justify-between gap-3 shrink-0">
                   <pre className="whitespace-pre-wrap max-h-20 overflow-y-auto flex-1">{consoleOut}</pre>
@@ -2046,7 +2235,8 @@ export default function App() {
                   onNotify={notify}
                 />
               ) : libSec === "mods" ? (
-                <div className="noir-panel rounded-xl overflow-hidden flex flex-col h-full">
+                <div className="h-full overflow-y-auto space-y-4">
+                <div className="noir-panel rounded-xl overflow-hidden flex flex-col">
                   <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
                     <div>
                       <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
@@ -2107,6 +2297,55 @@ export default function App() {
                     )}
                   </div>
                 </div>
+                {viseItems.length > 0 && (
+                  <div className="noir-panel rounded-xl overflow-hidden">
+                    <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
+                      <span className="text-[13px] font-semibold text-[#F5F1EB]">
+                        VISE Plugins &amp; Scripts ({viseItems.length})
+                      </span>
+                      <span className="text-[10.5px] font-mono text-[#8E8579]">bin\vise\</span>
+                    </div>
+                    <div className="divide-y divide-[#F5E8D0]/[0.05]">
+                      {viseItems.map((v) => (
+                        <div
+                          key={`${v.kind}-${v.name}`}
+                          className="flex items-center justify-between px-5 py-2"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-[12px] font-mono text-[#F5F1EB] truncate">
+                              {v.name}
+                            </div>
+                            <div className="text-[10.5px] text-[#8E8579]">
+                              {v.kind} · {v.sizeKb} KB
+                            </div>
+                          </div>
+                          <button
+                            onClick={async () => {
+                              try {
+                                const next = await invoke<ViseItem[]>("toggle_vise_item", {
+                                  cfg,
+                                  kind: v.kind,
+                                  name: v.name,
+                                });
+                                setViseItems(next);
+                              } catch (e) {
+                                notify(String(e), "err");
+                              }
+                            }}
+                            className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
+                              v.enabled
+                                ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
+                                : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
+                            }`}
+                          >
+                            {v.enabled ? "Enabled" : "Disabled"}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                </div>
               ) : (
                 <ScreenshotsPanel cfg={cfg} notify={notify} />
               )}
@@ -2124,6 +2363,7 @@ export default function App() {
                   [
                     ["health", "System Health", ShieldCheck, 0],
                     ["dlls", "Runtime DLLs", Download, missingRequiredDlls.length],
+                    ["updates", "Updates", CloudDownload, latestUpdate?.updateAvailable ? 1 : 0],
                     ["paths", "Paths & Build", HardDrive, 0],
                   ] as const
                 ).map(([id, label, Icon, badgeCount]) => {
@@ -2171,6 +2411,14 @@ export default function App() {
                         notify(String(e), "err");
                       }
                     }}
+                    onAddDefenderExclusion={async () => {
+                      try {
+                        const res = await invoke<string>("add_defender_exclusion", { cfg });
+                        notify(res);
+                      } catch (e) {
+                        notify(String(e), "err");
+                      }
+                    }}
                   />
                 ) : setSec === "dlls" ? (
                   <div className="noir-panel rounded-xl overflow-hidden">
@@ -2180,19 +2428,35 @@ export default function App() {
                           Third-Party Runtime DLLs
                         </h2>
                         <p className="text-[11.5px] text-[#9E9589]">
-                          One-click official installers for D3D12 Agility, SDL3, full DLSS/Streamline, MFG Unlocker, and FSR.
+                          SHA-256 verified installers for D3D12 Agility 1.620.2, SDL3, DLSS 310.9.16, Reflex 2 Latewarp 310.7, Streamline 2.14.16, MFG-Unlocker 1.7.3, FSR 2.4, and Intel XeSS 3.0.2.
                         </p>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        {missingRequiredDlls.length > 0 && (
+                        {pendingRecommendedDlls.length > 0 && (
                           <button
                             disabled={downloadingId !== null}
-                            onClick={handleInstallRequired}
+                            onClick={handleInstallRecommended}
                             className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold disabled:opacity-45 cursor-pointer"
                           >
-                            Install Required
+                            {downloadingId === "recommended"
+                              ? "Installing..."
+                              : `Install Recommended (${pendingRecommendedDlls.length})`}
                           </button>
                         )}
+                        <button
+                          disabled={downloadingId !== null}
+                          onClick={() =>
+                            invoke<RuntimeComponent[]>("get_runtime_components", { cfg })
+                              .then((next) => {
+                                setComponents(next);
+                                notify("Verified local runtime SHA-256 digests");
+                              })
+                              .catch((e) => notify(String(e), "err"))
+                          }
+                          className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
+                        >
+                          Verify All
+                        </button>
                         <button
                           disabled={downloadingId !== null}
                           onClick={handleImportLocalDlls}
@@ -2202,6 +2466,29 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+                    {rtProgress && (
+                      <div className="px-5 py-2.5 bg-[#0E0D0B] border-b border-[#E4B86A]/25 space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-mono text-[#F3D59B]">
+                          <span>{rtProgress.message}</span>
+                          <span>
+                            {rtProgress.total && rtProgress.total > 0
+                              ? `${Math.min(100, Math.round((rtProgress.bytes / rtProgress.total) * 100))}%`
+                              : `${(rtProgress.bytes / (1024 * 1024)).toFixed(1)} MB`}
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full rounded-full bg-[#1C1814] overflow-hidden">
+                          <div
+                            className="h-full bg-[#E4B86A] transition-all duration-150"
+                            style={{
+                              width:
+                                rtProgress.total && rtProgress.total > 0
+                                  ? `${Math.min(100, Math.round((rtProgress.bytes / rtProgress.total) * 100))}%`
+                                  : "45%",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     <div className="divide-y divide-[#F5E8D0]/[0.05]">
                       {components.map((comp) => {
@@ -2229,14 +2516,32 @@ export default function App() {
                               <div className="text-[11px] font-mono text-[#8E8579] mt-0.5">
                                 {comp.detail} · {comp.sourceLabel}
                               </div>
+                              {comp.mismatchedFiles.length > 0 && (
+                                <div className="text-[10.5px] font-mono text-amber-300/90 mt-0.5">
+                                  SHA-256 differs: {comp.mismatchedFiles.join(", ")}
+                                </div>
+                              )}
+                              {comp.missingFiles.length > 0 && (
+                                <div className="text-[10.5px] font-mono text-[#8E8579] mt-0.5">
+                                  Missing: {comp.missingFiles.join(", ")}
+                                </div>
+                              )}
                             </div>
                             <div className="flex items-center gap-2.5 shrink-0">
                               <span
-                                className={`text-[11px] font-medium ${
-                                  comp.installed ? "text-emerald-400" : "text-amber-300"
+                                className={`text-[11px] font-mono ${
+                                  comp.status === "verified"
+                                    ? "text-emerald-400"
+                                    : comp.status === "installed"
+                                      ? "text-amber-300"
+                                      : "text-[#8E8579]"
                                 }`}
                               >
-                                {comp.installed ? "Installed" : "Missing"}
+                                {comp.status === "verified"
+                                  ? "SHA-256 OK"
+                                  : comp.status === "installed"
+                                    ? "Needs Repair"
+                                    : "Missing"}
                               </span>
                               <button
                                 disabled={downloadingId !== null}
@@ -2244,7 +2549,13 @@ export default function App() {
                                 className="px-3 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
                               >
                                 <Download className="w-3 h-3 text-[#E4B86A]" />
-                                {isBusy ? "Downloading..." : comp.installed ? "Reinstall" : "Download"}
+                                {isBusy
+                                  ? "Downloading..."
+                                  : comp.status === "verified"
+                                    ? "Reinstall"
+                                    : comp.status === "installed"
+                                      ? "Repair"
+                                      : "Install"}
                               </button>
                             </div>
                           </div>
@@ -2252,6 +2563,16 @@ export default function App() {
                       })}
                     </div>
                   </div>
+                ) : setSec === "updates" ? (
+                  <UpdatesPanel
+                    latest={latestUpdate}
+                    releases={releaseHistory}
+                    checking={checkingUpdates}
+                    installingTag={installingTag}
+                    progress={updateProgress}
+                    onCheck={handleCheckUpdates}
+                    onInstall={handleInstallUpdate}
+                  />
                 ) : (
                   <div className="noir-panel rounded-xl overflow-hidden">
                     <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F]">
@@ -2318,6 +2639,19 @@ export default function App() {
                             {b.label}
                           </button>
                         ))}
+                        <button
+                          onClick={async () => {
+                            try {
+                              const msg = await invoke<string>("create_desktop_shortcut");
+                              notify(msg);
+                            } catch (e) {
+                              notify(String(e), "err");
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Laptop className="w-3.5 h-3.5 text-[#E4B86A]" /> Create Desktop Shortcut
+                        </button>
                         {heroUrl && (
                           <button
                             onClick={() => updateCfg((p) => ({ ...p, heroImagePath: "" }), true)}

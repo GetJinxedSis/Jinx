@@ -36,6 +36,8 @@ export interface RuntimeSettings {
   mfgUnlocker: boolean;
   reflex: string;
   frameWarp: boolean;
+  frameWarpBackend: string;
+  frameWarpMaxDeg: number;
   hdr: boolean;
   hdrAuto: boolean;
   hdrPaperWhite: number;
@@ -99,7 +101,6 @@ export interface UserPreset {
   summary: string;
   vram: string;
   visuals: PresetVisualPayload;
-  // Legacy fields kept optional for backwards-compatible migration
   activeProfile?: string;
   settings?: RuntimeSettings;
 }
@@ -131,10 +132,92 @@ export interface SystemHealth {
   ramTotalGb: number;
   commitLimitGb: number;
   cacheFreeGb: number;
+  vramGb: number;
+  driverVersion: string;
+  gpuVendor: string;
+  gpuArch: string;
+  hagsEnabled: boolean;
   nvShaderHeapMb: number | null;
   nvShaderHeapStatus: string;
   gameRunning: boolean;
   warnings: string[];
+}
+
+export interface ViseItem {
+  kind: "plugin" | "script" | string;
+  name: string;
+  enabled: boolean;
+  sizeKb: number;
+}
+
+export interface VramSegment {
+  id: string;
+  label: string;
+  gb: number;
+  kind: "base" | "feature" | "experimental" | string;
+}
+
+export interface TrimAction {
+  target: "runtime" | "game" | string;
+  key: string;
+  value: string;
+  label: string;
+}
+
+export interface VramEstimate {
+  verdict: "fits" | "tight" | "over" | string;
+  estimatedGb: number;
+  budgetGb: number;
+  totalVramGb: number;
+  gpuVendor: string;
+  gpuArch: string;
+  segments: VramSegment[];
+  reasons: string[];
+  trimActions: TrimAction[];
+}
+
+export interface CrashDiagnosis {
+  detected: boolean;
+  id: string;
+  title: string;
+  confidence: "likely" | "unknown" | string;
+  exitCodeHex: string | null;
+  faultingModule: string | null;
+  faultingOffset: string | null;
+  likelyCause: string;
+  nextSteps: string[];
+  logExcerpt: string[];
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  installedRuntimeVersion: string | null;
+  latestVersion: string;
+  updateAvailable: boolean;
+  releaseName: string;
+  releaseUrl: string;
+  publishedAt: string;
+  notes: string;
+  assetUrl: string | null;
+  assetName: string | null;
+  assetSize: number | null;
+  checksumsUrl: string | null;
+  source: string;
+}
+
+export interface UpdateProgress {
+  stage: string;
+  message: string;
+  bytes: number;
+  total: number | null;
+}
+
+export interface RuntimeProgress {
+  id: string;
+  stage: string;
+  message: string;
+  bytes: number;
+  total: number | null;
 }
 
 export interface MonitorInfo {
@@ -321,8 +404,14 @@ export interface RuntimeComponent {
   name: string;
   required: boolean;
   installed: boolean;
+  verified: boolean;
+  status: "verified" | "installed" | "missing" | string;
+  recommended: boolean;
+  folder: string;
   sourceLabel: string;
   detail: string;
+  missingFiles: string[];
+  mismatchedFiles: string[];
 }
 
 export interface BuiltinPresetDef {

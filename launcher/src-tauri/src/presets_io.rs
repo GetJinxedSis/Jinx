@@ -463,6 +463,14 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
                         rig_settings.insert("frameWarp".into(), serde_json::Value::Bool(b));
                     }
                 }
+                "frame_warp_backend" => {
+                    rig_settings.insert("frameWarpBackend".into(), serde_json::Value::String(v_lc));
+                }
+                "frame_warp_max_deg" => {
+                    if let Ok(f) = v_lc.parse::<f32>() {
+                        rig_settings.insert("frameWarpMaxDeg".into(), serde_json::json!(f));
+                    }
+                }
                 "mfg_unlocker" => {
                     if let Some(b) = parse_bool_str(&v_lc) {
                         rig_settings.insert("mfgUnlocker".into(), serde_json::Value::Bool(b));
@@ -685,6 +693,8 @@ pub fn export_preset_ini(
         out.push_str(&format!("launcher.dlss_preset = {}\r\n", s.dlss_preset));
         out.push_str(&format!("launcher.streamline = {}\r\n", b(s.streamline)));
         out.push_str(&format!("launcher.frame_warp = {}\r\n", b(s.frame_warp)));
+        out.push_str(&format!("launcher.frame_warp_backend = {}\r\n", s.frame_warp_backend));
+        out.push_str(&format!("launcher.frame_warp_max_deg = {:.1}\r\n", s.frame_warp_max_deg));
         out.push_str(&format!("launcher.mfg_unlocker = {}\r\n", b(s.mfg_unlocker)));
         out.push_str(&format!("launcher.fg_target = {}\r\n", s.fg_target));
         out.push_str(&format!("launcher.fg_min_fps = {}\r\n", s.fg_min_fps));

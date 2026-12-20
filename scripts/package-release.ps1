@@ -1,85 +1,52 @@
-<#
-.SYNOPSIS
-    Packages a clean, open-source playable Jinx ZIP release (jinx-launcher.exe + bin\jinx.exe + shader-replace + tune table).
-.DESCRIPTION
-    Creates a lightweight, GPL-3.0-or-later-clean playable ZIP in `builds\`:
-      - jinx-launcher.exe (includes built-in 1-click downloader for D3D12 Agility SDK, SDL3, DLSS, Streamline & FSR)
-      - bin\jinx.exe
-      - bin\shader-replace\*
-      - bin\shader_tune_table.json
-      - README.md & LICENSE
-    Optionally pass -IncludeThirdPartyBin <path> to also create a private `-FULL.zip` bundling D3D12/SDL3/DLSS/FSR/Streamline.
-.EXAMPLE
-    .\scripts\package-release.ps1 -Version "0.2.0"
-#>
-[CmdletBinding()]
 param(
-    [string]$Version = "0.2.0",
-    [string]$IncludeThirdPartyBin = ""
+    [string]$Version = "v0.3.0",
+    [string]$RuntimeExe = "C:\Games\GTA6-Workspace\Jinx\target\release\jinx.exe",
+    [string]$LauncherExe = "C:\Games\GTA6-Workspace\Jinx\launcher\src-tauri\target\release\jinx-launcher.exe",
+    [string]$BinDir = "C:\Games\Jinx\runtime\bin",
+    [string]$OutDir = "C:\Games\GTA6-Workspace\Jinx\builds\release"
 )
 
-Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-$repo = Split-Path -Parent $PSScriptRoot
-$jinxExe = Join-Path $repo "target\release\jinx.exe"
-$launcherExe = Join-Path $repo "launcher\src-tauri\target\release\jinx-launcher.exe"
-$shaderReplace = Join-Path $repo "target\shader-replace"
-$tuneJson = Join-Path $repo "packaging\shader_tune_table.json"
-$buildsDir = Join-Path $repo "builds"
+if (-not (Test-Path -LiteralPath $RuntimeExe)) { throw "Missing runtime exe: $RuntimeExe" }
+if (-not (Test-Path -LiteralPath $LauncherExe)) { throw "Missing launcher exe: $LauncherExe" }
 
-foreach ($req in @($jinxExe, $launcherExe, $shaderReplace, $tuneJson)) {
-    if (-not (Test-Path $req)) {
-        throw "Required build artifact missing: $req"
-    }
-}
-
-New-Item -ItemType Directory -Path $buildsDir -Force | Out-Null
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 $stage = Join-Path $env:TEMP ("jinx-pkg-" + [guid]::NewGuid().ToString("N"))
-$stageBin = Join-Path $stage "bin"
-New-Item -ItemType Directory -Path $stageBin -Force | Out-Null
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 try {
-    Copy-Item $launcherExe (Join-Path $stage "jinx-launcher.exe") -Force
-    Copy-Item $jinxExe (Join-Path $stageBin "jinx.exe") -Force
-    Copy-Item $shaderReplace (Join-Path $stageBin "shader-replace") -Recurse -Force
-    Copy-Item $tuneJson (Join-Path $stageBin "shader_tune_table.json") -Force
-    Copy-Item (Join-Path $repo "README.md") (Join-Path $stage "README.md") -Force
-    Copy-Item (Join-Path $repo "LICENSE") (Join-Path $stage "LICENSE") -Force
+    Copy-Item -LiteralPath $RuntimeExe -Destination (Join-Path $stage "jinx.exe") -Force
+    Copy-Item -LiteralPath $LauncherExe -Destination (Join-Path $stage "jinx-launcher.exe") -Force
 
-    $zipName = "jinx-v$Version-windows-x64.zip"
-    $zipPath = Join-Path $buildsDir $zipName
-    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+    foreach ($extra in @("shader_tune_table.json", "settings-template.ini")) {
+        $src = Join-Path $BinDir $extra
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $stage $extra) -Force
+        }
+    }
+
+    $rtHash = (Get-FileHash -LiteralPath $RuntimeExe -Algorithm SHA256).Hash.ToLower()
+    $lnHash = (Get-FileHash -LiteralPath $LauncherExe -Algorithm SHA256).Hash.ToLower()
+    @{
+        version = $Version
+        runtime_sha256 = $rtHash
+        launcher_sha256 = $lnHash
+        packaged_at = (Get-Date).ToUniversalTime().ToString("o")
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage "version.json") -Encoding UTF8
+
+    $zipPath = Join-Path $OutDir "jinx-win64.zip"
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
     Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
 
-    $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-    $size = (Get-Item $zipPath).Length
-    $sumsPath = Join-Path $buildsDir "SHA256SUMS-v$Version.txt"
-    "$sha  $zipName" | Set-Content -Path $sumsPath -Encoding ASCII
+    $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+    "$zipHash  jinx-win64.zip" | Set-Content -LiteralPath (Join-Path $OutDir "SHA256SUMS.txt") -Encoding ASCII
 
-    Write-Host "Packaged: $zipPath ($size bytes)" -ForegroundColor Green
-    Write-Host "SHA-256 : $sha" -ForegroundColor Cyan
-
-    if ($IncludeThirdPartyBin -and (Test-Path $IncludeThirdPartyBin)) {
-        foreach ($d in @("D3D12", "dlss", "fsr", "streamline")) {
-            $s = Join-Path $IncludeThirdPartyBin $d
-            if (Test-Path $s) { Copy-Item $s (Join-Path $stageBin $d) -Recurse -Force }
-        }
-        foreach ($f in @("SDL3.dll", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")) {
-            $s = Join-Path $IncludeThirdPartyBin $f
-            if (Test-Path $s) { Copy-Item $s (Join-Path $stageBin $f) -Force }
-        }
-        $fullZipName = "jinx-v$Version-windows-x64-FULL.zip"
-        $fullZipPath = Join-Path $buildsDir $fullZipName
-        if (Test-Path $fullZipPath) { Remove-Item $fullZipPath -Force }
-        Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $fullZipPath -CompressionLevel Optimal
-        $fullSha = (Get-FileHash $fullZipPath -Algorithm SHA256).Hash.ToLower()
-        $fullSize = (Get-Item $fullZipPath).Length
-        Add-Content -Path $sumsPath -Value "$fullSha  $fullZipName" -Encoding ASCII
-        Write-Host "Packaged FULL: $fullZipPath ($fullSize bytes)" -ForegroundColor Green
-        Write-Host "SHA-256 FULL : $fullSha" -ForegroundColor Cyan
-    }
-}
-finally {
-    Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Output "PACKAGED:"
+    Write-Output "  ZIP     : $zipPath ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB)"
+    Write-Output "  SHA-256 : $zipHash"
+    Write-Output "  jinx.exe: $rtHash"
+    Write-Output "  launcher: $lnHash"
+} finally {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
 }

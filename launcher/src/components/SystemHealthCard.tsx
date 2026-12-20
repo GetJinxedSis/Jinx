@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, AlertTriangle, CheckCircle2, RefreshCw, ShieldCheck } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, RefreshCw, Shield, ShieldCheck } from "lucide-react";
 import { JinxConfig, SystemHealth } from "../types";
 
 interface Props {
   cfg: JinxConfig;
   onFixNvHeap: (mb: number) => void;
+  onAddDefenderExclusion?: () => void;
 }
 
-export function SystemHealthCard({ cfg, onFixNvHeap }: Props) {
+export function SystemHealthCard({ cfg, onFixNvHeap, onAddDefenderExclusion }: Props) {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -56,57 +57,41 @@ export function SystemHealthCard({ cfg, onFixNvHeap }: Props) {
       <div className="p-5 space-y-3.5">
         {health ? (
           <>
-            <div className="grid grid-cols-4 gap-3">
+            <div className="grid grid-cols-5 gap-2.5">
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">
-                  System RAM
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">GPU VRAM</div>
+                <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">
+                  {health.vramGb > 0 ? `${health.vramGb.toFixed(1)} GB` : "Auto"}
                 </div>
-                <div className="text-[15px] font-mono text-[#F5F1EB] mt-0.5">
-                  {health.ramTotalGb.toFixed(1)} GB
+                <div className="text-[10px] font-mono text-[#8E8579] truncate">
+                  {health.driverVersion !== "Unknown" ? `Drv ${health.driverVersion}` : health.gpuVendor}
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">
-                  Commit Limit
-                </div>
-                <div
-                  className={`text-[15px] font-mono mt-0.5 ${
-                    health.commitLimitGb > 0 && health.commitLimitGb < 24
-                      ? "text-amber-300"
-                      : "text-emerald-400"
-                  }`}
-                >
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">System RAM</div>
+                <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">{health.ramTotalGb.toFixed(1)} GB</div>
+              </div>
+              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Commit Limit</div>
+                <div className={`text-[14.5px] font-mono mt-0.5 ${health.commitLimitGb > 0 && health.commitLimitGb < 24 ? "text-amber-300" : "text-emerald-400"}`}>
                   {health.commitLimitGb.toFixed(1)} GB
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">
-                  Drive Free
-                </div>
-                <div
-                  className={`text-[15px] font-mono mt-0.5 ${
-                    health.cacheFreeGb > 0 && health.cacheFreeGb < 10
-                      ? "text-amber-300"
-                      : "text-[#F5F1EB]"
-                  }`}
-                >
-                  {health.cacheFreeGb.toFixed(1)} GB
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">HAGS</div>
+                <div className={`text-[14.5px] font-mono mt-0.5 ${health.hagsEnabled ? "text-emerald-400" : "text-amber-300"}`}>
+                  {health.hagsEnabled ? "ON" : "OFF"}
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">
-                  Runtime
-                </div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Runtime</div>
                 <div className="text-[14px] font-mono mt-0.5 flex items-center gap-1.5">
-                  <Activity
-                    className={`w-3.5 h-3.5 ${
-                      health.gameRunning ? "text-emerald-400" : "text-[#8E8579]"
-                    }`}
-                  />
+                  <Activity className={`w-3.5 h-3.5 ${health.gameRunning ? "text-emerald-400" : "text-[#8E8579]"}`} />
                   <span className={health.gameRunning ? "text-emerald-300" : "text-[#A39A8E]"}>
                     {health.gameRunning ? "Running" : "Idle"}
                   </span>
                 </div>
+                <div className="text-[10px] font-mono text-[#8E8579]">{health.cacheFreeGb.toFixed(0)} GB free</div>
               </div>
             </div>
 
@@ -139,6 +124,20 @@ export function SystemHealthCard({ cfg, onFixNvHeap }: Props) {
               </div>
             </div>
 
+            {onAddDefenderExclusion && (
+              <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                <div className="text-[11.5px] text-[#C8BFB3]">
+                  <span className="font-mono text-[#E4B86A]">cache\pipelines</span> Defender exclusion speeds up first-time shader compilation.
+                </div>
+                <button
+                  type="button"
+                  onClick={onAddDefenderExclusion}
+                  className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 shrink-0 cursor-pointer"
+                >
+                  <Shield className="w-3.5 h-3.5 text-[#E4B86A]" /> Exclude Cache (Admin)
+                </button>
+              </div>
+            )}
             {health.warnings.length === 0 ? (
               <div className="flex items-center gap-2 text-[12px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/25 rounded-xl px-3.5 py-2.5">
                 <CheckCircle2 className="w-4 h-4 shrink-0" />

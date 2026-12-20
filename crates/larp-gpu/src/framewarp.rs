@@ -22,9 +22,11 @@ enum Mode {
 }
 
 fn parse_mode(value: Option<&str>, backend: Option<&str>) -> Mode {
-    match value.map(str::trim) {
-        Some("1" | "on" | "true" | "native" | "ngx") => {
-            if backend.map(str::trim) == Some("ngx") || value.map(str::trim) == Some("ngx") {
+    let val = value.map(|s| s.trim().to_ascii_lowercase());
+    let back = backend.map(|s| s.trim().to_ascii_lowercase());
+    match val.as_deref() {
+        Some("1" | "on" | "true" | "native" | "ngx" | "auto") => {
+            if matches!(back.as_deref(), Some("ngx" | "auto")) || matches!(val.as_deref(), Some("ngx" | "auto")) {
                 Mode::Ngx
             } else {
                 Mode::Native
@@ -34,13 +36,47 @@ fn parse_mode(value: Option<&str>, backend: Option<&str>) -> Mode {
     }
 }
 
+fn find_ngx_latewarp_dir(exe_dir: &std::path::Path, dlss_env: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let mut candidates = vec![exe_dir.join("reflex2")];
+    if let Some(dlss) = dlss_env {
+        candidates.push(dlss.to_path_buf());
+    }
+    candidates.push(exe_dir.join("dlss"));
+    candidates.push(exe_dir.join("streamline"));
+    candidates.push(exe_dir.to_path_buf());
+    candidates
+        .into_iter()
+        .find(|dir| dir.join("nvngx_latewarp.dll").is_file())
+}
+
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        parse_mode(
+        let m = parse_mode(
             std::env::var("LARP_FRAME_WARP").ok().as_deref(),
             std::env::var("LARP_FRAME_WARP_BACKEND").ok().as_deref(),
-        )
+        );
+        if m != Mode::Off {
+            let dll_dir = if m == Mode::Ngx {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
+                    .and_then(|d| {
+                        let dlss = std::env::var_os("LARP_DLSS_PATH").map(std::path::PathBuf::from);
+                        find_ngx_latewarp_dir(&d, dlss.as_deref())
+                    })
+            } else {
+                None
+            };
+            tracing::info!(
+                mode = ?m,
+                ngx_latewarp_dir = ?dll_dir,
+                max_deg_tp = max_degrees(false),
+                max_deg_fp = max_degrees(true),
+                "frame warp: armed (LARP_FRAME_WARP)"
+            );
+        }
+        m
     })
 }
 
@@ -54,8 +90,9 @@ pub(crate) fn ngx_dir() -> Option<std::path::PathBuf> {
     if mode() != Mode::Ngx {
         return None;
     }
-    let path = std::env::current_exe().ok()?.parent()?.join("reflex2");
-    path.join("nvngx_latewarp.dll").is_file().then_some(path)
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let dlss = std::env::var_os("LARP_DLSS_PATH").map(std::path::PathBuf::from);
+    find_ngx_latewarp_dir(&exe_dir, dlss.as_deref())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -927,6 +964,23 @@ mod tests {
         assert_eq!(parse_mode(Some("off"), Some("ngx")), Mode::Off);
         assert_eq!(parse_mode(Some("on"), None), Mode::Native);
         assert_eq!(parse_mode(Some("native"), Some("ngx")), Mode::Ngx);
+        assert_eq!(parse_mode(Some("on"), Some("auto")), Mode::Ngx);
+        assert_eq!(parse_mode(Some("auto"), None), Mode::Ngx);
+    }
+
+    #[test]
+    fn ngx_latewarp_dir_checks_reflex2_then_dlss_and_streamline() {
+        let root = std::env::temp_dir().join(format!("jinx-fw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let reflex2 = root.join("reflex2");
+        let dlss = root.join("dlss");
+        std::fs::create_dir_all(&dlss).unwrap();
+        std::fs::write(dlss.join("nvngx_latewarp.dll"), b"stub").unwrap();
+        assert_eq!(find_ngx_latewarp_dir(&root, None).as_deref(), Some(dlss.as_path()));
+        std::fs::create_dir_all(&reflex2).unwrap();
+        std::fs::write(reflex2.join("nvngx_latewarp.dll"), b"stub").unwrap();
+        assert_eq!(find_ngx_latewarp_dir(&root, Some(&dlss)).as_deref(), Some(reflex2.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
