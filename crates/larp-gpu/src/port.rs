@@ -73,10 +73,10 @@ fn slot_word(index: u32, texture: bool, host: &crate::descriptor::host::HostHeap
 
 /// How many versions a heap's words have (`HostHeap::words`): the fills of one frame write one, and it is
 /// written again `VERSIONS` frames later at the soonest, and only once the card has run every list of the frame
-/// that wrote it ([`version`]). The title uses a table's memory again after as little as one frame (counted,
-/// run natv1: a tenth of the fills write a place written 1 to 7 frames before), while the card may still be
-/// running the lists that read it: read in the title's place, those draws showed another frame's tables.
-pub(crate) const VERSIONS: usize = 8;
+/// that wrote it ([`version`]). `turn()` requires `f >= used + 2` to have completed on the GPU, so 5 versions
+/// gives 3 full frames of completion slack past `used + 2` while saving ~21 MiB of L1 `GPU_UPLOAD` VRAM
+/// compared to 8 versions.
+pub(crate) const VERSIONS: usize = 5;
 
 /// The dwords after the title's slots in each version: where the words of tables that are not written at a
 /// fill are put for the frame ([`persistent`]). 2^19 (was 2^17). With flat tables on 256 bytes the spare

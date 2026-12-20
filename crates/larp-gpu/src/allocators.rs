@@ -173,6 +173,40 @@ const SPIKE_LISTS: u32 = 64;
 const FREE_CAP: usize = 24;
 const SPIKE_LISTS_OPT: u32 = 512;
 const FREE_CAP_OPT: usize = 96;
+const SPIKE_LISTS_LOW_END: u32 = 256;
+const FREE_CAP_LOW_END: usize = 32;
+const FREE_CAP_OVER_BUDGET: usize = 8;
+
+#[inline]
+fn allocator_limits(opt: bool, low_end: bool) -> (u32, usize) {
+    if !opt {
+        (SPIKE_LISTS, FREE_CAP)
+    } else if low_end {
+        (SPIKE_LISTS_LOW_END, FREE_CAP_LOW_END)
+    } else {
+        (SPIKE_LISTS_OPT, FREE_CAP_OPT)
+    }
+}
+
+pub(crate) fn trim_idle() {
+    if !allocator_trim_on() {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else { return };
+    if f.used <= f.budget {
+        return;
+    }
+    let mut dropped = Vec::new();
+    {
+        let mut free_list = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        for q in &mut *free_list {
+            if q.len() > FREE_CAP_OVER_BUDGET {
+                dropped.extend(q.drain(FREE_CAP_OVER_BUDGET..));
+            }
+        }
+    }
+    drop(dropped);
+}
 
 /// `LARP_ALLOCATOR_POOL_OPT=0` reverts to the legacy `SPIKE_LISTS=64 / FREE_CAP=24`
 /// trim thresholds (default ON: prevents 8-worker per-frame command-allocator
@@ -193,8 +227,8 @@ fn allocator_pool_opt_on() -> bool {
 /// past the spike threshold or the free pool is full.
 fn free(pooled: Arc<Pooled>) {
     let opt = allocator_pool_opt_on();
-    let spike_limit = if opt { SPIKE_LISTS_OPT } else { SPIKE_LISTS };
-    let free_cap = if opt { FREE_CAP_OPT } else { FREE_CAP };
+    let low_end = crate::heaps::low_end(crate::heaps::dedicated());
+    let (spike_limit, free_cap) = allocator_limits(opt, low_end);
     let spiked = {
         let mut s = lock(&pooled);
         let n = s.lists_since_reset;
@@ -521,5 +555,13 @@ mod tests {
 
         drop(home);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn allocator_limits_scale_down_on_low_vram_cards() {
+        assert_eq!(super::allocator_limits(false, false), (64, 24));
+        assert_eq!(super::allocator_limits(false, true), (64, 24));
+        assert_eq!(super::allocator_limits(true, true), (256, 32));
+        assert_eq!(super::allocator_limits(true, false), (512, 96));
     }
 }

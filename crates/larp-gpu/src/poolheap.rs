@@ -129,6 +129,14 @@ pub(crate) enum Where {
     Tiled(ID3D12Heap, TileMap),
 }
 
+/// One lazily-created L1 heap holding aliased depth twins for a layout.
+struct TwinHeap {
+    heap: ID3D12Heap,
+    size: u64,
+    /// Placed twins in this heap: `(start, end, depth_member_index)`.
+    placed: Vec<(u64, u64, usize)>,
+}
+
 /// A reservation's layout.
 struct Layout {
     range: (usize, usize),
@@ -137,6 +145,14 @@ struct Layout {
     placement: u64,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
+    /// Depth-stencil member address -> local index into `twin_shares`.
+    twin_index: HashMap<usize, usize>,
+    /// Mutual-exclusion matrix (`shares[i][j]`) restricted to depth members:
+    /// true iff two distinct depth members share physical console pages and
+    /// are never live concurrently.
+    twin_shares: Vec<Vec<bool>>,
+    /// Lazily-created L1 heaps (`ALLOW_ONLY_NON_RT_DS_TEXTURES`) for placed twins.
+    twin_heaps: Vec<TwinHeap>,
 }
 
 /// A layout the title replaced: it placed the pool again, or freed the
@@ -183,7 +199,8 @@ impl State {
     /// The layouts of placements before `placement`, and of reservations
     /// not in `live`, are replaced.
     fn replace(&mut self, placement: u64, live: &[(usize, usize)]) {
-        for l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
+        for mut l in self.layouts.extract_if(.., |l| l.placement < placement || !live.contains(&l.range)) {
+            l.heaps.extend(l.twin_heaps.into_iter().map(|th| th.heap));
             self.replaced.push(Replaced { placement: l.placement, heaps: l.heaps, slots: 0, looks: 0, due: 0 });
         }
     }
@@ -439,7 +456,15 @@ mod replaced_tests {
 
     /// A state with a layout per (range, placement); no heaps.
     fn laid_out(layouts: &[((usize, usize), u64)]) -> State {
-        let layout = |&(range, placement): &_| Layout { range, placement, heaps: Vec::new(), places: HashMap::new() };
+        let layout = |&(range, placement): &_| Layout {
+            range,
+            placement,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+            twin_index: HashMap::new(),
+            twin_shares: Vec::new(),
+            twin_heaps: Vec::new(),
+        };
         State { layouts: layouts.iter().map(layout).collect(), ..Default::default() }
     }
 
@@ -1226,13 +1251,115 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             "vram_audit: alias pool tiled layout breakdown"
         );
     }
+    let depth_members: Vec<usize> = (0..ones.len())
+        .filter(|&i| (ones[i].desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0)
+        .collect();
+    let twin_index: HashMap<usize, usize> = depth_members
+        .iter()
+        .enumerate()
+        .map(|(local, &orig)| (ones[orig].address, local))
+        .collect();
+    let twin_shares: Vec<Vec<bool>> = depth_members
+        .iter()
+        .enumerate()
+        .map(|(a, &orig_a)| {
+            depth_members
+                .iter()
+                .enumerate()
+                .map(|(b, &orig_b)| a != b && shares[orig_a][orig_b])
+                .collect()
+        })
+        .collect();
     let places = ones
         .iter()
         .zip(tile_maps)
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places })
+    Ok(Layout { range, placement, heaps, places, twin_index, twin_shares, twin_heaps: Vec::new() })
+}
+
+/// Finds the lowest aligned offset in a twin heap where `[offset, offset + size)`
+/// fits within `heap_size` and overlaps only twins of mutually-exclusive depth
+/// members (`shares[member][other] == true`).
+fn find_twin_offset(
+    placed: &[(u64, u64, usize)],
+    heap_size: u64,
+    member: usize,
+    size: u64,
+    alignment: u64,
+    shares: &[Vec<bool>],
+) -> Option<u64> {
+    if size == 0 || size > heap_size || alignment == 0 {
+        return None;
+    }
+    let mut offset = 0u64;
+    while let Some(end) = offset.checked_add(size) {
+        if end > heap_size {
+            return None;
+        }
+        let mut conflict_end = 0u64;
+        for &(s, e, other) in placed {
+            if s < end && offset < e && !shares[member][other] {
+                conflict_end = conflict_end.max(e);
+            }
+        }
+        if conflict_end == 0 {
+            return Some(offset);
+        }
+        offset = conflict_end.checked_next_multiple_of(alignment)?;
+    }
+    None
+}
+
+/// Places a depth texture's colour or depth-plane twin in a shared L1
+/// `TwinHeap` belonging to the active alias-pool layout when the parent depth
+/// texture is a member of that layout. Mutually-exclusive depth members reuse
+/// the same L1 heap bytes; unasked twins allocate zero VRAM.
+pub(crate) fn twin_place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+    if address == 0 {
+        return None;
+    }
+    let host = crate::host::host()?;
+    // SAFETY: a plain query on a live device.
+    let info = unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]) };
+    if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+        return None;
+    }
+    let size = info.SizeInBytes;
+    let alignment = info.Alignment.max(PAGE as u64);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = guard.as_mut()?;
+    let layout = s.layouts.iter_mut().find(|l| l.twin_index.contains_key(&address))?;
+    let member = *layout.twin_index.get(&address)?;
+    for th in &mut layout.twin_heaps {
+        if let Some(offset) = find_twin_offset(&th.placed, th.size, member, size, alignment, &layout.twin_shares) {
+            th.placed.push((offset, offset + size, member));
+            return Some((th.heap.clone(), offset));
+        }
+    }
+    let heap_size = size.next_multiple_of(alignment);
+    let heap_desc = D3D12_HEAP_DESC {
+        SizeInBytes: heap_size,
+        Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        Alignment: alignment,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain L1 heap creation on a live device.
+    let made = unsafe { host.device.CreateHeap(&heap_desc, &mut heap) };
+    let heap = made.ok().and(heap)?;
+    crate::hostmem::heap_sub(crate::hostmem::Pool::Textures, crate::hostmem::TEX_SUB_TWIN, &heap);
+    crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+    let idx = layout.twin_heaps.len();
+    let range = layout.range;
+    crate::host::name(&heap, || format!("alias pool depth twin heap {:#x}+{:#x} #{idx}", range.0, range.1 - range.0));
+    layout.twin_heaps.push(TwinHeap {
+        heap: heap.clone(),
+        size: heap_size,
+        placed: vec![(0, size, member)],
+    });
+    Some((heap, 0))
 }
 
 /// Evaluates one deterministic placement `(order, max_overlap_fit)` for
@@ -2370,5 +2497,21 @@ mod tiled_hardware_tests {
         assert!(first_bytes.chunks_exact(4).all(|t| t == texel), "every texel of the mapped alias holds the clear");
         assert!(read(&zeroed).iter().all(|&b| b == 0), "the discarded and zero-filled alias read back non-zero");
         assert_eq!(host.log_messages(), None, "the D3D12 debug layer reported an error");
+    }
+
+    #[test]
+    fn twin_alias_placement_reuses_disjoint_and_separates_same_member() {
+        let mb = 1u64 << 20;
+        let align = 64u64 << 10;
+        let shares = vec![
+            vec![false, true, false],
+            vec![true, false, false],
+            vec![false, false, false],
+        ];
+        let placed = vec![(0, 16 * mb, 0)];
+        assert_eq!(find_twin_offset(&placed, 16 * mb, 1, 16 * mb, align, &shares), Some(0));
+        assert_eq!(find_twin_offset(&placed, 16 * mb, 0, 8 * mb, align, &shares), None);
+        assert_eq!(find_twin_offset(&placed, 16 * mb, 2, 8 * mb, align, &shares), None);
+        assert_eq!(find_twin_offset(&placed, 24 * mb, 0, 8 * mb, align, &shares), Some(16 * mb));
     }
 }

@@ -170,6 +170,13 @@ impl Pending {
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant.
         let compute = self.computes();
+        let keep_compute = compute
+            && keep_compute_resident(
+                &self.key,
+                crate::heaps::low_end(crate::heaps::dedicated()),
+                keep_all_compute_override(),
+                dispatched_compute(),
+            );
         let keep_for_draws = !compute && self.keep_for_draws();
         // A quad mask variant is kept once made, under a lower critical commit
         // guard (`QUAD_COMMIT_LOW`, 2 GiB pause / 3 GiB resume) than the full
@@ -178,7 +185,7 @@ impl Pending {
         // headroom dips causes visible ~0.5s base-pipeline fallbacks on dithered
         // foliage/clouds while workers rebuild them.
         let keep_quad = !compute && keeps_quad_variant(self.base.is_some(), QUAD_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_for_draws;
+        let keep_resident = keep_compute || keep_quad || keep_graphics_pipelines() || keep_for_draws;
         let warming = self.needs_blob_only(keep_resident);
         if warming && !super::blobs::can_keep_blobs() && self.leave_unmade() {
             notify_done();
@@ -558,6 +565,27 @@ fn releases_after_warmup(made: bool, warmed: super::blobs::Warmed) -> bool {
 
 fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
     is_quad_variant && !commit_low
+}
+
+fn keep_all_compute_override() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_KEEP_ALL_COMPUTE")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
+fn keep_compute_resident(
+    key: &str,
+    low_end: bool,
+    keep_all_override: bool,
+    dispatched: &std::collections::HashSet<String>,
+) -> bool {
+    if !low_end || keep_all_override || dispatched.is_empty() {
+        return true;
+    }
+    dispatched.contains(key)
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -5098,6 +5126,19 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn compute_residency_trims_undispatched_on_low_end_gpus() {
+        let empty = std::collections::HashSet::new();
+        let mut dispatched = std::collections::HashSet::new();
+        dispatched.insert("cs_hot".to_owned());
+
+        assert!(keep_compute_resident("cs_cold", false, false, &dispatched));
+        assert!(keep_compute_resident("cs_cold", true, false, &empty));
+        assert!(keep_compute_resident("cs_cold", true, true, &dispatched));
+        assert!(keep_compute_resident("cs_hot", true, false, &dispatched));
+        assert!(!keep_compute_resident("cs_cold", true, false, &dispatched));
     }
 
     #[test]

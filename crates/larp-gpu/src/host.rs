@@ -143,6 +143,9 @@ pub(crate) struct Host {
     /// by default to prevent SDMA `0x887A0006` hangs; overrideable via `LARP_COPY_ENHANCED_BARRIER`).
     copy_enhanced_barrier: bool,
     budget_zeros: OnceLock<Option<ID3D12Resource>>,
+    /// Shared per-queue L1 bounce buffer for stencil depth-twin copies (`GRAPHICS`, `COMPUTE`),
+    /// grown on demand; rests in `COMMON` between serial copies on each queue.
+    twin_through: Mutex<[Option<(u64, ID3D12Resource)>; 2]>,
     t4_queue: OnceLock<Option<crate::t4::Queue>>,
     submit_reaper: Option<submit_workers::Reaper<crate::allocators::Lease>>,
     texture_upload_spare: Option<submit_workers::Spare<std::sync::Arc<PooledUpload>>>,
@@ -1106,6 +1109,7 @@ fn sweep_worker() -> &'static std::sync::mpsc::SyncSender<(u64, u64)> {
                 crate::heaps::trim_idle();
                 crate::card_pool::trim(2);
                 trim_scratch_spares();
+                crate::allocators::trim_idle();
                 crate::copyslab::warm();
                 crate::perf_flags::log_crown_cpu_flags();
                 crate::drivercache::second();
@@ -2677,6 +2681,7 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             copy_enhanced_barrier,
             budget_zeros: OnceLock::new(),
+            twin_through: Mutex::new([None, None]),
             t4_queue: OnceLock::new(),
             submit_reaper,
             texture_upload_spare,
@@ -3677,7 +3682,7 @@ impl DepthTwinCensus {
             return;
         };
         let shape = depth.shape();
-        let through = ct.through.is_some();
+        let through = ct.through_bytes != 0;
         // SAFETY: the held twin is a live resource.
         let desc = unsafe { ct.texture.texture.GetDesc() };
         let (subresources, bytes) = depth_twin_payload(desc, shape, sub);
@@ -3801,6 +3806,7 @@ fn record_twin_copy(
     depth: &crate::resource::HostTexture,
     twin: &crate::resource::Twin,
     ct: &crate::resource::ColourTwin,
+    through: Option<&ID3D12Resource>,
     sub: [u32; 6],
     colour: bool,
 ) {
@@ -3830,7 +3836,7 @@ fn record_twin_copy(
             SubresourceIndex: index,
         },
     };
-    let Some(through) = &ct.through else {
+    let Some(through) = through else {
         // SAFETY: an open list and two live textures of one shape.
         unsafe {
             if whole {
@@ -4571,6 +4577,50 @@ fn give_card_arena(buffer: ID3D12Resource) {
     drop(dropped);
 }
 
+static INDIRECT_ARGS_SPARE: Mutex<(Vec<(ID3D12Resource, u64)>, u64)> = Mutex::new((Vec::new(), 0));
+
+#[inline]
+fn indirect_args_spare_bytes() -> u64 {
+    let dedicated = crate::heaps::dedicated();
+    if dedicated != 0 && dedicated < (7 << 30) {
+        4 << 20
+    } else if crate::heaps::low_end(dedicated) {
+        8 << 20
+    } else {
+        32 << 20
+    }
+}
+
+fn take_indirect_args(needed: u64) -> Option<(ID3D12Resource, u64)> {
+    let max_cap = needed.saturating_mul(2).max(256 << 10);
+    let mut spare = INDIRECT_ARGS_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let idx = spare
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cap))| *cap >= needed && *cap <= max_cap)
+        .min_by_key(|(_, (_, cap))| *cap)
+        .map(|(i, _)| i)?;
+    let (buf, cap) = spare.0.swap_remove(idx);
+    spare.1 = spare.1.saturating_sub(cap);
+    Some((buf, cap))
+}
+
+fn give_indirect_args(buffer: ID3D12Resource, cap: u64) {
+    let limit = indirect_args_spare_bytes();
+    let dropped = {
+        let mut spare = INDIRECT_ARGS_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if cap <= limit && spare.1.saturating_add(cap) <= limit {
+            spare.1 += cap;
+            spare.0.push((buffer, cap));
+            None
+        } else {
+            Some(buffer)
+        }
+    };
+    drop(dropped);
+}
+
 fn trim_scratch_spares() {
     let Some(f) = crate::cardmem::figures() else { return };
     let cap = if f.used > f.budget {
@@ -4610,6 +4660,23 @@ fn trim_scratch_spares() {
         }
     };
     drop(freed_arenas);
+    let indirect_cap = if f.used > f.budget {
+        0
+    } else if f.used.saturating_add(f.reserve()) >= f.target() {
+        2 << 20
+    } else {
+        indirect_args_spare_bytes()
+    };
+    let mut freed_indirect = Vec::new();
+    {
+        let mut spare = INDIRECT_ARGS_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        while spare.1 > indirect_cap {
+            let Some((buf, cap)) = spare.0.pop() else { break };
+            spare.1 = spare.1.saturating_sub(cap);
+            freed_indirect.push(buf);
+        }
+    }
+    drop(freed_indirect);
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -5767,7 +5834,22 @@ pub(crate) fn take_pooled_upload_arc(
     Some(std::sync::Arc::new(PooledUpload { buffer: Some(buffer), mapped, cap }))
 }
 
-/// Returns a GPU-idle mapped upload buffer to `UPLOAD_POOL` (up to 256 MiB cap).
+/// VRAM-tiered `(cap_bytes, soft_bytes, idle_frames)` for `UPLOAD_POOL`.
+/// On `< 7 GiB` ReBAR GPUs, `D3D12_HEAP_TYPE_UPLOAD` buffers consume local VRAM
+/// (`unnamed_card`), so keeping the idle staging cache bounded to 48 MiB (24 MiB
+/// soft, 120 idle frames) reclaims ~180-220 MiB of VRAM with native WC speed.
+#[inline]
+fn upload_pool_limits(dedicated: u64) -> (u64, u64, u64) {
+    if dedicated != 0 && dedicated < (7 << 30) {
+        (48 << 20, 24 << 20, 120)
+    } else if crate::heaps::low_end(dedicated) {
+        (96 << 20, 48 << 20, 240)
+    } else {
+        (UPLOAD_POOL_CAP_BYTES, UPLOAD_POOL_SOFT_BYTES, UPLOAD_POOL_IDLE_FRAMES)
+    }
+}
+
+/// Returns a GPU-idle mapped upload buffer to `UPLOAD_POOL`.
 fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     let Some((idx, bucket_cap)) = upload_bucket(cap) else {
         return;
@@ -5775,13 +5857,14 @@ fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     if bucket_cap != cap || mapped == 0 {
         return;
     }
-    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed).saturating_add(cap) > UPLOAD_POOL_CAP_BYTES {
+    let (pool_cap, _, _) = upload_pool_limits(crate::heaps::dedicated());
+    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed).saturating_add(cap) > pool_cap {
         return;
     }
     let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
     if bucket.len() < UPLOAD_POOL_MAX_PER_BUCKET {
         let prev = UPLOAD_POOL_BYTES.fetch_add(cap, Ordering::Relaxed);
-        if prev.saturating_add(cap) <= UPLOAD_POOL_CAP_BYTES {
+        if prev.saturating_add(cap) <= pool_cap {
             bucket.push(UploadPoolEntry {
                 buffer,
                 mapped,
@@ -5795,28 +5878,29 @@ fn return_pooled_upload(buffer: ID3D12Resource, mapped: usize, cap: u64) {
     }
 }
 
-/// Evicts idle upload buffers older than `UPLOAD_POOL_IDLE_FRAMES` whenever
-/// pooled RAM exceeds `UPLOAD_POOL_SOFT_BYTES` (128 MiB). Drops COM resources
-/// outside the bucket mutex.
+/// Evicts idle upload buffers older than the tier's idle-frame window whenever
+/// pooled bytes exceed the tier's soft ceiling. Drops COM resources outside
+/// the bucket mutex.
 pub(crate) fn trim_upload_pool_idle() {
-    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
+    let (_, soft_bytes, idle_frames) = upload_pool_limits(crate::heaps::dedicated());
+    if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= soft_bytes {
         return;
     }
     let now = crate::frame::current();
     let mut evicted: Vec<UploadPoolEntry> = Vec::new();
     for idx in (0..UPLOAD_POOL_BUCKETS).rev() {
-        if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
+        if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= soft_bytes {
             break;
         }
         let mut bucket = UPLOAD_POOL_BUCKETS_LOCK[idx].lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < bucket.len() {
-            if now.saturating_sub(bucket[i].returned_frame) >= UPLOAD_POOL_IDLE_FRAMES {
+            if now.saturating_sub(bucket[i].returned_frame) >= idle_frames {
                 let entry = bucket.swap_remove(i);
                 UPLOAD_POOL_BYTES.fetch_sub(entry.cap, Ordering::Relaxed);
                 UPLOAD_POOL_STATS[3].fetch_add(1, Ordering::Relaxed);
                 evicted.push(entry);
-                if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= UPLOAD_POOL_SOFT_BYTES {
+                if UPLOAD_POOL_BYTES.load(Ordering::Relaxed) <= soft_bytes {
                     break;
                 }
             } else {
@@ -14826,6 +14910,9 @@ impl HostList {
         if let Some((buf, _, _)) = self.card_promoted.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_card_arena(buf);
         }
+        if let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_indirect_args(buf, cap);
+        }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -15152,10 +15239,24 @@ impl HostList {
             n.write_epoch = n.write_epoch.wrapping_add(1);
             n.write = true;
         }
+        let through = if ct.through_bytes != 0 {
+            let queue_idx = usize::from(
+                // SAFETY: plain query on a live command list.
+                unsafe { self.list.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            );
+            let Some(buf) = host().and_then(|h| h.twin_through_buffer(queue_idx, ct.through_bytes)) else {
+                return false;
+            };
+            self.keep(&buf);
+            Some(buf)
+        } else {
+            None
+        };
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.mark_work();
+        twin.mark_touched(false);
         self.own_use(&ct.texture, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, ct, sub, colour);
+        record_twin_copy(&self.list, depth, twin, ct, through.as_ref(), sub, colour);
         self.own_use(&ct.texture, UNORDERED_ACCESS);
         #[cfg(feature = "diagnostics")]
         if let Some(generation) = depth_twin_before {
@@ -15173,6 +15274,22 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) {
+        if let Some(ct) = twin.colour_if_made() {
+            if ct.texture.pooled() {
+                self.holds_twin(twin);
+                self.mark_work();
+                // SAFETY: an open list and a live aliased placed colour twin.
+                unsafe { self.list.ResourceBarrier(&[aliasing_barrier(&ct.texture.texture)]) };
+            }
+        }
+        if let Some(plane) = twin.plane_if_made() {
+            if plane.pooled() {
+                self.holds_twin(twin);
+                self.mark_work();
+                // SAFETY: an open list and a live aliased placed depth-plane twin.
+                unsafe { self.list.ResourceBarrier(&[aliasing_barrier(&plane.texture)]) };
+            }
+        }
         if !twin_in_should_copy(twin_asked_gate(), twin.asked().0) {
             if twin.has_plane() {
                 crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
@@ -15230,6 +15347,7 @@ impl HostList {
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures7(&self.list7, &[write]);
+            twin.mark_touched(true);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
             heaps_kept = self.plane_pass(&depth.texture, &plane.texture, ring.as_ref());
             self.own_use(plane, UNORDERED_ACCESS);
@@ -16370,20 +16488,26 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
-        let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::CardSlabs,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
-        name(&buffer, || format!("indirect arguments {alloc:#x}"));
-        let old = slot.replace((buffer.clone(), alloc));
+        let (buffer, cap) = match take_indirect_args(alloc) {
+            Some(reused) => reused,
+            None => {
+                // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
+                // of it before the execution it is for fetches there.
+                let host = host()?;
+                let buffer = crate::heaps::buffer(
+                    &host.device,
+                    crate::heaps::Kind::CardSlabs,
+                    Pool::Bind,
+                    alloc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                )
+                .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+                name(&buffer, || format!("indirect arguments {alloc:#x}"));
+                (buffer, alloc)
+            }
+        };
+        let old = slot.replace((buffer.clone(), cap));
         drop(slot);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
@@ -21642,6 +21766,82 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+impl Host {
+    /// Returns a shared L1 stencil-copy bounce buffer of at least `bytes` for
+    /// `queue_idx` (`0` = graphics, `1` = compute), growing it on demand and
+    /// retiring any smaller previous buffer safely behind in-flight submissions.
+    pub(crate) fn twin_through_buffer(&self, queue_idx: usize, bytes: u64) -> Option<ID3D12Resource> {
+        let slot_idx = queue_idx.min(1);
+        let needed = bytes.max(1);
+        let mut slots = self.twin_through.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cap, ref buf)) = slots[slot_idx] {
+            if cap >= needed {
+                return Some(buf.clone());
+            }
+        }
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: needed,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local bounce buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        let buffer = match made {
+            Ok(()) => buffer?,
+            Err(e) => {
+                tracing::warn!(error = %e, bytes = needed, "depth twin: no shared stencil bounce buffer");
+                return None;
+            }
+        };
+        crate::hostmem::committed_sub(
+            Pool::Textures,
+            crate::hostmem::TEX_SUB_TWIN,
+            &heap,
+            &buffer,
+        );
+        crate::residency::set_resource(&self.device, &buffer, crate::residency::Priority::Critical);
+        name(&buffer, || format!("depth twin shared through q{slot_idx} ({needed}B)"));
+        if let Some((_, old)) = slots[slot_idx].replace((needed, buffer.clone())) {
+            retire(old);
+        }
+        Some(buffer)
+    }
+}
+
+pub(crate) fn aliasing_barrier(after: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(

@@ -94,18 +94,28 @@ fn physical_memory() -> Option<(u64, u64)> {
 
 fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
     if !kind.on_card() {
+        // On `< 7 GiB` ReBAR GPUs, NVIDIA backs `D3D12_HEAP_TYPE_UPLOAD` in
+        // local VRAM (`dxgi_local`); 16 MiB upload heaps avoid pinning 64 MiB
+        // chunks in VRAM while keeping native write-combined staging speed.
+        if kind == Kind::Upload && dedicated != 0 && dedicated < TINY_CARD {
+            return 16 << 20;
+        }
         return if low_end(dedicated) || small_pc { 64 << 20 } else { HEAP };
     }
     if !low_end(dedicated) {
         return HEAP;
     }
     match kind {
-        Kind::Card if dedicated < TINY_CARD => 8 << 20,
-        Kind::Card => 64 << 20,
+        Kind::Card if dedicated < TINY_CARD => 2 << 20,
+        Kind::Card => 32 << 20,
         Kind::CardTiles if dedicated < TINY_CARD => crate::pieces::TINY_CARD_CHUNK,
         Kind::CardTiles => crate::pieces::SMALL_CARD_CHUNK,
         Kind::CardSlabs if dedicated < TINY_CARD => 2 << 20,
+        Kind::CardCompactSlabs if dedicated < TINY_CARD => crate::rt::TINY_CARD_COMPACT_SLAB,
+        Kind::CardCompactSlabs => 2 << 20,
         Kind::CardRtTiles if dedicated < TINY_CARD => crate::rt::TINY_CARD_POOL_CHUNK,
+        Kind::CardRtStructTiles if dedicated < TINY_CARD => 256 << 10,
+        Kind::CardRtStructTiles => 1 << 20,
         Kind::CardSlabs | Kind::CardRtTiles => 8 << 20,
         _ => unreachable!("PC heaps handled above"),
     }
@@ -113,8 +123,8 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
 
 fn piece_len_for_dedicated(kind: Kind, size: u64, dedicated: u64, small_pc: bool) -> Option<u64> {
     let heap = heap_size(kind, dedicated, small_pc);
-    let cap = if kind == Kind::CardSlabs
-        || (matches!(kind, Kind::CardTiles | Kind::CardRtTiles) && low_end(dedicated))
+    let cap = if matches!(kind, Kind::CardSlabs | Kind::CardCompactSlabs)
+        || (matches!(kind, Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles) && low_end(dedicated))
         || (kind == Kind::Card && dedicated != 0 && dedicated < TINY_CARD)
     {
         heap
@@ -155,17 +165,34 @@ pub(crate) enum Kind {
     /// (`Host::shared_buffer`'s).
     Shared = 3,
     CardSlabs,
+    CardCompactSlabs,
     CardTiles,
     CardRtTiles,
+    CardRtStructTiles,
 }
 
-const CARD_KINDS: [Kind; 4] = [Kind::Card, Kind::CardSlabs, Kind::CardTiles, Kind::CardRtTiles];
+const CARD_KINDS: [Kind; 6] = [
+    Kind::Card,
+    Kind::CardSlabs,
+    Kind::CardCompactSlabs,
+    Kind::CardTiles,
+    Kind::CardRtTiles,
+    Kind::CardRtStructTiles,
+];
 const PC_KINDS: [Kind; 3] = [Kind::Upload, Kind::ReadBack, Kind::Shared];
 const KIND_COUNT: usize = CARD_KINDS.len() + PC_KINDS.len();
 
 impl Kind {
     fn on_card(self) -> bool {
-        matches!(self, Kind::Card | Kind::CardSlabs | Kind::CardTiles | Kind::CardRtTiles)
+        matches!(
+            self,
+            Kind::Card
+                | Kind::CardSlabs
+                | Kind::CardCompactSlabs
+                | Kind::CardTiles
+                | Kind::CardRtTiles
+                | Kind::CardRtStructTiles
+        )
     }
 
     fn resolved(self, dedicated: u64) -> Kind {
@@ -174,8 +201,9 @@ impl Kind {
 
     fn spares(self, dedicated: u64) -> usize {
         match self {
-            Kind::Card if !low_end(dedicated) => card_spares(), Kind::CardTiles if low_end(dedicated) => 4,
-            Kind::CardSlabs | Kind::CardRtTiles => 0,
+            Kind::Card if !low_end(dedicated) => card_spares(),
+            Kind::CardTiles if low_end(dedicated) => 8,
+            Kind::CardSlabs | Kind::CardCompactSlabs | Kind::CardRtTiles | Kind::CardRtStructTiles => 0,
             _ => 1,
         }
     }
@@ -371,7 +399,7 @@ fn take_with(
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: heap_size,
         Properties: match kind {
-            Kind::Card | Kind::CardSlabs | Kind::CardTiles | Kind::CardRtTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::CardSlabs | Kind::CardCompactSlabs | Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -425,11 +453,19 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
 /// Eliminates per-frame `CreateHeap`/`Release` WDDM stalls on `< 7 GiB` cards
 /// while bounding idle VRAM overhead to at most 4 MiB per kind on 6 GB GPUs.
 const CARD_SLAB_TRANSIENT_SPARES: usize = 2;
+/// 256 KiB tile heaps (`CardTiles` / `CardRtTiles` / `CardRtStructTiles`) burst
+/// by 1,000+ heaps during zone transitions; retaining up to 16 transient spares
+/// (4 MiB max per kind, reclaimed after 1-3 s dwell or 0 s over budget) absorbs
+/// churn without triggering WDDM `CreateHeap` stalls.
+const CARD_TILE_TRANSIENT_SPARES: usize = 16;
 
 #[inline]
 fn put_back_spares(kind: Kind, dedicated: u64, card_hold: std::time::Duration) -> usize {
     match kind {
-        Kind::CardSlabs | Kind::CardRtTiles if !card_hold.is_zero() => CARD_SLAB_TRANSIENT_SPARES,
+        Kind::CardSlabs | Kind::CardCompactSlabs if !card_hold.is_zero() => CARD_SLAB_TRANSIENT_SPARES,
+        Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles if low_end(dedicated) && !card_hold.is_zero() => {
+            CARD_TILE_TRANSIENT_SPARES
+        }
         _ => kind.spares(dedicated),
     }
 }
@@ -485,7 +521,44 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         }
     };
     if let Some(heap) = released {
-        release_heap(kind, heap);
+        release_heap_async(kind, heap);
+    }
+}
+
+struct SendHeap(ID3D12Heap);
+// SAFETY: D3D12 heaps are free-threaded; COM `Release()` may run on any thread.
+unsafe impl Send for SendHeap {}
+
+fn heap_reaper() -> Option<&'static std::sync::mpsc::Sender<SendHeap>> {
+    static TX: OnceLock<Option<std::sync::mpsc::Sender<SendHeap>>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SendHeap>();
+        std::thread::Builder::new()
+            .name("larp-heap-reaper".into())
+            .spawn(move || {
+                while let Ok(heap) = rx.recv() {
+                    drop(heap.0);
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+    .as_ref()
+}
+
+/// Drops a retired heap's D3D12 COM handle on `larp-heap-reaper` so WDDM
+/// `D3DKMTDestroyAllocation2` bursts (`1,000+` releases during zone unloads)
+/// never stall submit, retire, or recording threads. `hostmem` accounting and
+/// `RELEASED` counters update immediately.
+fn release_heap_async(kind: Kind, heap: Heap) {
+    crate::hostmem::heap_of_pieces_gone(kind.place(), heap.size);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    RELEASED[kind as usize].fetch_add(1, Ordering::Relaxed);
+    let Heap { heap: com, .. } = heap;
+    if let Some(tx) = heap_reaper()
+        && tx.send(SendHeap(com)).is_ok()
+    {
+        return;
     }
 }
 
@@ -590,11 +663,24 @@ pub(crate) fn trim_idle() {
     let mut released = Vec::new();
     {
         let mut pools = pools();
-        if pc_pressure || !pc_hold.is_zero() {
-            let hold = if pc_pressure { Duration::ZERO } else { pc_hold };
+        if pc_pressure || !pc_hold.is_zero() || (card_limit.is_some() && dedicated != 0 && dedicated < TINY_CARD) {
+            let base_hold = if pc_pressure { Duration::ZERO } else { pc_hold };
             for kind in PC_KINDS {
+                let upload_rebar_tight = kind == Kind::Upload && card_limit.is_some() && dedicated != 0 && dedicated < TINY_CARD;
+                if !pc_pressure && pc_hold.is_zero() && !upload_rebar_tight {
+                    continue;
+                }
+                let (keep, hold) = if upload_rebar_tight {
+                    if over_budget {
+                        (0, Duration::ZERO)
+                    } else {
+                        (1, base_hold.min(Duration::from_secs(5)))
+                    }
+                } else {
+                    (1, base_hold)
+                };
                 let mut heaps = Vec::new();
-                trim_card_slots(&mut pools[kind as usize].heaps, 1, now, hold,
+                trim_card_slots(&mut pools[kind as usize].heaps, keep, now, hold,
                     |h| (h.empty(), h.empty_since), &mut heaps);
                 released.extend(heaps.into_iter().map(|heap| (kind, heap)));
             }
@@ -606,7 +692,7 @@ pub(crate) fn trim_idle() {
                 card_hold
             };
             for kind in CARD_KINDS {
-                if trim_slabs && matches!(kind, Kind::CardSlabs | Kind::CardRtTiles) {
+                if trim_slabs && matches!(kind, Kind::CardSlabs | Kind::CardCompactSlabs | Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles) {
                     continue;
                 }
                 let mut heaps = Vec::new();
@@ -632,7 +718,7 @@ pub(crate) fn trim_idle() {
             } else {
                 card_slab_trim_hold(card_limit, card_hold)
             };
-            for kind in [Kind::CardSlabs, Kind::CardRtTiles] {
+            for kind in [Kind::CardSlabs, Kind::CardCompactSlabs, Kind::CardTiles, Kind::CardRtTiles, Kind::CardRtStructTiles] {
                 for slot in &mut pools[kind as usize].heaps {
                     if slot.as_ref().is_some_and(|h| card_heap_ready_to_trim(h.empty(), h.empty_since, now, slab_hold)) {
                         if let Some(heap) = slot.take() {
@@ -666,6 +752,22 @@ pub(crate) fn card_census() -> [(Kind, u64, u64, usize); CARD_KINDS.len()] {
         let i = kind as usize;
         (kind, CREATED[i].load(Ordering::Relaxed), RELEASED[i].load(Ordering::Relaxed),
             pools[i].heaps.iter().flatten().count())
+    })
+}
+
+/// Per-kind live heap count, total bytes, and internal free bytes on the card (for `LARP_VRAM_AUDIT=1`).
+pub(crate) fn card_free_census() -> [(Kind, usize, u64, u64); CARD_KINDS.len()] {
+    let pools = pools();
+    CARD_KINDS.map(|kind| {
+        let mut live = 0usize;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        for h in pools[kind as usize].heaps.iter().flatten() {
+            live += 1;
+            total += h.size;
+            free += h.free_bytes;
+        }
+        (kind, live, total, free)
     })
 }
 
@@ -1016,7 +1118,10 @@ mod tests {
         let tiny = 6 << 30;
         let hold = Duration::from_secs(3);
         assert_eq!(put_back_spares(Kind::CardSlabs, tiny, hold), CARD_SLAB_TRANSIENT_SPARES);
-        assert_eq!(put_back_spares(Kind::CardRtTiles, tiny, hold), CARD_SLAB_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardCompactSlabs, tiny, hold), CARD_SLAB_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardRtTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardRtStructTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
         assert_eq!(put_back_spares(Kind::CardSlabs, tiny, Duration::ZERO), 0);
         assert_eq!(put_back_spares(Kind::Card, tiny, hold), 1);
         assert_eq!(card_slab_trim_hold(None, hold), Duration::from_secs(3));
@@ -1059,9 +1164,12 @@ mod lifetime_heap_tests {
         let tiny = 6 << 30;
         let small = 8 << 30;
         for (kind, tiny_mib, small_mib) in [
-            (Kind::Card, 8 << 10, 64 << 10), (Kind::CardSlabs, 2 << 10, 8 << 10),
+            (Kind::Card, 2 << 10, 32 << 10),
+            (Kind::CardSlabs, 2 << 10, 8 << 10),
+            (Kind::CardCompactSlabs, crate::rt::TINY_CARD_COMPACT_SLAB >> 10, 2 << 10),
             (Kind::CardTiles, crate::pieces::TINY_CARD_CHUNK >> 10, crate::pieces::SMALL_CARD_CHUNK >> 10),
             (Kind::CardRtTiles, crate::rt::TINY_CARD_POOL_CHUNK >> 10, 8 << 10),
+            (Kind::CardRtStructTiles, 256, 1 << 10),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
             assert_eq!(heap_size(kind, tiny, false), tiny_mib << 10);
@@ -1071,7 +1179,8 @@ mod lifetime_heap_tests {
             assert_eq!(piece_len_for_dedicated(kind, cap + 1, tiny, false), None);
         }
         for kind in PC_KINDS {
-            assert_eq!(heap_size(kind, tiny, false), 64 << 20);
+            let expected_tiny = if kind == Kind::Upload { 16 << 20 } else { 64 << 20 };
+            assert_eq!(heap_size(kind, tiny, false), expected_tiny);
             assert_eq!(heap_size(kind, 24 << 30, true), 64 << 20);
         }
     }
@@ -1130,5 +1239,13 @@ mod lifetime_heap_tests {
         let free = BTreeMap::from([(0, 8 * STEP), (9 * STEP, STEP), (11 * STEP, 3 * STEP), (15 * STEP, 2 * STEP)]);
         assert_eq!(tight_gap(&free, 2 * STEP, (0, 8 * STEP)), (15 * STEP, 2 * STEP));
         assert_eq!(tight_gap(&free, 4 * STEP, (0, 8 * STEP)), (0, 8 * STEP));
+    }
+
+    #[test]
+    fn tiny_card_upload_heaps_shrink_to_16_mib() {
+        assert_eq!(heap_size(Kind::Upload, 6 << 30, false), 16 << 20);
+        assert_eq!(heap_size(Kind::Upload, 8 << 30, false), 64 << 20);
+        assert_eq!(heap_size(Kind::Upload, 16 << 30, false), 128 << 20);
+        assert_eq!(piece_len_for_dedicated(Kind::Upload, 8 << 20, 6 << 30, false), Some(8 << 20));
     }
 }

@@ -1281,6 +1281,57 @@ fn twin_needs_global(r: &TextureRecord) -> bool {
         || (r.access[0] | r.access[1]) & ACCESS_UNORDERED_ACCESS != 0
 }
 
+/// True when a texture barrier actually enters UAV usage (`after` layout or
+/// access is UAV). Leaving UAV (`from == UAV -> DSV/SRV`) does NOT activate a
+/// deferred twin: `sub_14048D8D0` stamps `initial_layout = UAV` on all ~312
+/// shadow maps and frame 1 emits non-discard `UAV -> DSV/SRV` exits before any
+/// shader ever writes to them (matching vanilla `twin_asked_gate` skipping those
+/// startup exits while `asked[0] == false`). Any later real UAV pass must enter
+/// UAV (`to == UAV`) or bind via `By::Draw`, which activates the twin cleanly.
+#[inline]
+fn barrier_activates_twin(r: &TextureRecord) -> bool {
+    let is_uav = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26);
+    is_uav(r.layout[1]) || (r.access[1] & ACCESS_UNORDERED_ACCESS) != 0
+}
+
+const fn is_read_only_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNDEFINED
+            | LAYOUT_GENERIC_READ
+            | LAYOUT_DEPTH_STENCIL_READ
+            | LAYOUT_SHADER_RESOURCE
+            | LAYOUT_COPY_SOURCE
+            | LAYOUT_RESOLVE_SOURCE
+            | LAYOUT_SHADING_RATE_SOURCE
+            | LAYOUT_DIRECT_GENERIC_READ
+            | LAYOUT_DIRECT_SHADER_RESOURCE
+            | LAYOUT_DIRECT_COPY_SOURCE
+            | LAYOUT_COMPUTE_GENERIC_READ
+            | LAYOUT_COMPUTE_SHADER_RESOURCE
+            | LAYOUT_COMPUTE_COPY_SOURCE
+    )
+}
+
+const WRITE_ACCESS: u32 = ACCESS_RENDER_TARGET
+    | ACCESS_UNORDERED_ACCESS
+    | ACCESS_DEPTH_STENCIL_WRITE
+    | ACCESS_STREAM_OUTPUT
+    | ACCESS_COPY_DEST
+    | ACCESS_RESOLVE_DEST
+    | ACCESS_RTAS_WRITE;
+
+/// True when a texture barrier transitions into an explicit read-only (or
+/// `UNDEFINED`, excluding `UNDEFINED -> UNDEFINED`) layout with no write access
+/// bits on the `after` side, making it safe to defer materializing an unmade
+/// standalone target texture.
+#[inline]
+fn barrier_is_read_only(r: &TextureRecord) -> bool {
+    !(r.layout[0] == LAYOUT_UNDEFINED && r.layout[1] == LAYOUT_UNDEFINED)
+        && is_read_only_layout(r.layout[1])
+        && (r.access[1] & WRITE_ACCESS) == 0
+}
+
 impl Read {
     /// The kept entries that order execute-indirect after them also order
     /// the clamp's read of the record, a compute shader's (`crate::indirect`)
@@ -1421,6 +1472,20 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
+        if barrier_is_read_only(r) && crate::resource::defer_read_only_barrier(resource, r.sub, r.layout[1]) {
+            return;
+        }
+        if crate::hostmem::audit_enabled() {
+            let reason = if r.layout[1] == LAYOUT_COMMON {
+                crate::resource::MAKE_BAR_COMMON
+            } else if written_layout(r.layout[1]) || (r.access[1] & WRITE_ACCESS) != 0 {
+                crate::resource::MAKE_BAR_WRITE
+            } else {
+                crate::resource::note_bot_detail(resource, r.layout, r.access, r.sub, r.flags);
+                crate::resource::MAKE_BAR_OTHER
+            };
+            crate::resource::note_make_reason(resource, reason);
+        }
         let found = crate::resource::with_host_side(resource, |copy, twin| {
             // A texture of the layer's own (an object at a loaded handle,
             // `crate::resource::HostTexture::rest`): its uses move it.
@@ -1441,6 +1506,22 @@ impl Read {
                 }
             };
             if let Some(twin) = twin {
+                if barrier_activates_twin(r) {
+                    let is_uav = |l: u32| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | 26);
+                    let ev = if is_uav(r.layout[1]) {
+                        if (r.flags & BARRIER_FLAG_DISCARD) != 0 {
+                            crate::resource::TWIN_EV_DISC_UAV
+                        } else {
+                            crate::resource::TWIN_EV_TO_UAV
+                        }
+                    } else if is_uav(r.layout[0]) {
+                        crate::resource::TWIN_EV_FROM_UAV
+                    } else {
+                        crate::resource::TWIN_EV_UAV_ACC
+                    };
+                    twin.note_uav_event(ev);
+                    crate::resource::activate_twin_for_copy(resource, twin_copy == Some(true));
+                }
                 if twin_needs_global(r) {
                     // The shaders' unordered access is the twin's, a texture the
                     // entry does not name: its sync and access also as a global
@@ -5058,6 +5139,67 @@ mod tests {
         let (n3, bits3, common3) = narrow_sync_after_for_dispatch(&mut copy_only, &mut []);
         assert_eq!((n3, bits3, common3), (0, 0, false));
         assert_eq!(copy_only[0].sync[1], SYNC_ALL_SHADING | SYNC_COPY);
+    }
+
+    #[test]
+    fn barrier_activates_twin_skips_discarded_from_uav_and_catches_real_uav() {
+        let rec = |from: u32, to: u32, acc0: u32, acc1: u32, flags: u32| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [acc0, acc1],
+            layout: [from, to],
+            resource: 0,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+            flags,
+            _pad: 0,
+        };
+        // Startup discards out of default initial_layout=UAV must NOT activate.
+        assert!(!barrier_activates_twin(&rec(
+            LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS, ACCESS_DEPTH_STENCIL_WRITE, BARRIER_FLAG_DISCARD
+        )));
+        assert!(!barrier_activates_twin(&rec(
+            LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE, BARRIER_FLAG_DISCARD
+        )));
+        assert!(!barrier_activates_twin(&rec(
+            LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS, 0
+        )));
+        // Non-discard frame-1 exit out of default initial_layout=UAV must NOT activate a deferred twin.
+        assert!(!barrier_activates_twin(&rec(
+            LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, 0
+        )));
+        // Entering UAV (with or without discard) or acquiring ACCESS_UNORDERED_ACCESS MUST activate.
+        assert!(barrier_activates_twin(&rec(
+            LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS, 0
+        )));
+        assert!(barrier_activates_twin(&rec(
+            LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS, BARRIER_FLAG_DISCARD
+        )));
+        assert!(barrier_activates_twin(&rec(
+            LAYOUT_COMMON, LAYOUT_COMMON, ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, 0
+        )));
+    }
+
+    #[test]
+    fn barrier_is_read_only_matches_read_layouts_and_rejects_writes_and_common() {
+        let rec = |from: u32, to: u32, acc1: u32| TextureRecord {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [ACCESS_COMMON, acc1],
+            layout: [from, to],
+            resource: 0,
+            sub: [u32::MAX, 0, 0, 0, 0, 0],
+            flags: 0,
+            _pad: 0,
+        };
+        assert!(barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE)));
+        assert!(barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_READ, ACCESS_DEPTH_STENCIL_READ)));
+        assert!(barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_SHADER_RESOURCE, ACCESS_COMMON)));
+        assert!(barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNDEFINED, ACCESS_NO_ACCESS)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_UNDEFINED, LAYOUT_UNDEFINED, ACCESS_NO_ACCESS)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON, ACCESS_COMMON)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_DEST, ACCESS_COPY_DEST)));
+        assert!(!barrier_is_read_only(&rec(LAYOUT_UNORDERED_ACCESS, LAYOUT_GENERIC_READ, ACCESS_UNORDERED_ACCESS)));
     }
 
     #[test]

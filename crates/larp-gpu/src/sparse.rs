@@ -97,7 +97,8 @@ const CLASSES: usize = 3;
 impl Class {
     fn tile_kind(self) -> crate::heaps::Kind {
         match self {
-            Class::Positions | Class::Structures => crate::heaps::Kind::CardRtTiles,
+            Class::Positions => crate::heaps::Kind::CardRtTiles,
+            Class::Structures => crate::heaps::Kind::CardRtStructTiles,
             Class::Geometry => crate::heaps::Kind::CardTiles,
         }
     }
@@ -826,5 +827,6 @@ fn tile_runs_preserve_every_virtual_and_physical_mapping() {
     assert_eq!(merged.len(), 4);
     assert_eq!(expand(&runs), expand(&merged));
     assert_eq!(Class::Positions.tile_kind(), crate::heaps::Kind::CardRtTiles);
+    assert_eq!(Class::Structures.tile_kind(), crate::heaps::Kind::CardRtStructTiles);
     assert_eq!(Class::Geometry.tile_kind(), crate::heaps::Kind::CardTiles);
 }

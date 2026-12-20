@@ -128,6 +128,30 @@ const UNIT: u64 = 256;
 const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
+/// Pieces up to this size are packed into dedicated `Bucket::Small` sparse
+/// buffers so tiny persistent headers never pin 512 KiB chunks of large meshes.
+const SMALL_PIECE: u64 = 4 << 10;
+
+/// Lifetime/size segregation bucket for large sparse geometry buffers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Bucket {
+    /// Tiny pieces (`<= 4 KiB`): headers, small tables, constant blocks.
+    Small,
+    /// Medium/large immutable `Placed` geometry (`> 4 KiB`): meshes, index/meshlet buffers.
+    LargePlaced,
+    /// Dynamic `VertexCopy` and `Other` pieces (`> 4 KiB`).
+    Dynamic,
+}
+
+fn bucket_for(kind: Kind, plen: u64) -> Bucket {
+    if plen <= SMALL_PIECE {
+        Bucket::Small
+    } else if kind == Kind::Placed {
+        Bucket::LargePlaced
+    } else {
+        Bucket::Dynamic
+    }
+}
 /// The bytes of a large buffer that get their memory together: large enough
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
@@ -136,8 +160,14 @@ const OWN: u64 = LARGE / 2;
 /// chunks (`512 KiB` / `1 MiB`) drastically reduce internal hole pinning in
 /// `Pool::Geometry` while packing evenly into `4 MiB` `Kind::CardTiles` heaps.
 const CHUNK: u64 = 4 << 20;
-pub(crate) const TINY_CARD_CHUNK: u64 = 512 << 10;
-pub(crate) const SMALL_CARD_CHUNK: u64 = 1 << 20;
+pub(crate) const TINY_CARD_CHUNK: u64 = 256 << 10;
+pub(crate) const SMALL_CARD_CHUNK: u64 = 512 << 10;
+/// Streaming arena locality band (`4 MiB`) for co-locating `LargePlaced` meshes
+/// loaded from the same packfile/sector so they free whole sparse chunks together.
+const REGION_SHIFT: u32 = 22;
+/// Maximum forward window (`1 MiB` in 256 B units) from a region hint before
+/// falling back to lowest-address first-fit.
+const HINT_WINDOW_UNITS: u32 = (1 << 20) / (UNIT as u32);
 const TINY_CARD: u64 = 7 << 30;
 const TILE: u64 = 64 << 10;
 
@@ -263,6 +293,13 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// True once the initial upload (`go_up`) has been queued into `COPIES`,
+    /// making this piece safe for immutable sub-range deduplication.
+    uploaded: bool,
+    /// Number of live title buffer objects sharing this piece (starts at 1).
+    refs: u32,
+    /// Additional buffer objects aliased onto sub-ranges of this piece.
+    extra_owners: Vec<usize>,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -282,6 +319,8 @@ struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
+    /// Segregation bucket for a large buffer (`None` for a piece's own buffer).
+    bucket: Option<Bucket>,
     /// A large buffer's free units: first unit → units, apart.
     free: Option<BTreeMap<u32, u32>>,
     /// A large buffer that is a reserved one: its memory follows its
@@ -326,6 +365,9 @@ struct State {
     by_system: crate::host::FastMap<usize, Vec<u64>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
+    /// Last `(slot, next_unit)` placed per `4 MiB` arena band (`system >> REGION_SHIFT`)
+    /// for `Bucket::LargePlaced` locality packing.
+    region_hint: crate::host::FastMap<usize, (u32, u32)>,
     resting: VecDeque<(u64, Rest)>,
     upload: Option<Upload>,
     next_id: u64,
@@ -456,8 +498,9 @@ impl State {
     }
 
     /// A buffer of `slots` slots, `size` bytes, its host copy over its
-    /// slots' addresses; `large` with all its units free.
-    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+    /// slots' addresses; `bucket.is_some()` makes a large buffer with all its units free.
+    fn new_buffer(&mut self, slots: u32, size: u64, bucket: Option<Bucket>) -> Option<u32> {
+        let large = bucket.is_some();
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -511,7 +554,7 @@ impl State {
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
-        self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
+        self.buffers.insert(slot, Buffer { resource, slots, bucket, free, sparse });
         if large {
             self.large_made += 1;
             add(LARGE_MADE, 1);
@@ -525,28 +568,55 @@ impl State {
     /// Room for a piece of `len` bytes: its slot and offset, and the chunks
     /// it holds of a reserved buffer. `None` too (counted with no buffer)
     /// where the card has no memory for a chunk it needs.
-    fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
+    fn room(&mut self, len: u64, bucket: Bucket, system: usize) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
         if len > OWN {
             let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, None)?;
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
         let mut found = None;
-        for (&slot, b) in &mut self.buffers {
-            let Some(free) = b.free.as_mut() else { continue };
-            if let Some(first) = take_units(free, n) {
-                found = Some((slot, first));
-                break;
+        let region = system >> REGION_SHIFT;
+        if bucket == Bucket::LargePlaced
+            && let Some(&(hint_slot, hint_unit)) = self.region_hint.get(&region)
+            && let Some(b) = self.buffers.get_mut(&hint_slot)
+            && b.bucket == Some(Bucket::LargePlaced)
+            && let Some(free) = b.free.as_mut()
+            && let Some(first) = take_units_near(free, n, hint_unit)
+        {
+            found = Some((hint_slot, first));
+        }
+        if found.is_none() {
+            for (&slot, b) in &mut self.buffers {
+                if b.bucket != Some(bucket) {
+                    continue;
+                }
+                let Some(free) = b.free.as_mut() else { continue };
+                if let Some(first) = take_units(free, n) {
+                    found = Some((slot, first));
+                    break;
+                }
             }
         }
         let (slot, first) = match found {
             Some(found) => found,
-            None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
-                let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                (slot, take_units(free, n)?)
-            }
+            None => match self.new_buffer(1, LARGE, Some(bucket)) {
+                Some(slot) => {
+                    let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
+                    (slot, take_units(free, n)?)
+                }
+                None => {
+                    let mut fallback = None;
+                    for (&slot, b) in &mut self.buffers {
+                        let Some(free) = b.free.as_mut() else { continue };
+                        if let Some(first) = take_units(free, n) {
+                            fallback = Some((slot, first));
+                            break;
+                        }
+                    }
+                    fallback?
+                }
+            },
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
@@ -563,6 +633,12 @@ impl State {
             },
             None => None,
         };
+        if bucket == Bucket::LargePlaced {
+            if self.region_hint.len() >= 256 {
+                self.region_hint.clear();
+            }
+            self.region_hint.insert(region, (slot, first.saturating_add(n)));
+        }
         Some((slot, offset, span))
     }
 
@@ -581,14 +657,40 @@ impl State {
                 }
             }
         }
-        if self.by_object.get(&p.object) == Some(&address) {
+        if self.by_object.get(&p.object).is_some_and(|&a| a >= address && a < address + p.len.max(UNIT)) {
             self.by_object.remove(&p.object);
+        }
+        for obj in &p.extra_owners {
+            if self.by_object.get(obj).is_some_and(|&a| a >= address && a < address + p.len.max(UNIT)) {
+                self.by_object.remove(obj);
+            }
         }
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    fn release_ref(&mut self, address: u64, object: Option<usize>) {
+        if let Some(obj) = object {
+            if self.by_object.get(&obj) == Some(&address) {
+                self.by_object.remove(&obj);
+            }
+        }
+        let Some(parent_addr) = self.at(address).map(|(a, _)| *a) else { return };
+        let drop_piece = if let Some(p) = self.pieces.get_mut(&parent_addr) {
+            if let Some(obj) = object {
+                p.extra_owners.retain(|&o| o != obj);
+            }
+            p.refs = p.refs.saturating_sub(1);
+            p.refs == 0
+        } else {
+            false
+        };
+        if drop_piece {
+            self.release(parent_addr);
+        }
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -696,6 +798,26 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
     Some(first)
 }
 
+fn take_units_near(free: &mut BTreeMap<u32, u32>, n: u32, hint: u32) -> Option<u32> {
+    if let Some((&first, &len)) = free.range(..hint).next_back()
+        && first.saturating_add(len) >= hint
+        && len >= n
+    {
+        free.remove(&first);
+        if len > n {
+            free.insert(first + n, len - n);
+        }
+        return Some(first);
+    }
+    let end = hint.saturating_add(HINT_WINDOW_UNITS);
+    let (&first, &len) = free.range(hint..end).find(|&(_, &len)| len >= n)?;
+    free.remove(&first);
+    if len > n {
+        free.insert(first + n, len - n);
+    }
+    Some(first)
+}
+
 /// Units `[first, first + n)` free again, joined with their neighbours.
 fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
     if let Some((&a, &len)) = free.range(..first).next_back()
@@ -737,7 +859,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         if let Some(s) = state().as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
-            s.release(old);
+            s.release_ref(old, Some(object));
             add(REMADE, 1);
         }
         return None;
@@ -755,7 +877,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            s.release_ref(old, Some(object));
             add(REMADE, 1);
         }
         let meeting = s.meeting(system, system + len.max(1));
@@ -775,8 +897,21 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                     made_over(*old, p, s.next_id, object, vtable, system, len, bind);
                 }
             }
+            if let Some((parent_addr, child_addr)) = find_reusable_parent(&meeting, &s.pieces, kind, system, len, bind) {
+                if let Some(parent) = s.pieces.get_mut(&parent_addr) {
+                    parent.refs = parent.refs.saturating_add(1);
+                    parent.extra_owners.push(object);
+                    s.by_object.insert(object, child_addr);
+                    drop(g);
+                    if !settled_drop.is_empty() {
+                        crate::host::reap_now(0, settled_drop);
+                    }
+                    return Some(child_addr);
+                }
+            }
         }
-        let Some((slot, offset, span)) = s.room(plen) else {
+        let bucket = bucket_for(kind, plen);
+        let Some((slot, offset, span)) = s.room(plen, bucket, system) else {
             add(REFUSED, 1);
             return None;
         };
@@ -796,6 +931,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                uploaded: len == 0,
+                refs: 1,
+                extra_owners: Vec::new(),
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -825,7 +963,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 pub fn unmade(address: u64) {
     let mut g = state();
     if let Some(s) = g.as_mut() {
-        s.release(address);
+        s.release_ref(address, None);
     }
 }
 
@@ -841,7 +979,7 @@ pub fn ended(object: usize, system: usize) {
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
-            s.release(address);
+            s.release_ref(address, Some(object));
             add(ENDED, 1);
         }
         None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
@@ -892,6 +1030,46 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         upload_guard: Some(buffer),
     });
     HAS_COPIES.store(true, Ordering::Release);
+    drop(cq);
+    if at == 0 {
+        let mut g = state();
+        if let Some(p) = g.as_mut().and_then(|s| s.pieces.get_mut(&address)) {
+            if p.id == id {
+                p.uploaded = true;
+            }
+        }
+    }
+}
+
+fn find_reusable_parent(
+    meeting: &[u64],
+    pieces: &BTreeMap<u64, Piece>,
+    kind: Kind,
+    system: usize,
+    len: usize,
+    bind: u16,
+) -> Option<(u64, u64)> {
+    if kind != Kind::Placed || len == 0 {
+        return None;
+    }
+    let req_end = system.checked_add(len)?;
+    for &parent_addr in meeting {
+        let Some(parent) = pieces.get(&parent_addr) else { continue };
+        if parent.kind != Kind::Placed || !parent.uploaded || parent.written {
+            continue;
+        }
+        let Some(parent_end) = parent.system.checked_add(parent.used) else { continue };
+        if system < parent.system || req_end > parent_end {
+            continue;
+        }
+        let delta = (system - parent.system) as u64;
+        let child_addr = parent_addr + delta;
+        if (bind & 4) != 0 && (child_addr % UNIT) != 0 {
+            continue;
+        }
+        return Some((parent_addr, child_addr));
+    }
+    None
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1643,7 +1821,11 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod chunk_tests {
-    use super::{CHUNK, LARGE, SMALL_CARD_CHUNK, TILE, TINY_CARD_CHUNK, chunk_for};
+    use std::collections::BTreeMap;
+    use super::{
+        Bucket, CHUNK, Kind, LARGE, Piece, SMALL_CARD_CHUNK, SMALL_PIECE, TILE, TINY_CARD_CHUNK,
+        UNIT, bucket_for, chunk_for, find_reusable_parent,
+    };
 
     #[test]
     fn sparse_chunk_scales_by_vram_tier_and_respects_override() {
@@ -1663,5 +1845,67 @@ mod chunk_tests {
             assert_eq!(LARGE % c, 0);
             assert_eq!((4 << 20) % c, 0);
         }
+    }
+
+    #[test]
+    fn bucket_segregation_splits_small_large_placed_and_dynamic() {
+        assert_eq!(bucket_for(Kind::Placed, 256), Bucket::Small);
+        assert_eq!(bucket_for(Kind::Placed, SMALL_PIECE), Bucket::Small);
+        assert_eq!(bucket_for(Kind::VertexCopy, 512), Bucket::Small);
+        assert_eq!(bucket_for(Kind::Placed, SMALL_PIECE + UNIT), Bucket::LargePlaced);
+        assert_eq!(bucket_for(Kind::VertexCopy, SMALL_PIECE + UNIT), Bucket::Dynamic);
+        assert_eq!(bucket_for(Kind::Other, SMALL_PIECE + UNIT), Bucket::Dynamic);
+    }
+
+    #[test]
+    fn immutable_subrange_dedup_checks_upload_write_bounds_and_cbv_alignment() {
+        let parent_addr = 0x1000_0000u64;
+        let mut pieces = BTreeMap::new();
+        pieces.insert(
+            parent_addr,
+            Piece {
+                id: 1,
+                slot: 0,
+                offset: 0,
+                len: 4096,
+                system: 0x2000_0000,
+                used: 4096,
+                object: 1,
+                bind: 1,
+                kind: Kind::Placed,
+                written: false,
+                uploaded: false,
+                refs: 1,
+                extra_owners: Vec::new(),
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        assert_eq!(find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0100, 512, 1), None);
+        pieces.get_mut(&parent_addr).unwrap().uploaded = true;
+        assert_eq!(
+            find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0010, 512, 1),
+            Some((parent_addr, parent_addr + 0x10))
+        );
+        assert_eq!(find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0010, 256, 4), None);
+        assert_eq!(
+            find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0100, 256, 4),
+            Some((parent_addr, parent_addr + 0x100))
+        );
+        assert_eq!(find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0F00, 512, 1), None);
+        assert_eq!(find_reusable_parent(&[parent_addr], &pieces, Kind::VertexCopy, 0x2000_0100, 512, 1), None);
+        pieces.get_mut(&parent_addr).unwrap().written = true;
+        assert_eq!(find_reusable_parent(&[parent_addr], &pieces, Kind::Placed, 0x2000_0100, 512, 1), None);
+    }
+
+    #[test]
+    fn take_units_near_prefers_region_hint_window_and_falls_back_outside() {
+        let mut free = BTreeMap::from([(0u32, 64), (500, 128), (9000, 128)]);
+        assert_eq!(super::take_units_near(&mut free, 32, 500), Some(500));
+        assert_eq!(free.get(&532), Some(&96));
+        assert_eq!(super::take_units_near(&mut free, 32, 540), Some(532));
+        // Outside HINT_WINDOW_UNITS returns None so caller falls back to first-fit.
+        assert_eq!(super::take_units_near(&mut free, 32, 2000), None);
     }
 }
