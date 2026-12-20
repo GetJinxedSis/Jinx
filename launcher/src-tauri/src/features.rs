@@ -253,26 +253,14 @@ pub fn import_saves_from_dir(
     source_dir: String,
 ) -> Result<(Vec<SaveBackup>, String), String> {
     let picked = PathBuf::from(source_dir.trim());
-    if !picked.is_dir() {
-        return Err("Selected import folder does not exist.".into());
-    }
-    // Support picking either a runtime root (with data/) or the data/ folder directly
-    let src = if picked.join("data").is_dir() {
-        picked.join("data")
-    } else {
-        picked
-    };
-    let root = Path::new(&cfg.runtime_dir);
-    let data_dir = root.join("data");
-    if data_dir.is_dir() {
-        let safety = Local::now().format("pre-import-%Y%m%d-%H%M%S").to_string();
-        copy_dir_recursive(&data_dir, &root.join("backups").join(safety))?;
-    }
-    copy_dir_recursive(&src, &data_dir)?;
-    Ok((
-        list_save_backups_inner(&cfg),
-        format!("Imported saves from {} (safety backup created).", src.display()),
-    ))
+    let (user_dir, storage_dir) = crate::saves::resolve_picked_save_folder(&picked)?;
+    let label = picked
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder")
+        .to_owned();
+    let res = crate::saves::import_full_save_inner(&cfg, &user_dir, storage_dir.as_deref(), &label)?;
+    Ok((res.backups, res.message))
 }
 
 #[tauri::command]

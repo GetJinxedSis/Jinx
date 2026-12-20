@@ -1,4 +1,4 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -16,6 +16,7 @@ use tauri::Manager;
 
 mod features;
 mod presets_io;
+mod saves;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -511,7 +512,7 @@ struct ModEntry {
     size_kb: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveBackup {
     pub name: String,
@@ -1879,6 +1880,11 @@ fn main() {
             features::restore_save_backup,
             features::delete_save_backup,
             features::import_saves_from_dir,
+            saves::get_active_save_summary,
+            saves::scan_discovered_saves,
+            saves::import_discovered_save,
+            saves::import_save_slots,
+            saves::open_save_path,
             features::list_screenshots,
             features::open_file,
             features::get_system_health,

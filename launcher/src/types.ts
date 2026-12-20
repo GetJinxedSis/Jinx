@@ -245,6 +245,77 @@ export interface SaveBackup {
   sizeMb: number;
 }
 
+export interface SaveSlotInfo {
+  slot: number;
+  containerName: string;
+  containerPath: string;
+  scid: string;
+  version: number;
+  mission: string;
+  displayMission: string;
+  isAutosave: boolean;
+  completionPct: number;
+  progressCounter: number;
+  savedUnix: number;
+  savedFormatted: string;
+  payloadKb: number;
+  fingerprint: string;
+}
+
+export interface DiscoveredSaveSource {
+  id: string;
+  rootPath: string;
+  savesUserDir: string;
+  storageDir: string | null;
+  sourceLabel: string;
+  sourceDetail: string;
+  category: string;
+  isActive: boolean;
+  matchesActive: boolean;
+  isRecommended: boolean;
+  isBetterThanActive: boolean;
+  hasStorage: boolean;
+  slotCount: number;
+  playerVersion: number;
+  maxCompletionPct: number;
+  maxProgressCounter: number;
+  latestUnix: number;
+  latestFormatted: string;
+  totalSizeKb: number;
+  fingerprint: string;
+  bestSlot: SaveSlotInfo | null;
+  latestSlot: SaveSlotInfo | null;
+  slots: SaveSlotInfo[];
+}
+
+export interface ActiveSaveSummary {
+  hasSaves: boolean;
+  savesRoot: string;
+  slotCount: number;
+  maxCompletionPct: number;
+  maxProgressCounter: number;
+  latestUnix: number;
+  latestFormatted: string;
+  bestMission: string;
+  bestIsAutosave: boolean;
+  fingerprint: string;
+  slots: SaveSlotInfo[];
+}
+
+export interface SaveScanResult {
+  active: ActiveSaveSummary;
+  sources: DiscoveredSaveSource[];
+  recommendedId: string | null;
+  hasBetterExternal: boolean;
+  scannedMs: number;
+}
+
+export interface SaveImportResult {
+  scan: SaveScanResult;
+  backups: SaveBackup[];
+  message: string;
+}
+
 export interface RuntimeComponent {
   id: string;
   name: string;
