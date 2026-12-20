@@ -266,6 +266,9 @@ pub fn run(
     drop(original);
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_loader::crash_bundle::set_settings_path(settings.clone());
+    larp_loader::crash_bundle::set_build_info(&hash, build.map_or("unknown", |b| b.label));
+    larp_loader::crash_bundle::init_flight_mmap(temp.with_file_name("flight.mmap"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
@@ -273,7 +276,13 @@ pub fn run(
     larp_core::phase::init();
     larp_core::flight::init();
     larp_loader::start_rea_profiler(image.base(), image.info().size_of_image as usize);
-    larp_hle::on_frame_present(larp_loader::rea_profiler_frame);
+    larp_hle::on_frame_present(|interval_us, total_draws| {
+        larp_loader::rea_profiler_frame(interval_us, total_draws);
+        let (used, budget) = larp_gpu::cardmem::vram_used_budget_mb();
+        let up = larp_gpu::dlss::active_badge();
+        let fg = larp_gpu::dlssfg::active_badge().unwrap_or_default();
+        larp_loader::crash_bundle::update_telemetry(used, budget, &up, &fg, "playing");
+    });
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
@@ -823,7 +832,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 29] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -841,7 +850,98 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
-        ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),
+        ("fg_backend", "LARP_FG_BACKEND", |v| match v {
+            "streamline" => Some("streamline"),
+            "native" | "ngx" => Some("native"),
+            _ => None,
+        }),
+        ("fg_hudless", "LARP_FG_HUDLESS", |v| match v {
+            "on" | "1" => Some("1"),
+            "off" | "0" => Some("0"),
+            _ => None,
+        }),
+        ("fg_target", "LARP_FG_TARGET", |v| match v {
+            "60" => Some("60"),
+            "90" => Some("90"),
+            "120" => Some("120"),
+            "144" => Some("144"),
+            "165" => Some("165"),
+            "240" => Some("240"),
+            _ => None,
+        }),
+        ("fg_min_fps", "LARP_FG_MIN_FPS", |v| match v {
+            "20" => Some("20"),
+            "25" => Some("25"),
+            "30" => Some("30"),
+            "35" => Some("35"),
+            "40" => Some("40"),
+            "45" => Some("45"),
+            "50" => Some("50"),
+            "60" => Some("60"),
+            _ => None,
+        }),
+        ("frame_warp", "LARP_FRAME_WARP", |v| (v == "1" || v == "on").then_some("on")),
+        ("hdr", "LARP_HDR", |v| (v == "1" || v == "on").then_some("1")),
+        ("hdr_paper_white", "LARP_HDR_PAPER_WHITE", |v| match v {
+            "100" => Some("100"),
+            "150" => Some("150"),
+            "200" => Some("200"),
+            "250" => Some("250"),
+            "300" => Some("300"),
+            "350" => Some("350"),
+            "400" => Some("400"),
+            "500" => Some("500"),
+            _ => None,
+        }),
+        ("hdr_max_nits", "LARP_HDR_MAX_NITS", |v| match v {
+            "400" => Some("400"),
+            "600" => Some("600"),
+            "800" => Some("800"),
+            "1000" => Some("1000"),
+            "1500" => Some("1500"),
+            "2000" => Some("2000"),
+            _ => None,
+        }),
+        ("rt_ultra", "LARP_RT_ULTRA", |v| match v {
+            "off" => Some("off"),
+            "on" => Some("on"),
+            "high" => Some("high"),
+            _ => None,
+        }),
+        ("rt_experimental", "LARP_RT_EXPERIMENTAL", |v| match v {
+            "off" => Some("off"),
+            "on" => Some("on"),
+            _ => None,
+        }),
+        ("rt_probes", "LARP_RT_Q3_PROBES", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            "2" => Some("2"),
+            "3" => Some("3"),
+            "4" => Some("4"),
+            _ => None,
+        }),
+        ("aniso_16", "LARP_ANISO_16", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("hair_shadows", "LARP_HAIR_TILE_SHADOWS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("weather_fix", "LARP_WEATHER_FIX", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
+        ("crash_dred", "LARP_D3D12_DRED", |v| (v == "1" || v == "on").then_some("1")),
+        ("crash_minidump", "LARP_CRASH_MINIDUMP", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
             "mini" => Some("mini"),
             "1" | "medium" => Some("medium"),

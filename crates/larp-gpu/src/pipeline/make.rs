@@ -1840,7 +1840,7 @@ fn progress() {
             }
             if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
-                crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
+                crate::overlay::toasts::show_pipeline_progress(made, of, loading_cache);
             }
         }
     });
@@ -1854,6 +1854,7 @@ fn progress() {
 
 /// The progress panel: the count, and a bar under it, the panel widened
 /// for a title longer than the English one ([`crate::overlay::Panel::fit`]).
+#[allow(dead_code)]
 fn progress_panel(made: u64, of: u64, loading_cache: bool) -> crate::overlay::Panel {
     use crate::overlay::{Band, Panel, Row, Span, Tone};
     const COLUMNS: u16 = 40;

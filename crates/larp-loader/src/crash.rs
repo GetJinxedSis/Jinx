@@ -36,15 +36,31 @@ static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new()
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    if let Some(parent) = file.parent() {
+        crate::crash_bundle::set_crash_root(parent.to_path_buf());
+    }
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
-            append_to_log(&format!(
+            let msg = format!(
                 "larp: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
-            ));
+            );
+            append_to_log(&msg);
+            let all_threads = crate::stacks::capture_all_threads_text();
+            let _ = crate::crash_bundle::write_bundle(crate::crash_bundle::CrashBundleInput {
+                reason: "Rust panic",
+                exception_code: None,
+                fault_site: std::thread::current().name().unwrap_or("?"),
+                detail: &info.to_string(),
+                registers: "",
+                code_bytes: "",
+                primary_stack: "",
+                all_threads: &all_threads,
+                exception_pointers: None,
+            });
         }));
     }
 }
@@ -52,10 +68,21 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
-    let text = format!("{text}
-{}", title_output());
-    eprint!("{text}");
-    append_to_log(&text);
+    let full = format!("{text}\n{}", title_output());
+    eprint!("{full}");
+    append_to_log(&full);
+    let all_threads = crate::stacks::capture_all_threads_text();
+    let _ = crate::crash_bundle::write_bundle(crate::crash_bundle::CrashBundleInput {
+        reason: "Fatal runtime / GPU failure",
+        exception_code: None,
+        fault_site: "host-runtime",
+        detail: text,
+        registers: "",
+        code_bytes: "",
+        primary_stack: "",
+        all_threads: &all_threads,
+        exception_pointers: None,
+    });
 }
 
 fn append_to_log(text: &str) {
@@ -80,6 +107,7 @@ pub fn note_title_output(line: &str) {
     if line.is_empty() {
         return;
     }
+    crate::crash_bundle::note_title_line(line);
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() == SAID_LINES {
         said.pop_front();
@@ -672,6 +700,39 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        let code32 = if readable(at, 1) {
+            let nbytes = (0x1000 - (at & 0xfff)).min(32);
+            let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, nbytes) };
+            bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+        } else {
+            String::new()
+        };
+        let regs = format!(
+            "rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}\nrsi={:#x} rdi={:#x} rsp={:#x} rbp={:#x}\nr8={:#x}  r9={:#x}  r10={:#x} r11={:#x}\nr12={:#x} r13={:#x} r14={:#x} r15={:#x}\nrip={:#x} eflags={:#x}",
+            context.Rax, context.Rbx, context.Rcx, context.Rdx,
+            context.Rsi, context.Rdi, context.Rsp, context.Rbp,
+            context.R8, context.R9, context.R10, context.R11,
+            context.R12, context.R13, context.R14, context.R15,
+            context.Rip, context.EFlags,
+        );
+        let stack_txt = unwind(*context)
+            .into_iter()
+            .enumerate()
+            .map(|(i, pc)| format!("#{i:<2} {}", locate(pc as usize)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let all_threads = crate::stacks::capture_all_threads_text();
+        let _ = crate::crash_bundle::write_bundle(crate::crash_bundle::CrashBundleInput {
+            reason: what,
+            exception_code: Some(code as u32),
+            fault_site: &locate(at),
+            detail: &detail,
+            registers: &regs,
+            code_bytes: &code32,
+            primary_stack: &stack_txt,
+            all_threads: &all_threads,
+            exception_pointers: Some(info),
+        });
     }
 }
 

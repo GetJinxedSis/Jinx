@@ -96,13 +96,16 @@ pub const XESS: u32 = 4;
 pub const DLSS_RR: u32 = 5;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
+const DLSS_PRESET_LAUNCH: u32 = u32::MAX;
 const RR_PRESET_LAUNCH: u32 = u32::MAX;
 
 /// What is asked for: the upscaler, render scale (`f32` bits), independent RR render scale
-/// (`0` = follow `ASKED_SCALE`), and RR preset (`RR_PRESET_LAUNCH` = launch env / default F).
+/// (`0` = follow `ASKED_SCALE`), DLSS SR preset (`DLSS_PRESET_LAUNCH` = launch env / default),
+/// and RR preset (`RR_PRESET_LAUNCH` = launch env / default F).
 static ASKED_UPSCALER: AtomicU32 = AtomicU32::new(DEFAULT);
 static ASKED_SCALE: AtomicU32 = AtomicU32::new(0x3F00_0000);
 static ASKED_RR_SCALE: AtomicU32 = AtomicU32::new(0);
+static ASKED_DLSS_PRESET: AtomicU32 = AtomicU32::new(DLSS_PRESET_LAUNCH);
 static ASKED_RR_PRESET: AtomicU32 = AtomicU32::new(RR_PRESET_LAUNCH);
 
 /// What the title is answered with: the scale's bits, the upscaler above
@@ -211,9 +214,43 @@ pub fn ask_rr_scale(scale: Option<f64>) {
     }
 }
 
+/// DLSS Super Resolution preset (`None` = launch env / NVIDIA default, `Some(0)` = default, `1..=15` = A..O).
+/// Switches live on the next upscaler dispatch without restarting the game.
+pub fn ask_dlss_preset(preset: Option<u32>) {
+    let val = preset.filter(|&p| p <= 15).unwrap_or(DLSS_PRESET_LAUNCH);
+    ASKED_DLSS_PRESET.store(val, Relaxed);
+}
+
 /// DLSS Ray Reconstruction preset (`None` = launch env / default F, `Some(0)` = auto, `4` = D, `5` = E, `6` = F).
 pub fn ask_rr_preset(preset: Option<u32>) {
     ASKED_RR_PRESET.store(preset.unwrap_or(RR_PRESET_LAUNCH), Relaxed);
+}
+
+/// Compact badge string for the Jinx overlay header and F9 HUD (e.g. `"DLSS · K"`, `"DLSS-RR · E"`, `"FSR"`, `"XeSS"`).
+pub fn active_badge() -> String {
+    let u = upscaler();
+    match u {
+        DLSS => {
+            let p = NGX.get().map(|n| current_preset(n, false)).unwrap_or(0);
+            if p > 0 {
+                format!("DLSS · {}", preset_name(p))
+            } else {
+                "DLSS".to_owned()
+            }
+        }
+        DLSS_RR => {
+            let p = NGX.get().map(|n| current_preset(n, true)).unwrap_or(0);
+            if p > 0 {
+                format!("DLSS-RR · {}", preset_name(p))
+            } else {
+                "DLSS-RR".to_owned()
+            }
+        }
+        FSR => "FSR".to_owned(),
+        DITTO => "DittoSR".to_owned(),
+        XESS => "XeSS".to_owned(),
+        _ => "Native".to_owned(),
+    }
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -1058,7 +1095,10 @@ fn current_preset(ngx: &Ngx, rr: bool) -> u32 {
             asked => asked,
         }
     } else {
-        ngx.preset
+        match ASKED_DLSS_PRESET.load(Relaxed) {
+            DLSS_PRESET_LAUNCH => ngx.preset,
+            asked => asked,
+        }
     }
 }
 

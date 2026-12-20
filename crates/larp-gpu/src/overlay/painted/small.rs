@@ -1,91 +1,119 @@
-//! The small performance panel: one line in the style of the others, the frame rate (and with frame
-//! generation the rate shown), then unless hidden the frame time and the 1 % low.
+//! Compact Warm Noir & Champagne Gold F9 Performance Pill.
+//! One crisp translucent obsidian capsule showing FPS, FG FPS, active pipeline badge,
+//! frametime, 1% low, and a subtle bottom VRAM budget bar.
 
 use super::super::panels::{self, Part};
-use super::canvas::{Align, Canvas};
-use super::paint::{O_CYAN, O_LABEL, O_WHITE, Snapshot};
+use super::canvas::{Align, Canvas, noir};
+use super::paint::Snapshot;
 
-/// The reference's height: layouts are drawn for a screen of this many pixels and scaled to the
-/// screen's own.
-const REF_H: f32 = 941.0;
+const REF_H: f32 = 1080.0;
 
-/// Reference units to pixels for a screen `height` high.
 pub(super) fn scale(height: u32) -> f32 {
-    (height as f32 / REF_H).max(0.5)
+    (height as f32 / REF_H).max(0.55)
 }
 
-/// The small panel: one line in the medium panel's style, the frame rate (and with frame
-/// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
-    let mut parts: Vec<(String, i32, [u8; 3])> = vec![
-        (format!("{:.0}", s.fps), 600, O_WHITE),
-        ("FPS".into(), 400, O_LABEL),
+    let opacity = (0.35 + 0.58 * panels::opacity()).clamp(0.25, 0.96);
+
+    let mut items: Vec<(String, i32, [u8; 3], bool)> = vec![
+        (format!("{:.0}", s.fps), 700, noir::IVORY, false),
+        ("FPS".into(), 400, noir::MUTED, false),
     ];
     if s.generation.0 > 1 {
-        parts.push(("FG".into(), 400, O_LABEL));
-        parts.push((format!("{:.0}", s.screen_fps), 600, O_CYAN));
+        items.push(("→".into(), 400, noir::GOLD_DIM, false));
+        items.push((format!("{:.0}", s.screen_fps), 700, noir::GOLD_BRIGHT, false));
     }
     if panels::shows(Part::SmallDetail) {
-        parts.push((format!("{:.1}", s.frame_ms), 600, O_WHITE));
-        parts.push(("ms".into(), 400, O_LABEL));
+        items.push(("|".into(), 400, noir::BORDER, false));
+        items.push((format!("{:.1}", s.frame_ms), 600, noir::IVORY, false));
+        items.push(("ms".into(), 400, noir::MUTED, false));
         if s.counted {
-            parts.push(("1%".into(), 400, O_LABEL));
-            parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
+            items.push(("1%".into(), 400, noir::MUTED, false));
+            items.push((format!("{:.0}", s.low1_fps), 600, noir::GOLD, false));
         }
     }
-    let size = 18.0;
-    let pad = 14.0;
-    let gaps: Vec<f32> = parts
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            if i == 0 {
-                0.0
-            } else if p.1 == 600
-                && parts[i - 1].1 == 400
-                && parts[i - 1].0 != "FG"
-                && parts[i - 1].0 != "1%"
-            {
-                14.0
-            } else {
-                6.0
-            }
-        })
-        .collect();
-    // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
-    let h = ((16.0 + 18.0) * k).ceil() as u32;
-    let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
-    c.k = k;
-    let mut x = pad;
-    for (i, (t, weight, colour)) in parts.iter().enumerate() {
-        x += gaps[i];
-        // (Each text's middle on the box's: the figures are drawn larger than the size asked,
-        // `canvas::FIGURES`, and Bahnschrift sits a little lower in its cell.)
-        let (drawn, lift) = if *weight >= 600 {
-            (size * super::canvas::FIGURES, 1.5)
+    if !s.badge.is_empty() {
+        items.push(("|".into(), 400, noir::BORDER, false));
+        items.push((s.badge.clone(), 600, noir::GOLD, true));
+    }
+    if let Some((used, budget)) = s.vram_mb {
+        let ratio = if budget > 0 { used as f32 / budget as f32 } else { 0.0 };
+        let col = if ratio >= 0.98 {
+            noir::CORAL
+        } else if ratio >= 0.90 {
+            noir::AMBER
         } else {
-            (size, 0.0)
+            noir::IVORY
         };
-        let mid = (8.0 + 9.0) - lift;
-        x += c.text(
-            x * k,
-            (mid - drawn * 0.62) * k,
-            size * k,
-            *weight,
-            *colour,
-            1.0,
-            Align::Left,
-            t,
-        ) / k;
+        items.push(("|".into(), 400, noir::BORDER, false));
+        items.push((format!("{:.1}G", used as f64 / 1024.0), 600, col, false));
     }
-    let w = (((x + pad) * k).ceil() as u32).min(c.w);
-    let mut out = Canvas::new(w, h);
-    out.k = k;
-    for row in 0..h {
-        let from = (row * c.w * 4) as usize;
-        let to = (row * w * 4) as usize;
-        out.px[to..to + (w * 4) as usize].copy_from_slice(&c.px[from..from + (w * 4) as usize]);
+
+    let font_sz = 16.0 * k;
+    let pad_x = 14.0 * k;
+    let h = (38.0 * k).ceil() as u32;
+    let mut probe = Canvas::new(4, 4);
+    probe.k = k;
+
+    let mut content_w = 0.0f32;
+    for (i, (text, weight, _, _)) in items.iter().enumerate() {
+        if i > 0 {
+            content_w += if text == "|" || items[i - 1].0 == "|" { 8.0 * k } else { 5.0 * k };
+        }
+        content_w += probe.measure(font_sz, *weight, text);
     }
-    out
+    let w = (content_w + pad_x * 2.0 + 4.0 * k).ceil() as u32;
+    let mut c = Canvas::new(w, h);
+    c.k = k;
+
+    let radius = (h as f32 * 0.5).min(12.0 * k);
+    c.rounded_card(
+        0.5,
+        0.5,
+        w as f32 - 1.0,
+        h as f32 - 1.0,
+        radius,
+        noir::BG_TOP,
+        noir::BG_BOT,
+        opacity,
+        Some(noir::GOLD),
+        0.38,
+        (1.0 * k).max(1.0),
+    );
+
+    // Subtle top gold sheen
+    c.rect(radius, 1.0, (w as f32 - radius * 2.0).max(0.0), (1.0 * k).max(1.0), noir::GOLD_BRIGHT, 0.22);
+
+    let mut x = pad_x;
+    for (i, (text, weight, col, _)) in items.iter().enumerate() {
+        if i > 0 {
+            x += if text == "|" || items[i - 1].0 == "|" { 8.0 * k } else { 5.0 * k };
+        }
+        let lift = if *weight >= 600 { 1.5 * k } else { 0.0 };
+        let y = (h as f32 - font_sz) * 0.5 - lift - 2.0 * k;
+        x += c.text_clean(x, y, font_sz, *weight, *col, 1.0, Align::Left, text);
+    }
+
+    // Ultra-slim VRAM gauge embedded along bottom edge of the pill
+    if let Some((used, budget)) = s.vram_mb
+        && budget > 0
+    {
+        let ratio = (used as f32 / budget as f32).clamp(0.0, 1.0);
+        let bar_x = pad_x;
+        let bar_w = (w as f32 - pad_x * 2.0).max(1.0);
+        let bar_h = (2.0 * k).max(1.5);
+        let bar_y = h as f32 - bar_h - 2.5 * k;
+        let fill_col = if ratio >= 0.98 {
+            noir::CORAL
+        } else if ratio >= 0.90 {
+            noir::AMBER
+        } else {
+            noir::GOLD
+        };
+        c.rect(bar_x, bar_y, bar_w, bar_h, noir::TRACK, 0.75);
+        c.rect(bar_x, bar_y, bar_w * ratio, bar_h, fill_col, 0.95);
+    }
+
+    c
 }

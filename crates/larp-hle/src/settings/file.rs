@@ -112,6 +112,92 @@ impl File {
         }
     }
 
+    /// All `key = value` entries inside `[section_name]` (case-insensitive header match).
+    pub(super) fn section_entries(&self, section_name: &str) -> std::collections::BTreeMap<String, String> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut in_sec = false;
+        let target = format!("[{section_name}]");
+        for line in &self.lines {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                in_sec = t.eq_ignore_ascii_case(&target);
+                continue;
+            }
+            if in_sec
+                && let Some((k, v)) = entry(line)
+                && !k.is_empty()
+                && !v.is_empty()
+            {
+                out.insert(k.to_owned(), v.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Sets `key = value` inside `[section_name]` (or removes the line if `value` is `None`).
+    pub(super) fn set_in_section(&mut self, section_name: &str, key: &str, value: Option<&str>) {
+        let header = format!("[{section_name}]");
+        let start = self
+            .lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(&header));
+        let Some(start) = start else {
+            if let Some(v) = value {
+                if !self.lines.is_empty() && !self.lines.last().unwrap().trim().is_empty() {
+                    self.lines.push(String::new());
+                }
+                self.lines.push(header);
+                self.lines.push(format!("{key} = {v}"));
+            }
+            return;
+        };
+        let end = self.lines[start + 1..]
+            .iter()
+            .position(|l| l.trim().starts_with('['))
+            .map_or(self.lines.len(), |n| start + 1 + n);
+        if let Some(i) = (start + 1..end)
+            .rev()
+            .find(|&i| entry(&self.lines[i]).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)))
+        {
+            match value {
+                Some(v) => {
+                    let line = format!("{key} = {v}");
+                    self.lines[i] = match inline_comment(&self.lines[i]) {
+                        Some(comment) => format!("{line} {comment}"),
+                        None => line,
+                    };
+                }
+                None => {
+                    self.lines.remove(i);
+                }
+            }
+            return;
+        }
+        if let Some(v) = value {
+            let after = (start + 1..end)
+                .rev()
+                .find(|&i| entry(&self.lines[i]).is_some())
+                .unwrap_or(start);
+            self.lines.insert(after + 1, format!("{key} = {v}"));
+        }
+    }
+
+    /// Whether `line_no` (1-based) belongs to `[section_name]`.
+    pub(super) fn in_section(&self, line_no: usize, section_name: &str) -> bool {
+        let target = format!("[{section_name}]");
+        let mut cur = false;
+        for (i, l) in self.lines.iter().enumerate() {
+            if i + 1 == line_no {
+                return cur;
+            }
+            let t = l.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                cur = t.eq_ignore_ascii_case(&target);
+            }
+        }
+        false
+    }
+
     pub(super) fn text(&self) -> String {
         let mut text = self.lines.join("\n");
         text.push('\n');

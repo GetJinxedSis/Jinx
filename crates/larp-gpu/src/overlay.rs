@@ -18,9 +18,10 @@ mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub mod toasts;
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// The colour of a span of text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,17 +143,40 @@ impl Panel {
     }
 }
 
-/// A place a panel is drawn at, each with a panel of its own: the middle
-/// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// Where the F10 command drawer anchors on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawerAnchor {
+    Center = 0,
+    Right = 1,
+    Left = 2,
+}
+
+static DRAWER_ANCHOR: AtomicU8 = AtomicU8::new(DrawerAnchor::Right as u8);
+
+pub fn set_drawer_anchor(anchor: DrawerAnchor) {
+    DRAWER_ANCHOR.store(anchor as u8, Ordering::Release);
+}
+
+pub fn drawer_anchor() -> DrawerAnchor {
+    match DRAWER_ANCHOR.load(Ordering::Acquire) {
+        1 => DrawerAnchor::Right,
+        2 => DrawerAnchor::Left,
+        _ => DrawerAnchor::Center,
+    }
+}
+
+/// A place a panel is drawn at, each with a panel of its own: the F10 menu
+/// ([`show`] / [`show_painted_drawer`]), F9 perf HUD ([`show_painted_in_corner`]),
+/// shader compilation progress ([`show_painted_at_top`]), and status toasts ([`show_painted_toast`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Toast = 3,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Top, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +197,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 4] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 4];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -206,9 +230,14 @@ pub fn show(panel: Panel) {
     put(Place::Middle, panel);
 }
 
-/// Shows in the middle, from the next present on, the picture `painter`
-/// paints for the output (called again on each show and output change).
+/// Shows in the middle (or docked side drawer), from the next present on.
 pub fn show_painted(painter: Painter) {
+    put_content(Place::Middle, Content::Painted(painter));
+}
+
+/// Shows the F10 command drawer anchored to `anchor` (`Right`, `Left`, or `Center`).
+pub fn show_painted_drawer(painter: Painter, anchor: DrawerAnchor) {
+    set_drawer_anchor(anchor);
     put_content(Place::Middle, Content::Painted(painter));
 }
 
@@ -224,6 +253,7 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
 }
@@ -235,8 +265,14 @@ pub(crate) fn hide_corner() {
 
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_at_top(panel: Panel) {
     put(Place::Top, panel);
+}
+
+/// Shows a painted shader-compilation strip at the top center.
+pub(crate) fn show_painted_at_top(painter: Painter) {
+    put_content(Place::Top, Content::Painted(painter));
 }
 
 /// Shows no panel at the top from the next present on.
@@ -244,8 +280,19 @@ pub(crate) fn hide_top() {
     take_away(Place::Top);
 }
 
-/// Whether a panel is to be drawn.
+/// Shows painted status toasts in the top-right (or top-left if the F10 drawer is docked right).
+pub(crate) fn show_painted_toast(painter: Painter) {
+    put_content(Place::Toast, Content::Painted(painter));
+}
+
+/// Hides the toast slot.
+pub(crate) fn hide_toast() {
+    take_away(Place::Toast);
+}
+
+/// Whether a panel is to be drawn (also cheaply ticks toast auto-expiry).
 pub(crate) fn shown() -> bool {
+    toasts::tick();
     SHOWN.load(Ordering::Acquire)
 }
 
@@ -945,7 +992,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1006,7 +1053,7 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Toast => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1071,6 +1118,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Toast => (width.saturating_sub(f.Width + inset), inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1107,9 +1155,25 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
+        let margin = (18 * height).div_ceil(1080);
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            _ => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Top => ((width - f.Width) / 2, margin),
+            Place::Toast => {
+                let drawer_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+                let drawer_right = drawer_open && super::drawer_anchor() == super::DrawerAnchor::Right;
+                let x = if drawer_right {
+                    margin
+                } else {
+                    width.saturating_sub(f.Width + margin)
+                };
+                (x, margin)
+            }
+            Place::Middle => match super::drawer_anchor() {
+                super::DrawerAnchor::Right => (width.saturating_sub(f.Width), (height - f.Height) / 2),
+                super::DrawerAnchor::Left => (0, (height - f.Height) / 2),
+                super::DrawerAnchor::Center => ((width - f.Width) / 2, (height - f.Height) / 2),
+            },
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())

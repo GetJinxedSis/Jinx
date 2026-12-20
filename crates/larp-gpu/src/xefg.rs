@@ -141,21 +141,73 @@ struct Api {
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
 
-/// The multiplier asked for (`LARP_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
+/// Whether Intel XeSS FG was selected as the frame generator (`frame_generator = xess` in `settings.ini`).
+static SELECTED: AtomicBool = AtomicBool::new(false);
+/// Requested total multiplier from `frame_generation` (`0` = off, `2..=4` = 2x..4x).
+static ASKED_MULT: AtomicU32 = AtomicU32::new(0);
+/// Hardware-supported max multiplier reported by `xefgSwapChainGetProperties` (0 until initialized).
+static MAX_MULT: AtomicU32 = AtomicU32::new(0);
+
+/// Selects Intel XeSS FG as the frame generator (`frame_generator = xess`).
+/// Must be called before swap-chain creation to activate Intel's proxy swap chain.
+pub fn ask_selected(selected: bool) {
+    SELECTED.store(selected, Release);
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
-pub(crate) fn on() -> bool {
-    asked() > 0
+/// Sets the requested XeSS FG multiplier from `Target::FrameGeneration` count
+/// (`0` = off, `1` = 2x, `2` = 3x, `3+` = 4x). Safe to call live from any thread
+/// while the XeSS FG swap chain is active.
+pub fn ask_multiplier(generated_each: u32) {
+    let mult = if generated_each == 0 {
+        0
+    } else {
+        generated_each.saturating_add(1).clamp(2, 4)
+    };
+    ASKED_MULT.store(mult, Release);
+}
+
+/// Currently requested multiplier (`0` = off, `2..=4`).
+pub fn asked_multiplier() -> u32 {
+    ASKED_MULT.load(Acquire)
+}
+
+/// XeSS frame generation is selected for this run (swap-chain creation & Streamline exclusion).
+pub fn on() -> bool {
+    SELECTED.load(Acquire) && !crate::framewarp::wanted()
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
 /// presenting thread holds it through XeLL's wait ([`sleep`]), and other threads ask this each frame.
-pub(crate) fn presents() -> bool {
+pub fn presents() -> bool {
     PRESENTS.load(Acquire)
+}
+
+/// Frames shown per title frame while actively generating (`0` if paused or off).
+pub fn shown_each() -> u32 {
+    SHOWN_EACH.load(Relaxed)
+}
+
+/// Hardware max supported multiplier (`0` if XeFG swap chain is not initialized).
+pub fn max_multiplier() -> u32 {
+    MAX_MULT.load(Relaxed)
+}
+
+/// Compact badge string for the Jinx overlay header and F9 HUD.
+pub fn active_badge() -> Option<String> {
+    if !presents() {
+        return None;
+    }
+    let mult = asked_multiplier();
+    if mult < 2 {
+        return Some("XeFG Off".to_owned());
+    }
+    let shown = shown_each();
+    let display = if shown > 1 { shown } else { mult.min(max_multiplier().max(2)) };
+    if capped().is_some() {
+        Some(format!("XeFG {display}x (Cap)"))
+    } else {
+        Some(format!("XeFG {display}x"))
+    }
 }
 
 static PRESENTS: AtomicBool = AtomicBool::new(false);
@@ -176,10 +228,10 @@ pub(crate) fn status() -> Option<(String, u32)> {
 
 /// If XeSS FG was clamped below the requested multiplier (Intel caps non-Intel
 /// GPUs at 2x), returns `(requested, active)`.
-#[allow(dead_code)]
-pub(crate) fn capped() -> Option<(u32, u32)> {
+pub fn capped() -> Option<(u32, u32)> {
     let cap = CAPPED_TO.load(Relaxed);
-    (cap > 0 && asked() > cap).then(|| (asked(), cap))
+    let req = asked_multiplier();
+    (cap > 0 && req > cap).then(|| (req, cap))
 }
 
 fn resolve_xess_dir() -> Result<std::path::PathBuf, String> {
@@ -284,6 +336,10 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
+    /// Maximum interpolated frames supported by hardware (`1` on non-Intel GPUs -> 2x).
+    max_interpolated: u32,
+    /// Currently configured interpolated frames passed to `xefgSwapChainSetNumInterpolatedFrames`.
+    current_interpolated: u32,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
     meter: Meter,
@@ -424,16 +480,19 @@ pub(crate) fn swap_chain(
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
-    let most = props.max_supported_interpolations.saturating_add(1);
+    let max_interpolated = props.max_supported_interpolations.max(1);
+    let most = max_interpolated.saturating_add(1);
+    MAX_MULT.store(most, Relaxed);
+    let req = asked_multiplier();
+    let interpolated = req.saturating_sub(1).clamp(1, max_interpolated);
     let actual = interpolated.saturating_add(1);
-    if asked() > most {
+    if req > most {
         CAPPED_TO.store(actual, Relaxed);
         tracing::warn!(
-            asked = asked(),
+            asked = req,
             most,
             "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
-            asked(),
+            req,
             most,
             actual,
         );
@@ -441,7 +500,10 @@ pub(crate) fn swap_chain(
         CAPPED_TO.store(0, Relaxed);
     }
     // SAFETY: as above.
-    unsafe { (api.set_interpolated)(fg, interpolated) };
+    unsafe {
+        (api.set_interpolated)(fg, interpolated);
+        (api.set_enabled)(fg, 0);
+    };
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
@@ -452,12 +514,23 @@ pub(crate) fn swap_chain(
     };
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
-        asked = asked(),
-        most = props.max_supported_interpolations.saturating_add(1),
-        multiplier = interpolated.saturating_add(1),
+        asked = req,
+        most,
+        multiplier = if req >= 2 { actual } else { 0 },
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        max_interpolated,
+        current_interpolated: interpolated,
+        slept: None,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     PRESENTS.store(true, Release);
     Some(swap_chain)
@@ -501,6 +574,33 @@ pub(crate) fn tag(
         }
     }
     r.tagged = false;
+    let req_mult = asked_multiplier();
+    if req_mult < 2 {
+        CAPPED_TO.store(0, Relaxed);
+        set_enabled(api, r, false);
+        let _ = crate::dlssfg::take_for_xefg();
+        return None;
+    }
+    let most = r.max_interpolated.saturating_add(1);
+    let wanted_interp = (req_mult - 1).min(r.max_interpolated);
+    let actual_mult = wanted_interp.saturating_add(1);
+    if req_mult > most {
+        CAPPED_TO.store(actual_mult, Relaxed);
+    } else {
+        CAPPED_TO.store(0, Relaxed);
+    }
+    let mut mult_changed = false;
+    if wanted_interp != r.current_interpolated {
+        // SAFETY: live XeSS FG context; changing interpolated frame count live.
+        unsafe { (api.set_interpolated)(r.fg, wanted_interp) };
+        r.current_interpolated = wanted_interp;
+        mult_changed = true;
+        tracing::info!(
+            requested = req_mult,
+            active = actual_mult,
+            "XeSS frame generation: multiplier updated live"
+        );
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         r.meter.untagged += 1;
         set_enabled(api, r, false);
@@ -532,7 +632,7 @@ pub(crate) fn tag(
         projection,
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
-        reset_history: u32::from(input.reset || !r.enabled),
+        reset_history: u32::from(input.reset || !r.enabled || mult_changed),
         frame_render_time: 0.0,
     };
     let raw = list.as_raw();

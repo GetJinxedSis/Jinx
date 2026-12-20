@@ -2591,6 +2591,59 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // Route mouse events to the Jinx F10 Side-Drawer while open, releasing camera capture
+    // and showing the OS cursor cleanly.
+    if crate::settings::is_open() && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+        }
+        let client_wh = || {
+            let mut rc = windows_sys::Win32::Foundation::RECT::default();
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc) };
+            (rc.right - rc.left, rc.bottom - rc.top)
+        };
+        match message {
+            wm::WM_SETCURSOR => {
+                unsafe {
+                    let arrow = wm::LoadCursorW(std::ptr::null_mut(), 32512 as *const u16);
+                    wm::SetCursor(arrow);
+                }
+                return true;
+            }
+            wm::WM_MOUSEMOVE => {
+                let (cw, ch) = client_wh();
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let _ = crate::settings::mouse_event(crate::settings::MouseEvent::Move { x, y, client_w: cw, client_h: ch });
+                return true;
+            }
+            wm::WM_LBUTTONDOWN => {
+                let (cw, ch) = client_wh();
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let _ = crate::settings::mouse_event(crate::settings::MouseEvent::LeftDown { x, y, client_w: cw, client_h: ch });
+                return true;
+            }
+            wm::WM_LBUTTONUP | wm::WM_RBUTTONUP => return true,
+            wm::WM_RBUTTONDOWN => {
+                let _ = crate::settings::mouse_event(crate::settings::MouseEvent::RightDown);
+                return true;
+            }
+            wm::WM_MOUSEWHEEL => {
+                let delta = ((wparam >> 16) as u16) as i16 as i32;
+                let _ = crate::settings::mouse_event(crate::settings::MouseEvent::Wheel { delta });
+                return true;
+            }
+            wm::WM_INPUT => {
+                if (wparam & 0xFF) == 0 {
+                    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) };
+                }
+                return true;
+            }
+            _ => {}
+        }
+    }
+
     if super::script::physical_input_locked() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);

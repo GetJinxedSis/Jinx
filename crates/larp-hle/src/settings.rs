@@ -31,9 +31,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
+pub use look::MouseEvent;
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad, input,
-    input_with_keys, is_open,
+    input_with_keys, is_open, mouse_event,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
@@ -92,6 +93,12 @@ impl Opt {
                     && (is_skodar_pick(self.def, self.wanted) || is_skodar_pick(self.def, self.running)) =>
             {
                 When::Start("Skodar hooks Streamline before the host device is made")
+            }
+            When::Now
+                if self.def.target == Target::FrameGenerator
+                    && (is_xess_pick(self.def, self.wanted) || is_xess_pick(self.def, self.running)) =>
+            {
+                When::Start("Intel XeSS FG wraps the DXGI swap chain at startup")
             }
             w => w,
         }
@@ -434,7 +441,20 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" => Some(4.0),
             "5" => Some(5.0),
+            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::DlssPreset => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" | "0" => Some(0.0),
+            t => t
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| n <= 15)
+                .map(f64::from)
+                .or_else(|| match t.as_bytes() {
+                    [c @ b'a'..=b'o'] => Some(f64::from(u32::from(c - b'a') + 1)),
+                    _ => None,
+                }),
         },
         Target::RrPreset => match text.trim().to_ascii_lowercase().as_str() {
             "auto" | "default" | "0" => Some(0.0),
@@ -537,12 +557,17 @@ fn is_skodar_pick(def: &Setting, pick: Pick) -> bool {
     pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "skodar"))
 }
 
+fn is_xess_pick(def: &Setting, pick: Pick) -> bool {
+    pick.is_some_and(|i| def.choices.get(i).is_some_and(|c| c.text == "xess"))
+}
+
 /// Startup application phase for layer options: options that decide how the host
-/// device / Streamline interposer is created (`FrameGenerator`, `NvapiCvv`) MUST
-/// be applied before any option that touches upscaler/sampler state.
+/// device / Streamline / XeSS FG swap chain is created (`FrameGenerator`,
+/// `FrameGeneration`, `NvapiCvv`) MUST be applied before any option that touches
+/// upscaler/sampler state.
 fn startup_apply_rank(target: Target) -> u8 {
     match target {
-        Target::FrameGenerator | Target::NvapiCvv => 0,
+        Target::FrameGenerator | Target::FrameGeneration | Target::NvapiCvv => 0,
         _ => 1,
     }
 }
@@ -576,6 +601,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Upscaler => larp_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
+        Target::DlssPreset => larp_gpu::dlss::ask_dlss_preset(value.map(|v| v.round() as u32)),
         Target::RrScale => larp_gpu::dlss::ask_rr_scale(value),
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
@@ -635,7 +661,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
-        Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+        Target::Upscaler | Target::UpscalerScale | Target::DlssPreset => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -649,24 +675,35 @@ fn ours_status(target: Target) -> String {
 
 pub use extra::{set_by_menu, shader_heap_is};
 
-/// The menu's own file beside the settings file (`menu::menu_file`).
+/// The menu's own file beside the settings file (legacy fallback for migration).
 fn menu_path(settings: &Path) -> PathBuf {
     settings.with_file_name("menu_style.ini")
 }
 
-/// The menu's own file as key and value.
+/// Unified `[jinx]` runtime/overlay/start options from `settings.ini`, with
+/// legacy `menu_style.ini` merged underneath for seamless migration.
 fn menu_values(settings: &Path) -> std::collections::BTreeMap<String, String> {
-    let text = std::fs::read_to_string(menu_path(settings)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| {
-            let (k, v) = l.split_once('=')?;
-            Some((k.trim().to_owned(), v.trim().to_owned()))
-        })
-        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
-        .collect()
+    let mut out = std::collections::BTreeMap::new();
+    if let Ok(legacy) = std::fs::read_to_string(menu_path(settings)) {
+        for l in legacy.lines() {
+            if let Some((k, v)) = l.split_once('=') {
+                let (k, v) = (k.trim(), v.trim());
+                if !k.is_empty() && !v.is_empty() {
+                    out.insert(k.to_owned(), v.to_owned());
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(settings) {
+        let parsed = file::File::parse(&raw);
+        for (k, v) in parsed.section_entries("jinx") {
+            out.insert(k, v);
+        }
+    }
+    out
 }
 
-/// A value of the menu's own file beside `settings`.
+/// A value of the unified `[jinx]` section in `settings.ini` (or legacy `menu_style.ini`).
 pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
     menu_values(settings).remove(key)
 }
@@ -813,8 +850,8 @@ pub fn load(path: PathBuf) {
         );
     }
     for e in file.entries() {
-        // Read by `larp run` before the title starts.
-        if LAYER_KEYS.contains(&e.key) {
+        // Read by `larp run` before the title starts or owned by the unified `[jinx]` section.
+        if LAYER_KEYS.contains(&e.key) || file.in_section(e.line, "jinx") {
             continue;
         }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
@@ -1131,6 +1168,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
                 read(block, height_at, Kind::U32) as u32,
             )),
             Target::UpscalerScale
+            | Target::DlssPreset
             | Target::RrScale
             | Target::RrPreset
             | Target::Reflex
@@ -1182,6 +1220,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 }
             }
             Target::UpscalerScale
+            | Target::DlssPreset
             | Target::RrScale
             | Target::RrPreset
             | Target::Reflex

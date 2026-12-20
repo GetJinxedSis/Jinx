@@ -257,16 +257,19 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     let count = count.min(MOST_GENERATED);
+    crate::xefg::ask_multiplier(count);
     if ASKED.swap(count, Relaxed) != count {
         crate::hudless::update_wanted();
     }
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 Skodar, 6 Intel XeSS FG;
+/// `None`: the default, DLSS where it can generate, else FSR), from any thread at any
+/// time; taken at the title's next present (or at next start for swap-chain generators).
 pub fn ask_generator(which: Option<u32>) {
+    let is_xess = which == Some(6);
+    crate::xefg::ask_selected(is_xess);
     ASKED_GENERATOR.store(
         match which {
             Some(n @ (1..=5)) => n,
@@ -274,6 +277,37 @@ pub fn ask_generator(which: Option<u32>) {
         },
         Relaxed,
     );
+}
+
+/// Compact badge string for the Jinx overlay header and F9 HUD (e.g. `"DLSS-FG 2x"`, `"XeFG 2x (Cap)"`).
+pub fn active_badge() -> Option<String> {
+    if let Some(badge) = crate::xefg::active_badge() {
+        return Some(badge);
+    }
+    if crate::slfg::live() {
+        let shown = crate::slfg::shown_per_frame();
+        if shown > 1 {
+            return Some(format!("DLSS-FG {shown}x"));
+        }
+    }
+    if running() == Some(Generator::Skodar) {
+        let shown = crate::skodar::shown_each();
+        if shown > 1 {
+            return Some(format!("Skodar {shown}x"));
+        }
+    }
+    let count = generated_each();
+    if count > 0 {
+        let name = match running().unwrap_or_else(chosen) {
+            Generator::Dlss => "DLSS-FG",
+            Generator::Fsr => "FSR-FG",
+            Generator::Mvfg => "MVFG",
+            Generator::Ditto => "DittoFG",
+            Generator::Skodar => "Skodar",
+        };
+        return Some(format!("{name} {}x", count + 1));
+    }
+    None
 }
 
 /// Skodar owns the swap chain and must be selected before device creation.
@@ -287,11 +321,18 @@ pub(crate) const SKODAR_BUFFERS: u32 = 3;
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
     if crate::xefg::presents() {
+        let req = crate::xefg::asked_multiplier();
+        if req < 2 {
+            return "Intel XeSS FG swap chain active — paused (set Frame Generation to 2x–4x to resume live).".to_owned();
+        }
+        let cap_note = crate::xefg::capped().map(|(r, c)| {
+            format!(" (requested {r}x, capped to {c}x on non-Intel GPU)")
+        }).unwrap_or_default();
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen at startup); these entries count in a run without it.")
+                format!("Intel XeSS FG {version} active at {shown}x{cap_note}. Multiplier toggles live.")
             }
-            None => "Intel XeSS frame generation is on (chosen at startup), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+            None => format!("Intel XeSS FG active (target {req}x{cap_note}), waiting for upscaler frames."),
         };
     }
     let asked = asked();
@@ -1052,7 +1093,11 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline (`crate::slfg`) and Intel XeSS FG (`crate::xefg`) tag the same copies.
-    if generated_each() == 0 && !((crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0) && !crate::xefg::presents() && !framewarp::wanted() {
+    if generated_each() == 0
+        && !((crate::slfg::live() || (skodar_asked() && crate::skodar::ready())) && asked() != 0)
+        && !(crate::xefg::presents() && crate::xefg::asked_multiplier() >= 2)
+        && !framewarp::wanted()
+    {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");

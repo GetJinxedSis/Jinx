@@ -32,6 +32,8 @@ pub enum Target {
     UpscalerScale,
     /// Independent render size when DLSS Ray Reconstruction is active (`larp_gpu::dlss::ask_rr_scale`).
     RrScale,
+    /// DLSS Super Resolution model preset (`larp_gpu::dlss::ask_dlss_preset`): default or A..O.
+    DlssPreset,
     /// DLSS Ray Reconstruction preset (`larp_gpu::dlss::ask_rr_preset`): auto/D/E/F.
     RrPreset,
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
@@ -87,6 +89,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
+            Target::DlssPreset => Some("default"),
             Target::RrScale => Some("as Upscaler mode"),
             Target::RrPreset => Some("F"),
             Target::Sharpening => Some("off"),
@@ -116,6 +119,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
+            | Target::DlssPreset
             | Target::RrScale
             | Target::RrPreset
             | Target::Reflex
@@ -337,6 +341,33 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_UPSCALER_SCALE"),
     },
     Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS preset",
+        about: "DLSS Super Resolution neural network model preset (Auto, A through O; J and K use NVIDIA's Transformer model). Switches live without restarting.",
+        target: Target::DlssPreset,
+        choices: &[
+            c("auto", 0.0),
+            c("a", 1.0),
+            c("b", 2.0),
+            c("c", 3.0),
+            c("d", 4.0),
+            c("e", 5.0),
+            c("f", 6.0),
+            c("g", 7.0),
+            c("h", 8.0),
+            c("i", 9.0),
+            c("j", 10.0),
+            c("k", 11.0),
+            c("l", 12.0),
+            c("m", 13.0),
+            c("n", 14.0),
+            c("o", 15.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_DLSS_PRESET"),
+    },
+    Setting {
         key: "rr_mode",
         page: Page::Picture,
         label: "Ray Reconstruction mode",
@@ -442,9 +473,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), DittoSR's (its ini's frame_gen=1), or Skodar (NVIDIA Streamline swap chain; takes effect on next start). Each works with each upscaler.",
+        about: "What generates frames between the title's frames: NVIDIA DLSS FG, AMD FSR FG, Intel XeSS FG (swap chain; live Off/2x-4x once active, restart to switch backend), MVFG, DittoSR, or Skodar (Streamline swap chain).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("skodar", 5.0), c("xess", 6.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },

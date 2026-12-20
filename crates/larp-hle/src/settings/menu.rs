@@ -148,23 +148,23 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
+/// A value of the unified `[jinx]` section in `settings.ini` set (`None`: removed) and written atomically.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     let mut v = values(s);
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
-    let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
-        println!("settings       menu: menu file not written ({e})");
+    s.file.set_in_section("jinx", key, to);
+    if let Err(e) = save(&s.path, &s.file.text()) {
+        println!("settings       menu: settings.ini [jinx] not written ({e})");
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// Whether the old classic monospace menu should be used (always false: Jinx side-drawer is the single overlay).
+pub(super) fn classic(_s: &State) -> bool {
+    false
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -182,16 +182,20 @@ pub(super) fn console_fixed() -> bool {
 }
 
 /// The see-through choices of the new look's background, in percent.
+#[allow(dead_code)]
 pub(super) const SEES: [u8; 9] = [0, 10, 20, 30, 40, 50, 60, 70, 80];
 /// Darner's: a fifth of the game shows through.
+#[allow(dead_code)]
 pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
+#[allow(dead_code)]
 pub(super) fn see(s: &State) -> u8 {
     value(s, "see").and_then(|v| v.parse().ok()).filter(|v| SEES.contains(v)).unwrap_or(SEE_DEFAULT)
 }
 
 /// The see-through set to `to` and kept in the menu's file.
+#[allow(dead_code)]
 pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
@@ -204,6 +208,7 @@ pub(super) fn switch_console(s: &mut State) {
 }
 
 /// The other style, kept in its file.
+#[allow(dead_code)]
 pub(super) fn switch_style(s: &mut State) {
     let to = !classic(s);
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
@@ -1016,6 +1021,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
     }
 }
 
+#[allow(dead_code)]
 fn show_controls(s: &State) {
     let list = control_rows();
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
@@ -1149,13 +1155,23 @@ fn show_controls(s: &State) {
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
 fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
+    let _ = super::look::show(s);
+}
+
+/// Public entry for Win32 mouse events forwarded from `gameinput::mouse`.
+pub fn mouse_event(ev: super::look::MouseEvent) -> bool {
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else {
+        return false;
+    };
+    if !s.menu.open {
+        return false;
     }
-    show_classic(s);
+    super::look::handle_mouse(s, ev)
 }
 
 /// The classic panel for the menu as it stands.
+#[allow(dead_code)]
 fn show_classic(s: &State) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
