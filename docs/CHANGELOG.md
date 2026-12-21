@@ -10,7 +10,7 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 - **Hard Invariants**:
   - Preserve `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` (`crates/larp-gpu/src/pipeline/blobs.rs`).
   - Preserve unfused RDNA2 `v_mac_f32` / `v_mad*_f32` semantics and `memo.find(...) && shadow.fed()` in `table_constants` (`draw.rs`).
-  - Preserve the 6 GB auto stream pool floor (`>= 2,576 MB` / `50%`) in `pager.rs`.
+  - Preserve the 6 GB unified auto stream pool floor (`AUTO_FLOOR_TINY_6G = 2,720 MiB`) in `pager.rs`.
 
 ---
 
