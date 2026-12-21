@@ -1649,7 +1649,11 @@ impl Store {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
             if self.again.active() {
-                let limit = crate::keptagain::limit(self.kept.len());
+                // Base admission capacity on the full live+kept working set with a minimum
+                // floor so draining `self.kept` under VRAM pressure never latches `limit = 0`
+                // and permanently locks `LARP_KEPT_AGAIN` at zero protected textures.
+                let limit = crate::keptagain::limit(self.kept.len().max(self.by_name.len()))
+                    .max(PROTECTED_MIN_SLOTS);
                 self.again.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), limit);
             }
             return None;
@@ -1659,10 +1663,12 @@ impl Store {
             premise(KEPT_OTHER_DESC, || {
                 format!("{name:?} (texinfo {texinfo:#x}) asked for with description {key:x?}; the store's is of {other:x?}")
             });
+            REL_MIPS_DIAG[7].fetch_add(1, Relaxed);
             add(NOT_FOUND, 1);
             return None;
         }
         if s.hosted.unmade() {
+            REL_MIPS_DIAG[6].fetch_add(1, Relaxed);
             add(NOT_FOUND, 1);
             return None;
         }
@@ -1678,7 +1684,7 @@ impl Store {
         if self.again.active() {
             self.again.found((name.path, name.index, name.first), crate::keptagain::now_ms());
         }
-        self.hold_share();
+        self.hold_share_for_pressure();
         Some(found)
     }
 
@@ -1698,7 +1704,7 @@ impl Store {
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
-        self.hold_share();
+        self.hold_share_for_pressure();
         true
     }
 
@@ -1736,10 +1742,9 @@ impl Store {
             MIPS_TRIM_CLEAN_FRAME.store(frame, Relaxed);
             return;
         }
-        if self.again.active() {
-            self.hold_share();
-            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
-        }
+        let dedicated = crate::heaps::host_vram().unwrap_or(0);
+        let crit_cap = protected_critical_cap(dedicated);
+        self.hold_share_for_pressure();
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             if self.kept_bytes <= self.limit {
@@ -1757,9 +1762,14 @@ impl Store {
             MIPS_TRIM_CLEAN_FRAME.store(frame, Relaxed);
             return;
         };
-        let dedicated = crate::heaps::host_vram().unwrap_or(0);
-        let base_limit = kept_limit(f.target(), kept_cap(), crate::heaps::large_card(dedicated), dedicated);
-        self.limit = effective_kept_limit(base_limit, f.used, f.target(), f.budget);
+        let base_limit = kept_limit_for(
+            f.target(),
+            kept_cap(),
+            crate::heaps::large_card(dedicated),
+            dedicated,
+            crate::cardmem::fg_active(),
+        );
+        self.limit = effective_kept_limit_for(base_limit, f.used, f.target(), f.budget, crit_cap);
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1774,24 +1784,29 @@ impl Store {
             heaps,
             taken,
             crate::texheap::empty_bytes(),
-            crate::cardmem::spare_least(),
+            crate::cardmem::spare_least_for(dedicated, critical),
             going,
         );
         let floor = kept_floor().min(self.limit);
-        let (protected_cap, max_drops) = trim_pressure_policy(critical, self.limit);
+        let (protected_cap, max_drops) = trim_pressure_policy_for(critical, self.limit, crit_cap);
         let mut dropped_this_frame = 0usize;
+        let mut stopped_on_protected = false;
+        let mut scan_from = 0u64;
         while free < asked && self.kept_bytes > floor {
             if dropped_this_frame >= max_drops {
                 break;
             }
             let force_protected = self.kept_bytes > protected_cap;
-            let Some(bytes) = self.drop_oldest_with_policy(frame, force_protected) else { break };
+            let Some(bytes) = self.drop_oldest_with_policy_from(frame, force_protected, &mut scan_from) else {
+                stopped_on_protected = !force_protected;
+                break;
+            };
             if bytes > 0 {
                 dropped_this_frame += 1;
             }
             free += bytes;
         }
-        if self.kept_bytes <= self.limit && (free >= asked || self.kept_bytes <= floor) {
+        if self.kept_bytes <= self.limit && (free >= asked || self.kept_bytes <= floor || stopped_on_protected) {
             MIPS_TRIM_CLEAN_FRAME.store(frame, Relaxed);
         }
     }
@@ -1838,6 +1853,32 @@ impl Store {
     /// bytes, none with nothing kept (or when only protected textures remain
     /// under soft over-target pressure).
     fn drop_oldest_with_policy(&mut self, frame: u64, force_protected: bool) -> Option<u64> {
+        let mut scan_from = 0u64;
+        self.drop_oldest_with_policy_from(frame, force_protected, &mut scan_from)
+    }
+
+    fn drop_oldest_with_policy_from(&mut self, frame: u64, force_protected: bool, scan_from: &mut u64) -> Option<u64> {
+        if !force_protected && self.again.active() && self.limit > 0 {
+            // Soft/protected-floor trim: advance a monotonic `scan_from` cursor across
+            // `self.kept` so each protected entry at the front is checked at most once
+            // per frame (O(N) instead of O(N * max_drops)) without BTreeMap rotation.
+            let now = crate::keptagain::now_ms();
+            let mut victim: Option<(u64, Name)> = None;
+            for (&since, &name) in self.kept.range(*scan_from..) {
+                *scan_from = since.saturating_add(1);
+                let bytes = self.by_name.get(&name).map_or(0, |s| s.bytes);
+                if !self.again.pass_over((name.path, name.index, name.first), bytes, now) {
+                    victim = Some((since, name));
+                    break;
+                }
+            }
+            let (since, name) = victim?;
+            self.kept.remove(&since);
+            let bytes = self.drop_named(frame, name)?;
+            self.again.dropped((name.path, name.index, name.first), now);
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+            return Some(bytes);
+        }
         let (&since, &name) = self.kept.first_key_value()?;
         if self.again.active() {
             if self.passes.0 != frame {
@@ -1854,7 +1895,10 @@ impl Store {
         let bytes = self.drop_named(frame, name)?;
         if self.again.active() {
             self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
-            self.hold_share();
+            if force_protected {
+                self.hold_share();
+            }
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
         }
         Some(bytes)
     }
@@ -1863,6 +1907,25 @@ impl Store {
         if self.again.active() {
             self.again.hold_to(crate::keptagain::limit(self.kept.len()));
         }
+    }
+
+    /// Bounds `self.again.protected` to 3/4 of `kept.len()` when above the hot
+    /// working-set byte cap, and to the full live+kept working set (with a
+    /// `PROTECTED_MIN_SLOTS` floor) when at/below the cap so transient dips in
+    /// `kept.len()` during `find()`/`enter()`/`compact()` never wipe protection
+    /// from hot textures cycling in and out of `kept`.
+    fn hold_share_for_pressure(&mut self) {
+        if !self.again.active() {
+            return;
+        }
+        let crit_cap = protected_critical_cap(crate::heaps::host_vram().unwrap_or(0));
+        let limit = if self.kept_bytes > crit_cap {
+            crate::keptagain::limit(self.kept.len())
+        } else {
+            crate::keptagain::limit(self.kept.len().max(self.by_name.len())).max(PROTECTED_MIN_SLOTS)
+        };
+        self.again.hold_to(limit);
+        crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
     }
 
     fn pass_over(&mut self, name: Name, since: u64, frame: u64) -> bool {
@@ -1909,21 +1972,35 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -> u64 {
+/// On `< 7 GiB` GPUs with DLSS-RR or Frame Generation active, caps loading-time
+/// `kept_mips` at `96 MiB` so Frame 1's `+700 MB` runtime allocations do not
+/// trigger a 192 MiB eviction wave while keeping hot nearby mips warm across
+/// brief band transitions.
+fn kept_limit_for(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64, heavy_features: bool) -> u64 {
     cap.unwrap_or_else(|| {
         if large_card {
             KEPT_LARGE_CARD
         } else if dedicated != 0 && dedicated < TINY_CARD {
-            TINY_CARD_KEPT_LIMIT
+            if heavy_features {
+                TINY_CARD_KEPT_LIMIT_HEAVY
+            } else {
+                TINY_CARD_KEPT_LIMIT
+            }
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
     })
 }
 
+#[cfg(test)]
+fn kept_limit(target: u64, cap: Option<u64>, large_card: bool, dedicated: u64) -> u64 {
+    kept_limit_for(target, cap, large_card, dedicated, false)
+}
+
 const KEPT_LARGE_CARD: u64 = 2048 << 20;
 const TINY_CARD: u64 = 7 << 30;
 const TINY_CARD_KEPT_LIMIT: u64 = 192 << 20;
+const TINY_CARD_KEPT_LIMIT_HEAVY: u64 = 96 << 20;
 /// Maximum `LARP_KEPT_AGAIN`-protected working set retained under soft
 /// over-target VRAM pressure (`used > target`).
 const PROTECTED_OVER_TARGET_CAP: u64 = 128 << 20;
@@ -1932,24 +2009,45 @@ const PROTECTED_OVER_TARGET_CAP: u64 = 128 << 20;
 /// 85%+ drop-and-reload DirectStorage storm. Unprotected kept textures still
 /// drain down to `floor` (`0`).
 const PROTECTED_CRITICAL_CAP: u64 = 48 << 20;
+/// Tighter critical protected working-set cap on `< 5 GiB` (4 GB) GPUs: still
+/// holds hundreds of hot foliage/albedo textures while saving 16 MiB vs 6 GB.
+const PROTECTED_CRITICAL_CAP_ULTRA_TIGHT: u64 = 48 << 20;
+/// Minimum admission slot floor in `Store::find()` so an empty `self.kept`
+/// under critical VRAM pressure can still re-protect re-asked hot textures.
+const PROTECTED_MIN_SLOTS: usize = 512;
 /// Cap over-target evictions per frame to prevent submit-path spikes.
 const OVER_TARGET_MAX_DROPS_PER_FRAME: usize = 8;
 /// Cap critical (`used >= budget`) evictions per frame to avoid 500-texture
 /// single-frame wipes while draining unprotected kept textures promptly.
 const CRITICAL_MAX_DROPS_PER_FRAME: usize = 48;
 
+#[inline]
+fn protected_critical_cap(dedicated: u64) -> u64 {
+    if crate::heaps::ultra_tight_card(dedicated) {
+        PROTECTED_CRITICAL_CAP_ULTRA_TIGHT
+    } else {
+        PROTECTED_CRITICAL_CAP
+    }
+}
+
 /// Dynamic ceiling for `Store::limit` under VRAM pressure so intra-frame
 /// `Store::release()` calls cannot refill `kept_mips` back to 192 MiB while
 /// DXGI is already over target or over budget.
 #[inline]
-fn effective_kept_limit(base_limit: u64, used: u64, target: u64, budget: u64) -> u64 {
+fn effective_kept_limit_for(base_limit: u64, used: u64, target: u64, budget: u64, critical_cap: u64) -> u64 {
     if budget > 0 && used >= budget {
-        base_limit.min(PROTECTED_CRITICAL_CAP)
+        base_limit.min(critical_cap)
     } else if target > 0 && used > target {
         base_limit.min(PROTECTED_OVER_TARGET_CAP)
     } else {
         base_limit
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn effective_kept_limit(base_limit: u64, used: u64, target: u64, budget: u64) -> u64 {
+    effective_kept_limit_for(base_limit, used, target, budget, PROTECTED_CRITICAL_CAP)
 }
 
 /// Free texture-heap headroom used by `Store::trim()`. Under critical pressure
@@ -1966,12 +2064,18 @@ fn trim_free_bytes(critical: bool, heaps: u64, taken: u64, empty: u64, spare_lea
 }
 
 #[inline]
-fn trim_pressure_policy(critical: bool, limit: u64) -> (u64, usize) {
+fn trim_pressure_policy_for(critical: bool, limit: u64, critical_cap: u64) -> (u64, usize) {
     if critical {
-        (PROTECTED_CRITICAL_CAP.min(limit), CRITICAL_MAX_DROPS_PER_FRAME)
+        (critical_cap.min(limit), CRITICAL_MAX_DROPS_PER_FRAME)
     } else {
         (PROTECTED_OVER_TARGET_CAP.min(limit), OVER_TARGET_MAX_DROPS_PER_FRAME)
     }
+}
+
+#[cfg(test)]
+#[inline]
+fn trim_pressure_policy(critical: bool, limit: u64) -> (u64, usize) {
+    trim_pressure_policy_for(critical, limit, PROTECTED_CRITICAL_CAP)
 }
 /// Frame number for which `Store::trim` has already run with `kept_bytes <= limit`,
 /// letting `mips::submission` skip acquiring the `MIPS` mutex on repeated submissions.
@@ -2036,7 +2140,7 @@ fn parse_kept_floor(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap, parse_kept_floor, parse_precreate_flag};
+    use super::{kept_limit, kept_limit_for, parse_kept_cap, parse_kept_floor, parse_precreate_flag};
 
     #[test]
     fn kept_floor_defaults_to_zero_so_over_budget_eviction_drains_on_all_cards() {
@@ -2084,6 +2188,10 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(2048 << 20, None, false, 0), 128 << 20);
         assert_eq!(kept_limit(4830 << 20, Some(64 << 20), false, 6 << 30), 64 << 20);
         assert_eq!(kept_limit(4830 << 20, Some(0), false, 6 << 30), 0);
+        // Heavy features (DLSS-RR / FG) cap `< 7 GiB` kept_mips at 96 MiB unless overridden.
+        assert_eq!(kept_limit_for(4830 << 20, None, false, 6 << 30, true), 96 << 20);
+        assert_eq!(kept_limit_for(4830 << 20, Some(128 << 20), false, 6 << 30, true), 128 << 20);
+        assert_eq!(kept_limit_for(6750 << 20, None, false, 8 << 30, true), (6750u64 << 20) / 24);
     }
 
     #[test]
@@ -2110,6 +2218,7 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn trim_if_needed() {
     crate::keptagain::second();
     compaction_line();
+    tex_diag_line();
     refresh_compact_urgent();
     let tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
     if !tight {
@@ -2178,13 +2287,14 @@ const COMPACT_MOST_BYTES: u64 = 16 << 20;
 const COMPACT_MOST_TEXTURES: usize = 24;
 const COMPACT_MOST_BYTES_URGENT: u64 = 32 << 20;
 const COMPACT_MOST_TEXTURES_URGENT: usize = 48;
-const COMPACT_HEAPS: usize = 64;
+const COMPACT_HEAPS: usize = 96;
 const SPARSE_MILLI: u64 = 500;
 const COMPACT_EVERY: u64 = 64;
 const COMPACT_EVERY_URGENT: u64 = 24;
-/// Occupied-block fragmentation threshold (160 MiB) while over DXGI budget
+/// Occupied-block fragmentation threshold (96 MiB) while over DXGI budget
 /// that temporarily boosts background compaction cadence until fragmentation drops.
-const COMPACT_URGENT_FRAG_BYTES: u64 = 160 << 20;
+const COMPACT_URGENT_FRAG_BYTES: u64 = 96 << 20;
+const COMPACT_URGENT_FRAG_BYTES_ULTRA_TIGHT: u64 = 80 << 20;
 const COMPACT_MOST_REFUSED: u32 = 4;
 const COMPACT_HEAP_COOLDOWN: u64 = 120;
 
@@ -2193,8 +2303,23 @@ static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[inline]
+fn compact_urgent_threshold(dedicated: u64) -> u64 {
+    if crate::heaps::ultra_tight_card(dedicated) {
+        COMPACT_URGENT_FRAG_BYTES_ULTRA_TIGHT
+    } else {
+        COMPACT_URGENT_FRAG_BYTES
+    }
+}
+
+#[inline]
+fn compact_urgent_for_threshold(over_budget: bool, occupied: u64, taken: u64, threshold: u64) -> bool {
+    over_budget && occupied.saturating_sub(taken) >= threshold
+}
+
+#[cfg(test)]
+#[inline]
 fn compact_urgent_for(over_budget: bool, occupied: u64, taken: u64) -> bool {
-    over_budget && occupied.saturating_sub(taken) >= COMPACT_URGENT_FRAG_BYTES
+    compact_urgent_for_threshold(over_budget, occupied, taken, COMPACT_URGENT_FRAG_BYTES)
 }
 
 #[inline]
@@ -2214,7 +2339,8 @@ fn refresh_compact_urgent() {
         (Some(f), Some([_, pooled, all, _]), Some([_, taken_all])) => {
             let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
             let occupied = occupied_bytes(pooled, taken, crate::texheap::empty_bytes());
-            compact_urgent_for(f.used >= f.budget, occupied, taken)
+            let threshold = compact_urgent_threshold(crate::heaps::dedicated());
+            compact_urgent_for_threshold(f.used >= f.budget, occupied, taken, threshold)
         }
         _ => false,
     };
@@ -2426,7 +2552,8 @@ fn sparse_heaps() -> Option<Vec<u64>> {
     let over_target = figures.is_some_and(|f| f.used > f.target());
     let over_budget = figures.is_some_and(|f| f.used >= f.budget);
     let occupied = occupied_bytes(pooled, taken, crate::texheap::empty_bytes());
-    COMPACT_URGENT.store(compact_urgent_for(over_budget, occupied, taken), Relaxed);
+    let threshold = compact_urgent_threshold(crate::heaps::dedicated());
+    COMPACT_URGENT.store(compact_urgent_for_threshold(over_budget, occupied, taken, threshold), Relaxed);
     if !crate::texheap::compaction_hysteresis(occupied, taken, crate::texheap::block(), over_target) {
         return None;
     }
@@ -2436,7 +2563,8 @@ fn sparse_heaps() -> Option<Vec<u64>> {
 
 fn compact(m: &mut Mips, sparse: &[u64]) -> (Vec<Group>, Vec<Stored>) {
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
-    let protect_hot = m.store.again.active() && m.store.kept_bytes <= PROTECTED_CRITICAL_CAP;
+    let crit_cap = protected_critical_cap(crate::heaps::dedicated());
+    let protect_hot = m.store.again.active() && m.store.kept_bytes <= crit_cap;
     let dropped = if protect_hot {
         let mut out = Vec::new();
         let picked: Vec<u64> = m
@@ -2459,7 +2587,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) -> (Vec<Group>, Vec<Stored>) {
                 out.push(s);
             }
         }
-        m.store.hold_share();
+        m.store.hold_share_for_pressure();
         out
     } else {
         m.store.drop_where(crate::frame::current(), |s| rank(s.hosted.heap()).is_some())
@@ -2662,10 +2790,11 @@ mod compaction_tests {
 
     #[test]
     fn protections_shrink_with_the_kept_textures_a_find_takes_out() {
+        // Above the critical protected byte cap (48 MiB): find() trims protection to 3/4 of kept.len().
         let mut store = Store { again: crate::keptagain::Guard::forced(true), ..Store::default() };
         let n = |path| Name { path, index: 0, first: 0 };
         for path in 0..8 {
-            stored(&mut store, n(path), 1, 0, 1 << 20);
+            stored(&mut store, n(path), 1, 0, 16 << 20);
             store.again.dropped((path, 0, 0), 0);
             store.again.asked((path, 0, 0), 1, crate::keptagain::limit(8));
         }
@@ -2676,6 +2805,24 @@ mod compaction_tests {
         }
         assert_eq!(store.kept.len(), 4);
         assert_eq!(store.again.holding(), 3);
+
+        // At or below the critical protected byte cap: find() and enter() must NOT wipe
+        // protection when kept.len() transiently dips toward 0.
+        let mut tight = Store { again: crate::keptagain::Guard::forced(true), ..Store::default() };
+        for path in 0..8 {
+            stored(&mut tight, n(path), 1, 0, 1 << 20);
+            tight.again.dropped((path, 0, 0), 0);
+            tight.again.asked((path, 0, 0), 1, crate::keptagain::limit(8));
+        }
+        assert_eq!(tight.again.holding(), 6);
+        for path in 0..8 {
+            assert!(tight.find(n(path), &[0; 14], 0).is_some());
+        }
+        assert_eq!(tight.kept.len(), 0);
+        assert_eq!(tight.again.holding(), 6, "find() under critical cap must preserve protected set");
+        let fresh = Hosted::for_test(1);
+        assert!(tight.enter(n(99), [0; 14], &fresh, None));
+        assert_eq!(tight.again.holding(), 6, "enter() under critical cap must preserve protected set");
     }
 
     #[test]
@@ -2752,6 +2899,27 @@ mod compaction_tests {
         }
         assert_eq!(drops, 2, "only the 2 unprotected textures should be evicted under soft pressure");
         assert_eq!(store.kept.len(), 6, "all 6 protected textures must survive soft over-target trim");
+        // Multi-frame regression check: across 10 subsequent over-budget frames,
+        // `drop_oldest_with_policy(..., false)` must NEVER inductively strip
+        // protection from the surviving 6 hot textures via `hold_share()`.
+        for next_frame in 8..18 {
+            let mut next_drops = 0;
+            while let Some(bytes) = store.drop_oldest_with_policy(next_frame, false) {
+                if bytes > 0 {
+                    next_drops += 1;
+                }
+            }
+            assert_eq!(next_drops, 0, "protected textures must survive sustained multi-frame trim (frame {next_frame})");
+            assert_eq!(store.kept.len(), 6, "all 6 protected textures must remain kept on frame {next_frame}");
+            assert_eq!(store.again.holding(), 6, "protected set must not shrink below surviving hot textures");
+        }
+        // Latched-zero regression check: even when `kept` is empty, a miss on a
+        // recently dropped texture must still re-admit it to `protected`.
+        let mut empty_store = Store { again: crate::keptagain::Guard::forced(true), ..Store::default() };
+        let hot = n(99);
+        empty_store.again.dropped((hot.path, hot.index, hot.first), 100);
+        assert!(empty_store.find(hot, &[0; 14], 0).is_none());
+        assert!(empty_store.again.is_protected((hot.path, hot.index, hot.first)), "re-asked texture must re-enter protected even when kept is empty");
     }
 
     #[test]
@@ -2771,10 +2939,10 @@ mod compaction_tests {
         assert_eq!(trim_free_bytes(false, 1000 << 20, 700 << 20, 32 << 20, 32 << 20, 10 << 20), 310 << 20);
         assert_eq!(trim_free_bytes(true, 1000 << 20, 700 << 20, 32 << 20, 32 << 20, 10 << 20), 10 << 20);
         assert_eq!(trim_free_bytes(true, 1000 << 20, 700 << 20, 64 << 20, 32 << 20, 10 << 20), 42 << 20);
-        // Urgent compaction boosts cadence/budget only when over budget AND frag >= 160 MiB.
+        // Urgent compaction boosts cadence/budget only when over budget AND frag >= 96 MiB.
         assert!(!compact_urgent_for(false, 1000 << 20, 700 << 20));
-        assert!(!compact_urgent_for(true, 1000 << 20, 850 << 20));
-        assert!(compact_urgent_for(true, 1000 << 20, 840 << 20));
+        assert!(!compact_urgent_for(true, 1000 << 20, 905 << 20));
+        assert!(compact_urgent_for(true, 1000 << 20, 904 << 20));
         assert_eq!(compact_limits(false), (64, 16 << 20, 24));
         assert_eq!(compact_limits(true), (24, 32 << 20, 48));
     }
@@ -3718,13 +3886,47 @@ const CHECK_UNCOMPARED: usize = 43;
 const COUNTS: usize = 44;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Always-on release-safe mip diagnostics:
+/// `[no_upload, not_detiled, grown, shrunk, not_found, dropped, unmade_hit, other_desc_hit]`.
+static REL_MIPS_DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 #[inline]
 fn add(i: usize, n: u64) {
+    match i {
+        NO_UPLOAD => { REL_MIPS_DIAG[0].fetch_add(n, Relaxed); }
+        NOT_DETILED => { REL_MIPS_DIAG[1].fetch_add(n, Relaxed); }
+        GROWN => { REL_MIPS_DIAG[2].fetch_add(n, Relaxed); }
+        SHRUNK => { REL_MIPS_DIAG[3].fetch_add(n, Relaxed); }
+        NOT_FOUND => { REL_MIPS_DIAG[4].fetch_add(n, Relaxed); }
+        DROPPED => { REL_MIPS_DIAG[5].fetch_add(n, Relaxed); }
+        _ => {}
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (i, n, &FRAME);
+    let _ = &FRAME;
+}
+
+fn tex_diag_line() {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let t = last.get_or_insert_with(std::time::Instant::now);
+        if t.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
+        *t = std::time::Instant::now();
+    }
+    let t = crate::texevents::take_release_diag();
+    let m: [u64; 8] = std::array::from_fn(|i| REL_MIPS_DIAG[i].swap(0, Relaxed));
+    if t.iter().all(|&v| v == 0) && m.iter().all(|&v| v == 0) {
+        return;
+    }
+    tracing::info!(
+        "tex_diag (30s): texevents[refused={} no_entry={} other_desc={} creation_null={} none_there={} not_detiled={} missing_reads={} nulled={}] mips[no_upload={} not_detiled={} unmade={} other_desc={} grown={} shrunk={} not_found={} dropped={}]",
+        t[0], t[1], t[2], t[3], t[7], t[4], t[5], t[6],
+        m[0], m[1], m[6], m[7], m[2], m[3], m[4], m[5],
+    );
 }
 
 /// The drain made `n` slots showing a handle again (`Host::texture_send`).

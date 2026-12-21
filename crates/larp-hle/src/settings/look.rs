@@ -921,7 +921,7 @@ fn view(s: &State) -> View {
         None => up_badge,
     };
     let fg_cap_note = larp_gpu::xefg::capped().map(|(req, cap)| {
-        format!("XeFG {req}x requested — capped to {cap}x by Intel SDK on non-Intel GPU")
+        format!("XeFG {req}x requested — capped to {cap}x by loaded libxess_fg.dll")
     });
 
     View {

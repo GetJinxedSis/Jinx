@@ -184,7 +184,7 @@ fn reflex_with_xefg() -> bool {
 /// - At least on while Streamline generates frames, which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if crate::xefg::on() && !reflex_with_xefg() {
+    if (crate::xefg::presents() || crate::xefg::on()) && !reflex_with_xefg() {
         if wanted != Mode::Off as u8 {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {

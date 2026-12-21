@@ -143,9 +143,29 @@ fn upload_bound() -> u64 {
     })
 }
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
+/// [`own_upload_bytes`] gets a buffer of its own. On `< 7 GiB` ReBAR GPUs
+/// (`D3D12_HEAP_TYPE_UPLOAD` backed in local VRAM), use `8 MiB` arenas so they
+/// suballocate inside `16 MiB` `Kind::Upload` heaps instead of bypassing to
+/// committed `32 MiB` VRAM buffers and overflowing `UPLOAD_POOL`.
 pub(crate) const ARENA: u64 = 32 << 20;
+const TINY_CARD_ARENA: u64 = 8 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const TINY_CARD_OWN_UPLOAD: u64 = 4 << 20;
+
+#[inline]
+pub(crate) fn arena_bytes_for(dedicated: u64) -> u64 {
+    if crate::heaps::tiny_card(dedicated) { TINY_CARD_ARENA } else { ARENA }
+}
+
+#[inline]
+pub(crate) fn arena_bytes() -> u64 {
+    arena_bytes_for(crate::heaps::dedicated())
+}
+
+#[inline]
+fn own_upload_bytes() -> u64 {
+    if crate::heaps::tiny_card(crate::heaps::dedicated()) { TINY_CARD_OWN_UPLOAD } else { OWN_UPLOAD }
+}
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
 const PLACEMENT: u64 = 512;
 /// The host's shader-read state for textures.
@@ -1292,7 +1312,7 @@ impl Queue {
     /// (the made arena, or the one it replaced) is handed back, to be let go
     /// after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        if len > own_upload_bytes() {
             return match made {
                 Some(Made::Own(upload)) => {
                     let data = upload.data();
@@ -1302,7 +1322,8 @@ impl Queue {
             };
         }
         let len = len.next_multiple_of(PLACEMENT);
-        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
+        let cap = arena_bytes();
+        let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > cap) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
                 _ => return Err(Want::Arena),
@@ -1313,7 +1334,7 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
-        // SAFETY: inside the arena's mapping (`ARENA` bytes).
+        // SAFETY: inside the arena's mapping (`cap` bytes).
         Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare))
     }
 }
@@ -1397,6 +1418,25 @@ static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Queue::default))
+}
+
+/// Drops the standing texture-upload arena when idle (`Arc::strong_count == 1`,
+/// no queued or in-flight GPU copies reference it) while VRAM is over target.
+pub(crate) fn trim_idle_arena() {
+    if !crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        return;
+    }
+    let released = match QUEUE.try_lock() {
+        Ok(mut g) => g.as_mut().and_then(|q| {
+            q.arena
+                .as_ref()
+                .is_some_and(|a| Arc::strong_count(&a.upload) == 1)
+                .then(|| q.arena.take())
+                .flatten()
+        }),
+        Err(_) => None,
+    };
+    drop(released);
 }
 
 /// One event at a time: its registry decision, host texture and upload.
@@ -1497,7 +1537,10 @@ fn complete_from(address: u64, shape: &Shape) -> u32 {
             Some(pieces) => there(&pieces),
             None => level == shape.held && there(&shape.runs),
         })
-        .unwrap_or(NONE_THERE)
+        .unwrap_or_else(|| {
+            REL_TEX_DIAG[7].fetch_add(1, Relaxed);
+            NONE_THERE
+        })
 }
 
 /// `LARP_FILLED_LEVELS` (on; `=0` or `=off` disables it): a placed texture
@@ -2891,6 +2934,8 @@ pub(crate) fn linger_over(handle: u64) -> bool {
             && !(FREED_COUNT.load(Relaxed) > 0 && freed().contains_key(&handle))
     })
 }
+
+
 
 /// A making of the slot at `handle` off a bind found its record as the slot
 /// was made (`crate::descriptor::host` `HostHeap::mirror`): the title wrote
@@ -4988,13 +5033,30 @@ mod at {
 use at::*;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+/// Always-on release-safe texture fault/null diagnostics:
+/// `[refused, no_entry, other_desc, creation_null, not_detiled, missing_reads, nulled, none_there]`.
+static REL_TEX_DIAG: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+pub(crate) fn take_release_diag() -> [u64; 8] {
+    std::array::from_fn(|i| REL_TEX_DIAG[i].swap(0, Relaxed))
+}
 
 #[inline]
 fn add(i: usize, n: u64) {
+    match i {
+        REFUSED => { REL_TEX_DIAG[0].fetch_add(n, Relaxed); }
+        NO_TEXTURE_NONE => { REL_TEX_DIAG[1].fetch_add(n, Relaxed); }
+        NO_TEXTURE_OTHER => { REL_TEX_DIAG[2].fetch_add(n, Relaxed); }
+        CREATION_NULL => { REL_TEX_DIAG[3].fetch_add(n, Relaxed); }
+        NOT_DETILED => { REL_TEX_DIAG[4].fetch_add(n, Relaxed); }
+        MISSING_READS => { REL_TEX_DIAG[5].fetch_add(n, Relaxed); }
+        NULLED => { REL_TEX_DIAG[6].fetch_add(n, Relaxed); }
+        _ => {}
+    }
     #[cfg(feature = "diagnostics")]
     FRAME[i].fetch_add(n, Relaxed);
     #[cfg(not(feature = "diagnostics"))]
-    let _ = (i, n, &FRAME);
+    let _ = &FRAME;
 }
 
 /// A slot showing a released texture was made null (`Host::texture_send`).

@@ -627,8 +627,18 @@ fn tex_sub_name(sub: u8) -> &'static str {
 /// `Pool::Copies` size/padding histogram, and shader-visible descriptor heap count.
 fn audit_line() {
     let mb = |b: u64| b >> 20;
-    let (pieces_n, pieces_live_b) = crate::pieces::audit_live().unwrap_or((0, 0));
+    let pieces_audit = crate::pieces::audit_live();
     let geom_held_b = crate::sparse::held_bytes(crate::sparse::Class::Geometry);
+    let geom_str = match pieces_audit {
+        Some((pieces_n, pieces_live_b)) => format!(
+            "pieces={} live={}MB sparse_held={}MB waste={}MB",
+            pieces_n,
+            mb(pieces_live_b),
+            mb(geom_held_b),
+            mb(geom_held_b.saturating_sub(pieces_live_b)),
+        ),
+        None => format!("pieces=busy live=?MB sparse_held={}MB", mb(geom_held_b)),
+    };
     let rt_pos_b = crate::sparse::held_bytes(crate::sparse::Class::Positions);
     let rt_str_b = crate::sparse::held_bytes(crate::sparse::Class::Structures);
     let (view_heaps_n, view_heaps_b) = crate::descriptor::host::view_heap_audit();
@@ -714,12 +724,9 @@ fn audit_line() {
         .collect::<Vec<_>>()
         .join(", ");
 
+    let live_res_tex = crate::resource::live_texture_resource_count();
     tracing::info!(
-        "vram_audit: geom[pieces={} live={}MB sparse_held={}MB waste={}MB] rt_sparse[pos={}MB(live={}MB+arr={}MB) struct={}MB slabs=stg:{}/{}MB,cmp:{}/{}MB] deferred_tex[n={} est={}MB bar={}] heaps_free=[{heaps_free_str}] card_pool=[{cp_n}x4MB({}MB/{}MB_used)] twins=[{twins_str}] view_heaps[n={} vram={}MB] copies_card[n={} req={}MB alloc={}MB pad={}MB | <=64K:{}({}MB) 64-256K:{}({}MB) 256K-1M:{}({}MB) >1M:{}({}MB) top12: {copies_top_str}] tex_committed[n={} top20: {}]",
-        pieces_n,
-        mb(pieces_live_b),
-        mb(geom_held_b),
-        mb(geom_held_b.saturating_sub(pieces_live_b)),
+        "vram_audit: geom[{geom_str}] rt_sparse[pos={}MB(live={}MB+arr={}MB) struct={}MB slabs=stg:{}/{}MB,cmp:{}/{}MB] deferred_tex[n={} est={}MB bar={}] heaps_free=[{heaps_free_str}] card_pool=[{cp_n}x4MB({}MB/{}MB_used)] twins=[{twins_str}] view_heaps[n={} vram={}MB] copies_card[n={} req={}MB alloc={}MB pad={}MB | <=64K:{}({}MB) 64-256K:{}({}MB) 256K-1M:{}({}MB) >1M:{}({}MB) top12: {copies_top_str}] tex_committed[n={} live_res={} top20: {}]",
         mb(rt_pos_b),
         mb(rt_pos_copy_b),
         mb(rt_pos_arr_b),
@@ -744,6 +751,7 @@ fn audit_line() {
         copy_hist[2].0, mb(copy_hist[2].1),
         copy_hist[3].0, mb(copy_hist[3].1),
         tex_count,
+        live_res_tex,
         top_str,
     );
 }

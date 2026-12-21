@@ -262,7 +262,10 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         ours.Format = format;
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
-        let count = if crate::framewarp::wanted() { 6 } else { 4 };
+        let count = hudless_pool_count(
+            crate::framewarp::wanted(),
+            crate::dlssfg::skodar_asked() && crate::skodar::ready(),
+        );
         let textures = (0..count)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
             .collect::<Option<Vec<_>>>()?;
@@ -349,6 +352,20 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     first.map(|c| c.texture)
 }
 
+/// Capture ring size for `HUD_TEXTURES`: 8 slots when Skodar directly retains
+/// tagged captures across async presents (`SKODAR_KEEP = 6` plus up to 2
+/// in-flight recording/submitted frames), 6 for Frame Warp, else 4.
+#[inline]
+fn hudless_pool_count(framewarp: bool, skodar: bool) -> usize {
+    if skodar {
+        8
+    } else if framewarp {
+        6
+    } else {
+        4
+    }
+}
+
 #[inline]
 fn hudless_needed(
     off: bool,
@@ -365,7 +382,7 @@ fn hudless_needed(
 
 #[cfg(test)]
 mod tests {
-    use super::hudless_needed;
+    use super::{hudless_needed, hudless_pool_count};
 
     #[test]
     fn hudless_needed_enables_capture_for_skodar_first_frame_and_respects_off() {
@@ -379,5 +396,8 @@ mod tests {
         assert!(hudless_needed(false, 0, false, false, 0, true));
         // Explicit LARP_FG_HUDLESS=0 override always disables capture.
         assert!(!hudless_needed(true, 2, true, true, 2, true));
+        assert_eq!(hudless_pool_count(false, false), 4);
+        assert_eq!(hudless_pool_count(true, false), 6);
+        assert_eq!(hudless_pool_count(false, true), 8);
     }
 }

@@ -129,8 +129,9 @@ const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
 /// Pieces up to this size are packed into dedicated `Bucket::Small` sparse
-/// buffers so tiny persistent headers never pin 512 KiB chunks of large meshes.
-const SMALL_PIECE: u64 = 4 << 10;
+/// buffers so small headers/tables (4–16 KiB) never pin 128–512 KiB chunks of
+/// large streamed meshes.
+const SMALL_PIECE: u64 = 16 << 10;
 
 /// Lifetime/size segregation bucket for large sparse geometry buffers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,7 +161,7 @@ fn bucket_for(kind: Kind, plen: u64) -> Bucket {
 /// chunks (`512 KiB` / `1 MiB`) drastically reduce internal hole pinning in
 /// `Pool::Geometry` while packing evenly into `4 MiB` `Kind::CardTiles` heaps.
 const CHUNK: u64 = 4 << 20;
-pub(crate) const TINY_CARD_CHUNK: u64 = 256 << 10;
+pub(crate) const TINY_CARD_CHUNK: u64 = 128 << 10;
 pub(crate) const SMALL_CARD_CHUNK: u64 = 512 << 10;
 /// Streaming arena locality band (`4 MiB`) for co-locating `LargePlaced` meshes
 /// loaded from the same packfile/sector so they free whole sparse chunks together.
@@ -199,9 +200,23 @@ pub(crate) fn sparse_chunk() -> u64 {
     })
 }
 /// Upload memory is cut from buffers of this size; a request over
-/// [`OWN_UPLOAD`] gets a buffer of its own.
+/// [`own_upload_bytes`] gets a buffer of its own. On `< 7 GiB` ReBAR GPUs,
+/// `8 MiB` fits inside `16 MiB` `Kind::Upload` heaps instead of bypassing to
+/// committed `32 MiB` VRAM buffers.
 const UPLOAD: u64 = 32 << 20;
+const TINY_CARD_UPLOAD: u64 = 8 << 20;
 const OWN_UPLOAD: u64 = 8 << 20;
+const TINY_CARD_OWN_UPLOAD: u64 = 4 << 20;
+
+#[inline]
+fn upload_arena_bytes() -> u64 {
+    if crate::heaps::tiny_card(crate::heaps::dedicated()) { TINY_CARD_UPLOAD } else { UPLOAD }
+}
+
+#[inline]
+fn own_upload_bytes() -> u64 {
+    if crate::heaps::tiny_card(crate::heaps::dedicated()) { TINY_CARD_OWN_UPLOAD } else { OWN_UPLOAD }
+}
 /// The most upload bytes that wait for a submission before a making waits.
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
@@ -700,7 +715,7 @@ impl State {
     /// used any more (the made buffer, or the one it replaced) is handed
     /// back, to be let go after the lock.
     fn cut(&mut self, len: u64, made: Option<Made>) -> Result<(Cut, Option<Made>), Want> {
-        if len > OWN_UPLOAD {
+        if len > own_upload_bytes() {
             return match made {
                 Some(Made::Own(upload)) => {
                     let data = upload.data();
@@ -710,7 +725,8 @@ impl State {
             };
         }
         let len16 = len.next_multiple_of(16);
-        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > UPLOAD) {
+        let cap = upload_arena_bytes();
+        let spare = if self.upload.as_ref().is_none_or(|a| a.used + len16 > cap) {
             match made {
                 Some(Made::Upload(a)) => self.upload.replace(a).map(Made::Upload),
                 _ => return Err(Want::Upload),
@@ -721,7 +737,7 @@ impl State {
         let a = self.upload.as_mut().ok_or(Want::Upload)?;
         let at = a.used;
         a.used += len16;
-        // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
+        // SAFETY: inside the upload buffer's mapping (`cap` bytes).
         Ok(((a.upload.clone(), at, unsafe { a.upload.data().add(at as usize) }), spare))
     }
 }
@@ -756,7 +772,7 @@ fn make_upload(want: Want) -> Option<Made> {
             let upload = crate::host::take_pooled_upload_arc(
                 host,
                 crate::hostmem::Pool::Upload,
-                UPLOAD,
+                upload_arena_bytes(),
                 "the pieces' upload memory",
             )?;
             Made::Upload(Upload { upload, used: 0 })
@@ -772,6 +788,25 @@ fn make_upload(want: Want) -> Option<Made> {
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
 /// let go after the lock).
+/// Drops the standing pieces upload arena when idle (`Arc::strong_count == 1`)
+/// while VRAM is over target.
+pub(crate) fn trim_idle_upload() {
+    if !crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        return;
+    }
+    let released = match STATE.try_lock() {
+        Ok(mut g) => g.as_mut().and_then(|s| {
+            s.upload
+                .as_ref()
+                .is_some_and(|a| Arc::strong_count(&a.upload) == 1)
+                .then(|| s.upload.take())
+                .flatten()
+        }),
+        Err(_) => None,
+    };
+    drop(released);
+}
+
 fn upload(len: u64) -> Option<Cut> {
     let want = {
         let mut g = state();
@@ -1654,16 +1689,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = copies_queue().bytes;
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \

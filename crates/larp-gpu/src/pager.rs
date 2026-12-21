@@ -246,6 +246,67 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 const AUTO_FLOOR: u64 = 2880 << 20;
+/// 6 GB (`5..7 GiB`) unified auto stream floor when `LARP_PAGER_CPU_OFF_BUDGET=0`:
+/// 2,720 MiB avoids the 1M/min refusal knee seen at 2,624 MiB unified when
+/// `Kind::Cpu` climbs to ~900 MiB.
+const AUTO_FLOOR_TINY_6G: u64 = 2720 << 20;
+/// `< 7 GiB` GPU-only stream pool bounds when `CPU_OFF_BUDGET` decouples
+/// `Kind::Cpu` virtual chunks (pure PC system RAM) from `g_mem_stream_pool_used`:
+/// - `< 5 GiB` (4 GB): `process_budget * 7 / 16` clamped `1,280..1,536 MiB` (`1,473 MiB` @ 3,367 MB)
+/// - `5..7 GiB` (6 GB): `process_budget * 3 / 8` clamped `1,792..1,984 MiB` (`1,932 MiB` @ 5,152 MB)
+const GPU_ONLY_POOL_4G_MIN: u64 = 1280 << 20;
+const GPU_ONLY_POOL_4G_MAX: u64 = 1536 << 20;
+const GPU_ONLY_POOL_6G_MIN: u64 = 1792 << 20;
+const GPU_ONLY_POOL_6G_MAX: u64 = 1984 << 20;
+const CPU_STREAM_CAP_MIN: u64 = 1536 << 20;
+const CPU_STREAM_CAP_MAX: u64 = 2048 << 20;
+const CPU_OFF_UNIFIED_BIAS: u64 = 900 << 20;
+
+/// True when `Kind::Cpu` virtual chunks are tracked against `CPU_STREAM_CAP`
+/// in PC RAM instead of `g_mem_stream_pool_used` (opt-in via
+/// `LARP_PAGER_CPU_OFF_BUDGET=1`; default OFF after 6 GB Series X testing
+/// showed `+178 MB` med VRAM, `3.19M/min` refusals, and `+28 ms` frametime
+/// regression with GPU-only `1,932 MiB` pooling).
+static CPU_OFF_BUDGET: AtomicBool = AtomicBool::new(false);
+static CPU_STREAM_CAP: AtomicU64 = AtomicU64::new(0);
+
+fn parse_cpu_off_budget(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+fn cpu_off_budget_for(env_override: Option<bool>, asked: u64, _physical: u64) -> bool {
+    asked == 0 && env_override.unwrap_or(false)
+}
+
+fn gpu_only_stream_budget(process_budget: u64, physical: u64) -> u64 {
+    if process_budget == 0 {
+        return 0;
+    }
+    if crate::heaps::ultra_tight_card(physical) {
+        ((process_budget * 7 / 16).clamp(GPU_ONLY_POOL_4G_MIN, GPU_ONLY_POOL_4G_MAX)) & !0xFFFF
+    } else {
+        ((process_budget * 3 / 8).clamp(GPU_ONLY_POOL_6G_MIN, GPU_ONLY_POOL_6G_MAX)) & !0xFFFF
+    }
+}
+
+fn cpu_stream_cap_for(own: u64, gpu_pool: u64) -> u64 {
+    (own.saturating_sub(gpu_pool).clamp(CPU_STREAM_CAP_MIN, CPU_STREAM_CAP_MAX)) & !0xFFFF
+}
+
+fn category_budget_for_cpu_off(index: usize, category: u64, gpu_pool: u64, own: u64) -> u64 {
+    let unified_equiv = gpu_pool.saturating_add(CPU_OFF_UNIFIED_BIAS).min(own);
+    let base = scaled_category_budget_for(index, category, unified_equiv, own);
+    if index == 0 {
+        let gpu_cap = (gpu_pool * 7 / 16) & !0xFFFF;
+        base.min(gpu_cap)
+    } else {
+        base
+    }
+}
 
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
@@ -257,7 +318,7 @@ const AUTO_FLOOR: u64 = 2880 << 20;
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
-/// targeting a 2880 MiB floor, capped at half the process budget.
+/// targeting a 2880 MiB floor (2,720 MiB on 6 GB, 60% / ~2,020 MiB on 4 GB).
 /// [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
@@ -266,7 +327,12 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if process_budget == 0 || !crate::heaps::low_end(physical) {
         return 0;
     }
-    let floor = AUTO_FLOOR.min(process_budget * 3 / 5);
+    let cap_floor = if crate::heaps::tiny_card(physical) && !crate::heaps::ultra_tight_card(physical) {
+        AUTO_FLOOR_TINY_6G
+    } else {
+        AUTO_FLOOR
+    };
+    let floor = cap_floor.min(process_budget * 3 / 5);
     (process_budget.min(physical) / 3).max(floor) & !0xFFFF
 }
 
@@ -468,7 +534,16 @@ fn lower_budget() {
             }
         }
     }
-    let asked = auto_stream_budget(asked, process, physical);
+    let cpu_off = cpu_off_budget_for(
+        parse_cpu_off_budget(std::env::var("LARP_PAGER_CPU_OFF_BUDGET").ok().as_deref()),
+        asked,
+        physical,
+    );
+    let asked = if cpu_off {
+        if asked != 0 { asked } else { gpu_only_stream_budget(process, physical) }
+    } else {
+        auto_stream_budget(asked, process, physical)
+    };
     if asked == 0 {
         return;
     }
@@ -492,7 +567,11 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = scaled_category_budget_for(i, c[0], asked, own);
+            c[1] = if cpu_off {
+                category_budget_for_cpu_off(i, c[0], asked, own)
+            } else {
+                scaled_category_budget_for(i, c[0], asked, own)
+            };
             at.write_volatile(c[1]);
         }
     }
@@ -501,15 +580,31 @@ fn lower_budget() {
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        asked >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if cpu_off {
+        let cpu_cap = cpu_stream_cap_for(own, asked);
+        CPU_OFF_BUDGET.store(true, Relaxed);
+        CPU_STREAM_CAP.store(cpu_cap, Relaxed);
+        let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+        tracing::info!(
+            "streamed memory: GPU-only pool budget lowered from {} MB to {} MB ({}, cpu_off=1, cpu_cap={} MB in system RAM), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            cpu_cap >> 20,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -521,6 +616,8 @@ pub fn open(base: usize, len: usize) {
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     LIVE_CPU_BYTES.store(0, Relaxed);
     LIVE_GPU_BYTES.store(0, Relaxed);
+    CPU_OFF_BUDGET.store(false, Relaxed);
+    CPU_STREAM_CAP.store(0, Relaxed);
     *state() = Some(State::new(base, pages));
     lower_budget();
     tracing::debug!(
@@ -1205,12 +1302,23 @@ impl State {
             }
         }
         let asked = u64::from(n) * SLOT as u64;
-        // At or past it: a budget stepping back from a loan stands at the
-        // use, never under it ([`repaid`]), but no small page may take the
-        // use past it.
-        if t.used() >= t.budget() && !t.lend(PAGE as u64) {
-            refuse(REFUSED_BUDGET, asked);
-            return None;
+        let cpu_off = CPU_OFF_BUDGET.load(Relaxed);
+        if !cpu_off || gpu {
+            // At or past it: a budget stepping back from a loan stands at the
+            // use, never under it ([`repaid`]), but no small page may take the
+            // use past it.
+            if t.used() >= t.budget() && !t.lend(PAGE as u64) {
+                REFUSED_SMALL_BUDGET.fetch_add(1, Relaxed);
+                refuse(REFUSED_BUDGET, asked);
+                return None;
+            }
+        } else {
+            let cpu_cap = CPU_STREAM_CAP.load(Relaxed);
+            if cpu_cap > 0 && LIVE_CPU_BYTES.load(Relaxed).saturating_add(PAGE as u64) > cpu_cap {
+                REFUSED_SMALL_BUDGET.fetch_add(1, Relaxed);
+                refuse(REFUSED_BUDGET, asked);
+                return None;
+            }
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
@@ -1222,7 +1330,9 @@ impl State {
             refuse(REFUSED_ROOM, asked);
             return None;
         }
-        t.set_used(t.used() + PAGE as u64);
+        if !cpu_off || gpu {
+            t.set_used(t.used() + PAGE as u64);
+        }
         self.counted += PAGE as u64;
         add_live_class(gpu, PAGE as u64);
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -1285,7 +1395,9 @@ impl State {
         self.index(page, self.small[&page], false);
         self.small.remove(&page);
         self.give(page, 0, 1);
-        t.set_used(t.used().wrapping_sub(PAGE as u64));
+        if !CPU_OFF_BUDGET.load(Relaxed) || s.gpu {
+            t.set_used(t.used().wrapping_sub(PAGE as u64));
+        }
         self.counted = self.counted.saturating_sub(PAGE as u64);
         sub_live_class(s.gpu, PAGE as u64);
         add(SMALL_EMPTIED, 1);
@@ -1642,26 +1754,42 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Option<RefusalKind> {
     let count = virtuals + physicals;
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
+    let cpu_off = CPU_OFF_BUDGET.load(Relaxed);
     // The title's estimate before any hand-out: blocks by their 64 KiB, the
     // slots of the small chunks (4 KiB each, summed in 32 bits) by the 64
     // KiB pages they would fill together.
-    let (mut slots, mut blocks) = (0u32, 0u64);
+    let (mut cpu_slots, mut cpu_blocks) = (0u32, 0u64);
+    let (mut gpu_slots, mut gpu_blocks) = (0u32, 0u64);
     for i in 0..count {
         let s = size(i);
-        if s.wrapping_add(4095) < 0x10000 {
-            slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        let (slots, blocks) = if !cpu_off || i >= virtuals {
+            (&mut gpu_slots, &mut gpu_blocks)
         } else {
-            blocks = blocks.wrapping_add(round64k(s));
+            (&mut cpu_slots, &mut cpu_blocks)
+        };
+        if s.wrapping_add(4095) < 0x10000 {
+            *slots = slots.wrapping_add((s.wrapping_add(4095) & 0xF000) as u32);
+        } else {
+            *blocks = blocks.wrapping_add(round64k(s));
         }
     }
-    let total = blocks.wrapping_add(u64::from(slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let gpu_total = gpu_blocks.wrapping_add(u64::from(gpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
+    let cpu_total = cpu_blocks.wrapping_add(u64::from(cpu_slots.wrapping_add(0xFFFF) & 0xFFFF_0000));
     t.settle();
+    if cpu_off && cpu_total > 0 {
+        let cpu_cap = CPU_STREAM_CAP.load(Relaxed);
+        if cpu_cap > 0 && LIVE_CPU_BYTES.load(Relaxed).saturating_add(cpu_total) > cpu_cap {
+            t.starve();
+            refuse(REFUSED_BUDGET, cpu_total);
+            return Some(RefusalKind::Budget);
+        }
+    }
     // As the budget stands before any loan of this map's (for the map, or
     // for a new small page of it): a map refused after them takes them back.
     let before = t.loans();
-    if t.used().wrapping_add(total) > t.budget() && !t.lend(total) {
+    if (!cpu_off || gpu_total > 0) && t.used().wrapping_add(gpu_total) > t.budget() && !t.lend(gpu_total) {
         t.starve();
-        refuse(REFUSED_BUDGET, total);
+        refuse(REFUSED_BUDGET, gpu_total);
         return Some(RefusalKind::Budget);
     }
     let mut g = state();
@@ -1711,7 +1839,9 @@ unsafe fn alloc_map_locked(t: &Locked, map: *mut u8) -> Option<RefusalKind> {
         let s = size(i);
         let gpu = i >= virtuals;
         if s >= BIG {
-            t.set_used(t.used().wrapping_add(round64k(s)));
+            if !cpu_off || gpu {
+                t.set_used(t.used().wrapping_add(round64k(s)));
+            }
             add(if gpu { BLOCKS_GPU } else { BLOCKS_CPU }, 1);
         } else {
             add(if gpu { SLOTS_GPU } else { SLOTS_CPU }, 1);
@@ -1749,7 +1879,9 @@ pub unsafe fn free_map(map: *mut u8) {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
     };
+    let cpu_off = CPU_OFF_BUDGET.load(Relaxed);
     let used_before = t.used();
+    let cpu_before = LIVE_CPU_BYTES.load(Relaxed);
     let mut freed_slots = FreedSlots::default();
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
@@ -1779,13 +1911,15 @@ pub unsafe fn free_map(map: *mut u8) {
         if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
-        t.set_used(t.used().wrapping_sub(bytes));
+        if !cpu_off || gpu {
+            t.set_used(t.used().wrapping_sub(bytes));
+        }
         add(if gpu { FREED_GPU } else { FREED_CPU }, 1);
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
     }
-    let freed_budget = t.used() < used_before;
+    let freed_budget = t.used() < used_before || (cpu_off && LIVE_CPU_BYTES.load(Relaxed) < cpu_before);
     t.settle();
     drop(g);
     let settled = t.1.replace(false);
@@ -2036,6 +2170,7 @@ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
 static REFUSALS_HELD: AtomicBool = AtomicBool::new(false);
+static REFUSED_SMALL_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// The title's streamed pool's use and budget, in bytes.
 fn title_use() -> (u64, u64) {
@@ -2077,11 +2212,25 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = BUDGET_FROM.load(Relaxed);
         let words = budget_from(from);
+        let cpu_off = CPU_OFF_BUDGET.load(Relaxed);
+        let cpu = LIVE_CPU_BYTES.load(Relaxed);
+        let gpu = LIVE_GPU_BYTES.load(Relaxed);
+        let other = if cpu_off {
+            used.saturating_sub(gpu)
+        } else {
+            used.saturating_sub(cpu.saturating_add(gpu))
+        };
+        let small_ref = REFUSED_SMALL_BUDGET.swap(0, Relaxed);
+        let map_ref = r.budget.saturating_sub(small_ref);
         tracing::info!(
-            "{} [cpu={:.1}MB gpu={:.1}MB]",
+            "{} [cpu={:.1}MB gpu={:.1}MB other={:.1}MB cpu_off={} map_ref={} small_ref={}]",
             refusals_line(r, since, used, budget, words),
-            mb(LIVE_CPU_BYTES.load(Relaxed)),
-            mb(LIVE_GPU_BYTES.load(Relaxed)),
+            mb(cpu),
+            mb(gpu),
+            mb(other),
+            usize::from(cpu_off),
+            map_ref,
+            small_ref,
         );
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
@@ -2154,7 +2303,7 @@ mod tests {
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5 << 30, 6 << 30), AUTO_FLOOR_TINY_6G);
         assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4 << 30) * 3 / 5) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, (4 << 30) + 1, 6 << 30), (((4 << 30) + 1) * 3 / 5) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
@@ -2169,6 +2318,79 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 0);
         assert_eq!(auto_stream_budget(0, 9 << 30, 9 << 30), 3 << 30);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+        // Unified fallback: 6 GB uses 2,720 MiB floor; 4 GB keeps 60% (~2,020 MiB).
+        assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G);
+        assert_eq!(auto_stream_budget(0, 3367 * MIB, 4 << 30), ((3367 * MIB) * 3 / 5) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, 7100 * MIB, 8 << 30), AUTO_FLOOR);
+
+        // CPU_OFF_BUDGET is opt-in (default OFF) and never overrides an explicit --stream-budget.
+        assert!(!cpu_off_budget_for(None, 0, 4 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 6 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 8 << 30));
+        assert!(!cpu_off_budget_for(Some(true), 2000 * MIB, 4 << 30));
+        assert!(!cpu_off_budget_for(Some(false), 0, 4 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 4 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 8 << 30));
+        // Opt-in 4 GB (3,367 MiB DXGI budget): 1,473 MiB GPU-only pool + 2,048 MiB CPU RAM cap.
+        let gpu_pool_4g = gpu_only_stream_budget(3367 * MIB, 3962 * MIB);
+        assert_eq!(gpu_pool_4g, ((3367 * MIB * 7 / 16) & !0xFFFF));
+        assert_eq!(cpu_stream_cap_for(3977 * MIB, gpu_pool_4g), 2048 * MIB);
+        let cat0_4g = category_budget_for_cpu_off(0, 1029 * MIB, gpu_pool_4g, 3977 * MIB);
+        assert!(cat0_4g >= 600 * MIB && cat0_4g <= ((gpu_pool_4g * 7 / 16) & !0xFFFF));
+        // Opt-in 6 GB (5,152 MiB DXGI budget): 1,932 MiB GPU-only pool + 2,048 MiB CPU RAM cap.
+        let gpu_pool_6g = gpu_only_stream_budget(5152 * MIB, 5920 * MIB);
+        assert_eq!(gpu_pool_6g, 1932 * MIB);
+        assert_eq!(cpu_stream_cap_for(6236 * MIB, gpu_pool_6g), 2048 * MIB);
+        let cat0_6g = category_budget_for_cpu_off(0, 1855 * MIB, gpu_pool_6g, 6236 * MIB);
+        assert!(cat0_6g >= 800 * MIB && cat0_6g <= ((gpu_pool_6g * 7 / 16) & !0xFFFF));
+    }
+
+    #[test]
+    fn cpu_off_budget_tracks_virtual_chunks_in_cpu_cap_and_keeps_pool_used_gpu_only() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let _serial = title_of_statics(0, 2 * MIB);
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "the test's arena was reserved");
+        *state() = Some(State::new(base, 8));
+        CPU_OFF_BUDGET.store(true, Relaxed);
+        CPU_STREAM_CAP.store(256 * 1024, Relaxed);
+
+        // 1 virtual (CPU) block (128 KiB) + 1 virtual small chunk (8 KiB) + 1 physical (GPU) block (128 KiB).
+        let mut map = vec![0u8; 16 + 24 * 3];
+        map[0] = 2; // virtuals (CPU)
+        map[1] = 1; // physicals (GPU)
+        map[16 + 16..16 + 24].copy_from_slice(&(128u64 << 10).to_le_bytes());
+        map[16 + 24 + 16..16 + 24 + 24].copy_from_slice(&(8u64 << 10).to_le_bytes());
+        map[16 + 48 + 16..16 + 48 + 24].copy_from_slice(&(128u64 << 10).to_le_bytes());
+
+        // SAFETY: map header and 3 chunks are initialized.
+        assert!(unsafe { alloc_map(map.as_mut_ptr()) });
+        // Only the 128 KiB GPU chunk was charged to g_mem_stream_pool_used.
+        assert_eq!(title_use().0, 128 << 10);
+        // CPU live bytes = 128 KiB block + 64 KiB small page = 192 KiB.
+        assert_eq!(LIVE_CPU_BYTES.load(Relaxed), 192 << 10);
+        assert_eq!(LIVE_GPU_BYTES.load(Relaxed), 128 << 10);
+
+        // A second 128 KiB virtual-only map would exceed CPU_STREAM_CAP (192 + 128 > 256 KiB) and is refused
+        // without touching g_mem_stream_pool_used.
+        let mut cpu_only = vec![0u8; 16 + 24];
+        cpu_only[0] = 1;
+        cpu_only[1] = 0;
+        cpu_only[16 + 16..16 + 24].copy_from_slice(&(128u64 << 10).to_le_bytes());
+        assert!(!unsafe { alloc_map_with_backoff(cpu_only.as_mut_ptr(), |_, _| {}) });
+        assert_eq!(title_use().0, 128 << 10);
+        assert_eq!(LIVE_CPU_BYTES.load(Relaxed), 192 << 10);
+
+        // Freeing the first map restores both counters cleanly to 0.
+        unsafe { free_map(map.as_mut_ptr()) };
+        assert_eq!(title_use().0, 0);
+        assert_eq!(LIVE_CPU_BYTES.load(Relaxed), 0);
+        assert_eq!(LIVE_GPU_BYTES.load(Relaxed), 0);
+
+        *state() = None;
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        CPU_OFF_BUDGET.store(false, Relaxed);
+        CPU_STREAM_CAP.store(0, Relaxed);
     }
 
     #[test]
@@ -2184,10 +2406,15 @@ mod tests {
         assert_eq!(scaled_category_budget_for(4, 100 << 20, 2880 << 20, 6236 << 20), 100 << 20);
         assert_eq!(scaled_category_budget_for(6, 8 << 20, 2880 << 20, 6236 << 20), 8 << 20);
         assert_eq!(scaled_category_budget_for(8, 1 << 20, 2880 << 20, 6236 << 20), 1 << 20);
-        // Texture/VRAM-scaled categories (0, 1, 2, 5, 7) continue scaling proportionally.
+        // Non-invariant categories (including cat[0] streamed textures) scale proportionally
+        // so the title's fit loop (sub_143E439F0) thins mips before hitting alloc_map refusals.
         assert_eq!(
-            scaled_category_budget_for(0, 1855 << 20, 2880 << 20, 6236 << 20),
-            scaled_category_budget(1855 << 20, 2880 << 20, 6236 << 20)
+            scaled_category_budget_for(0, 1855 << 20, 2720 << 20, 6236 << 20),
+            scaled_category_budget(1855 << 20, 2720 << 20, 6236 << 20)
+        );
+        assert_eq!(
+            scaled_category_budget_for(1, 246 << 20, 2720 << 20, 6236 << 20),
+            scaled_category_budget(246 << 20, 2720 << 20, 6236 << 20)
         );
         assert_eq!(parse_refusal_sleep_ms(None), None);
         assert_eq!(parse_refusal_sleep_ms(Some("0")), Some(0));
@@ -2558,6 +2785,10 @@ mod tests {
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         PAUSE_ACTIVE.store(false, Relaxed);
+        CPU_OFF_BUDGET.store(false, Relaxed);
+        CPU_STREAM_CAP.store(0, Relaxed);
+        LIVE_CPU_BYTES.store(0, Relaxed);
+        LIVE_GPU_BYTES.store(0, Relaxed);
         unarm_lend();
         unarm_chunk();
         crate::cardmem::set_room(Some(4096 * MIB));

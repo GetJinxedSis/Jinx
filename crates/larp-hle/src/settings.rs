@@ -100,6 +100,14 @@ impl Opt {
             {
                 When::Start("Intel XeSS FG wraps the DXGI swap chain at startup")
             }
+            When::Now
+                if self.def.target == Target::FrameGeneration
+                    && larp_gpu::xefg::selected()
+                    && !larp_gpu::xefg::presents()
+                    && self.wanted.is_some_and(|i| self.def.choices[i].value >= 1.0) =>
+            {
+                When::Start("Intel XeSS FG wraps the DXGI swap chain at startup")
+            }
             w => w,
         }
     }

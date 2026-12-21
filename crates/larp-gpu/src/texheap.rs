@@ -385,15 +385,14 @@ impl IdleReserve {
 }
 
 /// Gradually returns excess idle empty texture heaps (at most one block per
-/// second after 5 s of streaming quiet) while preserving `spare_least()`.
-pub(crate) fn trim_reserve(limit: u64, empty: u64, room: Option<u64>) {
+/// second after 5 s of streaming quiet) while preserving `floor`.
+pub(crate) fn trim_reserve(limit: u64, empty: u64, room: Option<u64>, floor: u64) {
     static STATE: std::sync::LazyLock<std::sync::Mutex<IdleReserve>> = std::sync::LazyLock::new(Default::default);
     let Some(room) = room else {
         return keep_empty(limit);
     };
     let now = std::time::Instant::now();
     let block = block();
-    let floor = crate::cardmem::spare_least();
     let mut state = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let eligible = state.sample(now, empty, room, block, floor);
     // Under target pressure (`room == 0`, i.e. `used >= target()`), do not hold

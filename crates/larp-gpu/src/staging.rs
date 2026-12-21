@@ -29,11 +29,24 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::host;
 
-/// Bytes of an upload arena.
+/// Bytes of an upload arena (`4 MiB` on `< 7 GiB` ReBAR GPUs so it packs into
+/// `16 MiB` `Kind::Upload` heaps instead of bypassing to committed `16 MiB` VRAM).
 const ARENA: u64 = 16 << 20;
+const TINY_CARD_ARENA: u64 = 4 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
+const TINY_CARD_ARENA_PIECE_MOST: u64 = 2 << 20;
 const IDLE_MS: u64 = 5_000;
+
+#[inline]
+fn arena_bytes() -> u64 {
+    if crate::heaps::tiny_card(crate::heaps::dedicated()) { TINY_CARD_ARENA } else { ARENA }
+}
+
+#[inline]
+fn arena_piece_most() -> u64 {
+    if crate::heaps::tiny_card(crate::heaps::dedicated()) { TINY_CARD_ARENA_PIECE_MOST } else { ARENA_PIECE_MOST }
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -51,6 +64,7 @@ pub(crate) struct Piece {
 struct Arena {
     buffer: ID3D12Resource,
     data: *mut u8,
+    cap: u64,
     /// Bytes cut since it was last (re)started.
     used: u64,
     usage: Usage,
@@ -107,7 +121,7 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        if len > arena_piece_most() {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -141,10 +155,10 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > arena_piece_most() || len > made.len {
             return Err(made);
         }
-        let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
+        let arena = Some(Arena { buffer: made.buffer, data: made.data, cap: made.len, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
             self.arenas.push(arena);
@@ -173,7 +187,10 @@ impl Staging {
     }
 
     fn has_room(&self, piece: u64) -> bool {
-        self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
+        self.current.is_some_and(|i| {
+            let a = self.arenas[i].as_ref().unwrap();
+            a.used + piece <= a.cap
+        })
     }
 
     /// A piece of `piece` bytes (on 16) from the current arena, which has
@@ -244,7 +261,7 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = if self.own { self.len } else { arena_bytes() };
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;

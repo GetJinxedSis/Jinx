@@ -315,6 +315,13 @@ pub fn skodar_asked() -> bool {
     ASKED_GENERATOR.load(Relaxed) == Generator::Skodar as u32 + 1 && !framewarp::wanted()
 }
 
+/// True when the requested frame generator is Auto (`0`) or NVIDIA DLSS (`1`).
+/// Prevents `LARP_FG_BACKEND=streamline` from hijacking explicit non-DLSS generators
+/// (`fsr`, `mvfg`, `ditto`).
+pub fn wants_dlss_or_auto() -> bool {
+    matches!(ASKED_GENERATOR.load(Relaxed), 0 | 1)
+}
+
 pub(crate) const SKODAR_BUFFERS: u32 = 3;
 
 /// For the settings menu: how frame generation stands against what was
@@ -326,7 +333,7 @@ pub fn status() -> String {
             return "Intel XeSS FG swap chain active — paused (set Frame Generation to 2x–4x to resume live).".to_owned();
         }
         let cap_note = crate::xefg::capped().map(|(r, c)| {
-            format!(" (requested {r}x, capped to {c}x on non-Intel GPU)")
+            format!(" (requested {r}x, capped to {c}x by loaded libxess_fg.dll)")
         }).unwrap_or_default();
         return match crate::xefg::status() {
             Some((version, shown)) => {
@@ -982,7 +989,7 @@ const MAX_COPIES: usize = 4;
 /// dispatch writes inputs. Hold distinct pairs until both the recording and
 /// the pending Streamline presents have released them.
 static SKODAR_COPIES: Mutex<VecDeque<Arc<InputCopies>>> = Mutex::new(VecDeque::new());
-const MAX_SKODAR_COPIES: usize = 16;
+const MAX_SKODAR_COPIES: usize = 10;
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
@@ -3344,9 +3351,12 @@ fn queue_pictures(
 /// interface; and the textures it is drawn into, taken in turn (as the input
 /// copies: Streamline reads them after the present) with the size and format
 /// they were made for. (larp-dilih 1.2.3.)
-// Keep the submitted tags alive across the driver's asynchronous presents.
-const SKODAR_KEEP: usize = 8;
-type SkodarTags = (Arc<InputCopies>, Option<ID3D12Resource>);
+// Keep the submitted tags alive across the driver's asynchronous presents
+// (`SKODAR_KEPT` pops before `Present`, so 6 retains 5 prior presents plus the
+// current frame across backed-up async pacer queues). Paired with 8
+// `hudless::HUD_TEXTURES` slots so direct HUDLess tagging never recycles live tags.
+const SKODAR_KEEP: usize = 6;
+type SkodarTags = (Arc<InputCopies>, Option<Arc<ID3D12Resource>>);
 static SKODAR_KEPT: Mutex<VecDeque<Option<SkodarTags>>> = Mutex::new(VecDeque::new());
 static SKODAR_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SKODAR_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
@@ -3496,8 +3506,25 @@ fn present_skodar(
     let view = inputs.as_ref().and_then(|i| i.camera.as_ref().and_then(|camera| View::of(camera, i)));
     let camera = view.as_ref().map(|view| skodar_camera(view, earlier.as_ref().unwrap_or(view)));
     // The colour without the interface, only where frames are generated.
-    let hudless = if count > 0 && inputs.is_some() && camera.is_some() {
-        skodar_hudless(host, swap_chain, shown, over, hudless_copy.as_ref(), window, format)
+    // When `over` is empty and `hudless::presented()` already captured a texture
+    // matching `(window, format)`, tag it directly in `COPY_DEST` (`0x400`, as
+    // `slfg.rs` does) — avoiding the 9-texture `SKODAR_HUDLESS` RT pool (~72 MB)
+    // and an extra full-screen blit pass every frame.
+    let hudless: Option<(Arc<ID3D12Resource>, u32)> = if count > 0 && inputs.is_some() && camera.is_some() {
+        let direct = if over.is_empty() {
+            hudless_copy.as_ref().and_then(|copy| {
+                // SAFETY: `copy` is a live `ID3D12Resource` owned by `hudless::HUD_TEXTURES`.
+                let desc = unsafe { copy.GetDesc() };
+                ([desc.Width as u32, desc.Height] == window && desc.Format == format)
+                    .then(|| (copy.clone(), D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+            })
+        } else {
+            None
+        };
+        direct.or_else(|| {
+            skodar_hudless(host, swap_chain, shown, over, hudless_copy.as_ref(), window, format)
+                .map(|t| (Arc::new(t), PICTURE_REST.0 as u32))
+        })
     } else {
         None
     };
@@ -3514,7 +3541,7 @@ fn present_skodar(
         depth_inverted: i.depth_inverted,
         vectors_jittered: i.vectors_jittered,
         camera,
-        hudless: hudless.as_ref().map(|t| (t, PICTURE_REST.0 as u32)),
+        hudless: hudless.as_ref().map(|(t, state)| (t.as_ref(), *state)),
     });
     let on = crate::skodar::present(crate::reflex::presenting(), frame.as_ref(), window, SKODAR_BUFFERS, count);
     // The camera generated from, for the next frame; none after a frame not
@@ -3522,10 +3549,11 @@ fn present_skodar(
     *earlier = if on { view } else { None };
     drop(earlier);
     // What Streamline was given outlives its work on the card
-    // ([`SKODAR_KEPT`]).
+    // ([`SKODAR_KEPT`]). Holding the `Arc<ID3D12Resource>` keeps `hudless.rs`
+    // from recycling a directly-tagged capture texture until Streamline finishes.
     {
         let mut kept = held(&SKODAR_KEPT);
-        kept.push_back(inputs.as_ref().map(|i| (i.copies.clone(), hudless.clone())));
+        kept.push_back(inputs.as_ref().map(|i| (i.copies.clone(), hudless.as_ref().map(|(t, _)| t.clone()))));
         while kept.len() > SKODAR_KEEP {
             kept.pop_front();
         }

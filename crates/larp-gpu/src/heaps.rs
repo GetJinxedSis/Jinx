@@ -63,11 +63,25 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 const LOW_END: u64 = 10 << 30;
 const TINY_CARD: u64 = 7 << 30;
+const ULTRA_TIGHT_CARD: u64 = 5 << 30;
 const LOW_RAM: u64 = 16 << 30;
 const HEAP_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 pub(crate) fn low_end(dedicated: u64) -> bool {
     dedicated != 0 && dedicated < LOW_END
+}
+
+/// True on `< 7 GiB` GPUs (4 GB and 6 GB discrete GPUs).
+#[inline]
+pub(crate) fn tiny_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < TINY_CARD
+}
+
+/// True on `< 5 GiB` GPUs (4 GB cards such as RTX 3050 4 GB), leaving 6 GB
+/// reference budgets (`>= 5 GiB`) unchanged.
+#[inline]
+pub(crate) fn ultra_tight_card(dedicated: u64) -> bool {
+    dedicated != 0 && dedicated < ULTRA_TIGHT_CARD
 }
 
 /// Avoid initializing the host recursively if a buffer is made during setup.
@@ -108,13 +122,17 @@ fn heap_size(kind: Kind, dedicated: u64, small_pc: bool) -> u64 {
     match kind {
         Kind::Card if dedicated < TINY_CARD => 2 << 20,
         Kind::Card => 32 << 20,
-        Kind::CardTiles if dedicated < TINY_CARD => crate::pieces::TINY_CARD_CHUNK,
-        Kind::CardTiles => crate::pieces::SMALL_CARD_CHUNK,
+        // Pack fine 128 KiB (`< 7 GiB`) chunks into 512 KiB heaps (4 chunks per
+        // heap, fullest-first): cuts trapped mixed-lifetime geometry waste by 4x
+        // vs 2 MiB heaps (reclaiming ~150-240 MB on 4-6 GB GPUs) while keeping
+        // live WDDM heaps ~700-1,400 (well below the ~5,800 WDDM stall cliff).
+        Kind::CardTiles if dedicated < TINY_CARD => 512 << 10,
+        Kind::CardTiles => 4 << 20,
         Kind::CardSlabs if dedicated < TINY_CARD => 2 << 20,
         Kind::CardCompactSlabs if dedicated < TINY_CARD => crate::rt::TINY_CARD_COMPACT_SLAB,
         Kind::CardCompactSlabs => 2 << 20,
-        Kind::CardRtTiles if dedicated < TINY_CARD => crate::rt::TINY_CARD_POOL_CHUNK,
-        Kind::CardRtStructTiles if dedicated < TINY_CARD => 256 << 10,
+        Kind::CardRtTiles if dedicated < TINY_CARD => 512 << 10,
+        Kind::CardRtStructTiles if dedicated < TINY_CARD => 512 << 10,
         Kind::CardRtStructTiles => 1 << 20,
         Kind::CardSlabs | Kind::CardRtTiles => 8 << 20,
         _ => unreachable!("PC heaps handled above"),
@@ -202,8 +220,7 @@ impl Kind {
     fn spares(self, dedicated: u64) -> usize {
         match self {
             Kind::Card if !low_end(dedicated) => card_spares(),
-            Kind::CardTiles if low_end(dedicated) => 8,
-            Kind::CardSlabs | Kind::CardCompactSlabs | Kind::CardRtTiles | Kind::CardRtStructTiles => 0,
+            Kind::CardSlabs | Kind::CardCompactSlabs | Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles => 0,
             _ => 1,
         }
     }
@@ -448,23 +465,27 @@ fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
 
-/// Maximum recently-emptied 2-8 MiB RT slab/tile heaps retained in [`put_back`]
-/// across frame-to-frame RT churn before [`trim_idle`] reclaims them.
-/// Eliminates per-frame `CreateHeap`/`Release` WDDM stalls on `< 7 GiB` cards
-/// while bounding idle VRAM overhead to at most 4 MiB per kind on 6 GB GPUs.
+/// Maximum recently-emptied 1–8 MiB card slab/tile heaps retained in [`put_back`]
+/// across frame-to-frame churn before [`trim_idle`] reclaims them.
+/// Eliminates per-frame `CreateHeap`/`Release` WDDM stalls on `< 10 GiB` cards
+/// while bounding idle VRAM dwell to at most 2–4 MiB per kind on 6 GB GPUs
+/// (reclaimed after 1–3 s dwell or 0 s over budget).
 const CARD_SLAB_TRANSIENT_SPARES: usize = 2;
-/// 256 KiB tile heaps (`CardTiles` / `CardRtTiles` / `CardRtStructTiles`) burst
-/// by 1,000+ heaps during zone transitions; retaining up to 16 transient spares
-/// (4 MiB max per kind, reclaimed after 1-3 s dwell or 0 s over budget) absorbs
-/// churn without triggering WDDM `CreateHeap` stalls.
-const CARD_TILE_TRANSIENT_SPARES: usize = 16;
+/// 512 KiB tile heaps on `< 7 GiB` cards retain up to 4 transient spares
+/// (`2 MiB` max dwell per kind, drained to 0 over budget by `trim_idle`).
+const CARD_TILE_512K_TRANSIENT_SPARES: usize = 4;
 
 #[inline]
 fn put_back_spares(kind: Kind, dedicated: u64, card_hold: std::time::Duration) -> usize {
     match kind {
         Kind::CardSlabs | Kind::CardCompactSlabs if !card_hold.is_zero() => CARD_SLAB_TRANSIENT_SPARES,
+        Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles
+            if dedicated != 0 && dedicated < TINY_CARD && !card_hold.is_zero() =>
+        {
+            CARD_TILE_512K_TRANSIENT_SPARES
+        }
         Kind::CardTiles | Kind::CardRtTiles | Kind::CardRtStructTiles if low_end(dedicated) && !card_hold.is_zero() => {
-            CARD_TILE_TRANSIENT_SPARES
+            CARD_SLAB_TRANSIENT_SPARES
         }
         _ => kind.spares(dedicated),
     }
@@ -1119,9 +1140,10 @@ mod tests {
         let hold = Duration::from_secs(3);
         assert_eq!(put_back_spares(Kind::CardSlabs, tiny, hold), CARD_SLAB_TRANSIENT_SPARES);
         assert_eq!(put_back_spares(Kind::CardCompactSlabs, tiny, hold), CARD_SLAB_TRANSIENT_SPARES);
-        assert_eq!(put_back_spares(Kind::CardTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
-        assert_eq!(put_back_spares(Kind::CardRtTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
-        assert_eq!(put_back_spares(Kind::CardRtStructTiles, tiny, hold), CARD_TILE_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardTiles, tiny, hold), CARD_TILE_512K_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardRtTiles, tiny, hold), CARD_TILE_512K_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardRtStructTiles, tiny, hold), CARD_TILE_512K_TRANSIENT_SPARES);
+        assert_eq!(put_back_spares(Kind::CardTiles, 8 << 30, hold), CARD_SLAB_TRANSIENT_SPARES);
         assert_eq!(put_back_spares(Kind::CardSlabs, tiny, Duration::ZERO), 0);
         assert_eq!(put_back_spares(Kind::Card, tiny, hold), 1);
         assert_eq!(card_slab_trim_hold(None, hold), Duration::from_secs(3));
@@ -1167,9 +1189,9 @@ mod lifetime_heap_tests {
             (Kind::Card, 2 << 10, 32 << 10),
             (Kind::CardSlabs, 2 << 10, 8 << 10),
             (Kind::CardCompactSlabs, crate::rt::TINY_CARD_COMPACT_SLAB >> 10, 2 << 10),
-            (Kind::CardTiles, crate::pieces::TINY_CARD_CHUNK >> 10, crate::pieces::SMALL_CARD_CHUNK >> 10),
-            (Kind::CardRtTiles, crate::rt::TINY_CARD_POOL_CHUNK >> 10, 8 << 10),
-            (Kind::CardRtStructTiles, 256, 1 << 10),
+            (Kind::CardTiles, 512, 4 << 10),
+            (Kind::CardRtTiles, 512, 8 << 10),
+            (Kind::CardRtStructTiles, 512, 1 << 10),
         ] {
             assert_eq!(kind.resolved(tiny), kind);
             assert_eq!(heap_size(kind, tiny, false), tiny_mib << 10);

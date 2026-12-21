@@ -64,6 +64,31 @@ impl<T> Home<T> {
         }
         drained
     }
+
+    /// Drains excess idle allocators from the oldest (bottom) end of each LIFO
+    /// stack, keeping the `keep_per_kind` hottest entries warm.
+    fn trim_excess(&self, keep_per_kind: usize, free_counts: &[AtomicUsize; 2]) -> Vec<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drained = Vec::new();
+        for (kind, q) in by_kind.iter_mut().enumerate() {
+            if q.len() > keep_per_kind {
+                let excess = q.len() - keep_per_kind;
+                free_counts[kind].fetch_sub(excess, Relaxed);
+                drained.extend(q.drain(..excess));
+            }
+        }
+        drained
+    }
+}
+
+/// Live per-thread affine [`Home`] pools so [`trim_idle`] can reclaim excess
+/// peak-grown command allocators even when `LARP_ALLOCATOR_AFFINE=1` (default).
+static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+fn register_home(home: &Arc<Home<Arc<Pooled>>>) {
+    let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+    homes.retain(|w| w.strong_count() > 0);
+    homes.push(Arc::downgrade(home));
 }
 
 /// Reset allocators currently held across all threads' [`Home`] pools, by kind.
@@ -176,6 +201,7 @@ const FREE_CAP_OPT: usize = 96;
 const SPIKE_LISTS_LOW_END: u32 = 256;
 const FREE_CAP_LOW_END: usize = 32;
 const FREE_CAP_OVER_BUDGET: usize = 8;
+const HOME_CAP_OVER_BUDGET: usize = 1;
 
 #[inline]
 fn allocator_limits(opt: bool, low_end: bool) -> (u32, usize) {
@@ -204,6 +230,14 @@ pub(crate) fn trim_idle() {
                 dropped.extend(q.drain(FREE_CAP_OVER_BUDGET..));
             }
         }
+    }
+    let live_homes: Vec<Arc<Home<Arc<Pooled>>>> = {
+        let mut homes = HOMES.lock().unwrap_or_else(|e| e.into_inner());
+        homes.retain(|w| w.strong_count() > 0);
+        homes.iter().filter_map(Weak::upgrade).collect()
+    };
+    for home in live_homes {
+        dropped.extend(home.trim_excess(HOME_CAP_OVER_BUDGET, &HOME_FREE_COUNT));
     }
     drop(dropped);
 }
@@ -338,8 +372,16 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = allocator_affine_on()
-                        .then(|| taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone());
+                    let home = allocator_affine_on().then(|| {
+                        taken
+                            .home
+                            .get_or_insert_with(|| {
+                                let h = Arc::new(Home::new());
+                                register_home(&h);
+                                h
+                            })
+                            .clone()
+                    });
                     let p = take(kind, true, home.as_ref())?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -552,6 +594,19 @@ mod tests {
         assert_eq!(drained, [10, 20]);
         assert_eq!(free_counts[DIRECT].load(Relaxed), 0);
         assert_eq!(free_counts[COPY].load(Relaxed), 0);
+
+        // Verify over-budget trim_excess drops oldest entries and preserves hottest LIFO top.
+        home.push(DIRECT, 1u32, &free_counts);
+        home.push(DIRECT, 2u32, &free_counts);
+        home.push(DIRECT, 3u32, &free_counts);
+        home.push(COPY, 100u32, &free_counts);
+        home.push(COPY, 200u32, &free_counts);
+        let trimmed = home.trim_excess(1, &free_counts);
+        assert_eq!(trimmed, [1, 2, 100]);
+        assert_eq!(free_counts[DIRECT].load(Relaxed), 1);
+        assert_eq!(free_counts[COPY].load(Relaxed), 1);
+        assert_eq!(home.pop(DIRECT, &free_counts), Some(3));
+        assert_eq!(home.pop(COPY, &free_counts), Some(200));
 
         drop(home);
         assert!(weak.upgrade().is_none());

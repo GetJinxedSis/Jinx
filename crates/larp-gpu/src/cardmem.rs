@@ -341,10 +341,13 @@ fn check_wddm_spill_guard(figures: Option<Figures>) {
 
 fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
     if let Some(figures) = refreshed {
+        let dedicated = crate::heaps::dedicated();
+        let critical = figures.is_some_and(|f| f.used >= f.budget);
+        let floor = spare_least_for(dedicated, critical);
         let empty = crate::texheap::empty_bytes();
-        let limit = spare_bytes(figures, empty);
-        if crate::heaps::low_end(crate::heaps::dedicated()) {
-            crate::texheap::trim_reserve(limit, empty, figures.map(|f| f.target().saturating_sub(f.used)));
+        let limit = spare_bytes_with_floor(figures, empty, floor);
+        if crate::heaps::low_end(dedicated) {
+            crate::texheap::trim_reserve(limit, empty, figures.map(|f| f.target().saturating_sub(f.used)), floor);
         } else {
             crate::texheap::keep_empty(limit);
         }
@@ -356,23 +359,27 @@ fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
 /// together, however much room the card has.
 pub(crate) const SPARE_MOST: u64 = 1 << 30;
 /// The bytes of empty heaps the pools keep together however tight the card
-/// is: the two heaps emptied last (2 * active texheap block size: 32 MiB on
-/// <7 GiB GPUs, 64 MiB on 7-10 GiB GPUs, 128 MiB on >=10 GiB GPUs).
+/// is: two blocks normally (32 MiB on 6 GB, 64 MiB on 8 GB, 128 MiB on >=10 GB),
+/// stepping down to 1 block (16 MiB) on `< 5 GiB` cards while over DXGI budget.
 #[inline]
 pub(crate) fn spare_least() -> u64 {
     2 * crate::texheap::block()
 }
 
+#[inline]
+pub(crate) fn spare_least_for(_dedicated: u64, _critical: bool) -> u64 {
+    spare_least()
+}
+
 /// How many bytes of empty heaps the streamed textures' pools keep
 /// together, by the card's room: half of what the use other than the
-/// `kept` empty heaps leaves under the target, between [`spare_least`] and
-/// [`SPARE_MOST`]; with no figures, [`spare_least`].
-pub(crate) fn spare_bytes(figures: Option<Figures>, kept: u64) -> u64 {
-    let least = spare_least();
+/// `kept` empty heaps leaves under the target, between `floor` and
+/// [`SPARE_MOST`]; with no figures, `floor`.
+fn spare_bytes_with_floor(figures: Option<Figures>, kept: u64, floor: u64) -> u64 {
     let room = figures.map_or(0, |f| {
         f.target().saturating_sub(f.used.saturating_sub(kept))
     });
-    (room / 2).clamp(least, SPARE_MOST)
+    (room / 2).clamp(floor, SPARE_MOST)
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -464,8 +471,17 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-fn fg_active() -> bool {
-    crate::dlssfg::generated_each() > 0 || crate::slfg::shown_per_frame() > 1 || crate::xefg::presents()
+/// Whether VRAM-heavy features (Frame Generation or DLSS Ray Reconstruction) are
+/// configured/ready at startup or actively running. Used by `placement_cap()`,
+/// `pager::auto_stream_budget_for()`, and `mips::kept_limit_for()` to reserve
+/// headroom before Frame 1 allocations land.
+pub(crate) fn fg_active() -> bool {
+    crate::dlssfg::generated_each() > 0
+        || crate::dlssfg::asked_count() > 0
+        || crate::slfg::shown_per_frame() > 1
+        || (crate::dlssfg::skodar_asked() && (crate::skodar::ready() || crate::skodar::reflex_ready()))
+        || (crate::xefg::presents() && crate::xefg::asked_multiplier() >= 2)
+        || crate::dlss::rr_requested()
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's

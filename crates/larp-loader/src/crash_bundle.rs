@@ -81,7 +81,11 @@ unsafe extern "system" {
     ) -> *mut c_void;
 }
 
-#[repr(C)]
+/// Matches Windows SDK `MINIDUMP_EXCEPTION_INFORMATION` (`minidumpapiset.h` uses
+/// `#include <pshpack4.h>`): `ExceptionPointers` MUST sit at byte offset 4 on x64,
+/// not offset 8, otherwise `dbgcore.dll` reads 4 bytes of padding + half the pointer
+/// and faults with `0xC0000005` inside `MiniDumpWriteDump`.
+#[repr(C, packed(4))]
 struct MinidumpExceptionInfo {
     thread_id: u32,
     exception_pointers: *const EXCEPTION_POINTERS,
@@ -480,112 +484,122 @@ pub fn write_bundle(input: CrashBundleInput<'_>) -> Option<PathBuf> {
         .unwrap_or_default();
     let dlls = collect_dll_versions();
 
-    let dmp_path = bundle_dir.join("crash.dmp");
-    let dmp_status = match write_minidump(&dmp_path, input.exception_pointers) {
-        Ok(()) => "written".to_owned(),
-        Err(why) => format!("skipped ({why})"),
-    };
-
     copy_aftermath_dumps(&bundle_dir);
     write_play_log_tail(&bundle_dir);
+    if !settings_txt.is_empty() {
+        let _ = fs::write(bundle_dir.join("settings.ini"), &settings_txt);
+    }
 
     let code_hex = input
         .exception_code
         .map(|c| format!("0x{c:08X}"))
         .unwrap_or_else(|| "NONE".into());
-
-    // Write human-readable crash-report.md
-    let mut md = String::with_capacity(8192);
-    md.push_str("# Jinx Crash Report\n\n");
-    md.push_str(&format!("- **Reason**: {}\n", redact(input.reason)));
-    md.push_str(&format!("- **Exception Code**: `{code_hex}`\n"));
-    md.push_str(&format!("- **Fault Site**: `{}`\n", redact(input.fault_site)));
-    if !input.detail.is_empty() {
-        md.push_str(&format!("- **Detail**: {}\n", redact(input.detail)));
-    }
-    md.push_str(&format!("- **Jinx Version**: `{}`\n", env!("CARGO_PKG_VERSION")));
-    if !build_label.is_empty() {
-        md.push_str(&format!("- **Title Build**: `{build_label}` (`{title_hash}`)\n"));
-    }
-    md.push_str(&format!("- **Flight Telemetry**: `{}`\n", redact(&flight_summary)));
-    md.push_str(&format!("- **Minidump**: `{dmp_status}`\n\n"));
-
-    if !input.registers.is_empty() {
-        md.push_str("## Registers\n```text\n");
-        md.push_str(&redact(input.registers));
-        md.push_str("\n```\n\n");
-    }
-    if !input.code_bytes.is_empty() {
-        md.push_str("## Instruction Bytes at RIP\n```text\n");
-        md.push_str(input.code_bytes);
-        md.push_str("\n```\n\n");
-    }
-    if !input.primary_stack.is_empty() {
-        md.push_str("## Crashing Thread Stack\n```text\n");
-        md.push_str(&redact(input.primary_stack));
-        md.push_str("\n```\n\n");
-    }
-    if !input.all_threads.is_empty() {
-        md.push_str("## All Threads Snapshot\n```text\n");
-        md.push_str(&redact(input.all_threads));
-        md.push_str("\n```\n\n");
-    }
-    if !title_lines.is_empty() {
-        md.push_str("## Recent Title Output (last 64 lines)\n```text\n");
-        for l in &title_lines {
-            md.push_str(&redact(l));
-            md.push('\n');
-        }
-        md.push_str("```\n\n");
-    }
-    if !flight_events.is_empty() {
-        md.push_str("## Recent Flight Events\n```text\n");
-        for e in &flight_events {
-            md.push_str(&redact(e));
-            md.push('\n');
-        }
-        md.push_str("```\n\n");
-    }
-    if !dlls.is_empty() {
-        md.push_str("## Loaded Runtime DLLs\n");
-        for (n, info) in &dlls {
-            md.push_str(&format!("- `{n}`: {info}\n"));
-        }
-        md.push('\n');
-    }
-    let _ = fs::write(bundle_dir.join("crash-report.md"), &md);
-
-    // Write structured crash.json
+    let now_unix = unix_now();
+    let pid = unsafe { GetCurrentProcessId() };
     let dll_json: Vec<String> = dlls
         .iter()
         .map(|(k, v)| format!("\"{}\":\"{}\"", json_esc(k), json_esc(v)))
         .collect();
-    let json = format!(
-        "{{\n  \"schema\": 1,\n  \"jinxVersion\": \"{}\",\n  \"unixTime\": {},\n  \"pid\": {},\n  \"reason\": \"{}\",\n  \"exceptionCode\": \"{}\",\n  \"faultSite\": \"{}\",\n  \"detail\": \"{}\",\n  \"titleBuild\": \"{}\",\n  \"titleHash\": \"{}\",\n  \"flightSummary\": \"{}\",\n  \"minidump\": \"{}\",\n  \"hasMinidump\": {},\n  \"codeBytes\": \"{}\",\n  \"dlls\": {{{}}}\n}}\n",
-        env!("CARGO_PKG_VERSION"),
-        unix_now(),
-        unsafe { GetCurrentProcessId() },
-        json_esc(&redact(input.reason)),
-        json_esc(&code_hex),
-        json_esc(&redact(input.fault_site)),
-        json_esc(&redact(input.detail)),
-        json_esc(&build_label),
-        json_esc(&title_hash),
-        json_esc(&redact(&flight_summary)),
-        json_esc(&dmp_status),
-        dmp_status == "written",
-        json_esc(input.code_bytes),
-        dll_json.join(", ")
-    );
-    let _ = fs::write(bundle_dir.join("crash.json"), json);
 
-    if !settings_txt.is_empty() {
-        let _ = fs::write(bundle_dir.join("settings.ini"), settings_txt);
-    }
+    let render_md = |dmp_status: &str| -> String {
+        let mut md = String::with_capacity(8192);
+        md.push_str("# Jinx Crash Report\n\n");
+        md.push_str(&format!("- **Reason**: {}\n", redact(input.reason)));
+        md.push_str(&format!("- **Exception Code**: `{code_hex}`\n"));
+        md.push_str(&format!("- **Fault Site**: `{}`\n", redact(input.fault_site)));
+        if !input.detail.is_empty() {
+            md.push_str(&format!("- **Detail**: {}\n", redact(input.detail)));
+        }
+        md.push_str(&format!("- **Jinx Version**: `{}`\n", env!("CARGO_PKG_VERSION")));
+        if !build_label.is_empty() {
+            md.push_str(&format!("- **Title Build**: `{build_label}` (`{title_hash}`)\n"));
+        }
+        md.push_str(&format!("- **Flight Telemetry**: `{}`\n", redact(&flight_summary)));
+        md.push_str(&format!("- **Minidump**: `{dmp_status}`\n\n"));
 
+        if !input.registers.is_empty() {
+            md.push_str("## Registers\n```text\n");
+            md.push_str(&redact(input.registers));
+            md.push_str("\n```\n\n");
+        }
+        if !input.code_bytes.is_empty() {
+            md.push_str("## Instruction Bytes at RIP\n```text\n");
+            md.push_str(input.code_bytes);
+            md.push_str("\n```\n\n");
+        }
+        if !input.primary_stack.is_empty() {
+            md.push_str("## Crashing Thread Stack\n```text\n");
+            md.push_str(&redact(input.primary_stack));
+            md.push_str("\n```\n\n");
+        }
+        if !input.all_threads.is_empty() {
+            md.push_str("## All Threads Snapshot\n```text\n");
+            md.push_str(&redact(input.all_threads));
+            md.push_str("\n```\n\n");
+        }
+        if !title_lines.is_empty() {
+            md.push_str("## Recent Title Output (last 64 lines)\n```text\n");
+            for l in &title_lines {
+                md.push_str(&redact(l));
+                md.push('\n');
+            }
+            md.push_str("```\n\n");
+        }
+        if !flight_events.is_empty() {
+            md.push_str("## Recent Flight Events\n```text\n");
+            for e in &flight_events {
+                md.push_str(&redact(e));
+                md.push('\n');
+            }
+            md.push_str("```\n\n");
+        }
+        if !dlls.is_empty() {
+            md.push_str("## Loaded Runtime DLLs\n");
+            for (n, info) in &dlls {
+                md.push_str(&format!("- `{n}`: {info}\n"));
+            }
+            md.push('\n');
+        }
+        md
+    };
+
+    let render_json = |dmp_status: &str| -> String {
+        format!(
+            "{{\n  \"schema\": 1,\n  \"jinxVersion\": \"{}\",\n  \"unixTime\": {},\n  \"pid\": {},\n  \"reason\": \"{}\",\n  \"exceptionCode\": \"{}\",\n  \"faultSite\": \"{}\",\n  \"detail\": \"{}\",\n  \"titleBuild\": \"{}\",\n  \"titleHash\": \"{}\",\n  \"flightSummary\": \"{}\",\n  \"minidump\": \"{}\",\n  \"hasMinidump\": {},\n  \"codeBytes\": \"{}\",\n  \"dlls\": {{{}}}\n}}\n",
+            env!("CARGO_PKG_VERSION"),
+            now_unix,
+            pid,
+            json_esc(&redact(input.reason)),
+            json_esc(&code_hex),
+            json_esc(&redact(input.fault_site)),
+            json_esc(&redact(input.detail)),
+            json_esc(&build_label),
+            json_esc(&title_hash),
+            json_esc(&redact(&flight_summary)),
+            json_esc(dmp_status),
+            dmp_status == "written",
+            json_esc(input.code_bytes),
+            dll_json.join(", ")
+        )
+    };
+
+    // Persist complete text/JSON/manifest + latest.txt BEFORE invoking MiniDumpWriteDump,
+    // so even if dbghelp faults or stalls during a severe crash, the launcher always has
+    // an up-to-date crash report bundle.
+    let _ = fs::write(bundle_dir.join("crash-report.md"), render_md("pending"));
+    let _ = fs::write(bundle_dir.join("crash.json"), render_json("pending"));
     if let Ok(mut f) = File::create(root.join("latest.txt")) {
         let _ = writeln!(f, "{}", bundle_dir.display());
     }
+
+    let dmp_path = bundle_dir.join("crash.dmp");
+    let dmp_status = match write_minidump(&dmp_path, input.exception_pointers) {
+        Ok(()) => "written".to_owned(),
+        Err(why) => format!("skipped ({why})"),
+    };
+    let _ = fs::write(bundle_dir.join("crash-report.md"), render_md(&dmp_status));
+    let _ = fs::write(bundle_dir.join("crash.json"), render_json(&dmp_status));
+
     eprintln!("jinx: crash bundle written to {}", bundle_dir.display());
     Some(bundle_dir)
 }
@@ -608,5 +622,13 @@ mod tests {
     #[test]
     fn flight_header_fits_within_256kb() {
         assert!(size_of::<FlightHeader>() <= FLIGHT_SIZE);
+    }
+
+    #[test]
+    fn minidump_exception_info_matches_windows_pshpack4_abi() {
+        assert_eq!(size_of::<MinidumpExceptionInfo>(), 16);
+        assert_eq!(std::mem::offset_of!(MinidumpExceptionInfo, thread_id), 0);
+        assert_eq!(std::mem::offset_of!(MinidumpExceptionInfo, exception_pointers), 4);
+        assert_eq!(std::mem::offset_of!(MinidumpExceptionInfo, client_pointers), 12);
     }
 }

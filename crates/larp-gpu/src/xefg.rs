@@ -98,7 +98,7 @@ struct Properties {
 }
 
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Version {
     major: u16,
     minor: u16,
@@ -171,9 +171,17 @@ pub fn asked_multiplier() -> u32 {
     ASKED_MULT.load(Acquire)
 }
 
-/// XeSS frame generation is selected for this run (swap-chain creation & Streamline exclusion).
+/// Whether Intel XeSS FG was selected as the frame generator (`frame_generator = xess`).
+pub fn selected() -> bool {
+    SELECTED.load(Acquire)
+}
+
+/// XeSS frame generation is active for swap-chain creation & Streamline exclusion.
+/// Requires an explicit multiplier (`>= 2x`) so `frame_generator = xess` with
+/// `frame_generation = off/default` does not wrap the swap chain in `libxess_fg.dll`
+/// / `libxell.dll` or waste ~120-180 MiB of VRAM while idle.
 pub fn on() -> bool {
-    SELECTED.load(Acquire) && !crate::framewarp::wanted()
+    SELECTED.load(Acquire) && ASKED_MULT.load(Acquire) >= 2 && !crate::framewarp::wanted()
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -281,6 +289,21 @@ fn load() -> Result<Api, String> {
     // SAFETY: room for the answer.
     if unsafe { get_version(&mut v) } == SUCCESS {
         let _ = VERSION.set(format!("{}.{}.{}", v.major, v.minor, v.patch));
+        // XeSS SDK 3.0+ (`libxess_fg.dll` >= 1.3.0) gates multi-frame generation (3x/4x) on
+        // the host declaring its XeFG API version >= 1.3.0 via `xefgAILSetAppXeFGVersion`.
+        // Without this call, `xefgSwapChainGetProperties` and `InitFromSwapChainDesc` fall
+        // back to 1 interpolated frame (2x) for legacy compatibility.
+        if (v.major > 1 || (v.major == 1 && v.minor >= 3))
+            && let Ok(set_app_ver_addr) = find(fg, c"xefgAILSetAppXeFGVersion")
+        {
+            // SAFETY: exported `void xefgAILSetAppXeFGVersion(xefg_swapchain_version_t)` takes Version by value.
+            let set_app_ver: unsafe extern "C" fn(Version) = unsafe { std::mem::transmute(set_app_ver_addr) };
+            unsafe { set_app_ver(v) };
+            tracing::info!(
+                version = format_args!("{}.{}.{}", v.major, v.minor, v.patch),
+                "XeSS frame generation: declared app XeFG version for 2x-4x multi-frame support"
+            );
+        }
     }
     Ok(Api {
         create: f!(fg, c"xefgSwapChainD3D12CreateContext"),
@@ -336,7 +359,7 @@ struct Running {
     flags: u32,
     enabled: bool,
     tagged: bool,
-    /// Maximum interpolated frames supported by hardware (`1` on non-Intel GPUs -> 2x).
+    /// Maximum interpolated frames reported by `xefgSwapChainGetProperties` (`3` -> 4x on XeSS SDK 3.0+).
     max_interpolated: u32,
     /// Currently configured interpolated frames passed to `xefgSwapChainSetNumInterpolatedFrames`.
     current_interpolated: u32,
@@ -491,7 +514,7 @@ pub(crate) fn swap_chain(
         tracing::warn!(
             asked = req,
             most,
-            "XeSS frame generation: requested {}x, but Intel libxess_fg caps non-Intel GPUs at {}x (3x/4x require Intel Arc); running at {}x",
+            "XeSS frame generation: requested {}x, but loaded libxess_fg supports at most {}x; running at {}x",
             req,
             most,
             actual,

@@ -131,10 +131,10 @@ const POOL_MB: u64 = 512;
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
 const POOL_CHUNK: u64 = 1 << 20;
-/// Smaller positions-pool chunk on `< 7 GiB` GPUs, matched 1:1 to `Kind::CardRtTiles`
-/// heaps so freed position chunks release their heap immediately and 64 KiB structure
-/// chunks fragment across 512 KiB instead of 2 MiB heaps.
-pub(crate) const TINY_CARD_POOL_CHUNK: u64 = 256 << 10;
+/// Smaller positions-pool chunk (`128 KiB`) on `< 7 GiB` GPUs, matched 1:1 to
+/// `Kind::CardRtTiles` heaps so freed position chunks release their heap
+/// immediately and reduce dead slack in `Pool::RayTracing`.
+pub(crate) const TINY_CARD_POOL_CHUNK: u64 = 128 << 10;
 
 fn pool_chunk_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < (7 << 30) {
@@ -2312,7 +2312,9 @@ impl Slabs {
 
     fn keep_spare(&mut self, pool: SlabPool, slab: Slab) -> Option<Slab> {
         let in_window = self.window.is_some_and(|(base, len)| meets(slab.gpu, slab.len, base, len));
-        if !slab.dedicated && slab_size_for(pool) == SLAB && slab.len == SLAB && !in_window && self.spares.len() < spare_slabs() {
+        let regular = slab_size_for(pool);
+        let regular_cap = regular_spare_cap_for(crate::heaps::dedicated(), spare_slabs());
+        if !slab.dedicated && slab.len == regular && !in_window && self.spares.len() < regular_cap {
             self.spares.push(slab);
             None
         } else if pool == SlabPool::Staging
@@ -2423,9 +2425,22 @@ fn spare_slabs() -> usize {
 }
 
 const SPARE_SLABS_DEFAULT: usize = 4;
+const LOW_END_REGULAR_SPARE_CAP: usize = 2;
 
 fn parse_spare_slabs(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(SPARE_SLABS_DEFAULT, |n| n.min(32))
+}
+
+/// Cap regular empty spare slabs per pool: `< 10 GiB` cards retain at most 2
+/// (`<= 4 MiB` Staging / `<= 1 MiB` Compact on 6 GB, trimmed to 1 over target
+/// and 0 over budget by `trim_spare_slabs`), stopping 20/s `CreatePlacedResource` churn.
+#[inline]
+fn regular_spare_cap_for(dedicated: u64, configured: usize) -> usize {
+    if crate::heaps::low_end(dedicated) {
+        configured.min(LOW_END_REGULAR_SPARE_CAP)
+    } else {
+        configured
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -3763,6 +3778,11 @@ fn spare_slabs_default_to_four_and_are_capped() {
     assert_eq!(parse_spare_slabs(Some("0")), 0);
     assert_eq!(parse_spare_slabs(Some(" 6 ")), 6);
     assert_eq!(parse_spare_slabs(Some("999")), 32);
+    assert_eq!(regular_spare_cap_for(6 << 30, 4), 2);
+    assert_eq!(regular_spare_cap_for(8 << 30, 4), 2);
+    assert_eq!(regular_spare_cap_for(6 << 30, 1), 1);
+    assert_eq!(regular_spare_cap_for(6 << 30, 0), 0);
+    assert_eq!(regular_spare_cap_for(16 << 30, 4), 4);
 }
 
 /// A submitted owned build: (title address, original lease, recording generation).
@@ -3772,6 +3792,21 @@ static PENDING_COMPACT: Mutex<VecDeque<PendingCompact<Lease>>> = Mutex::new(VecD
 const COMPACT_STATIC_EVERY: u64 = 4;
 const COMPACT_STATIC_MAX_BYTES: u64 = 16 << 20;
 const COMPACT_STATIC_MAX_COUNT: usize = 64;
+const COMPACT_STATIC_BURST_BYTES: u64 = 32 << 20;
+const COMPACT_STATIC_BURST_COUNT: usize = 128;
+
+/// Cadence and batch cap `(every, max_bytes, max_count)` for static BLAS
+/// compaction. When `< 7 GiB` GPUs accumulate a large compaction backlog
+/// (e.g. world load / `bvh_quality=ultra` zone transitions where `CardSlabs`
+/// spikes to 40+ 2 MiB staging slabs), drain every submission at 2x batch size.
+#[inline]
+fn static_compact_policy(dedicated: u64, pending_len: usize) -> (u64, u64, usize) {
+    if dedicated != 0 && dedicated < (7 << 30) && pending_len >= COMPACT_STATIC_MAX_COUNT {
+        (1, COMPACT_STATIC_BURST_BYTES, COMPACT_STATIC_BURST_COUNT)
+    } else {
+        (COMPACT_STATIC_EVERY, COMPACT_STATIC_MAX_BYTES, COMPACT_STATIC_MAX_COUNT)
+    }
+}
 
 /// Candidate entry ready to be compacted: `(title_addr, old_lease, expected_record_id, compact_len)`.
 type ReadyCompact<L> = (u64, Arc<L>, u64, u64);
@@ -3820,10 +3855,27 @@ fn requeue_pending_back<L>(
     pending.extend(entries);
 }
 
+#[cfg(test)]
 fn partition_pending_compactions<L>(
     pending: &mut VecDeque<PendingCompact<L>>,
     source_size: impl Fn(&L) -> u64,
+    classify: impl FnMut(u64, &Arc<L>, u64) -> CompactEligibility,
+) -> (Vec<ReadyCompact<L>>, VecDeque<PendingCompact<L>>) {
+    partition_pending_compactions_with(
+        pending,
+        source_size,
+        classify,
+        COMPACT_STATIC_MAX_BYTES,
+        COMPACT_STATIC_MAX_COUNT,
+    )
+}
+
+fn partition_pending_compactions_with<L>(
+    pending: &mut VecDeque<PendingCompact<L>>,
+    source_size: impl Fn(&L) -> u64,
     mut classify: impl FnMut(u64, &Arc<L>, u64) -> CompactEligibility,
+    max_bytes: u64,
+    max_count: usize,
 ) -> (Vec<ReadyCompact<L>>, VecDeque<PendingCompact<L>>) {
     let mut out = Vec::new();
     let mut bytes = 0;
@@ -3842,7 +3894,7 @@ fn partition_pending_compactions<L>(
                 if size > COMPACT_STATIC_MAX_BYTES {
                     continue;
                 }
-                if out.len() < COMPACT_STATIC_MAX_COUNT && size <= COMPACT_STATIC_MAX_BYTES - bytes {
+                if out.len() < max_count && size <= max_bytes - bytes {
                     bytes += size;
                     out.push((at, old_lease, expected_record_id, compact_len));
                 } else {
@@ -4110,17 +4162,25 @@ pub(crate) struct StaticCompactions {
 }
 
 pub(crate) fn plan_static_compactions() -> Option<StaticCompactions> {
-    if !own_compaction() || !crate::host::started().is_multiple_of(COMPACT_STATIC_EVERY) {
+    if !own_compaction() {
         return None;
     }
-    plan_ready_static_compactions(crate::host::finished())
+    let pending_len = PENDING_COMPACT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    if pending_len == 0 {
+        return None;
+    }
+    let (every, max_bytes, max_count) = static_compact_policy(crate::heaps::dedicated(), pending_len);
+    if !crate::host::started().is_multiple_of(every) {
+        return None;
+    }
+    plan_ready_static_compactions(crate::host::finished(), max_bytes, max_count)
 }
 
-fn plan_ready_static_compactions(finished: u64) -> Option<StaticCompactions> {
+fn plan_ready_static_compactions(finished: u64, max_bytes: u64, max_count: usize) -> Option<StaticCompactions> {
     let ready = take_ready_compactions(&PENDING_COMPACT, |pending| {
         let map = map_read();
         let m = map.as_ref()?;
-        Some(partition_pending_compactions(pending, |lease| lease.len, |at, old_lease, generation| {
+        Some(partition_pending_compactions_with(pending, |lease| lease.len, |at, old_lease, generation| {
             let Some(s) = m.get(&at) else {
                 return CompactEligibility::Discard;
             };
@@ -4151,7 +4211,7 @@ fn plan_ready_static_compactions(finished: u64) -> Option<StaticCompactions> {
                 s.size.min(old_lease.len),
                 || Structure::qword(slot),
             )
-        }))
+        }, max_bytes, max_count))
     });
     let mut copies = allocate_compact_copies(ready, &PENDING_COMPACT, |size| Lease::take_in(SlabPool::Compact, size));
     let rejected = {
@@ -9743,6 +9803,10 @@ mod live_parts_tests {
         assert_eq!(classify(20 * 1024, 18 * 1024 + 1), CompactEligibility::Discard);
         assert_eq!(classify(4096, u64::MAX), CompactEligibility::Discard);
         assert!(static_compactable(false, false, true));
+        assert_eq!(super::static_compact_policy(6 << 30, 16), (super::COMPACT_STATIC_EVERY, super::COMPACT_STATIC_MAX_BYTES, super::COMPACT_STATIC_MAX_COUNT));
+        assert_eq!(super::static_compact_policy(6 << 30, 64), (1, super::COMPACT_STATIC_BURST_BYTES, super::COMPACT_STATIC_BURST_COUNT));
+        assert_eq!(super::static_compact_policy(8 << 30, 128), (super::COMPACT_STATIC_EVERY, super::COMPACT_STATIC_MAX_BYTES, super::COMPACT_STATIC_MAX_COUNT));
+        assert_eq!(super::static_compact_policy(0, 128), (super::COMPACT_STATIC_EVERY, super::COMPACT_STATIC_MAX_BYTES, super::COMPACT_STATIC_MAX_COUNT));
         assert!(!static_compactable(false, true, true), "ALLOW_UPDATE keeps its original placement");
         assert!(!static_compactable(true, false, true));
     }
@@ -10238,7 +10302,7 @@ mod static_compaction_hardware_tests {
                 assert_eq!(original_live.table.as_slice(), &[dest, original]);
                 let original_gen = BOTTOMS.load(Ordering::Acquire);
 
-                let cancelled = plan_ready_static_compactions(crate::host::finished()).expect("driver reported compacted size");
+                let cancelled = plan_ready_static_compactions(crate::host::finished(), COMPACT_STATIC_MAX_BYTES, COMPACT_STATIC_MAX_COUNT).expect("driver reported compacted size");
                 let never_sent = host.new_list().expect("unsubmitted compaction list");
                 cancelled.record(&never_sent.list).expect("record compaction");
                 never_sent.close();

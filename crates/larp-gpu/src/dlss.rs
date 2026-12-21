@@ -281,6 +281,12 @@ pub fn rr_active() -> bool {
     crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
 }
 
+/// Whether DLSS Ray Reconstruction is configured & ready at startup or already actively denoising.
+/// Safe to query during `pager::lower_budget()` and loading, before the first gameplay G-buffer draw.
+pub(crate) fn rr_requested() -> bool {
+    rr_active() || startup_rr_shader_gate()
+}
+
 fn startup_rr_shader_gate_for(wanted: bool, not_used: bool, rr_ready: bool, asked: u32) -> bool {
     wanted && !not_used && rr_ready && asked == DLSS_RR
 }

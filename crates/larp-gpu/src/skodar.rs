@@ -182,7 +182,7 @@ pub(crate) fn driving_counts() -> [u64; 5] {
 
 fn parse_tag_drop_grace(raw: Option<&str>) -> u32 {
     raw.and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(2, |n| n.min(8))
+        .map_or(0, |n| n.min(8))
 }
 
 fn tag_drop_grace() -> u32 {
@@ -1176,7 +1176,7 @@ mod tests {
 
     #[test]
     fn skodar_tag_drop_grace_holds_two_frames_and_switches_off_on_third() {
-        assert_eq!(parse_tag_drop_grace(None), 2);
+        assert_eq!(parse_tag_drop_grace(None), 0);
         assert_eq!(parse_tag_drop_grace(Some("0")), 0);
         assert_eq!(parse_tag_drop_grace(Some("2")), 2);
         assert_eq!(parse_tag_drop_grace(Some("99")), 8);

@@ -47,7 +47,7 @@ try {
 
     if ($RunTests) {
         Write-Host "Running blobs invariant test..." -ForegroundColor Cyan
-        cargo test -p larp-gpu legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+        cargo test -p larp-gpu --lib -- --test-threads=1 legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 

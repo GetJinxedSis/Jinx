@@ -1004,25 +1004,124 @@ fn ended_view_sweep_on() -> bool {
     })
 }
 
+/// Frames elapsed before a pipelined (`flying == true`) ended-view batch stamps
+/// the submission fence (`slotfree.rs`'s `FRAMES = 3` safety margin).
+const ENDED_SWEEP_FRAMES: u64 = 3;
+
+#[derive(Default)]
+struct EndedSweepGate {
+    last_ended: u64,
+    last_ms: u64,
+    pending_active: bool,
+    pending_ended: u64,
+    pending_frame: u64,
+    pending_stamp: u64,
+}
+
+impl EndedSweepGate {
+    #[allow(clippy::too_many_arguments)]
+    fn poll(
+        &mut self,
+        flying: bool,
+        now: u64,
+        frame: u64,
+        started: u64,
+        finished: u64,
+        ended_now: u64,
+        has_deferred: bool,
+    ) -> Option<(u64, u64)> {
+        if !flying {
+            let should = has_deferred
+                || (ended_now > self.last_ended && (ended_now >= self.last_ended + 32 || now >= self.last_ms + 5000));
+            if !should {
+                return None;
+            }
+            let prev = (self.last_ended, ended_now);
+            self.last_ended = ended_now;
+            self.last_ms = now;
+            self.pending_active = false;
+            self.pending_stamp = 0;
+            return Some(prev);
+        }
+        if !self.pending_active {
+            let should = (has_deferred && now >= self.last_ms + 1000)
+                || (ended_now > self.last_ended && (ended_now >= self.last_ended + 32 || now >= self.last_ms + 2000));
+            if !should {
+                return None;
+            }
+            self.pending_active = true;
+            self.pending_ended = ended_now;
+            self.pending_frame = frame;
+            self.pending_stamp = 0;
+            return None;
+        }
+        if self.pending_stamp == 0 {
+            if frame < self.pending_frame.saturating_add(ENDED_SWEEP_FRAMES) {
+                return None;
+            }
+            self.pending_stamp = started.max(1);
+        }
+        if finished < self.pending_stamp {
+            return None;
+        }
+        let upto_ended = self.pending_ended.max(self.last_ended);
+        let range = (self.last_ended, upto_ended);
+        self.last_ended = upto_ended;
+        self.last_ms = now;
+        self.pending_active = false;
+        self.pending_stamp = 0;
+        Some(range)
+    }
+}
+
 fn sweep_ended_views(flying: bool, now: u64) {
-    if !ended_view_sweep_on() || flying {
+    if !ended_view_sweep_on() {
         return;
     }
-    static LAST_ENDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static LAST_ENDED_SWEEP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static GATE: Mutex<EndedSweepGate> = Mutex::new(EndedSweepGate {
+        last_ended: 0,
+        last_ms: 0,
+        pending_active: false,
+        pending_ended: 0,
+        pending_frame: 0,
+        pending_stamp: 0,
+    });
     let ended_now = crate::descriptor::ended_count();
-    let last_ended = LAST_ENDED.load(Ordering::Relaxed);
-    let last_ms = LAST_ENDED_SWEEP_MS.load(Ordering::Relaxed);
     let has_deferred = crate::descriptor::has_deferred_ended();
-    let should = has_deferred
-        || (ended_now > last_ended && (ended_now >= last_ended + 32 || now >= last_ms + 5000));
-    if should {
-        LAST_ENDED.store(ended_now, Ordering::Relaxed);
-        LAST_ENDED_SWEEP_MS.store(now, Ordering::Relaxed);
-        let ended_n = crate::descriptor::unmake_ended_views(last_ended, ended_now);
-        if ended_n > 0 {
-            tracing::debug!(ended_n, "sweep: unmade descriptor slots for ended views");
-        }
+    let range = {
+        let Ok(mut gate) = GATE.try_lock() else { return };
+        gate.poll(flying, now, crate::frame::current(), started(), finished(), ended_now, has_deferred)
+    };
+    let Some((after_ended, upto_ended)) = range else {
+        return;
+    };
+    let ended_n = crate::descriptor::unmake_ended_views(after_ended, upto_ended);
+    if ended_n > 0 {
+        tracing::debug!(ended_n, flying, "sweep: unmade descriptor slots for ended views");
+    }
+}
+
+#[cfg(test)]
+mod ended_sweep_gate_tests {
+    use super::{ENDED_SWEEP_FRAMES, EndedSweepGate};
+
+    #[test]
+    fn pipelined_sweep_waits_three_frames_and_fence_before_returning_range() {
+        let mut g = EndedSweepGate::default();
+        // Idle (!flying): triggers at >= 32 ended or 5 s.
+        assert_eq!(g.poll(false, 100, 1, 10, 10, 10, false), None);
+        assert_eq!(g.poll(false, 100, 1, 10, 10, 32, false), Some((0, 32)));
+        // Flying: triggers batch at +32 ended, waits 3 frames to stamp, then waits for finished >= stamp.
+        assert_eq!(g.poll(true, 200, 10, 20, 15, 64, false), None);
+        assert_eq!(g.poll(true, 250, 10 + ENDED_SWEEP_FRAMES - 1, 22, 22, 80, false), None);
+        // Frame reached -> stamps started=25, finished=22 still behind.
+        assert_eq!(g.poll(true, 300, 10 + ENDED_SWEEP_FRAMES, 25, 22, 80, false), None);
+        // Still behind stamp=25.
+        assert_eq!(g.poll(true, 350, 14, 28, 24, 96, false), None);
+        // Fence reaches stamp=25 -> releases frozen batch (32..=64), not newer 96.
+        assert_eq!(g.poll(true, 400, 15, 30, 25, 96, false), Some((32, 64)));
+        // Going idle (!flying) flushes newer counts immediately.
+        assert_eq!(g.poll(false, 450, 16, 30, 30, 96, false), Some((64, 96)));
     }
 }
 
@@ -1082,9 +1181,12 @@ fn sweep_before_submit(late: bool) {
         && let Some(_guard) = try_enter_sweep(&SWEEPING)
     {
         sweep();
-        sweep_ended_views(is_flying, now);
         SWEPT.store(now_ms(), Ordering::Relaxed);
     }
+    // Fence-gated ended-view sweep runs outside `SWEEP_SETTLE_MS` so 3-frame +
+    // submission-completion batches retire orphaned textures even during
+    // continuous pipelined gameplay (`is_flying == true`).
+    sweep_ended_views(is_flying, now);
 }
 
 fn sweep_worker() -> &'static std::sync::mpsc::SyncSender<(u64, u64)> {
@@ -1104,6 +1206,8 @@ fn sweep_worker() -> &'static std::sync::mpsc::SyncSender<(u64, u64)> {
                 crate::shadow::let_go_idle();
                 crate::shadow::trim_uploads(finished, now);
                 crate::heapfeed::trim_uploads(finished, now);
+                crate::texevents::trim_idle_arena();
+                crate::pieces::trim_idle_upload();
                 crate::mips::trim_if_needed();
                 crate::rt::trim_spare_slabs();
                 crate::heaps::trim_idle();
@@ -2460,7 +2564,7 @@ fn create() -> windows::core::Result<Host> {
         if !crate::xefg::on() {
             if crate::skodar::wanted() {
                 crate::skodar::init();
-            } else if crate::slfg::backend_streamline() {
+            } else if crate::dlssfg::wants_dlss_or_auto() && crate::slfg::backend_streamline() {
                 crate::slfg::init();
             }
         }
@@ -2638,7 +2742,7 @@ fn create() -> windows::core::Result<Host> {
             submit_workers::Spare::start(move || {
                 // This allocation is a new, unpublished upload resource with
                 // a persistent mapping. No title memory or GPU queue is touched.
-                let cap = crate::texevents::ARENA;
+                let cap = crate::texevents::arena_bytes();
                 if let Some(upload) = reuse_texture_upload_arena() {
                     return Some(upload);
                 }
@@ -2919,8 +3023,10 @@ pub(crate) struct HostList {
     budget: OnceLock<Option<(ID3D12Resource, usize)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one. Its notes are copied to
-    /// `budget` at close, before any optional close-time zero.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// `budget` at close, before any optional close-time zero, and returned
+    /// to [`CARD_BUDGET_SPARE`] in [`HostList::clear`] so idle lists do not
+    /// pin 40 MiB of 64 KiB `card_pool` slots.
+    card_budget: Mutex<Option<ID3D12Resource>>,
     /// This recording ends by zeroing the private budget buffer.
     card_budget_zero_at_close: std::sync::atomic::AtomicBool,
     /// The last submitted use zeroed the card budget. FIFO or a queue wait
@@ -4081,7 +4187,7 @@ mod budget_zero_at_close_tests {
     }
 
     fn card_of(list: &HostList) -> ID3D12Resource {
-        list.card_budget.get_or_init(|| list.make_card_budget()).clone().expect("card budget buffer")
+        list.ensure_card_budget().expect("card budget buffer")
     }
 
     fn mapped(list: &HostList, words: usize) -> Vec<u32> {
@@ -4581,6 +4687,50 @@ fn give_card_arena(buffer: ID3D12Resource) {
     drop(dropped);
 }
 
+struct CardBudgetSpare {
+    buffer: ID3D12Resource,
+    primed: bool,
+    submission: Option<(usize, u64)>,
+}
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for CardBudgetSpare {}
+
+static CARD_BUDGET_SPARE: Mutex<Vec<CardBudgetSpare>> = Mutex::new(Vec::new());
+
+#[inline]
+fn card_budget_spare_cap_for(dedicated: u64) -> usize {
+    if dedicated != 0 && dedicated < (7 << 30) {
+        16
+    } else if crate::heaps::low_end(dedicated) {
+        32
+    } else {
+        64
+    }
+}
+
+#[inline]
+fn card_budget_spare_cap() -> usize {
+    card_budget_spare_cap_for(crate::heaps::dedicated())
+}
+
+fn take_card_budget() -> Option<CardBudgetSpare> {
+    CARD_BUDGET_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop()
+}
+
+fn give_card_budget(entry: CardBudgetSpare) {
+    let limit = card_budget_spare_cap();
+    let dropped = {
+        let mut spare = CARD_BUDGET_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < limit {
+            spare.push(entry);
+            None
+        } else {
+            Some(entry)
+        }
+    };
+    drop(dropped);
+}
+
 static INDIRECT_ARGS_SPARE: Mutex<(Vec<(ID3D12Resource, u64)>, u64)> = Mutex::new((Vec::new(), 0));
 
 #[inline]
@@ -4681,6 +4831,22 @@ fn trim_scratch_spares() {
         }
     }
     drop(freed_indirect);
+    let budget_cap = if f.used > f.budget {
+        0
+    } else if f.used.saturating_add(f.reserve()) >= f.target() {
+        4
+    } else {
+        card_budget_spare_cap()
+    };
+    let freed_budgets: Vec<CardBudgetSpare> = {
+        let mut spare = CARD_BUDGET_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() > budget_cap {
+            spare.split_off(budget_cap)
+        } else {
+            Vec::new()
+        }
+    };
+    drop(freed_budgets);
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -5800,7 +5966,7 @@ fn reuse_texture_upload_arena() -> Option<std::sync::Arc<PooledUpload>> {
     if !crate::perf_flags::upload_pool() {
         return None;
     }
-    let (bucket, _) = upload_bucket(crate::texevents::ARENA)?;
+    let (bucket, _) = upload_bucket(crate::texevents::arena_bytes())?;
     let UploadPoolEntry { buffer, mapped, cap, .. } = take_upload_pool_entry(bucket)?;
     Some(std::sync::Arc::new(PooledUpload { buffer: Some(buffer), mapped, cap }))
 }
@@ -5844,7 +6010,9 @@ pub(crate) fn take_pooled_upload_arc(
 /// soft, 120 idle frames) reclaims ~180-220 MiB of VRAM with native WC speed.
 #[inline]
 fn upload_pool_limits(dedicated: u64) -> (u64, u64, u64) {
-    if dedicated != 0 && dedicated < (7 << 30) {
+    if crate::heaps::ultra_tight_card(dedicated) {
+        (24 << 20, 12 << 20, 60)
+    } else if dedicated != 0 && dedicated < (7 << 30) {
         (48 << 20, 24 << 20, 120)
     } else if crate::heaps::low_end(dedicated) {
         (96 << 20, 48 << 20, 240)
@@ -9117,7 +9285,7 @@ impl Host {
                 behind: OnceLock::new(),
                 leases: Mutex::new([lease, None, None]),
                 budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
+                card_budget: Mutex::new(None),
                 card_budget_zero_at_close: false.into(),
                 card_budget_primed: false.into(),
                 card_budget_submission: Mutex::default(),
@@ -13378,7 +13546,7 @@ impl Host {
                     }
                 }
                 if (bubbles::budget_zero_at_close() || list.card_budget_primed.load(Ordering::Relaxed))
-                    && list.card_budget.get().is_some_and(Option::is_some)
+                    && list.card_budget.lock().unwrap_or_else(|e| e.into_inner()).is_some()
                     && list.deferred().budget_zeroed
                 {
                     let prior = *list.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner());
@@ -14917,6 +15085,11 @@ impl HostList {
         if let Some((buf, cap)) = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).take() {
             give_indirect_args(buf, cap);
         }
+        if let Some(buf) = self.card_budget.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let primed = self.card_budget_primed.swap(false, Ordering::Relaxed);
+            let submission = self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()).take();
+            give_card_budget(CardBudgetSpare { buffer: buf, primed, submission });
+        }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -16319,7 +16492,7 @@ impl HostList {
                 Some((b, d as usize))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self.ensure_card_budget();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -16358,7 +16531,7 @@ impl HostList {
                 }
             })));
             drop(deferred);
-            if let Some(card) = card {
+            if let Some(ref card) = card {
                 if bubbles::zero_at_begin(bubbles::budget_zero_at_close(), self.card_budget_primed.load(Ordering::Relaxed)) {
                     self.zero_card_budget(card);
                     self.deferred().budget_state = BUDGET_STATE_UAV;
@@ -16374,7 +16547,34 @@ impl HostList {
             }
         }
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(unsafe { card.as_ref().unwrap_or(buffer).GetGPUVirtualAddress() })
+    }
+
+    /// Acquires this recording's private card-side budget buffer from the
+    /// bounded LIFO [`CARD_BUDGET_SPARE`] pool (preserving primed state and
+    /// prior queue/fence ordering) or allocates a fresh one from `card_pool`.
+    fn ensure_card_budget(&self) -> Option<ID3D12Resource> {
+        let mut slot = self.card_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref buf) = *slot {
+            return Some(buf.clone());
+        }
+        if let Some(reused) = take_card_budget() {
+            self.card_budget_primed.store(reused.primed, Ordering::Relaxed);
+            *self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()) = reused.submission;
+            let buf = reused.buffer;
+            *slot = Some(buf.clone());
+            return Some(buf);
+        }
+        drop(slot);
+        let buf = self.make_card_budget()?;
+        let mut slot = self.card_budget.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref existing) = *slot {
+            return Some(existing.clone());
+        }
+        self.card_budget_primed.store(false, Ordering::Relaxed);
+        *self.card_budget_submission.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *slot = Some(buf.clone());
+        Some(buf)
     }
 
     /// The budget's words in the card's own memory, if the list can zero
@@ -16429,9 +16629,8 @@ impl HostList {
         if !budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let card = self.card_budget.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (Some(ref card), Some(Some((mapped, _)))) = (card, self.budget.get()) else {
             return;
         };
         if budget_state == BUDGET_STATE_COMMON {
@@ -17944,7 +18143,7 @@ impl Host {
         {
             return Some(upload);
         }
-        take_pooled_upload_arc(self, Pool::Upload, crate::texevents::ARENA, "texture events' upload memory")
+        take_pooled_upload_arc(self, Pool::Upload, crate::texevents::arena_bytes(), "texture events' upload memory")
     }
 }
 
@@ -21580,6 +21779,8 @@ impl Host {
             }
         }
     }
+
+
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of
     /// 64 KiB) placed at byte `lead` (a multiple of 64 KiB) of a heap of its

@@ -97,7 +97,7 @@ pub fn backend_streamline() -> bool {
         let active = backend_streamline_from(env.as_deref(), preferred, warp);
         if wanted && warp {
             tracing::info!(
-                "frame generation: Streamline swap-chain proxy disabled while Reflex 2 Frame Warp is active;                  using native host-paced presenter"
+                "frame generation: Streamline swap-chain proxy disabled while Reflex 2 Frame Warp is active; using native host-paced presenter"
             );
         } else if active && env.as_deref().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "streamline" | "sl")) {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
@@ -1425,7 +1425,7 @@ pub fn shown_per_frame() -> u32 {
 
 /// For the layer's menu: what Streamline does, or why it does not.
 pub(crate) fn status() -> Option<String> {
-    if !backend_streamline() {
+    if !crate::dlssfg::wants_dlss_or_auto() || !backend_streamline() {
         return None;
     }
     if let Some(why) = WHY_NOT.get() {

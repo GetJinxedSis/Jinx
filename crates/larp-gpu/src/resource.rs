@@ -2059,6 +2059,11 @@ pub(crate) fn written_is(address: u64, texture: &windows::Win32::Graphics::Direc
     r.host.made.get().is_some_and(|(copy, _)| copy.texture == *texture)
 }
 
+/// Non-blocking count of live title texture `Resource` objects for `LARP_VRAM_AUDIT=1`.
+pub(crate) fn live_texture_resource_count() -> usize {
+    TEXTURES.try_lock().map_or(0, |t| t.len())
+}
+
 /// Whether `this` is a texture [`texture_at`] made for views placed in
 /// memory (not a title object).
 pub(crate) fn made_for_views(this: This) -> bool {
