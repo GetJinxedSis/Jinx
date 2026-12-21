@@ -1219,7 +1219,7 @@ export default function App() {
           <div className="w-2.5 h-2.5 rounded-full bg-gradient-to-br from-[#F3D59B] to-[#B9822E] shadow-[0_0_12px_rgba(228,184,106,0.65)]" />
           <span className="text-[14px] font-semibold tracking-[0.26em] text-[#F5F1EB]">JINX</span>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#F5E8D0]/[0.06] border border-[#F5E8D0]/10 text-[#A39A8E]">
-            v0.2.0
+            v0.4.0
           </span>
         </div>
 

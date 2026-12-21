@@ -33,7 +33,7 @@ const MOVIES_OPTS: ChoiceOption[] = [
 ];
 
 const RT_ULTRA_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off" },
+  { value: "off", label: "Off (Default)" },
   { value: "auto", label: "Auto (Crisp)" },
   { value: "crisp", label: "Crisp" },
   { value: "max", label: "Max" },
@@ -42,7 +42,7 @@ const RT_ULTRA_OPTS: ChoiceOption[] = [
 ];
 
 const RT_EXP_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off" },
+  { value: "off", label: "Off (Default)" },
   { value: "default", label: "Auto (>8GB)" },
   { value: "on", label: "Force On" },
 ];
@@ -50,11 +50,11 @@ const RT_EXP_OPTS: ChoiceOption[] = [
 const RT_PROBES_OPTS: ChoiceOption[] = [
   { value: "8", label: "8" },
   { value: "16", label: "16" },
-  { value: "32", label: "32" },
+  { value: "32", label: "32 (Default)" },
 ];
 
 const RR_BLEND_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (Game Denoiser)" },
+  { value: "auto", label: "Auto (Game Denoiser / Default)" },
   { value: "off", label: "Off (Game Denoiser)" },
   { value: "0.5", label: "Half Cap (0.5)" },
   { value: "0", label: "Bypass (Raw 1-Frame)" },
@@ -88,14 +88,14 @@ const DS_LIGHTBAR_OPTS: ChoiceOption[] = [
 ];
 
 const AUDIO_BUF_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Default (Title Asked)", tooltip: "Leaves shared-mode WASAPI buffer size untouched (LARP_AUDIO_DEVICE_MS unset)" },
   { value: "low", label: "40 ms" },
   { value: "medium", label: "80 ms" },
   { value: "high", label: "120 ms" },
 ];
 
 const COMPILE_THREADS_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Auto (RAM-Safe)" },
+  { value: "default", label: "Default (Auto RAM-Safe)" },
   { value: "low", label: "Low (25%)" },
   { value: "medium", label: "Medium (50%)" },
   { value: "6", label: "6 Threads" },
@@ -105,21 +105,21 @@ const COMPILE_THREADS_OPTS: ChoiceOption[] = [
 ];
 
 const CPU_CORES_OPTS: ChoiceOption[] = [
-  { value: "fast", label: "Fast (Hybrid)" },
+  { value: "fast", label: "Fast (Hybrid / Default)" },
   { value: "free", label: "Free (OS)" },
   { value: "title", label: "Title" },
 ];
 
 const PIPE_WAIT_OPTS: ChoiceOption[] = [
-  { value: "full", label: "Full" },
+  { value: "full", label: "Full (Default)" },
   { value: "8", label: "8 ms" },
   { value: "16", label: "16 ms" },
   { value: "32", label: "32 ms" },
 ];
 
 const VRAM_LIMIT_OPTS: ChoiceOption[] = [
-  { value: "menu", label: "In-Game Menu" },
-  { value: "off", label: "Off" },
+  { value: "menu", label: "Default (Auto Budget)", tooltip: "Uses Jinx's automatic VRAM budget for your GPU" },
+  { value: "off", label: "Off (Unlimited)" },
   { value: "90", label: "90%" },
   { value: "85", label: "85%" },
   { value: "80", label: "80%" },
@@ -652,7 +652,7 @@ interface AdvancedFlagGroup {
 const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
   {
     title: "CPU Layer & Title Remake",
-    subtitle: "Default ON ? click 0 to disable or check for parity",
+    subtitle: "Default ON — click 0 to disable or check for parity",
     flags: [
       { key: "LARP_RECOMP_TUPDATE_OPT", desc: "Recomp tupdate prefetch optimization", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_REMAKE", desc: "Master switch for native Rust render-layer remake", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
@@ -666,7 +666,7 @@ const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
   },
   {
     title: "GPU Bind & Descriptor Fast Paths",
-    subtitle: "Default ON ? recording & descriptor optimizations",
+    subtitle: "Default ON — recording & descriptor optimizations",
     flags: [
       { key: "LARP_BIND_PLAN", desc: "Precomputed per-PSO stage bind steps", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
       { key: "LARP_HOST_DEDUPE", desc: "OMSetRenderTargets host deduplication", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
@@ -681,7 +681,7 @@ const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
   },
   {
     title: "Audio DSP & Subrender Scheduler",
-    subtitle: "Default ON ? async SIMD audio & wake optimizations",
+    subtitle: "Default ON — async SIMD audio & wake optimizations",
     flags: [
       { key: "LARP_DSP_AHEAD", desc: "Async convolution reverb helper thread", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_CONV_SIMD", desc: "8-wide SIMD audio convolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
@@ -691,7 +691,7 @@ const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
   },
   {
     title: "Parallel Deferred Recording (Opt-In)",
-    subtitle: "Default OFF ? experimental worker count & core placement tuning",
+    subtitle: "Default OFF — experimental worker count & core placement tuning",
     flags: [
       { key: "LARP_DEFER", desc: "Record command lists as notes & translate in parallel", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_DEFER_WORKERS", desc: "Deferred translator worker thread count", defaultLabel: "Auto (4)", options: [{ value: "2", label: "2" }, { value: "3", label: "3" }, { value: "4", label: "4" }, { value: "6", label: "6" }] },
@@ -704,7 +704,7 @@ const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
   },
   {
     title: "Experimental Native Flat & LPT (Opt-In)",
-    subtitle: "Default OFF ? experimental A/B flags",
+    subtitle: "Default OFF — experimental A/B flags",
     flags: [
       { key: "LARP_FLAT_NATIVE", desc: "Bind flat descriptor tables from native words", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
       { key: "LARP_FLAT_MEMO", desc: "Memoize repeated flat table copies per list", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
@@ -1082,7 +1082,7 @@ export function PerfEnvPanel({
       {show("extraEnv", "Custom LARP_* Environment Overrides", "env variable bulk paste") && (
         <SectionCard
           title="Custom LARP_* Environment Overrides"
-          description="Applied last at launch ? overrides any matching launcher or settings.ini value. Supports single edits or bulk KEY=VALUE paste."
+          description="Applied last at launch — overrides any matching launcher or settings.ini value. Supports single edits or bulk KEY=VALUE paste."
           scope="rig"
           badge={`${Object.keys(s.extraEnv ?? {}).length} Active`}
           collapsible

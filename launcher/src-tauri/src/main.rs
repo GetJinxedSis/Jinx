@@ -636,6 +636,118 @@ fn load_config() -> JinxConfig {
     cfg
 }
 
+/// Collects all F10-live `[picture]` and unified `[jinx]` INI pairs from `JinxConfig`
+/// so both `save_config` (Apply) and `launch_game` (Play) keep `data\*\settings.ini`
+/// strictly in sync with `jinx.json`.
+fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str, String)> {
+    let s = &cfg.settings;
+    let console_arg = match s.console_target.as_str() {
+        "series-s" | "s" => "series-s",
+        _ => "series-x",
+    };
+    let mut f10_ini: Vec<(&'static str, &'static str, String)> = Vec::new();
+    f10_ini.push((
+        "picture",
+        "first_person",
+        if s.first_person { "on".into() } else { "off".into() },
+    ));
+    if s.resolution == "monitor" {
+        if let Some(native_res) = features::resolve_monitor_resolution(&s.monitor) {
+            f10_ini.push(("picture", "resolution", native_res));
+        }
+    } else if !s.resolution.is_empty() {
+        f10_ini.push(("picture", "resolution", s.resolution.clone()));
+    }
+    if s.fps_cap == "menu" {
+        f10_ini.push(("picture", "frame_rate", "default".into()));
+    } else if !s.fps_cap.is_empty() {
+        let val = if s.fps_cap == "0" { "unlimited" } else { s.fps_cap.as_str() };
+        f10_ini.push(("picture", "frame_rate", val.to_owned()));
+    }
+
+    let upscaler_lc = s.upscaler.to_ascii_lowercase();
+    if !upscaler_lc.is_empty() {
+        let mapped = if upscaler_lc == "native" { "off" } else { upscaler_lc.as_str() };
+        f10_ini.push(("picture", "upscaler", mapped.to_owned()));
+    }
+    if !s.upscaler_mode.is_empty() {
+        f10_ini.push(("picture", "upscaler_mode", s.upscaler_mode.clone()));
+    }
+    if !s.upscaler_sharpening.is_empty() {
+        f10_ini.push(("picture", "upscaler_sharpening", s.upscaler_sharpening.clone()));
+    }
+    if !s.texture_bias.is_empty() {
+        f10_ini.push(("picture", "texture_bias", s.texture_bias.clone()));
+    }
+    if !s.dlss_preset.is_empty() {
+        f10_ini.push(("picture", "dlss_preset", s.dlss_preset.to_ascii_lowercase()));
+    }
+    if upscaler_lc == "dlss-rr" {
+        f10_ini.push(("picture", "rr_mode", s.rr_mode.clone()));
+        f10_ini.push(("picture", "rr_preset", s.rr_preset.to_ascii_lowercase()));
+    }
+    if !s.frame_gen.is_empty() {
+        f10_ini.push(("picture", "frame_generation", s.frame_gen.clone()));
+    }
+
+    let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
+    let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
+    if !s.frame_generator.is_empty() {
+        let fg = if warp_active && matches!(fg_gen_lc.as_str(), "skodar" | "xess") {
+            "dlss"
+        } else {
+            s.frame_generator.as_str()
+        };
+        f10_ini.push(("picture", "frame_generator", fg.to_owned()));
+    }
+    if !s.reflex.is_empty() {
+        f10_ini.push(("picture", "reflex", s.reflex.clone()));
+    }
+    if s.hdr && !s.hdr_tonemap.is_empty() {
+        f10_ini.push(("picture", "hdr_tonemap", s.hdr_tonemap.clone()));
+    }
+    if s.vram_limit == "menu" {
+        f10_ini.push(("picture", "vram_limit", "default".into()));
+    } else if !s.vram_limit.is_empty() {
+        let vl = if s.vram_limit == "off" || s.vram_limit == "default" || s.vram_limit.ends_with('%') {
+            s.vram_limit.clone()
+        } else {
+            format!("{}%", s.vram_limit)
+        };
+        f10_ini.push(("picture", "vram_limit", vl));
+    }
+    f10_ini.push((
+        "picture",
+        "nvapi_cvv",
+        if s.nvapi_cvv { "on".into() } else { "off".into() },
+    ));
+
+    // Unified [jinx] section keys so F10 overlay and launcher share one source of truth.
+    let use_streamline =
+        !warp_active && s.streamline && matches!(fg_gen_lc.as_str(), "" | "default" | "dlss");
+    f10_ini.push((
+        "jinx",
+        "fg_backend",
+        if use_streamline { "streamline".into() } else { "native".into() },
+    ));
+    f10_ini.push(("jinx", "fg_hudless", s.fg_hudless.clone()));
+    f10_ini.push(("jinx", "fg_target", s.fg_target.clone()));
+    f10_ini.push(("jinx", "fg_min_fps", s.fg_min_fps.clone()));
+    f10_ini.push(("jinx", "frame_warp", if warp_active { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hdr", if s.hdr { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hdr_paper_white", s.hdr_paper_white.to_string()));
+    f10_ini.push(("jinx", "hdr_max_nits", s.hdr_max_nits.clone()));
+    f10_ini.push(("jinx", "rt_ultra", s.rt_ultra.clone()));
+    f10_ini.push(("jinx", "rt_experimental", s.rt_experimental.clone()));
+    f10_ini.push(("jinx", "rt_probes", s.rt_probes.to_string()));
+    f10_ini.push(("jinx", "aniso_16", if s.aniso_16 { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "hair_shadows", if s.hair_shadows { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "weather_fix", if s.weather_fix { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "console", console_arg.to_owned()));
+    f10_ini
+}
+
 #[tauri::command]
 fn save_config(cfg: JinxConfig) -> Result<(), String> {
     let path = config_path();
@@ -645,7 +757,14 @@ fn save_config(cfg: JinxConfig) -> Result<(), String> {
         }
     }
     let json = serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?;
-    fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))
+    fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+    // Persist F10-live and [jinx] settings to data\*\settings.ini immediately on Apply
+    // so quitting without clicking Play never reverts them on next startup or focus sync.
+    if !cfg.runtime_dir.trim().is_empty() {
+        let updates = collect_f10_ini_updates(&cfg);
+        features::sync_launch_settings_to_ini(&cfg.runtime_dir, &updates);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -965,12 +1084,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     // Collect F10-live settings to write directly into data\*\settings.ini instead of
     // locking them with LARP_* env vars, so every launcher setting applies cleanly on
     // launch AND remains editable live in-game via the F10 menu!
-    let mut f10_ini: Vec<(&str, &str, String)> = Vec::new();
-    f10_ini.push((
-        "picture",
-        "first_person",
-        if s.first_person { "on".into() } else { "off".into() },
-    ));
+    let f10_ini = collect_f10_ini_updates(&cfg);
 
     // Display & Windowing
     if s.display_mode != "default" {
@@ -980,17 +1094,6 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     }
     if s.monitor != "primary" && !s.monitor.trim().is_empty() {
         cmd.env("LARP_MONITOR", s.monitor.trim());
-    }
-    if s.resolution == "monitor" {
-        if let Some(native_res) = features::resolve_monitor_resolution(&s.monitor) {
-            f10_ini.push(("picture", "resolution", native_res));
-        }
-    } else {
-        f10_ini.push(("picture", "resolution", s.resolution.clone()));
-    }
-    if s.fps_cap != "menu" {
-        let val = if s.fps_cap == "0" { "unlimited" } else { s.fps_cap.as_str() };
-        f10_ini.push(("picture", "frame_rate", val.to_owned()));
     }
     match s.vsync.as_str() {
         "on" => {
@@ -1022,60 +1125,14 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
 
     // Upscaling, DLSS / Ray Reconstruction, Frame Generation & Reflex
     let upscaler_lc = s.upscaler.to_ascii_lowercase();
-    if !upscaler_lc.is_empty() {
-        let mapped = if upscaler_lc == "native" { "off" } else { upscaler_lc.as_str() };
-        f10_ini.push(("picture", "upscaler", mapped.to_owned()));
-    }
-    if !s.upscaler_mode.is_empty() {
-        f10_ini.push(("picture", "upscaler_mode", s.upscaler_mode.clone()));
-    }
-    if !s.upscaler_sharpening.is_empty() {
-        f10_ini.push(("picture", "upscaler_sharpening", s.upscaler_sharpening.clone()));
-    }
-    if !s.texture_bias.is_empty() {
-        f10_ini.push(("picture", "texture_bias", s.texture_bias.clone()));
-    }
-    if !s.dlss_preset.is_empty() {
-        f10_ini.push(("picture", "dlss_preset", s.dlss_preset.to_ascii_lowercase()));
-    }
     if upscaler_lc == "dlss-rr" {
         cmd.env("LARP_RR_HIT_DISTANCE", "1");
-        f10_ini.push(("picture", "rr_mode", s.rr_mode.clone()));
-        f10_ini.push(("picture", "rr_preset", s.rr_preset.to_ascii_lowercase()));
         if s.rr_rt_blend != "auto" && s.rr_rt_blend != "off" {
             cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
         }
     }
-    if !s.frame_gen.is_empty() && s.frame_gen != "default" {
-        f10_ini.push(("picture", "frame_generation", s.frame_gen.clone()));
-    }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
     let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
-    let xess_fg_active = !warp_active && fg_gen_lc == "xess";
-    if !s.frame_generator.is_empty() {
-        let fg = if warp_active && matches!(fg_gen_lc.as_str(), "skodar" | "xess") {
-            "dlss"
-        } else {
-            s.frame_generator.as_str()
-        };
-        f10_ini.push(("picture", "frame_generator", fg.to_owned()));
-    }
-    // Sync unified [jinx] section keys so F10 overlay and launcher share one source of truth.
-    f10_ini.push(("jinx", "fg_hudless", s.fg_hudless.clone()));
-    f10_ini.push(("jinx", "fg_target", s.fg_target.clone()));
-    f10_ini.push(("jinx", "fg_min_fps", s.fg_min_fps.clone()));
-    f10_ini.push(("jinx", "frame_warp", if warp_active { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "hdr", if s.hdr { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "hdr_paper_white", s.hdr_paper_white.to_string()));
-    f10_ini.push(("jinx", "hdr_max_nits", s.hdr_max_nits.clone()));
-    f10_ini.push(("jinx", "rt_ultra", s.rt_ultra.clone()));
-    f10_ini.push(("jinx", "rt_experimental", s.rt_experimental.clone()));
-    f10_ini.push(("jinx", "rt_probes", s.rt_probes.to_string()));
-    f10_ini.push(("jinx", "aniso_16", if s.aniso_16 { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "hair_shadows", if s.hair_shadows { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "weather_fix", if s.weather_fix { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
-    f10_ini.push(("jinx", "console", console_arg.to_owned()));
     match s.fg_hudless.as_str() {
         "on" => {
             cmd.env("LARP_FG_HUDLESS", "1");
@@ -1094,9 +1151,6 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     if s.mfg_unlocker {
         cmd.env("LARP_MFG_UNLOCKER", "1");
     }
-    if !s.reflex.is_empty() {
-        f10_ini.push(("picture", "reflex", s.reflex.clone()));
-    }
     if warp_active {
         let backend = match s.frame_warp_backend.trim().to_ascii_lowercase().as_str() {
             "native" => "native",
@@ -1108,8 +1162,8 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         let deg = s.frame_warp_max_deg.clamp(0.5, 4.0);
         cmd.env("LARP_FRAME_WARP_MAX_DEG", format!("{deg:.1}"));
         cmd.env("LARP_FG_BACKEND", "native");
-    } else if s.streamline && fg_gen_lc != "skodar" && !xess_fg_active {
-        cmd.env("LARP_FG_BACKEND", "streamline");
+    } else if matches!(fg_gen_lc.as_str(), "" | "default" | "dlss") {
+        cmd.env("LARP_FG_BACKEND", if s.streamline { "streamline" } else { "native" });
     }
 
     // Native HDR
@@ -1122,7 +1176,6 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         if s.hdr_max_nits != "display" && !s.hdr_max_nits.trim().is_empty() {
             cmd.env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim());
         }
-        f10_ini.push(("picture", "hdr_tonemap", s.hdr_tonemap.clone()));
     }
 
     // RT & Visuals
@@ -1198,21 +1251,6 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     if s.pipeline_wait != "full" {
         cmd.env("LARP_PIPELINE_WAIT_MS", &s.pipeline_wait);
     }
-    if s.vram_limit != "menu" {
-        let vl = if s.vram_limit == "off" || s.vram_limit == "default" {
-            s.vram_limit.clone()
-        } else if s.vram_limit.ends_with('%') {
-            s.vram_limit.clone()
-        } else {
-            format!("{}%", s.vram_limit)
-        };
-        f10_ini.push(("picture", "vram_limit", vl));
-    }
-    f10_ini.push((
-        "picture",
-        "nvapi_cvv",
-        if s.nvapi_cvv { "on".into() } else { "off".into() },
-    ));
     if s.gpu_debug {
         cmd.env("LARP_D3D12_DRED", "1");
     }

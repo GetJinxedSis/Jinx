@@ -109,7 +109,7 @@ export function GameSettingsPanel({
         badge="F10 Live"
       >
         {row("textureDetail", "Texture Detail (VRAM Saver)", "Drops streamed textures by 1–2 mip levels (~75% VRAM cut per step).", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Default (Full)" },
           { value: "full", label: "Full" },
           { value: "1 level down", label: "1 Level Down" },
           { value: "2 levels down", label: "2 Levels Down" },
@@ -215,13 +215,13 @@ export function GameSettingsPanel({
         collapsible
       >
         {row("hudPlacement", "Ultrawide HUD Placement", "Radar and HUD anchor positioning on 21:9 / 32:9 monitors.", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Default (Centered)" },
           { value: "centered", label: "Centered" },
           { value: "screen edges", label: "Edges" },
         ])}
 
         {row("hudScale", "HUD Scale", "Scales the radar and HUD anchored at bottom-left.", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Default (100%)" },
           { value: "50%", label: "50%" },
           { value: "75%", label: "75%" },
           { value: "100%", label: "100%" },
@@ -230,7 +230,7 @@ export function GameSettingsPanel({
         ])}
 
         {row("exposure", "Exposure Offset (EV)", "Live brightness offset in stops (-1.0 to +1.0 EV).", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Default (0.0 EV)" },
           { value: "-1.0", label: "-1.0" },
           { value: "-0.5", label: "-0.5" },
           { value: "-0.25", label: "-0.25" },
@@ -241,7 +241,7 @@ export function GameSettingsPanel({
         ])}
 
         {row("gamma", "Picture Gamma", "Display gamma curve (15 = 2.4 default; lower is brighter).", [
-          { value: "default", label: "Default (15)" },
+          { value: "default", label: "Default (15 / 2.4)" },
           { value: "10", label: "10 (Brighter)" },
           { value: "12", label: "12" },
           { value: "15", label: "15 (2.4)" },
@@ -250,7 +250,7 @@ export function GameSettingsPanel({
         ])}
 
         {row("language", "Overlay & Menu Language", "Language for the F9/F10 overlay.", [
-          { value: "default", label: "Auto" },
+          { value: "default", label: "Auto (System)" },
           { value: "en", label: "English" },
           { value: "de", label: "Deutsch" },
           { value: "es", label: "Español" },

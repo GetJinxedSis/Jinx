@@ -21,7 +21,7 @@ interface DisplayProps {
 }
 
 const RES_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Display Default", tooltip: "Leaves the title's own output resolution untouched" },
+  { value: "default", label: "Default (Game Native)", tooltip: "Leaves the title's own output resolution untouched (console profile default)" },
   { value: "monitor", label: "Monitor Native", tooltip: "Auto-detects the selected monitor's exact native pixel resolution at launch" },
   { value: "1280x720", label: "720p (1280×720)" },
   { value: "1664x936", label: "936p (1664×936)" },
@@ -36,11 +36,11 @@ const DISPLAY_MODE_OPTS: ChoiceOption[] = [
   { value: "borderless", label: "Borderless", tooltip: "Instant Alt-Tab with full screen coverage" },
   { value: "windowed", label: "Windowed", tooltip: "Standard resizable window" },
   { value: "fullscreen", label: "Fullscreen", tooltip: "Exclusive fullscreen" },
-  { value: "default", label: "Default", tooltip: "In-game setting decides" },
+  { value: "default", label: "Default (Borderless)", tooltip: "Defaults to borderless window when unset" },
 ];
 
 const FPS_CAP_OPTS: ChoiceOption[] = [
-  { value: "menu", label: "In-Game Menu" },
+  { value: "menu", label: "Default (In-Game)", tooltip: "Uses the title's own frame-rate target (30/60 FPS)" },
   { value: "30", label: "30 FPS" },
   { value: "40", label: "40 FPS" },
   { value: "60", label: "60 FPS" },
@@ -50,19 +50,19 @@ const FPS_CAP_OPTS: ChoiceOption[] = [
 ];
 
 const VSYNC_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Default (Off)", tooltip: "Runtime default: VSync off (sync interval 0)" },
   { value: "off", label: "Off" },
   { value: "on", label: "On" },
 ];
 
 const TEARING_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Default (Allow)", tooltip: "Runtime default: DXGI tearing allowed for lowest latency / VRR" },
   { value: "off", label: "Allow" },
   { value: "on", label: "Disable" },
 ];
 
 const BG_FPS_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Default (Uncapped)", tooltip: "Runtime default: no background FPS throttle when unfocused" },
   { value: "off", label: "Uncapped" },
   { value: "15", label: "15 FPS" },
   { value: "30", label: "30 FPS" },
@@ -70,7 +70,7 @@ const BG_FPS_OPTS: ChoiceOption[] = [
 ];
 
 const HDR_NITS_OPTS: ChoiceOption[] = [
-  { value: "display", label: "Windows Peak" },
+  { value: "display", label: "Default (Windows Peak)", tooltip: "Uses the peak luminance reported by Windows Display Settings" },
   { value: "400", label: "400 nits" },
   { value: "600", label: "600 nits" },
   { value: "800", label: "800 nits" },
@@ -80,7 +80,7 @@ const HDR_NITS_OPTS: ChoiceOption[] = [
 ];
 
 const HDR_TONEMAP_OPTS: ChoiceOption[] = [
-  { value: "renodrt", label: "RenoDRT" },
+  { value: "renodrt", label: "RenoDRT (Default)", tooltip: "Runtime default HDR tone mapper" },
   { value: "renodx", label: "RenoDX" },
   { value: "aces", label: "ACES" },
   { value: "dice", label: "DICE" },
@@ -329,7 +329,7 @@ export function DisplaySyncPanel({
 }
 
 const UPSCALER_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Menu Default" },
+  { value: "default", label: "Default (DLSS else FSR)", tooltip: "Uses NVIDIA DLSS when available, otherwise falls back to AMD FSR" },
   { value: "dlss", label: "NVIDIA DLSS" },
   { value: "dlss-rr", label: "DLSS Ray Reconstruction" },
   { value: "fsr", label: "AMD FSR" },
@@ -338,7 +338,7 @@ const UPSCALER_OPTS: ChoiceOption[] = [
 ];
 
 const UPSCALER_MODE_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Menu Default" },
+  { value: "default", label: "Default (Performance 50%)", tooltip: "Runtime default render scale: Performance (50%)" },
   { value: "native", label: "Native AA (100%)" },
   { value: "ultra quality", label: "Ultra Quality (77%)" },
   { value: "quality", label: "Quality (67%)" },
@@ -348,7 +348,7 @@ const UPSCALER_MODE_OPTS: ChoiceOption[] = [
 ];
 
 const DLSS_PRESET_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (M)" },
+  { value: "default", label: "Default (Auto)", tooltip: "NVIDIA's per-mode default transformer preset (NGX preset 0)" },
   { value: "m", label: "Preset M (Fast)" },
   { value: "l", label: "Preset L (Sharp)" },
   { value: "k", label: "Preset K (Stable)" },
@@ -356,7 +356,7 @@ const DLSS_PRESET_OPTS: ChoiceOption[] = [
 ];
 
 const SHARPEN_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Default (Off)", tooltip: "Runtime default: post-upscale sharpening disabled" },
   { value: "off", label: "Off" },
   { value: "0.1", label: "0.1" },
   { value: "0.2", label: "0.2" },
@@ -367,8 +367,8 @@ const SHARPEN_OPTS: ChoiceOption[] = [
 ];
 
 const TEX_BIAS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto" },
-  { value: "default", label: "Default" },
+  { value: "auto", label: "Auto (Launcher Default)", tooltip: "Automatically adjusts mip bias for the active render scale" },
+  { value: "default", label: "Default (0 / Raw)", tooltip: "Runtime default: unmodified texture mip bias (0)" },
   { value: "0", label: "0 (Raw)" },
   { value: "0.25", label: "0.25" },
   { value: "0.5", label: "0.50" },
@@ -377,14 +377,14 @@ const TEX_BIAS_OPTS: ChoiceOption[] = [
 ];
 
 const RR_PRESET_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Auto (E/F)" },
+  { value: "default", label: "Default (E / F)", tooltip: "Runtime default: Preset E for Balanced+, Preset F for Performance/UltraPerf" },
   { value: "d", label: "Preset D" },
   { value: "e", label: "Preset E" },
   { value: "f", label: "Preset F" },
 ];
 
 const RR_SCALE_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Follow Upscaler" },
+  { value: "default", label: "Default (Follow Upscaler)" },
   { value: "native", label: "Native (100%)" },
   { value: "quality", label: "Quality (67%)" },
   { value: "balanced", label: "Balanced (58%)" },
@@ -393,39 +393,44 @@ const RR_SCALE_OPTS: ChoiceOption[] = [
 ];
 
 const FG_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Menu Default" },
+  { value: "default", label: "Default (Off)", tooltip: "Runtime default: frame generation disabled" },
   { value: "off", label: "Off" },
   { value: "2x", label: "2×" },
-  { value: "3x", label: "3× (MFG)" },
-  { value: "4x", label: "4× (MFG)" },
-  { value: "5x", label: "5× (MVFG)" },
-  { value: "6x", label: "6× (MVFG)" },
+  { value: "3x", label: "3× (MFG / XeMFG)" },
+  { value: "4x", label: "4× (MFG / XeMFG)" },
+  { value: "5x", label: "5× (MVFG / Unlocker)" },
+  { value: "6x", label: "6× (MVFG / Unlocker)" },
 ];
 
 const FG_GEN_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Auto" },
+  { value: "default", label: "Default (DLSS else FSR)", tooltip: "Uses NVIDIA DLSS FG when available, otherwise falls back to AMD FSR FG" },
   { value: "dlss", label: "NVIDIA DLSS" },
-  { value: "skodar", label: "Skodar (NV)" },
+  { value: "skodar", label: "Skodar (Streamline)" },
   { value: "fsr", label: "AMD FSR" },
   { value: "xess", label: "Intel XeSS FG" },
   { value: "mvfg", label: "MVFG (Any)" },
 ];
 
+const DLSS_DELIVERY_OPTS: ChoiceOption[] = [
+  { value: "streamline", label: "Streamline (Recommended)", tooltip: "Driver-paced proxy swap chain (bin\\streamline\\); supports built-in & external MFG Unlocker; incompatible with Frame Warp" },
+  { value: "native", label: "Native NGX", tooltip: "Host-paced presenter (dlssfg.rs); compatible with Reflex 2 Frame Warp and built-in Ada MFG Unlocker" },
+];
+
 const WARP_BACKEND_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (NGX ? Native)" },
+  { value: "auto", label: "Auto (NGX → Native)" },
   { value: "ngx", label: "NVIDIA NGX Latewarp" },
   { value: "native", label: "Native HLSL Compute" },
 ];
 
 const REFLEX_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Menu" },
+  { value: "default", label: "Default (On)", tooltip: "Runtime default: NVIDIA Reflex On" },
   { value: "off", label: "Off" },
   { value: "on", label: "On" },
   { value: "boost", label: "Boost" },
 ];
 
 const FG_TARGET_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Fixed)" },
+  { value: "off", label: "Off (Fixed / Default)" },
   { value: "auto", label: "Auto (FPS Cap)" },
   { value: "60", label: "60 FPS" },
   { value: "90", label: "90 FPS" },
@@ -437,7 +442,7 @@ const FG_TARGET_OPTS: ChoiceOption[] = [
 ];
 
 const FG_MIN_FPS_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off" },
+  { value: "off", label: "Off (Default)" },
   { value: "30", label: "30 FPS" },
   { value: "40", label: "40 FPS" },
   { value: "45", label: "45 FPS" },
@@ -449,7 +454,7 @@ const FG_MIN_FPS_OPTS: ChoiceOption[] = [
 ];
 
 const FG_HUDLESS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto" },
+  { value: "auto", label: "Auto (Default On)" },
   { value: "on", label: "On" },
   { value: "off", label: "Off" },
 ];
@@ -477,7 +482,12 @@ export function UpscalingPanel({
   const upscalerLc = s.upscaler.toLowerCase();
   const isDlss = upscalerLc === "dlss" || upscalerLc === "dlss-rr" || upscalerLc === "default";
   const isRr = upscalerLc === "dlss-rr";
-  const fgActive = s.frameGen !== "off";
+  const fgActive = s.frameGen !== "off" && s.frameGen !== "default";
+  const fgGenLc = s.frameGenerator.toLowerCase();
+  const isDlssOrAutoFg = fgGenLc === "" || fgGenLc === "default" || fgGenLc === "dlss";
+  const isSkodarFg = fgGenLc === "skodar";
+  const isXessFg = fgGenLc === "xess";
+  const isHostPacedNonDlss = fgGenLc === "fsr" || fgGenLc === "mvfg" || fgGenLc === "ditto";
 
   const diff = <K extends keyof RuntimeSettings>(k: K) => isSettingDifferent(s, base, k);
   const show = <K extends keyof RuntimeSettings>(k: K, ...text: string[]) =>
@@ -643,32 +653,55 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("frameGenerator", "Frame Generator Backend", "dlss fsr mvfg skodar") && (
-          <SettingRow
-            label="Generator Backend"
-            description="Which frame interpolation backend to use."
-            f10Live
-            isModified={diff("frameGenerator")}
-            defaultLabel={base.frameGenerator}
-            onReset={() => updateSettings({ frameGenerator: base.frameGenerator })}
-            dimmed={!fgActive}
-          >
-            <ChoicePills
-              value={s.frameGenerator}
-              defaultValue={base.frameGenerator}
-              options={FG_GEN_OPTS}
-              onChange={(v) => updateSettings({ frameGenerator: v })}
-            />
-          </SettingRow>
+        {show("frameGenerator", "Frame Generator Backend", "dlss fsr mvfg skodar xess") && (
+          <div>
+            <SettingRow
+              label="Generator Backend"
+              description="Which frame interpolation backend to use."
+              f10Live
+              isModified={diff("frameGenerator")}
+              defaultLabel="dlss/fsr"
+              onReset={() => updateSettings({ frameGenerator: base.frameGenerator })}
+              dimmed={!fgActive}
+            >
+              <ChoicePills
+                value={s.frameGenerator}
+                defaultValue={base.frameGenerator}
+                options={FG_GEN_OPTS}
+                onChange={(v) => updateSettings({ frameGenerator: v })}
+              />
+            </SettingRow>
+            {isSkodarFg && (
+              <div className="mx-5 mb-3 px-3.5 py-2 rounded-xl bg-amber-500/8 border border-amber-400/25 text-[11.5px] text-amber-100/90">
+                <strong className="text-amber-300">Skodar</strong> always uses its own{" "}
+                <span className="font-mono">bin\streamline\</span> proxy swap chain (3 buffers), ignores DLSS Delivery Mode, and is{" "}
+                <strong>incompatible with Reflex 2 Frame Warp</strong> (launcher automatically falls back to DLSS Native NGX when Frame Warp is enabled).
+              </div>
+            )}
+            {isXessFg && (
+              <div className="mx-5 mb-3 px-3.5 py-2 rounded-xl bg-sky-500/8 border border-sky-400/25 text-[11.5px] text-sky-100/90">
+                <strong className="text-sky-300">Intel XeSS FG</strong> uses its own Intel XeLL pacer (pauses NVAPI Reflex automatically), unlocks native{" "}
+                <strong>2×–4× Multi-Frame Generation</strong> on XeSS SDK 3.0+ (<span className="font-mono">bin\xess\libxess_fg.dll</span>), and is{" "}
+                <strong>incompatible with Reflex 2 Frame Warp</strong> (launcher falls back to DLSS Native NGX when Frame Warp is enabled).
+              </div>
+            )}
+            {isHostPacedNonDlss && (
+              <div className="mx-5 mb-3 px-3.5 py-2 rounded-xl bg-emerald-500/8 border border-emerald-400/25 text-[11.5px] text-emerald-100/90">
+                <strong className="text-emerald-300">{fgGenLc === "fsr" ? "AMD FSR FG (2× max)" : "MVFG (2×–6×, any GPU)"}</strong>{" "}
+                runs directly on the host-paced native presenter (never routed through Streamline) and is{" "}
+                <strong>compatible with Reflex 2 Frame Warp</strong>.
+              </div>
+            )}
+          </div>
         )}
 
         {show("reflex", "NVIDIA Reflex", "low latency boost") && (
           <SettingRow
             label="NVIDIA Reflex"
-            description="Minimizes render queue latency on NVIDIA GPUs."
+            description="Minimizes render queue latency on NVIDIA GPUs (Streamline/Skodar force On; XeSS FG uses XeLL)."
             f10Live
             isModified={diff("reflex")}
-            defaultLabel={base.reflex}
+            defaultLabel="on"
             onReset={() => updateSettings({ reflex: base.reflex })}
           >
             <ChoicePills
@@ -680,15 +713,36 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("streamline", "NVIDIA Streamline Backend", "sl interposer") && (
-          <ToggleSettingRow
-            label="Streamline Backend"
-            description="Uses NVIDIA Streamline for DLSS Frame Gen (recommended)."
-            checked={s.streamline}
-            defaultValue={base.streamline}
-            onChange={(v) => updateSettings({ streamline: v })}
-            dimmed={!fgActive}
-          />
+        {isDlssOrAutoFg && show("streamline", "DLSS Delivery Mode Streamline Native NGX", "sl interposer") && (
+          <div>
+            <SettingRow
+              label="DLSS Delivery Mode"
+              description={
+                s.frameWarp
+                  ? "Locked to Native NGX while Reflex 2 Frame Warp is active."
+                  : "Streamline uses NVIDIA's proxy swap chain (supports built-in & external MFG Unlocker). Native NGX uses the host-paced presenter (supports Frame Warp)."
+              }
+              isModified={diff("streamline")}
+              defaultLabel="streamline"
+              onReset={() => updateSettings({ streamline: base.streamline })}
+              dimmed={!fgActive || s.frameWarp}
+            >
+              <ChoicePills
+                value={s.frameWarp ? "native" : s.streamline ? "streamline" : "native"}
+                defaultValue="streamline"
+                options={DLSS_DELIVERY_OPTS}
+                onChange={(v) => {
+                  if (s.frameWarp) return;
+                  updateSettings({ streamline: v === "streamline" });
+                }}
+              />
+            </SettingRow>
+            {s.frameWarp && (
+              <div className="mx-5 mb-3 px-3.5 py-2 rounded-xl bg-amber-500/8 border border-amber-400/25 text-[11.5px] text-amber-100/90">
+                <strong className="text-amber-300">Reflex 2 Frame Warp</strong> requires the host-paced native presenter — Streamline proxy swap chains (DLSS Streamline, Skodar, and XeSS FG) are automatically disabled at launch.
+              </div>
+            )}
+          </div>
         )}
 
         {show("fgHudless", "HUD-less Frame Masking", "sharp minimap ui") && (
@@ -832,13 +886,13 @@ export function UpscalingPanel({
         {s.frameWarp && show("frameWarpMaxDeg", "Frame Warp Reach", "degrees warp clamp") && (
           <SliderSettingRow
             label="Frame Warp Reach (Max Degrees)"
-            description="Caps camera reprojection per frame (1.9? stays inside NGX's clean single-pass kernel)."
+            description="Caps camera reprojection per frame (1.9° stays inside NGX's clean single-pass kernel)."
             value={s.frameWarpMaxDeg}
             defaultValue={base.frameWarpMaxDeg}
             min={0.5}
             max={4.0}
             step={0.1}
-            formatValue={(v) => `${v.toFixed(1)}?`}
+            formatValue={(v) => `${v.toFixed(1)}°`}
             onChange={(v) => updateSettings({ frameWarpMaxDeg: v })}
           />
         )}

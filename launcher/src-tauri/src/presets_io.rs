@@ -50,6 +50,7 @@ fn is_rig_game_key(key: &str) -> bool {
             | "texture_bias"
             | "frame_generation"
             | "frame_generator"
+            | "fg_backend"
             | "rr_mode"
             | "rr_preset"
             | "reflex"
@@ -112,6 +113,7 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
         };
     };
 
+    let mut fg_backend_seen: Option<String> = None;
     for line in raw.lines() {
         let trimmed = line.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = trimmed.split_once('=') else {
@@ -262,6 +264,9 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "hdr_max_nits" => {
                 runtime_patch.insert("hdrMaxNits".into(), serde_json::Value::String(val_lc));
             }
+            "fg_backend" => {
+                fg_backend_seen = Some(val_lc);
+            }
             "fg_hudless" => {
                 runtime_patch.insert("fgHudless".into(), serde_json::Value::String(val_lc));
             }
@@ -337,6 +342,32 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                 if !is_rig_game_key(&key) && !is_named_game_settings_key(&key) && val_lc != "default" {
                     gs.extra_cvars.insert(key, val);
                 }
+            }
+        }
+    }
+
+    // Apply `fg_backend` only after scanning the whole file so line order never matters,
+    // and never overwrite the user's Streamline preference when a non-DLSS generator or
+    // Reflex 2 Frame Warp forced `fg_backend = native`.
+    if let Some(backend) = fg_backend_seen {
+        let effective_gen = runtime_patch
+            .get("frameGenerator")
+            .and_then(|v| v.as_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| cfg.settings.frame_generator.to_ascii_lowercase());
+        let effective_warp = runtime_patch
+            .get("frameWarp")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(cfg.settings.frame_warp)
+            || (cfg.settings.reflex2 != "off" && !cfg.settings.reflex2.is_empty());
+        if !effective_warp && matches!(effective_gen.as_str(), "" | "default" | "dlss") {
+            let sl = match backend.as_str() {
+                "streamline" | "sl" => Some(true),
+                "native" | "ngx" => Some(false),
+                _ => None,
+            };
+            if let Some(on) = sl {
+                runtime_patch.insert("streamline".into(), serde_json::Value::Bool(on));
             }
         }
     }
@@ -543,6 +574,15 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
                 "fg_min_fps" => {
                     rig_settings.insert("fgMinFps".into(), serde_json::Value::String(v_lc));
                 }
+                "fg_backend" => match v_lc.as_str() {
+                    "streamline" | "sl" => {
+                        rig_settings.insert("streamline".into(), serde_json::Value::Bool(true));
+                    }
+                    "native" | "ngx" => {
+                        rig_settings.insert("streamline".into(), serde_json::Value::Bool(false));
+                    }
+                    _ => {}
+                },
                 "fg_hudless" => {
                     rig_settings.insert("fgHudless".into(), serde_json::Value::String(v_lc));
                 }
