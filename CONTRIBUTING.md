@@ -11,7 +11,7 @@ Thank you for contributing to **Jinx**! All contributions are licensed under **G
    - Build with `--release` (Thin LTO), never `--profile dist`.
    - Preserve `pipeline/blobs.rs` scoping (`legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass).
    - Never break Windows NVIDIA `main`; vendor-gate AMD/Linux workarounds (`is_amd()`, `on_wine()`).
-   - Do not cut the 6 GB auto stream pool below `2,576 MB` (`50%`) or tighten `texheap`/`mips` compaction beyond documented floors.
+   - Do not cut the 6 GB auto stream pool below `2,720 MiB` (`AUTO_FLOOR_TINY_6G`) or tighten `texheap`/`mips` compaction beyond documented floors.
 5. **State shader cache impact honestly.** Mark PRs as `Cache: NONE`, `Cache: PARTIAL`, or `Cache: FULL`.
 6. **Zero binaries, secrets, or copyrighted assets.** Never commit `.exe`, `.dll`, `.pdb`, `/builds`, game dumps, keys, tokens, or piracy links.
 

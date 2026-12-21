@@ -110,6 +110,7 @@ pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
 ## Documentation
 
 - [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Engineering changelog and verified performance/VRAM telemetry
+- [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) — Low-VRAM (4 GB & 6 GB) architecture, IDA Pro streaming pager findings, and measured cross-rig telemetry
 - [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) — First-run setup, Jinx Launcher guide, 6 GB VRAM settings, and save migration
 - [`docs/environment-variables.md`](docs/environment-variables.md) — Complete CLI subcommands and `LARP_*` runtime switches
 - [`docs/controls-and-input.md`](docs/controls-and-input.md) — Keyboard, mouse, Xbox, and PlayStation controller setup

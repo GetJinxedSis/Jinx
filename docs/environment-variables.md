@@ -1,4 +1,4 @@
-﻿# CLI Commands & Environment Variables Reference
+# CLI Commands & Environment Variables Reference
 
 ---
 
@@ -177,6 +177,7 @@ The switches below control Jinx's ported CPU render-layer remake, native descrip
 | `LARP_SUBRENDER_LPT` | `off`, `top<N>`, `full` | `off` | Optional longest-processing-time (LPT) phase hoisting for subrender queues (pairable with `LARP_LPT_HEAD_FIRST=1`, `LARP_LPT_EARLY_WAKE=1`). |
 | `LARP_ALIAS_TILED_BUFFERS` | `0` to disable | `1` (on) | Places alias-pool buffers as tiled resources in the shared tile heap synchronized behind `tiles_fence` (`poolheap.rs`). |
 | `LARP_KEEP_ALL_COMPUTE` | `1` to enable | `0` (off) | Forces `< 10 GiB` GPUs to hydrate all cached compute PSO blobs at startup instead of skipping undispatched compute PSOs. |
+| `LARP_PAGER_CPU_OFF_BUDGET` | `0`/`off`/`false`/`no`, `1`/`on`/`true`/`yes` | `0` (off; opt-in experiment) | Experimental opt-in switch (ignored when `--stream-budget` is set) that decouples `Kind::Cpu` virtual streaming chunks (system RAM, `0 B` VRAM) off `g_mem_stream_pool_used` into a separate `1,536..2,048 MiB` PC RAM cap (`CPU_STREAM_CAP`) and sizes `g_mem_stream_pool_budget` as a GPU-only pool (`1,473 MiB` on 4 GB, `1,932 MiB` on 6 GB). Keep off on 6 GB (regressed Series X VRAM by `+178 MB` and refusals to `3.19M/min`); reserved for 4 GB A/B testing. See `docs/vram-and-streaming-findings.md`. |
 | `LARP_PAGER_REFUSAL_SLEEP_MS` | `0..=10` | unset (anti-spin breather) | Controls `pager::alloc_map` refusal backoff. Unset (default): non-blocking yield every 16th refusal and a single `1 ms` breather park every 256th refusal (reset on `free_map`), avoiding single-thread streaming self-stalls. `0`: pure yield (never parks). `1..=10`: legacy per-refusal sleep after 16 spins. |
 | `LARP_SL_TAG_DROP_GRACE` | `0..=8` | `0` | Consecutive untagged frames to hold `DLSSG_ON` before switching `DLSSG_OFF`. Default `0` switches `DLSSG_OFF` immediately (`~0.1 ms` with retained resources) on cutscene/video/menu transitions to prevent missing-tag errors and skipped presents. Zero effect when Frame Generation is off. |
 | `LARP_DEFER_RO_BARRIER` | `1`/`on`/`true`/`yes` to enable | `0` (off) | Experimental opt-in deferral of read-only texture barriers on lazy-deferred textures (`resource.rs`). Keep off for maximum cutscene/mission stability. |

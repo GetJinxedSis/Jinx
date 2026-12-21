@@ -16,6 +16,30 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased — Low-VRAM Fine Sparse Packing, Direct Skodar HUDLess, XeFG 3.0+ Handshake, Pager Diagnostics, Crash Minidump Packing Fix & Release `tex_diag`
+See [`docs/vram-and-streaming-findings.md`](vram-and-streaming-findings.md) for full IDA Pro disassembly tables, cross-rig 4 GB / 6 GB benchmarks, and reverted experiments.
+
+- **Streaming Pager Tuning & Opt-In `LARP_PAGER_CPU_OFF_BUDGET` (`crates/larp-gpu/src/pager.rs`)**:
+  - Set the 6 GB unified auto stream floor (`AUTO_FLOOR_TINY_6G`) to **`2,720 MiB`** with proportional `cat[0]` (`809.1 MiB` on Series X, `703.8 MiB` on Series S) and preserved console-invariant categories (`cat[3, 4, 6, 8]`), avoiding both the `2,624 MiB` refusal knee and `+12.5%` `cat[0]` over-allocation against `sub_143E439F0`.
+  - Added opt-in `LARP_PAGER_CPU_OFF_BUDGET=1` (default OFF after 6 GB Series X testing showed `1,932 MiB` GPU-only pooling regressed `dxgi_local` by `+178 MB` med and refusals to `3.19M/min`) to decouple `Kind::Cpu` virtual chunks into a `1,536..2,048 MiB` PC RAM cap for targeted 4 GB A/B testing.
+  - Extended `pager` refusal telemetry with `[cpu=...MB gpu=...MB other=...MB cpu_off=0|1 map_ref=... small_ref=...]`.
+- **Fine Sparse Heap Packing & Low-VRAM Pool Tightening (`heaps.rs`, `pieces.rs`, `rt.rs`, `sparse.rs`, `staging.rs`, `allocators.rs`, `host.rs`, `mips.rs`, `texheap.rs`)**:
+  - Packed `128 KiB` geometry & RT sparse chunks into `512 KiB` `CardTiles`/`CardRtTiles`/`CardRtStructTiles` heaps (4 chunks/heap) on `< 7 GiB` GPUs, isolated `<= 16 KiB` small pieces (`SMALL_PIECE`), capped `< 10 GiB` regular RT spare slabs at `2`, and tightened over-budget sparse idle unmap dwell (`2.0 s -> 0.5 s`).
+  - Sized `< 7 GiB` upload arenas (`staging.rs` `4 MiB`, `pieces.rs` `8 MiB`) to fit inside `16 MiB` `Kind::Upload` heaps instead of bypassing to committed VRAM, and added a `< 5 GiB` `UPLOAD_POOL` tier (`24 MiB` cap / `12 MiB` soft / `60` idle frames).
+  - Added `HOMES` tracking to `allocators.rs` so `trim_idle()` trims peak-grown affine command allocators down to `1` per kind over budget, returned `HostList` budget buffers to `CARD_BUDGET_SPARE` on close/clear, and gated pipelined ended-view sweeps with `EndedSweepGate` (3 frames + fence).
+  - Replaced BTreeMap rotation in `mips::Store::drop_oldest_with_policy_from` with a monotonic `scan_from` `O(N)` cursor and added `PROTECTED_MIN_SLOTS` floor so `LARP_KEPT_AGAIN` protection cannot latch to `0` under transient `kept` drains.
+- **Frame Generation & HUDLess Memory Reductions (`dlssfg.rs`, `hudless.rs`, `xefg.rs`, `cardmem.rs`, `skodar.rs`, `slfg.rs`)**:
+  - Tagged `hudless::presented()` directly in `COPY_DEST` for Skodar (`SKODAR_KEEP = 6` + 8 `HUD_TEXTURES` slots) when no overlay is active, saving the 9-texture `SKODAR_HUDLESS` RT pool (`~72 MB`).
+  - Gated `xefg::on()` on an active multiplier (`>= 2x`) so idle `frame_generator = xess` does not allocate `~120–180 MiB` of swap-chain/XeLL resources, and added `xefgAILSetAppXeFGVersion` (1.3.0) handshake so XeSS SDK 3.0+ enables 3x/4x interpolation.
+  - Prevented `LARP_FG_BACKEND=streamline` from hijacking explicit non-DLSS generators (`wants_dlss_or_auto()`) and updated `cardmem::fg_active()` to detect configured FG/RR before Frame 1.
+- **Release-Safe `tex_diag (30s)` & `vram_audit` Contention Fix (`texevents.rs`, `mips.rs`, `hostmem.rs`, `resource.rs`)**:
+  - Wired always-on atomic counters for `texevents` and `mips` emitted every 30 s as `tex_diag (30s): ...`, confirming `0` host texture/descriptor/detile/upload faults on 4 GB and 6 GB runs.
+  - Fixed `vram_audit` to report `geom[pieces=busy live=?MB ...]` when `pieces::STATE.try_lock()` is contended instead of printing bogus `0` pieces / `771 MB` waste.
+- **Crash Minidump Packing Fix (`crates/larp-loader/src/crash_bundle.rs`)**:
+  - Fixed `MINIDUMP_EXCEPTION_INFORMATION` alignment to `#[repr(C, packed(4))]` (matching Windows SDK `<pshpack4.h>` byte offset 4 for `ExceptionPointers` on x64, eliminating `0xC0000005` inside `dbgcore.dll::MiniDumpWriteDump`) and wrote text/JSON/manifest reports before calling `MiniDumpWriteDump`.
+- **Jinx Launcher Sync & Display UX (`launcher/`)**:
+  - Unified `collect_f10_ini_updates()` across both Apply (`save_config`) and Play (`launch_game`), preserved user Streamline preferences when non-DLSS generators or Frame Warp force `fg_backend = native`, and added explicit default value indicators and DLSS delivery mode clarity in `DisplayPanel.tsx`.
+
 ### v0.4.0 — Warm Noir F10/F9 Overlay, First-Class XeSS FG, Live DLSS Preset Sync & Crash Bundler (`56faa38`)
 - **Warm Noir & Champagne Gold In-Game Overlay (`crates/larp-gpu/src/overlay/`, `crates/larp-hle/src/settings/look.rs`, `modules/gameinput/mouse.rs`)**:
   - Retired the legacy Darner plum screen and ASCII monospace medium panel in favor of a docked right/left **F10 Side-Drawer** with **Basic / Advanced** toggle (DLSS quality, live `dlss_preset`, RR mode/preset, sharpening, and frame generation in Basic), active pipeline header badge, non-Intel XeFG 2x cap note, one-click **Apply & Relaunch** banner, and full mouse + keyboard + gamepad input capture.
