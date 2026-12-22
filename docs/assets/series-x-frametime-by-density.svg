@@ -1,0 +1,93 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 415" width="900" height="415" role="img" aria-label="Jinx v0.5.0 Series X Frame Time by Draw-Call Density">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0D1018"/>
+      <stop offset="100%" stop-color="#080A10"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#C89B3C"/>
+      <stop offset="100%" stop-color="#F0CE75"/>
+    </linearGradient>
+    <linearGradient id="slate" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748B"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="900" height="415" rx="14" fill="url(#bg)" stroke="#232838" stroke-width="1.5"/>
+
+  <text x="32" y="40" fill="#F8FAFC" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="18" font-weight="700">Series X Frame Time by Scene Draw Density (Lower is Better)</text>
+  <text x="32" y="62" fill="#94A3B8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">RTX 4050 Laptop 6 GB · Core i5-13420H · 1080p DLSS-RR Balanced · Frame Gen OFF · Frozen Save</text>
+
+  <!-- Legend -->
+  <rect x="615" y="25" width="12" height="12" rx="3" fill="url(#slate)"/>
+  <text x="633" y="35" fill="#CBD5E1" font-family="Segoe UI, Inter, sans-serif" font-size="12">Baseline (avg / p95)</text>
+  <rect x="768" y="25" width="12" height="12" rx="3" fill="url(#gold)"/>
+  <text x="786" y="35" fill="#F8FAFC" font-family="Segoe UI, Inter, sans-serif" font-size="12" font-weight="600">Jinx v0.5.0</text>
+
+  <!-- Gridlines: X=195..645 (450px = 75ms -> 6.0 px/ms) -->
+  <g stroke="#1E2433" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="195" y1="88" x2="195" y2="346"/>
+    <line x1="315" y1="88" x2="315" y2="346"/>
+    <line x1="435" y1="88" x2="435" y2="346"/>
+    <line x1="555" y1="88" x2="555" y2="346"/>
+    <line x1="645" y1="88" x2="645" y2="346"/>
+  </g>
+  <g fill="#64748B" font-family="Consolas, Menlo, monospace" font-size="11" text-anchor="middle">
+    <text x="195" y="364">0 ms</text>
+    <text x="315" y="364">20 ms</text>
+    <text x="435" y="364">40 ms</text>
+    <text x="555" y="364">60 ms</text>
+    <text x="645" y="364">75 ms</text>
+  </g>
+
+  <!-- Row 1: 2.5k-3.5k (Base 42.4*6=254, p95 51.7*6=310 | v0.5.0 38.3*6=230, p95 47.1*6=283) -->
+  <text x="32" y="114" fill="#E2E8F0" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="600">2,500 – 3,500 draws</text>
+  <text x="32" y="131" fill="#64748B" font-family="Segoe UI, Inter, sans-serif" font-size="11">Light / Interior · 99% GPU busy</text>
+  <rect x="195" y="96" width="310" height="16" rx="4" fill="#334155" opacity="0.45"/>
+  <rect x="195" y="96" width="254" height="16" rx="4" fill="url(#slate)"/>
+  <text x="515" y="108" fill="#94A3B8" font-family="Consolas, monospace" font-size="11.5">42.4 ms (p95 51.7)</text>
+  <rect x="195" y="116" width="283" height="18" rx="4" fill="#E5C158" opacity="0.28"/>
+  <rect x="195" y="116" width="230" height="18" rx="4" fill="url(#gold)"/>
+  <text x="488" y="129" fill="#F8FAFC" font-family="Consolas, monospace" font-size="11.5" font-weight="700">38.3 ms (p95 47.1)</text>
+  <rect x="768" y="104" width="104" height="24" rx="12" fill="#052E16" stroke="#22C55E" stroke-width="1"/>
+  <text x="820" y="120" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">-4.1 ms avg</text>
+
+  <!-- Row 2: 3.5k-4.5k (Base 45.5*6=273, p95 57.3*6=344 | v0.5.0 43.2*6=259, p95 55.4*6=332) -->
+  <text x="32" y="178" fill="#E2E8F0" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="600">3,500 – 4,500 draws</text>
+  <text x="32" y="195" fill="#64748B" font-family="Segoe UI, Inter, sans-serif" font-size="11">City Streets · 96% GPU busy</text>
+  <rect x="195" y="160" width="344" height="16" rx="4" fill="#334155" opacity="0.45"/>
+  <rect x="195" y="160" width="273" height="16" rx="4" fill="url(#slate)"/>
+  <text x="549" y="172" fill="#94A3B8" font-family="Consolas, monospace" font-size="11.5">45.5 ms (p95 57.3)</text>
+  <rect x="195" y="180" width="332" height="18" rx="4" fill="#E5C158" opacity="0.28"/>
+  <rect x="195" y="180" width="259" height="18" rx="4" fill="url(#gold)"/>
+  <text x="537" y="193" fill="#F8FAFC" font-family="Consolas, monospace" font-size="11.5" font-weight="700">43.2 ms (p95 55.4)</text>
+  <rect x="768" y="168" width="104" height="24" rx="12" fill="#052E16" stroke="#22C55E" stroke-width="1"/>
+  <text x="820" y="184" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">-2.3 ms avg</text>
+
+  <!-- Row 3: 4.5k-6k (Base 50.1*6=301, p95 65.2*6=391 | v0.5.0 45.9*6=275, p95 55.2*6=331) -->
+  <text x="32" y="242" fill="#E2E8F0" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="600">4,500 – 6,000 draws</text>
+  <text x="32" y="259" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">Dense Urban · 82% → 96% GPU</text>
+  <rect x="195" y="224" width="391" height="16" rx="4" fill="#334155" opacity="0.45"/>
+  <rect x="195" y="224" width="301" height="16" rx="4" fill="url(#slate)"/>
+  <text x="596" y="236" fill="#94A3B8" font-family="Consolas, monospace" font-size="11.5">50.1 ms (p95 65.2)</text>
+  <rect x="195" y="244" width="331" height="18" rx="4" fill="#E5C158" opacity="0.28"/>
+  <rect x="195" y="244" width="275" height="18" rx="4" fill="url(#gold)"/>
+  <text x="536" y="257" fill="#F8FAFC" font-family="Consolas, monospace" font-size="11.5" font-weight="700">45.9 ms (p95 55.2)</text>
+  <rect x="768" y="232" width="104" height="24" rx="12" fill="#052E16" stroke="#22C55E" stroke-width="1"/>
+  <text x="820" y="248" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">-10.0 ms p95</text>
+
+  <!-- Row 4: 6k-12k (Base 59.5*6=357, p95 71.3*6=428 | v0.5.0 41.3*6=248, p95 47.3*6=284) -->
+  <text x="32" y="306" fill="#F8FAFC" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="700">6,000 – 12,000 draws</text>
+  <text x="32" y="323" fill="#E5C158" font-family="Segoe UI, Inter, sans-serif" font-size="11" font-weight="600">Peak CPU Load · 76% → 88% GPU</text>
+  <rect x="195" y="288" width="428" height="16" rx="4" fill="#334155" opacity="0.45"/>
+  <rect x="195" y="288" width="357" height="16" rx="4" fill="url(#slate)"/>
+  <text x="633" y="300" fill="#94A3B8" font-family="Consolas, monospace" font-size="11.5">59.5 ms (p95 71.3)</text>
+  <rect x="195" y="308" width="284" height="18" rx="4" fill="#E5C158" opacity="0.28"/>
+  <rect x="195" y="308" width="248" height="18" rx="4" fill="url(#gold)"/>
+  <text x="489" y="321" fill="#F8FAFC" font-family="Consolas, monospace" font-size="11.5" font-weight="700">41.3 ms (p95 47.3)</text>
+  <rect x="768" y="296" width="104" height="24" rx="12" fill="#052E16" stroke="#22C55E" stroke-width="1.2"/>
+  <text x="820" y="312" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">-18.2 ms avg</text>
+
+  <text x="32" y="394" fill="#64748B" font-family="Segoe UI, Inter, sans-serif" font-size="11">Solid bar = median frame time · Faded tail = 95th percentile (p95) · Overall session: 20.82 → 22.82–22.88 FPS (+10%), CPU prep 9.0 → 5.4 ms (-40%)</text>
+</svg>

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v0.4.0",
+    [string]$Version = "v0.5.0",
     [string]$RuntimeExe = "C:\Games\GTA6-Workspace\Jinx\target\release\jinx.exe",
     [string]$LauncherExe = "C:\Games\GTA6-Workspace\Jinx\launcher\src-tauri\target\release\jinx-launcher.exe",
     [string]$BinDir = "C:\Games\Jinx\runtime\bin",

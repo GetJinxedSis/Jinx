@@ -1,0 +1,63 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 320" width="900" height="320" role="img" aria-label="Jinx v0.5.0 6 GB VRAM Budget and Stability">
+  <defs>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0D1018"/>
+      <stop offset="100%" stop-color="#080A10"/>
+    </linearGradient>
+    <linearGradient id="redbar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#991B1B"/>
+      <stop offset="100%" stop-color="#EF4444"/>
+    </linearGradient>
+    <linearGradient id="goldbar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#C89B3C"/>
+      <stop offset="100%" stop-color="#F0CE75"/>
+    </linearGradient>
+    <linearGradient id="greenbar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#15803D"/>
+      <stop offset="100%" stop-color="#4ADE80"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="900" height="320" rx="14" fill="url(#bg2)" stroke="#232838" stroke-width="1.5"/>
+
+  <text x="32" y="40" fill="#F8FAFC" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="18" font-weight="700">6 GB GPU VRAM Residency vs. DXGI Local Budget (Xbox Series X)</text>
+  <text x="32" y="62" fill="#94A3B8" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="12.5">Lossless visual fidelity · RTX 4050 Laptop 6 GB (5,152 MB DXGI Local Ceiling) · Zero texture downgrades</text>
+
+  <!-- Scale: X=225..685 (460px = 5750 MB -> 0.08 px/MB). Budget 5152 MB -> X = 225 + 412.2 = 637 -->
+  <g stroke="#1E2433" stroke-width="1" stroke-dasharray="3,4">
+    <line x1="225" y1="90" x2="225" y2="258"/>
+    <line x1="385" y1="90" x2="385" y2="258"/>
+    <line x1="545" y1="90" x2="545" y2="258"/>
+  </g>
+  <g fill="#64748B" font-family="Consolas, monospace" font-size="11" text-anchor="middle">
+    <text x="225" y="276">0 MB</text>
+    <text x="385" y="276">2,000 MB</text>
+    <text x="545" y="276">4,000 MB</text>
+  </g>
+
+  <!-- 5,152 MB Budget Ceiling Line -->
+  <line x1="637" y1="86" x2="637" y2="262" stroke="#F87171" stroke-width="2" stroke-dasharray="5,4"/>
+  <rect x="557" y="70" width="160" height="20" rx="10" fill="#450A0A" stroke="#EF4444" stroke-width="1"/>
+  <text x="637" y="84" fill="#FCA5A5" font-family="Consolas, monospace" font-size="10.5" font-weight="700" text-anchor="middle">DXGI Budget: 5,152 MB</text>
+
+  <!-- Row 1: 5,267 MB * 0.08 = 421 -->
+  <text x="32" y="122" fill="#FCA5A5" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="600">Unoptimized Baseline</text>
+  <text x="32" y="139" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">100% OVER BUDGET · 13.6% &gt;1s freezes</text>
+  <rect x="225" y="108" width="421" height="26" rx="5" fill="url(#redbar)"/>
+  <text x="656" y="126" fill="#FCA5A5" font-family="Consolas, monospace" font-size="12" font-weight="700">5,267 MB (+115 MB over)</text>
+
+  <!-- Row 2: 4,828 MB * 0.08 = 386 -->
+  <text x="32" y="178" fill="#E2E8F0" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="600">Full Mission (24 min)</text>
+  <text x="32" y="195" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">0.0% &gt;1s freezes · 0 softlocks · -439 MB</text>
+  <rect x="225" y="164" width="386" height="26" rx="5" fill="url(#goldbar)"/>
+  <text x="656" y="182" fill="#FDE68A" font-family="Consolas, monospace" font-size="12" font-weight="700">4,828 MB (-324 MB under)</text>
+
+  <!-- Row 3: 4,580 med (366) / 4,659 peak (373) -->
+  <text x="32" y="234" fill="#F8FAFC" font-family="Segoe UI, Inter, sans-serif" font-size="13" font-weight="700">Jinx v0.5.0 Series X</text>
+  <text x="32" y="251" fill="#4ADE80" font-family="Segoe UI, Inter, sans-serif" font-size="11" font-weight="600">0% OVER BUDGET · 493 MB headroom</text>
+  <rect x="225" y="220" width="373" height="26" rx="5" fill="#4ADE80" opacity="0.28"/>
+  <rect x="225" y="220" width="366" height="26" rx="5" fill="url(#greenbar)"/>
+  <text x="656" y="238" fill="#4ADE80" font-family="Consolas, monospace" font-size="12" font-weight="700">4,580 med / 4,659 peak</text>
+
+  <text x="32" y="302" fill="#64748B" font-family="Segoe UI, Inter, sans-serif" font-size="11">Lazy Depth Twins (-194 MB) · 512 KiB fine sparse packing · Off-thread WDDM heap reaper · NVAPI op98 RT (-42% RT pool) · 2,720 MiB pager floor</text>
+</svg>

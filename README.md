@@ -1,139 +1,136 @@
-# Jinx
+<div align="center">
 
-**Jinx** is a performance-engineered Windows Direct3D 12 translation runtime (`jinx.exe`) and desktop launcher (**Jinx Launcher**) for Xbox Series titles, forked from [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) (`v0.5.1`, upstream commit `09feacdc11b6d36702fc414a8f4ec00280c3ba21`) and licensed under **GPL-3.0-or-later**.
+<img src="docs/assets/jinx-hero.svg" alt="JINX v0.5.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
 
-Jinx builds as **`jinx.exe`** alongside a native Tauri v2 desktop frontend in `launcher/`, while preserving internal `larp-*` workspace crate names for clean compatibility with upstream fixes.
+*Low-overhead CPU submission · Lossless 4–6 GB VRAM residency · Zero multi-second freezes · Warm Noir overlay & desktop launcher*
 
-> You need your own legally obtained copy of `game_scarlett_master.exe` to run the title. No copyrighted game assets, keys, or proprietary SDK binaries are included in this repository.
+[Quick Start](docs/setup-and-quickstart.md) · [Performance Findings](docs/frametime-and-cpu-optimization-findings.md) · [VRAM Architecture](docs/vram-and-streaming-findings.md) · [Changelog](docs/CHANGELOG.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
 
----
-
-## Key Engineering Highlights
-
-### 6 GB VRAM Budgeting, Lazy Depth Twins & Zero-Freeze Stability
-Validated across full 20–24 minute Series X mission captures on a 6 GB RTX 4050 (`5,152 MB` DXGI local budget), bringing steady-state VRAM from `5,267 MB` (`100%` over budget) down to **`~4,828 MB`** and eliminating **`>1 s` gameplay/cutscene freezes (`13.6%+` → `0.0%`)** with lossless visuals:
-
-- **Lazy-on-UAV Depth Twins & Disjoint Aliasing (`resource.rs`, `barriers.rs`, `poolheap.rs`)**: Defers depth UAV twin creation until a real UAV write occurs and aliases disjoint twins in `TwinHeap`, saving **`~194 MB`** with `100%` activation precision.
-- **Low-VRAM Heap & Pool Granularity (`heaps.rs`, `host.rs`, `pieces.rs`, `rt.rs`, `port.rs`, `allocators.rs`)**: Scales `< 7 GiB` heaps (`2 MiB` `Card`, `16 MiB` `Upload` with VRAM-tiered `UPLOAD_POOL` caps: `24 / 12 MiB` `< 5 GiB`, `48 / 24 MiB` `5–7 GiB`, `96 / 48 MiB` `< 10 GiB`, `256 / 128 MiB` default; `512 KiB` `CardCompactSlabs`; `128 KiB` geometry/RT tile chunks packed into `512 KiB` heaps with `<= 16 KiB` small-piece isolation), locks `Pool::Bind` at **`49 MB`** (`VERSIONS = 5` + `INDIRECT_ARGS_SPARE`), and caps low-end allocators.
-- **Off-Thread WDDM Heap Reaper (`heaps.rs`)**: Drops retired card `ID3D12Heap` handles on a dedicated `larp-heap-reaper` thread with `4` transient dwell spares for `< 7 GiB` `512 KiB` tile heaps (drained over budget by `trim_idle`), eliminating submit-thread `ID3D12Heap::Release()` stall storms.
-- **Dynamic Kept-Mip Policy & Adaptive Compaction (`mips.rs`, `keptagain.rs`, `texheap.rs`)**: Caps loading-time kept mips at `192 MiB` (`96 MiB` when DLSS-RR/FG is active on `< 7 GiB`), steps `effective_kept_limit_for` dynamically (`192 / 128 / 48 MiB`) under VRAM pressure while preserving the hot `LARP_KEPT_AGAIN` working set, ignores fragmented holes during critical over-budget trim, drains empty texture blocks immediately over target, and runs calm 64-submit compaction that boosts to 24-submit only when over budget with `>= 96 MiB` fragmentation (`80 MiB` on `< 5 GiB`).
-- **Streaming Pager Self-Stall Fix & Console-Invariant Categories (`pager.rs`)**: Preserves console-invariant streaming categories (`80 / 100 / 8 / 1 MiB`) when scaling Series X to a 6 GB pool and replaces per-refusal `1 ms` sleeps with non-blocking yields plus a 256-stride breather, fixing single-thread `free_map` → `alloc_map` self-stalls and slow/broken mission sequences.
-- **Clean Cutscene DLSS Frame Generation (`slfg.rs`)**: Defaults `LARP_SL_TAG_DROP_GRACE=0` so untagged cutscene/menu frames switch `DLSSG_OFF` cleanly in `~0.1 ms` with zero missing-tag errors or skipped presents.
-- **Undispatched Compute PSO Skip (`pipeline/blobs.rs`, `pipeline/make.rs`)**: Skips hydrating undispatched cached compute PSO blobs on `< 10 GiB` GPUs (`LARP_KEEP_ALL_COMPUTE=1` to opt out).
-
-### CPU Render-Layer Remake, Native Tables & Async SIMD DSP
-Enabled by default with opt-out environment switches:
-
-- **Title Render-Layer Remake, Native Flat Tables & Profile-Driven CPU Hot Paths (`remake.rs`, `draw.rs`, `port.rs`, `descriptor/{host.rs, stage.rs}`, `perf_flags.rs`, `host.rs`, `placement.rs`)**: Direct draw/flush remake (`LARP_REMAKE`, `LARP_REMAKE_DIRECT`, `LARP_REMAKE_WORDS`), precomputed per-PSO bind plans (`LARP_BIND_PLAN`), render-target deduplication (`LARP_HOST_DEDUPE`), plain/ported views (`LARP_PLAIN_VIEWS`, `LARP_PORT_FILL`, `LARP_ONCE_WIDE`), and full default-on native flat descriptor tables (`LARP_TABLE_NATIVE`, `LARP_FLAT_NATIVE`, `LARP_FLAT_MEMO`, `LARP_UNPACKED_NATIVE`, `LARP_FED_PLACED_ONCE`, `LARP_BUFFER_SEQ_ISOLATE` ? `99.5%` native stage adoption). Paired with a 64-sharded `O(1)` `HostHeap` descriptor reverse index, zero-TLS `stage::fast_with_dynamic`, lock-free `LARP_WHOLE_ATOMIC` shadow claims, default-on submit/heap/copy optimizations (`LARP_SHADOW_FAST_LOOKUP`, `LARP_PLANE_MAIN_HEAP`, `LARP_ECL_COALESCE`, `LARP_SUBMIT_POST_OFFLOAD`, `LARP_ASYNC_METER`, `LARP_PRECISE_COPY_WAIT`, `LARP_FAST_VALUE_WATCH`), and gated release QPC/remake counters (`LARP_SUBMIT_PHASE_CLOCKS`, `LARP_REMAKE_COUNTS`) ? lifting Series X on a 6 GB RTX 4050 + i5-13420H from `20.8` to `22.8?22.9 FPS` (`-4.2 ms` avg, `-10 to -24 ms` p95 on `4.5k?8k`-draw peaks, `96%` GPU busy, `0` shader cache invalidation).
-- **Async SIMD Audio DSP & Subrender Scheduler (`dsp_hooks.rs`, `subrender.rs`, `tupdate.rs`)**: AVX/SIMD convolver (`LARP_CONV_SIMD`), off-thread DSP (`LARP_DSP_AHEAD`), subrender unlock-wake (`LARP_SUBRENDER_UNLOCK_WAKE`), and optional LPT scheduling (`LARP_SUBRENDER_LPT`) / parallel deferred recording (`LARP_DEFER`, `LARP_XLATE_PLACE`).
-- **Lock-Free ReBAR Fed-Heap Submit & Async-Compute Overlap (`heapfeed.rs`, `host.rs`, `queues.rs`)**: Eliminates synchronous BAR1 drain waits (`0.00 ms` fed-heap submit) and signals copy preludes before heavy graphics lists.
-
-### Upstream `v0.8.1` Engine Parity, Beer RR, Shader Optimization & QoL
-Selectively ported from `larp-more-better v0.8.1` while strictly preserving Jinx's 4–6 GB VRAM architecture and zero frametime regression:
-
-- **Shader Translator, Optimizer & `VSH4` / `VICCERT2` Cache (`larp-shader`, `larp-pipeline`, `shader_cache.rs`, `shader_cert.rs`)**: Full `USER_ZERO` root-constant foliage flicker fix, `TextureCubeArray` far-lamp fix (`#248`), 5K/ultrawide lighting tiles (`#284`), decal reciprocal & `one_wave_lds_race` guards, `VSH4` binary cache format with `VICCERT2` BLAKE3 incremental migration certificates (`jinx.exe shader-cert`), Bucket D shader IR optimizer passes (`LARP_WAVEC_OPT`, `LARP_FAST_FP`, `LARP_FLM3_FAST`, `LARP_WAVE_FAST_SKIP`, `LARP_F1_FAST_SCAN`), and Blackwell-gated `sm_120` register passes.
-- **Beer RR Raw Reflections & `LARP_SUN_RR` (`rrraw/`, `rr_sun.rs`, `rrdecode.rs`, `rrhit.rs`, `rrtitle.rs`, `rtultra.rs`)**: Opt-in raw reflection ray + surface/glass/water guide chain (`LARP_RR_RAW=arm|1`) feeding DLSS Ray Reconstruction directly, paired with default-on `LARP_SUN_RR` sun-shadow denoising coordination, `LARP_DLSS_RR_MASK`, and `LARP_RR_SANITIZE_COLOR`.
-- **NVAPI Native RT, Bounded COM Reaper & CPU/Audio Speedups (`rt.rs`, `host/completion_reaper.rs`, `cardmem/commit.rs`, `occlusion.rs`, `insertq_thunk.rs`, `placement.rs`, `dstorage/inflate_cache.rs`)**: NVAPI op98 native RT vertex fetch & positions-pool elision (`-42%` RT pool VRAM on NVIDIA), bounded off-thread COM completion reaper (`LARP_HOST_BOUNDED_REAP`), emergency `E_OUTOFMEMORY` single-retry reclaim (`LARP_COMMIT_GIVE_BACK`), AVX2+FMA software occlusion culling (`LARP_RECOMP_OCCLUSION`), Intel SSE4a `insertq` SSE2 thunk (`LARP_PATCH_INSERTQ`), `D16_S8` depth-bias scaling (`LARP_D16_BIAS`), AMD FidelityFX CAS sharpening, and DirectStorage inflate caching.
-- **Varied Weather, Live Mixed-Input Prompts & DualSense Touchpad (`larp-weather`, `weather.rs`, `rain.rs`, `prompt_switch.rs`, `prompts/steam.rs`, `gameinput/touchpad.rs`, `mapmouse.rs`)**: Built-in Beer 0.13.0 varied weather (`LARP_WEATHER=off|fix|varied`, `LARP_WEATHER_VARIANCE`), free-roam rain fix (`LARP_RAIN_FIX`), 400 ms debounced live button prompt switching across Xbox / PlayStation / Steam / KB+M (`LARP_MIXED_INPUT`, `LARP_PROMPTS=steam`), Sony VID-gated PS5 DualSense feel (`LARP_DS_PS5_FEEL`), DualSense touchpad map pan & two-finger pinch zoom (`LARP_DS_TOUCHPAD_MAP`), native pause Exit Game, `LARP_NO_LETTERBOX`, and 60–120° first-person FOV.
-
-### Jinx Launcher (`launcher/`)
-A native Windows desktop UI built with **Tauri v2**, **React 19**, **TypeScript**, and **Tailwind CSS v4**:
-
-- **Five-Tab Workspace**: `Play`, `Configure`, `Telemetry`, `Library`, and `Settings` in a custom frameless dark UI.
-- **Console & Graphics Presets + Two-Way `F10` Sync**: Built-in Series S, Series X, and PS5 Pro presets with JSON import/export and live bidirectional sync with `settings.ini`.
-- **Smart Save Finder**: Automatically detects extracted save folders across runtime/emulator directories, ranks saves by progression and recency, shows the active save pill on the `Play` tab, and lets you switch or back up saves safely.
-- **Pre-Flight System Health & DLL Manager**: Live checks for VRAM, commit limit, HAGS, VBS/HVCI Memory Integrity, Windows Power Plan, 2 MiB Large Pages (`SeLockMemoryPrivilege`), and GPU-tiered NVIDIA DRS shader heap (`1024 MiB` on 6–8 GB, `2048 MiB` on 10 GB+), with one-click elevated helpers for Pagefile sizing, Large Pages LSA grant, Defender cache exclusion, and SHA-256 verified runtime DLL installs.
-- **Advanced CPU & Runtime Flags UI**: Non-destructive toggles for runtime `LARP_*` flags, bulk `KEY=VALUE` paste/edit, and one-click Reset to Defaults.
-
-See [`docs/CHANGELOG.md`](docs/CHANGELOG.md) for the complete technical history and measured telemetry.
+</div>
 
 ---
 
-## Requirements
+## Verified Hardware Results at a Glance
 
-- **OS**: Windows 10/11 x64
-- **Runtime Build**: Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml), Visual Studio C++ Build Tools (MSVC), and Windows 10/11 SDK with `dxc.exe`
-- **Launcher Build (optional)**: Node.js 20+ and npm (for `launcher/`)
+Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` DXGI local ceiling) + **Intel Core i5-13420H** (4P + 4E, 16 GB RAM) running **Xbox Series X** at 1080p DLSS-RR Balanced, Frame Generation OFF, with **zero visual downgrades**:
+
+| Metric | Unoptimized Baseline | **Jinx `v0.5.0`** | Improvement |
+| --- | ---: | ---: | --- |
+| **Peak Draw-Spike Frame Time (`6k–12k` draws/f)** | `59.5 ms` (`p95 71.3 ms`) | **`41.3 ms` (`p95 47.3 ms`)** | **`-18.2 ms` avg · `-24.0 ms` p95** |
+| **Dense Urban Frame Time (`4.5k–6k` draws/f)** | `50.1 ms` (`p95 65.2 ms`) | **`45.9 ms` (`p95 55.2 ms`)** | **`-4.2 ms` avg · `-10.0 ms` p95** |
+| **Overall Series X Throughput & GPU Utilization** | `20.82 FPS` (`92%` busy) | **`22.82–22.88 FPS` (`96%` busy)** | **`+10%` FPS · `-40%` CPU prep (`9.0 → 5.4 ms`)** |
+| **Steady-State Series X VRAM (6 GB GPU)** | `5,267 MB` (`100%` over budget) | **`4,580 med / 4,659 peak MB`** | **`-608 MB` · `0%` over budget (`493 MB` headroom)** |
+| **Multi-Second Mission Freezes (`> 1,000 ms`)** | `13.6% – 15.8%` (`2.4–5.8 s` worst) | **`0.0%` (`0` freezes across 24 min)** | **Eliminated · `0` softlocks** |
+| **Native Flat Descriptor Table Adoption** | `0.0%` (`0 / 18.87M` stages) | **`99.52%` (`20.95M / 21.05M`)** | **`rec.stand` `-91%` (`9.59 → 0.88 ms`)** |
 
 ---
 
-## Building & Deploying
+## Performance & VRAM Charts
 
-### Runtime (`jinx.exe`)
+### 1. Frame Time Across Scene Draw-Call Density
+<p align="center">
+  <img src="docs/assets/series-x-frametime-by-density.svg" alt="Series X Frame Time by Scene Draw Density" width="100%" />
+</p>
 
-Always build with `--release` (Thin LTO). Avoid `--profile dist` (Fat LTO regresses frametimes by `~3 ms` on hot recording loops).
+### 2. Profile-Driven CPU Hot-Path Engineering
+<p align="center">
+  <img src="docs/assets/cpu-hotspots-impact.svg" alt="v0.5.0 CPU Hot-Path Engineering Summary" width="100%" />
+</p>
+
+### 3. Lossless 6 GB VRAM Residency vs. DXGI Ceiling
+<p align="center">
+  <img src="docs/assets/series-x-vram-budget.svg" alt="6 GB GPU VRAM Residency vs DXGI Local Budget" width="100%" />
+</p>
+
+---
+
+## Key Capabilities
+
+### 1. CPU Frame-Time & Command-Stream Architecture
+- **Native Flat Descriptor Tables (`99.52%` Adoption):** Stages bind flat per-frame word tables natively with per-list memoization and unpacked-slot fast paths, slashing stage recording overhead (`rec.stand` `9.59 → 0.88 ms`, `rec.tbl` `12.07 → 7.03 ms`).
+- **64-Sharded `O(1)` Descriptor Reverse Index:** Replaces global-mutex linear scans (`1.05 billion` iterations per 90 s in profiling) with 64 cache-line-aligned shards that auto-promote hot buckets from compact `Small(Vec)` to `O(1)` `FastSet`.
+- **Zero-TLS Fast Paths & Lock-Free Shadow Claims:** Eliminates `~676M` hot-path TLS swaps and counter increments per 90 s, replaces global shadow locks with lock-free per-shadow CAS claims, coalesces independent `ExecuteCommandLists` preludes, and moves 5-second telemetry off `Present`.
+- **Native Render-Layer Remake & Async SIMD Audio:** Direct draw/flush state bridging, precomputed per-PSO bind plans, render-target deduplication, AVX2+FMA software occlusion culling, Intel `insertq` SSE2 acceleration, and an off-thread 8-wide SIMD FFT audio convolver.
+
+### 2. Lossless 4–6 GB VRAM Management & Zero-Freeze Stability
+- **Lazy-on-UAV Depth Twins & Disjoint Aliasing:** Defers depth UAV twin creation until a real UAV write occurs and aliases disjoint twins in `TwinHeap`, saving **`~194 MB`** at `100%` activation precision.
+- **Fine Sparse Packing & Off-Thread WDDM Heap Reaper:** Packs `128 KiB` geometry/RT sparse chunks into `512 KiB` heaps on `< 7 GiB` GPUs with `<= 16 KiB` small-piece isolation, VRAM-tiered ReBAR-safe upload pools (`< 5 GiB` and `< 7 GiB` tiers), and asynchronous `larp-heap-reaper` + bounded COM completion reaping to eliminate submit-thread release stalls.
+- **Tuned Streaming Pager & Dynamic Kept-Mip Policy:** Preserves console-invariant streaming categories (`80 / 100 / 8 / 1 MiB`) on a `2,720 MiB` 6 GB unified floor with non-blocking yields, dynamic `192 / 128 / 48 MiB` kept-mip pressure stepping, and `O(N)` eviction that protects the hot working set.
+- **Smart Frame Generation & RT Memory Savings:** NVAPI op98 native RT vertex fetch with positions-pool elision (**`-42%` RT pool VRAM**), immediate cutscene `DLSSG_OFF` switching (`~0.1 ms`), direct HUDLess buffer reuse (`-72 MB`), idle XeFG allocation gating (`-120–180 MiB`), and undispatched compute PSO skip on `< 10 GiB` cards.
+
+### 3. Visual Fidelity, Weather & Input
+- **Raw Ray-Traced Reflections & Sun-Shadow Coordination:** Opt-in raw reflection ray + surface/glass/water guide pipeline feeding DLSS Ray Reconstruction directly, paired with sun-shadow denoising coordination, continuous firefly/NaN HDR sanitization, and AMD FidelityFX CAS sharpening.
+- **`VSH4` Shader Cache & `VICCERT2` Incremental Migration:** Content-addressed BLAKE3 migration (`jinx.exe shader-cert`) keeps unchanged translated shaders warm across updates, backed by native GFX10 → DXIL optimizations (foliage flicker fix, distant `TextureCubeArray` lamps, 5K/ultrawide tiles, `D16_S8` depth-bias fix, water disturber ordering).
+- **Dynamic Varied Weather & QoL:** Built-in varied weather system (`off | fix | varied` + configurable variance), free-roam rain fix, native pause **Exit Game**, borderless cutscene mode (`LARP_NO_LETTERBOX`), runtime aim-vignette toggle, and 60–120° first-person FOV.
+- **Live Mixed-Input Prompts & DualSense Support:** 400 ms debounced live button-prompt switching across Xbox, PlayStation, Steam, and KB+M, Sony VID-gated PS5 DualSense haptics/triggers, and touchpad map pan + two-finger pinch zoom.
+
+### 4. Jinx Launcher & Warm Noir In-Game Overlay
+- **Native Desktop Launcher (`launcher/`):** Built in Tauri v2, React 19, TypeScript, and Tailwind CSS v4 with a 5-tab dark workspace (`Play`, `Configure`, `Telemetry`, `Library`, `Settings`), Series S / Series X / PS5 Pro presets, **Smart Save Finder**, dual-source autoupdater, and SHA-256 verified runtime DLL installs.
+- **Pre-Flight System Health Suite:** Live checks for VRAM headroom, Windows Pagefile/Commit limit, HAGS, VBS/HVCI Memory Integrity, Power Plan, 2 MiB Large Pages, and GPU-tiered NVIDIA DRS shader heap sizing, with one-click elevated setup helpers.
+- **Warm Noir `F10` Drawer & `F9` Telemetry Deck:** Docked in-game `F10` settings drawer with live bidirectional `settings.ini` sync, live DLSS preset switching, native **XeSS FG 2x/3x/4x** & **DLSS/FSR FG**, `F9` compact FPS pill + 120-frame rolling sparkline & stacked VRAM gauge, and a zero-allocation `flight.mmap` crash bundler.
+
+---
+
+## Quick Start
+
+> You must supply your own legally obtained copy of `game_scarlett_master.exe`. No copyrighted game assets, keys, or proprietary SDK binaries are included in this repository.
+
+1. Download **`jinx-win64.zip`** and **`SHA256SUMS.txt`** from [GitHub Releases](https://github.com/GetJinxedSis/Jinx/releases/latest) or [GTAHub Releases](https://git.gtahub.st/GetJinxedSis/Jinx/releases).
+2. Verify the archive hash in PowerShell:
+   ```powershell
+   Get-FileHash .\jinx-win64.zip -Algorithm SHA256
+   ```
+3. Extract and launch **`jinx-launcher.exe`**, point it to `game_scarlett_master.exe`, run the **Pre-Flight System Health** check, pick a preset (**Series S** for 4 GB GPUs, **Series X** for 6 GB+ GPUs), and click **Play**.
+
+Full first-run instructions and recommended 4–6 GB settings are in [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md).
+
+---
+
+## Building From Source
+
+### Requirements
+- **OS:** Windows 10/11 x64
+- **Runtime:** Rust toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml), Visual Studio C++ Build Tools (MSVC), and Windows 10/11 SDK with `dxc.exe`
+- **Launcher (optional):** Node.js 20+ and npm
+
+### Build & Test Commands
+
+Always build the runtime with `--release` (Thin LTO). Avoid `--profile dist` (Fat LTO regresses frametimes by `+3 ms` on hot recording loops).
 
 ```powershell
-# Recommended: compile target\release\jinx.exe (Thin LTO), run blob invariant test, and print SHA-256
+# Compile target\release\jinx.exe (Thin LTO), run blob invariant test, and print SHA-256
 .\scripts\build-deploy.ps1 -RunTests
 
 # Build and deploy directly to your runtime bin folder
 .\scripts\build-deploy.ps1 -RunTests -Deploy -DeployPath "C:\Games\Jinx\runtime\bin\jinx.exe"
-```
 
-Or build directly with Cargo:
-
-```powershell
-$env:DXC = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
-cargo build --release -p larp
-```
-
-Output binary: `target\release\jinx.exe`.
-
-### Jinx Launcher (`launcher/`)
-
-```powershell
+# Build the native Tauri v2 desktop launcher
 cd launcher
 npm install
-npm run build        # TypeScript + Vite production frontend bundle
-npm run tauri build  # Native Windows Tauri binary (launcher\src-tauri\target\release\jinx-launcher.exe)
+npm run tauri build
+
+# Package release zip + SHA256SUMS.txt
+.\scripts\package-release.ps1 -Version "v0.5.0"
 ```
-
-For live development: `npm run tauri dev`.
-
-### Running Tests
-
-```powershell
-$env:DXC = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe"
-cargo test --workspace --lib -- --test-threads=1
-pwsh -NoProfile -File packaging/frontier-launcher/tests/launch-options.Tests.ps1
-```
-
----
-
-## Repository Layout
-
-| Path | Description |
-|---|---|
-| `apps/larp/` | CLI runtime front end (`jinx.exe`), title render-layer remake, subrender scheduler, and hooks |
-| `crates/` | Core Rust crates (`larp-core`, `larp-gpu`, `larp-hle`, `larp-shader`, `larp-loader`, `larp-pipeline`, `larp-game`, `larp-recomp`, etc.) |
-| `launcher/` | **Jinx Launcher** desktop GUI (Tauri v2 Rust backend + React 19 / Tailwind v4 frontend) |
-| `shaders/replace/` | Open-source HLSL shader replacements compiled via `dxc` |
-| `packaging/` | Shader tuning table and legacy Frontier Launcher scripts/tests |
-| `scripts/` | Build and deployment helpers (`build-deploy.ps1`) |
-| `docs/` | Changelog, quickstart, environment variables, controls, launcher templates, and troubleshooting |
 
 ---
 
 ## Documentation
 
-- [`docs/CHANGELOG.md`](docs/CHANGELOG.md) — Engineering changelog and verified performance/VRAM telemetry
-- [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) — Low-VRAM (4 GB & 6 GB) architecture, IDA Pro streaming pager findings, and measured cross-rig telemetry
-- [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) — Series X CPU frame-time optimization, LLVM profile hotspots, draw-bucket benchmarks, and disproven experiments
-- [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) — First-run setup, Jinx Launcher guide, 6 GB VRAM settings, and save migration
-- [`docs/environment-variables.md`](docs/environment-variables.md) — Complete CLI subcommands and `LARP_*` runtime switches
-- [`docs/controls-and-input.md`](docs/controls-and-input.md) — Keyboard, mouse, Xbox, and PlayStation controller setup
-- [`docs/troubleshooting-and-crashes.md`](docs/troubleshooting-and-crashes.md) — Common issues, DRED diagnostics, and log collection
-- [`docs/releases.md`](docs/releases.md) — Release format, checksum verification, and build instructions
-- [`AGENTS.md`](AGENTS.md) — Engineering playbook, hardware budgets, and invariants for contributors and AI agents
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Pull request standards and verification checklist
+| Guide | Contents |
+| --- | --- |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.5.0` down to `v0.1.0`) and verified telemetry |
+| [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
+| [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
+| [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) | First-run setup, Jinx Launcher guide, 6 GB VRAM tuning, and save migration |
+| [`docs/environment-variables.md`](docs/environment-variables.md) | Complete CLI subcommands and `LARP_*` runtime switches |
+| [`docs/controls-and-input.md`](docs/controls-and-input.md) | Keyboard, mouse, Xbox, and PlayStation controller setup |
+| [`docs/troubleshooting-and-crashes.md`](docs/troubleshooting-and-crashes.md) | Common exit codes, DRED diagnostics, laptop EC stutter fixes, and bug reporting |
+| [`docs/architecture.md`](docs/architecture.md) | Workspace crate topology and frame dataflow |
+| [`AGENTS.md`](AGENTS.md) | Engineering playbook, hardware budgets, and hard invariants for contributors |
 
 ---
 
-## Upstream & Credits
+## License & Credits
 
-Jinx is built on top of the open-source [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) project (`v0.5.1`, commit `09feacdc11b6d36702fc414a8f4ec00280c3ba21`). All credit for the underlying translation layer, shader compiler, HLE modules, and shader replacements goes to the `larp-more-better` authors and contributors.
-
-## License
-
-Jinx is free software distributed under the **GNU General Public License v3.0 or later**. See [`LICENSE`](LICENSE) for full terms.
+Jinx is free software distributed under the **GNU General Public License v3.0 or later** — see [`LICENSE`](LICENSE) for full terms. Jinx builds on the open-source [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) Direct3D 12 translation foundation (`GPL-3.0-or-later`).

@@ -1,27 +1,26 @@
 # Jinx Releases
 
-Jinx publishes tagged Windows x64 builds on [GitHub Releases](https://github.com/GetJinxedSis/Jinx/releases) and mirrors them on [git.gtahub.st](https://git.gtahub.st/GetJinxedSis/Jinx/releases).
+Jinx publishes tagged Windows x64 builds on [GitHub Releases](https://github.com/GetJinxedSis/Jinx/releases) and mirrors them on [GTAHub Releases](https://git.gtahub.st/GetJinxedSis/Jinx/releases).
 
 ## Versioning
 
-Jinx uses semantic versioning (`v0.1.0`, `v0.2.0`, etc.) independent of upstream [`larp-more-better`](https://git.gtahub.st/larp-more-better/larp-more-better) version numbers. Each release note states the exact upstream baseline commit it is built on.
+Jinx uses semantic versioning (`v0.1.0`, `v0.2.0`, …, `v0.5.0`). Each release notes its shader cache compatibility (`Cache: NONE`, `PARTIAL`, or `FULL`) and verified benchmark/VRAM numbers.
 
 ## Release Assets
 
 Releases provide:
 
-- **`jinx-vX.Y.Z-windows-x64.exe`** — Thin LTO (`--release`) Windows x64 runtime binary built with Windows SDK `dxc.exe`.
-- **`jinx-launcher-vX.Y.Z-windows-x64.exe`** *(when bundled)* — Native Tauri v2 desktop launcher (`launcher/`).
-- **`SHA256SUMS.txt`** — SHA-256 checksums for verifying binary integrity.
+- **`jinx-win64.zip`** — Bundled Thin LTO (`--release`) Windows x64 runtime (`jinx.exe`), native Tauri v2 desktop launcher (`jinx-launcher.exe`), `shader_tune_table.json`, `settings-template.ini`, and `version.json`.
+- **`SHA256SUMS.txt`** — SHA-256 checksums for verifying archive and binary integrity.
 
-> **No game files or proprietary SDKs are included.** You must supply your own legally obtained copy of `game_scarlett_master.exe` and runtime support files (`D3D12`, `shader-replace`, upscaler/Streamline DLLs).
+> **No game files or proprietary SDKs are included.** You must supply your own legally obtained copy of `game_scarlett_master.exe` and runtime support files (`D3D12`, upscaler/Streamline DLLs).
 
 ## Verifying a Download
 
 In PowerShell:
 
 ```powershell
-Get-FileHash .\jinx-v0.2.0-windows-x64.exe -Algorithm SHA256
+Get-FileHash .\jinx-win64.zip -Algorithm SHA256
 ```
 
 Compare the output hash against `SHA256SUMS.txt` from the release page.
@@ -38,6 +37,9 @@ Every release is built directly from the tagged commit under **GPL-3.0-or-later*
 cd launcher
 npm install
 npm run tauri build
+
+# Package release bundle + SHA256SUMS.txt
+.\scripts\package-release.ps1 -Version "v0.5.0"
 ```
 
 See [`README.md`](../README.md) and [`AGENTS.md`](../AGENTS.md) for toolchain requirements and build invariants.

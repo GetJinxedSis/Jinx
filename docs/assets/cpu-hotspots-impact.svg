@@ -1,0 +1,43 @@
+﻿<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 220" width="880" height="220" role="img" aria-label="Jinx v0.5.0 Profile-Driven CPU Hotspots Eliminated">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0D1018"/>
+      <stop offset="100%" stop-color="#080A10"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="220" rx="14" fill="url(#bg3)" stroke="#232838" stroke-width="1.5"/>
+  <text x="28" y="36" fill="#F8FAFC" font-family="Segoe UI, Inter, -apple-system, sans-serif" font-size="17" font-weight="700">v0.5.0 CPU Hot-Path Engineering — Measured From 89.7 Billion Profiled Blocks</text>
+
+  <!-- Card 1 -->
+  <rect x="24" y="54" width="198" height="142" rx="10" fill="#131724" stroke="#283044" stroke-width="1"/>
+  <text x="38" y="78" fill="#E5C158" font-family="Segoe UI, Inter, sans-serif" font-size="11.5" font-weight="700">NATIVE FLAT TABLES</text>
+  <text x="38" y="114" fill="#F8FAFC" font-family="Consolas, monospace" font-size="25" font-weight="700">99.52%</text>
+  <text x="38" y="136" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="600">up from 0.0% (0/18.9M)</text>
+  <text x="38" y="160" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">rec.stand: 9.59 → 0.88 ms</text>
+  <text x="38" y="177" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">rec.tbl: 12.07 → 7.03 ms</text>
+
+  <!-- Card 2 -->
+  <rect x="236" y="54" width="198" height="142" rx="10" fill="#131724" stroke="#283044" stroke-width="1"/>
+  <text x="250" y="78" fill="#E5C158" font-family="Segoe UI, Inter, sans-serif" font-size="11.5" font-weight="700">REVERSE INDEX SCANS</text>
+  <text x="250" y="114" fill="#F8FAFC" font-family="Consolas, monospace" font-size="25" font-weight="700">O(1) × 64</text>
+  <text x="250" y="136" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="600">replaced 1.05B scans/90s</text>
+  <text x="250" y="160" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">64 cache-aligned shards</text>
+  <text x="250" y="177" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">Small Vec → Large FastSet</text>
+
+  <!-- Card 3 -->
+  <rect x="448" y="54" width="198" height="142" rx="10" fill="#131724" stroke="#283044" stroke-width="1"/>
+  <text x="462" y="78" fill="#E5C158" font-family="Segoe UI, Inter, sans-serif" font-size="11.5" font-weight="700">TLS &amp; QPC OVERHEAD</text>
+  <text x="462" y="114" fill="#F8FAFC" font-family="Consolas, monospace" font-size="25" font-weight="700">-676M/90s</text>
+  <text x="462" y="136" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="600">zero-TLS fast_with_dynamic</text>
+  <text x="462" y="160" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">346M TLS swaps → registers</text>
+  <text x="462" y="177" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">330M stat bumps + QPC gated</text>
+
+  <!-- Card 4 -->
+  <rect x="660" y="54" width="196" height="142" rx="10" fill="#131724" stroke="#283044" stroke-width="1"/>
+  <text x="674" y="78" fill="#E5C158" font-family="Segoe UI, Inter, sans-serif" font-size="11.5" font-weight="700">CPU PREP &amp; GPU FEED</text>
+  <text x="674" y="114" fill="#F8FAFC" font-family="Consolas, monospace" font-size="25" font-weight="700">-40% prep</text>
+  <text x="674" y="136" fill="#4ADE80" font-family="Consolas, monospace" font-size="11.5" font-weight="600">to_ph: 9.0 → 5.4 ms</text>
+  <text x="674" y="160" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">GPU busy: 92% → 96% med</text>
+  <text x="674" y="177" fill="#94A3B8" font-family="Segoe UI, Inter, sans-serif" font-size="11">Dense urban: 82% → 96%</text>
+</svg>
