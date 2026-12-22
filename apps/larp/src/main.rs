@@ -9,6 +9,7 @@ mod census;
 mod copyback;
 #[cfg(windows)]
 mod cpu_guard;
+mod first_person_fov;
 mod hair;
 mod heap_events;
 mod hooks;
@@ -16,6 +17,7 @@ mod host_name;
 mod hud_virtual;
 mod inspect;
 mod jobpool;
+mod letterbox;
 mod mips;
 mod mods;
 #[cfg(windows)]
@@ -24,7 +26,10 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod precompile;
+mod prompt_switch;
+mod shader_cert;
 mod rage_opt;
+mod rain;
 mod remake;
 mod run;
 mod shader;
@@ -194,6 +199,11 @@ enum Command {
     },
     /// Precompile cached pipelines ahead of launch.
     Precompile(precompile::Args),
+    #[command(about = "Produce or inspect VICCERT2 incremental shader translation certificates")]
+    ShaderCert {
+        #[command(subcommand)]
+        action: shader_cert::Action,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -366,6 +376,7 @@ fn main() -> Result<()> {
             larp_pipeline::catalog::merge(&inputs, &out).map(|stats| println!("{stats}"))
         }
         Command::Precompile(args) => precompile::run(&args),
+        Command::ShaderCert { action } => shader_cert::run(action),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes, settings } => {
             let own = std::env::current_exe()

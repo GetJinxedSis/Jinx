@@ -129,7 +129,7 @@ static GHOST_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static GHOST_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
-struct KeyHasher(u64);
+pub(super) struct KeyHasher(u64);
 
 impl Hasher for KeyHasher {
     #[inline]
@@ -194,6 +194,8 @@ impl GhostFilter {
         self.slots[pick].swap(tag, Relaxed) == tag
     }
 }
+
+pub(super) type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<KeyHasher>>;
 
 struct Active {
     data: Arc<Path>,

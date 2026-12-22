@@ -2760,6 +2760,18 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 }
 
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        Self::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_pooled_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> Self {
+        let mut copy = Self::new_for_test(texture, layout);
+        copy.pooled = true;
+        copy
+    }
+
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
@@ -3694,6 +3706,32 @@ fn host_texture(
         casts.clear();
         made = make(&casts);
     }
+    if let Err(ref err) = made
+        && crate::cardmem::commit::is_oom_hresult(err.code())
+    {
+        let est_bytes = footprint(&d).map_or(0, |f| f.size);
+        let mut first = Some(err.clone());
+        let retry = crate::cardmem::commit::retry_once_with(
+            crate::cardmem::commit::give_back_on(),
+            "host texture",
+            est_bytes,
+            |e: &windows::core::Error| crate::cardmem::commit::is_oom_hresult(e.code()),
+            crate::cardmem::commit::reclaim_emergency,
+            || {
+                if let Some(e) = first.take() {
+                    return Err(e);
+                }
+                match make(&casts) {
+                    Ok(Some(t)) => Ok(t),
+                    Ok(None) => Err(windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY)),
+                    Err(e) => Err(e),
+                }
+            },
+        );
+        if let Ok(t) = retry {
+            made = Ok(Some(t));
+        }
+    }
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
@@ -3917,6 +3955,32 @@ impl Drop for Resource {
             crate::mips::object_gone(handle);
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn texture_at_address_for_test(address: u64, format: u32, flags: u32, size: [u32; 2]) -> This {
+    let desc = ResourceDesc1 {
+        dimension: 3, alignment: 0, width: u64::from(size[0]), height: size[1], depth_or_array_size: 1,
+        mip_levels: 1, format, sample_count: 1, sample_quality: 0, layout: 0, flags,
+        mip_region: [0; 3],
+    };
+    let mut this = std::ptr::null();
+    let hr = create_at_address(
+        std::ptr::null(), address, &desc, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut this,
+    );
+    assert_eq!(hr, S_OK);
+    this
+}
+
+#[cfg(test)]
+pub(crate) fn placed_view_for_test(address: u64, format: u32, size: [u32; 2]) -> This {
+    texture_at(address, &[3, 0, 0, 0, size[0], 0, size[1], 0x10001, format, 1, 0, 0, 0, 0]).expect("a placed view")
+}
+
+#[cfg(test)]
+#[inline(never)]
+pub(crate) fn release_paging_test_texture(this: This) {
+    assert_eq!(resource_release(this), 0);
 }
 
 pub(crate) extern "system" fn create_committed(

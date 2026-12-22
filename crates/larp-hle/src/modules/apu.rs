@@ -235,8 +235,10 @@ mod native_opus {
 enum OpusDecoder {
     #[cfg(native_opus)]
     Native(native_opus::NativeOpusDecoder),
-    Pure(opus_pure::OpusDecoder),
+    Pure(Box<opus_pure::OpusDecoder>),
 }
+
+const _: () = assert!(std::mem::size_of::<OpusDecoder>() <= 24);
 
 impl OpusDecoder {
     fn new(sample_rate: i32, channels: usize) -> Result<Self, ()> {
@@ -247,7 +249,7 @@ impl OpusDecoder {
                 .map_err(|_| ());
         }
         opus_pure::OpusDecoder::new(sample_rate, channels)
-            .map(Self::Pure)
+            .map(|d| Self::Pure(Box::new(d)))
             .map_err(|_| ())
     }
 
@@ -572,8 +574,12 @@ pub extern "system" fn XApuEnqueueCommand(
         }
     }
     // Preserve strict per-stream FIFO order before synchronous control/process commands.
-    while state.in_flight[stream] > 0 {
-        state = connection.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+    if state.in_flight[stream] > 0 {
+        let start = std::time::Instant::now();
+        while state.in_flight[stream] > 0 {
+            state = connection.done_cv.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        super::audio::telemetry::OPUS_BLOCKED.record(start.elapsed().as_micros() as u64);
     }
     let mut result = ApuResult {
         id,
@@ -793,19 +799,14 @@ impl Stream {
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+        let samples = give * channels;
+        let values = converter.output.range(..samples).enumerate();
         if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
-                }
-            }
+            values.for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
         } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
-            }
+            values.for_each(|(i, &v)| write(i, v));
         }
+        converter.output.drain(..samples);
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -1034,6 +1035,9 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     // SAFETY: a connection from `XApuConnect`.
     let mut state = lock(unsafe { &*handle });
     let Some(result) = state.results.pop_front() else {
+        if state.total_in_flight != 0 {
+            super::audio::telemetry::OPUS_PENDING.hit();
+        }
         return PENDING_RESULTS;
     };
     let stream = result.id.stream as usize;
@@ -1195,9 +1199,12 @@ mod tests {
             let (given, state, data) = (second.frames, second.state, second.state_data);
             assert_eq!((given, state & OUTPUT_READY), (256, OUTPUT_READY));
             assert_eq!(data & 0xffff, 143);
-            // SAFETY: the output just written.
-            let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
-            let frame = |i: usize| if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
+            let frame = |i: usize| {
+                // SAFETY: the preceding command initialized the output. Borrow
+                // only between commands so the next writer owns the buffer.
+                let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
+                if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) }
+            };
             for i in [0, 1, 199, 200, 255] {
                 assert_eq!(frame(i), ((i % 200) as f32, -((i % 200) as f32)), "frame {i}");
             }
@@ -1205,8 +1212,10 @@ mod tests {
             command.id.options = FLUSH;
             command.input_length = 0;
             let flushed = run(handle, (&raw const command).cast());
-            let given = flushed.frames;
-            assert_eq!(given, 143);
+            let (given, bytes) = (flushed.frames, flushed.output_length);
+            assert_eq!((given, bytes), (143, 4 * if deinterleaved { 256 + 143 } else { 2 * 143 }));
+            assert_eq!(frame(0), (56.0, -56.0));
+            assert_eq!(frame(142), (198.0, -198.0));
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }
@@ -1574,11 +1583,14 @@ mod abi {
     }
 }
 
-/// `LARP_AUDIO_HELPER=fast` (off by default): audio helper threads run as Windows "Pro Audio" MMCSS task.
+/// `LARP_AUDIO_HELPER=fast` (default on): audio helper threads run as Windows "Pro Audio" MMCSS task.
 pub(crate) fn helper_fast() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !matches!(std::env::var("LARP_AUDIO_HELPER").ok().as_deref().map(str::trim), Some("0" | "off" | "false" | "default"));
+        let on = !matches!(
+            std::env::var("LARP_AUDIO_HELPER").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "default")
+        );
         if on {
             tracing::info!("audio: audio helper threads run as Pro Audio (LARP_AUDIO_HELPER=fast)");
         }
@@ -1593,8 +1605,10 @@ pub(crate) fn helper_thread() {
     }
     let task: Vec<u16> = "Pro Audio\0".encode_utf16().collect();
     let mut index = 0u32;
+    // SAFETY: NUL-terminated UTF-16 task name and valid out pointer.
     let h = unsafe { AvSetMmThreadCharacteristicsW(task.as_ptr(), &mut index) };
     if h.is_null() {
+        // SAFETY: raises current thread priority when MMCSS is unavailable.
         unsafe {
             windows_sys::Win32::System::Threading::SetThreadPriority(
                 windows_sys::Win32::System::Threading::GetCurrentThread(),
@@ -1603,3 +1617,4 @@ pub(crate) fn helper_thread() {
         }
     }
 }
+

@@ -54,6 +54,9 @@ use windows::core::Interface;
 
 use crate::object::This;
 
+#[path = "dlss/mask_combine.rs"]
+mod mask_combine;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LARP_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
@@ -171,6 +174,10 @@ fn asked_upscaler() -> u32 {
     }
 }
 
+pub fn effective_upscaler() -> u32 {
+    asked_upscaler()
+}
+
 fn asked_scale_bits(upscaler: u32) -> u32 {
     if upscaler == DLSS_RR {
         let rr = ASKED_RR_SCALE.load(Relaxed);
@@ -197,7 +204,7 @@ pub fn ask_upscaler(which: Option<u32>) {
         which,
         asked_upscaler() == DLSS_RR,
         TAKEN.load(Relaxed) != NOT_TAKEN,
-        larp_shader::emit::rr_shader_gate(),
+        startup_rr_shader_gate(),
         rr_rt_blend_configured(),
         rr_rt_blend_active(),
     ) {
@@ -281,10 +288,76 @@ pub fn rr_active() -> bool {
     crate::gbuffer::watching() && !RR_BROKEN.load(Relaxed)
 }
 
+pub(crate) fn rr_broken() -> bool {
+    RR_BROKEN.load(Relaxed)
+}
+
+const RR_STOCK_AFTER_FALLBACKS: u32 = 4;
+const RR_RAW_AFTER_RECONSTRUCTIONS: u32 = 16;
+
+static RR_DENOISING: AtomicBool = AtomicBool::new(true);
+static RR_DENOISE_RUNS: Mutex<RrDenoiseRuns> = Mutex::new(RrDenoiseRuns::new());
+
+struct RrDenoiseRuns {
+    denoising: bool,
+    fallbacks: u32,
+    reconstructions: u32,
+}
+
+impl RrDenoiseRuns {
+    const fn new() -> Self {
+        Self { denoising: true, fallbacks: 0, reconstructions: 0 }
+    }
+
+    fn evaluated(&mut self, reconstructed: bool) -> bool {
+        if reconstructed {
+            self.fallbacks = 0;
+            self.reconstructions = self.reconstructions.saturating_add(1);
+            if !self.denoising && self.reconstructions >= RR_RAW_AFTER_RECONSTRUCTIONS {
+                self.denoising = true;
+            }
+        } else {
+            self.reconstructions = 0;
+            self.fallbacks = self.fallbacks.saturating_add(1);
+            if self.denoising && self.fallbacks >= RR_STOCK_AFTER_FALLBACKS {
+                self.denoising = false;
+            }
+        }
+        self.denoising
+    }
+}
+
+pub fn rr_denoising() -> bool {
+    rr_active() && RR_DENOISING.load(Relaxed)
+}
+
+fn note_rr_evaluated(reconstructed: bool) {
+    let mut runs = RR_DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = runs.evaluated(reconstructed);
+    RR_DENOISING.store(now, Relaxed);
+}
+
+fn reset_rr_denoising() {
+    *RR_DENOISE_RUNS.lock().unwrap_or_else(|e| e.into_inner()) = RrDenoiseRuns::new();
+    RR_DENOISING.store(true, Relaxed);
+}
+
 /// Whether DLSS Ray Reconstruction is configured & ready at startup or already actively denoising.
 /// Safe to query during `pager::lower_budget()` and loading, before the first gameplay G-buffer draw.
 pub(crate) fn rr_requested() -> bool {
     rr_active() || startup_rr_shader_gate()
+}
+
+/// Whether this host can run DLSS Ray Reconstruction either now or after a live SR->RR toggle.
+pub(crate) fn rr_capable() -> bool {
+    rr_requested() || NGX.get().is_some_and(|ngx| ngx.rr)
+}
+
+/// Whether `poolheap` should exempt full-res RGBA8 G-buffer guide targets from shared alias-pool
+/// heaps so DLSS-RR never flaps to SR. Always active when RR is requested/active; on `< 10 GiB`
+/// GPUs running non-RR upscalers, preserves full alias-pool VRAM packing.
+pub(crate) fn rr_guide_exempt() -> bool {
+    rr_requested() || (rr_capable() && !crate::heaps::low_end(crate::heaps::dedicated()))
 }
 
 fn startup_rr_shader_gate_for(wanted: bool, not_used: bool, rr_ready: bool, asked: u32) -> bool {
@@ -303,12 +376,13 @@ fn startup_rr_shader_gate() -> bool {
 fn rr_rt_blend_configured() -> bool {
     static CONFIGURED: OnceLock<bool> = OnceLock::new();
     *CONFIGURED.get_or_init(|| {
-        larp_shader::emit::parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref()).is_some()
+        larp_shader::emit::parse_rr_rt_blend(std::env::var("LARP_RR_RT_BLEND").ok().as_deref())
+            != larp_shader::emit::RrRtBlend::Off
     })
 }
 
 fn rr_rt_blend_active() -> bool {
-    !larp_shader::emit::rr_rt_blend_excluded_hashes().is_empty()
+    larp_shader::emit::rr_rt_blend() != larp_shader::emit::RrRtBlend::Off
 }
 
 fn rr_toggle_notice(
@@ -453,6 +527,8 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     crate::gbuffer::clear();
+    crate::rrraw::clear();
+    reset_rr_denoising();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -1108,23 +1184,49 @@ fn current_preset(ngx: &Ngx, rr: bool) -> u32 {
     }
 }
 
-const RR_PRESET_E: u32 = 5;
-const RR_PRESET_F: u32 = 6;
+pub const RR_PRESET_DEFAULT: u32 = 0;
+pub const RR_PRESET_D: u32 = 4;
+pub const RR_PRESET_E: u32 = 5;
+pub const RR_PRESET_F: u32 = 6;
+pub const RR_PRESET_F_MIN_DRIVER: u32 = 580_00;
 
-/// Maps `LARP_DLSS_RR_PRESET` (`0` = default, or explicit `4`=D / `5`=E / `6`=F) to the 6 NGX
-/// Ray Reconstruction render preset hints. When `preset == 0`, explicitly selects Preset E (`5`)
-/// for DLAA/UltraQuality/Quality/Balanced and Preset F (`6`) for Performance/UltraPerformance so
-/// `nvngx_dlssd.dll` does not override higher quality modes to `Preset_F`.
+fn rr_render_preset(preset: u32) -> u32 {
+    match preset {
+        RR_PRESET_D | RR_PRESET_E | RR_PRESET_F => preset,
+        _ => RR_PRESET_DEFAULT,
+    }
+}
+
+/// Driver-gates RR2 `Preset_F` (`6`): requires NVIDIA driver `>= 580.00` (`58000`).
+/// `"default"` (`0`) maps explicitly to `RR_PRESET_F` (`6`) on drivers `>= 580.00`
+/// so NGX uses Preset F out of the box (#188, #267), and downgrades to `RR_PRESET_E` (`5`)
+/// on known `< 580.00` drivers. When driver version is unavailable, passes `0` safely.
+pub fn rr_render_preset_for_driver(preset: u32, driver_version: Option<u32>) -> (u32, bool) {
+    let wanted = rr_render_preset(preset);
+    match wanted {
+        RR_PRESET_DEFAULT => match driver_version {
+            Some(v) if v >= RR_PRESET_F_MIN_DRIVER => (RR_PRESET_F, false),
+            Some(v) if v > 0 => (RR_PRESET_E, true),
+            _ => (RR_PRESET_DEFAULT, false),
+        },
+        RR_PRESET_F if driver_version.is_some_and(|v| v > 0 && v < RR_PRESET_F_MIN_DRIVER) => {
+            (RR_PRESET_E, true)
+        }
+        _ => (wanted, false),
+    }
+}
+
+/// Maps resolved RR render preset (`0` = default, `4`=D / `5`=E / `6`=F) to the 6 NGX
+/// Ray Reconstruction render preset hints.
 fn rr_preset_hints(preset: u32) -> [(&'static std::ffi::CStr, u32); 6] {
-    let hi = if preset == 0 { RR_PRESET_E } else { preset };
-    let lo = if preset == 0 { RR_PRESET_F } else { preset };
+    let hint = rr_render_preset(preset);
     [
-        (c"RayReconstruction.Hint.Render.Preset.DLAA", hi),
-        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Quality", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Balanced", hi),
-        (c"RayReconstruction.Hint.Render.Preset.Performance", lo),
-        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", lo),
+        (c"RayReconstruction.Hint.Render.Preset.DLAA", hint),
+        (c"RayReconstruction.Hint.Render.Preset.UltraQuality", hint),
+        (c"RayReconstruction.Hint.Render.Preset.Quality", hint),
+        (c"RayReconstruction.Hint.Render.Preset.Balanced", hint),
+        (c"RayReconstruction.Hint.Render.Preset.Performance", hint),
+        (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", hint),
     ]
 }
 
@@ -1142,8 +1244,11 @@ fn preset_name(preset: u32) -> String {
 /// Err: why DLSS is not used.
 pub fn prepare() -> Result<String, String> {
     let res = prepare_ngx();
-    let gate = larp_shader::emit::latch_rr_shader_gate(res.is_ok() && startup_rr_shader_gate());
-    tracing::debug!(rr_shader_gate = gate, "DLSS: latched RR shader gate");
+    if res.is_ok() {
+        crate::sampler::render_scale_changed();
+    }
+    let gate = res.is_ok() && startup_rr_shader_gate();
+    tracing::debug!(rr_shader_gate = gate, "DLSS: evaluated RR shader gate");
     res
 }
 
@@ -1525,6 +1630,9 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         xess,
         rr: upscaler == DLSS_RR,
     };
+    if ctx.fsr.is_none() && ctx.xess.is_none() {
+        crate::sharpen::prewarm_in_background(ctx.flags & FFX_HDR != 0);
+    }
     if ctx.rr {
         crate::rrdecode::prepare();
     }
@@ -1630,6 +1738,16 @@ pub(crate) fn live_sizes() -> Option<([u32; 2], [u32; 2])> {
 }
 
 /// `ffxDestroyContext(context, allocator)`.
+pub(crate) fn raw_render() -> Option<[u32; 2]> {
+    let dispatched = LAST_DISPATCH_RENDER_DIMS.load(std::sync::atomic::Ordering::Acquire);
+    let live = LIVE_MAX_RENDER_DIMS.load(std::sync::atomic::Ordering::Acquire);
+    if dispatched != 0 {
+        Some(unpack_dims(dispatched))
+    } else {
+        (live != 0).then(|| unpack_dims(live))
+    }
+}
+
 pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const c_void) -> u32 {
     if context.is_null() {
         return FFX_PARAMETER;
@@ -1646,6 +1764,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         retire_feature(feature);
     }
     drop(ctx);
+    mask_combine::clear();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1831,7 +1950,16 @@ fn make_feature(
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        for (hint, value) in rr_preset_hints(preset) {
+        let driver_version = crate::host::host().and_then(|h| h.nvidia_driver_version());
+        let (effective_rr_preset, downgraded) = rr_render_preset_for_driver(preset, driver_version);
+        if downgraded {
+            let drv = driver_version.unwrap_or(0);
+            tracing::warn!(
+                driver_version = format_args!("{}.{:02}", drv / 100, drv % 100),
+                "DLSS-RR: driver below 580.00; using Preset E instead of Preset F"
+            );
+        }
+        for (hint, value) in rr_preset_hints(effective_rr_preset) {
             map.set_u32(hint, value);
         }
     } else {
@@ -1963,18 +2091,89 @@ fn auto_exposure_override() -> Option<bool> {
     })
 }
 
-fn parse_reactive_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+const PRESET_F: u32 = 6;
+const TRANSPARENCY_AND_COMPOSITION_OFFSET: usize = 0x108;
+const TRANSPARENCY_MASK_STATE: usize = TRANSPARENCY_AND_COMPOSITION_OFFSET + 0x28;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReactiveMode {
+    Off,
+    PresetF,
+    Force,
 }
 
-fn reactive_on() -> bool {
+impl ReactiveMode {
+    fn binds(self, rr: bool, sr_preset: u32) -> bool {
+        match self {
+            Self::Off => false,
+            Self::PresetF => !rr && sr_preset == PRESET_F,
+            Self::Force => true,
+        }
+    }
+}
+
+fn parse_reactive_env(value: Option<&str>) -> ReactiveMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => ReactiveMode::PresetF,
+        Some("force" | "all") => ReactiveMode::Force,
+        _ => ReactiveMode::Off,
+    }
+}
+
+fn reactive_mode() -> ReactiveMode {
+    static MODE: std::sync::OnceLock<ReactiveMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_reactive_env(std::env::var("LARP_DLSS_REACTIVE").ok().as_deref());
+        tracing::info!(?mode, "DLSS: title reactive/transparency mask mode (LARP_DLSS_REACTIVE)");
+        mode
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RrMaskMode {
+    Bias,
+    Responsivity,
+    Off,
+}
+
+fn parse_rr_mask_env(value: Option<&str>) -> RrMaskMode {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "none") => RrMaskMode::Off,
+        Some("responsivity" | "resp" | "r16f") => RrMaskMode::Responsivity,
+        _ => RrMaskMode::Bias,
+    }
+}
+
+fn rr_mask_mode() -> RrMaskMode {
+    static MODE: std::sync::OnceLock<RrMaskMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_rr_mask_env(std::env::var("LARP_DLSS_RR_MASK").ok().as_deref());
+        tracing::info!(?mode, "DLSS Ray Reconstruction: mask mode (LARP_DLSS_RR_MASK)");
+        mode
+    })
+}
+
+fn parse_rr_sanitize_color_env(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+fn rr_sanitize_color() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let raw = std::env::var("LARP_DLSS_REACTIVE").ok();
-        let on = parse_reactive_env(raw.as_deref());
-        tracing::info!(on, "DLSS: title reactive mask as DLSS current-color bias (LARP_DLSS_REACTIVE)");
+        let on = parse_rr_sanitize_color_env(std::env::var("LARP_RR_SANITIZE_COLOR").ok().as_deref());
+        if !on {
+            tracing::info!("DLSS Ray Reconstruction: InColor NaN/Inf sanitization disabled (LARP_RR_SANITIZE_COLOR=0)");
+        }
         on
     })
+}
+
+fn rr_mask_binding(mode: RrMaskMode, mask_ptr: *mut c_void) -> (*mut c_void, *mut c_void) {
+    match mode {
+        RrMaskMode::Bias => (mask_ptr, std::ptr::null_mut()),
+        RrMaskMode::Responsivity => (std::ptr::null_mut(), mask_ptr),
+        RrMaskMode::Off => (std::ptr::null_mut(), std::ptr::null_mut()),
+    }
 }
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
@@ -2001,10 +2200,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    // The title's FSR reactive mask (fog, particles) and the state it names for it
-    // (after the Atlas Package's Loom, GPL-3.0-or-later). `LARP_DLSS_REACTIVE=0`: not passed.
-    let reactive = if reactive_on() { resource(0xD8) } else { std::ptr::null_mut() };
+    // The title's FSR reactive mask (`0xD8`) and transparency/composition mask (`0x108`: rain, particles).
+    let reactive_mode = reactive_mode();
+    let rr_mask_mode = rr_mask_mode();
+    let masks_enabled = reactive_mode != ReactiveMode::Off
+        || (rr_mask_mode != RrMaskMode::Off && (ctx.rr || asked_upscaler() == DLSS_RR || upscaler() == DLSS_RR));
+    let reactive = if masks_enabled { resource(0xD8) } else { std::ptr::null_mut() };
     let reactive_state: u32 = read(desc, 0xD8 + 0x28);
+    let raw_transparency = if masks_enabled { resource(TRANSPARENCY_AND_COMPOSITION_OFFSET) } else { std::ptr::null_mut() };
+    let transparency = if raw_transparency == reactive { std::ptr::null_mut() } else { raw_transparency };
+    let transparency_state: u32 = read(desc, TRANSPARENCY_MASK_STATE);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     // Sanitize non-finite inputs before DLSS evaluation so a single NaN/Inf
     // cannot poison temporal history (pink/white artifact blobs).
@@ -2013,6 +2218,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             *j = 0.0;
         }
     }
+    let title_jitter = jitter;
     if ctx.fsr.is_none() && ctx.xess.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
@@ -2036,7 +2242,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     } else {
         1.0
     };
-    let reset = read::<u8>(desc, 0x198) != 0;
+    let boot_raw = if ctx.rr && ctx.fsr.is_none() && ctx.xess.is_none() {
+        crate::rrraw::state::boot_frame()
+    } else {
+        None
+    };
+    let raw_eval = if boot_raw.is_some() {
+        crate::rrraw::state::Eval::STOCK
+    } else {
+        crate::rrraw::begin_eval(ctx.fsr.is_none() && ctx.xess.is_none())
+    };
+    let surface_key = boot_raw
+        .filter(|frame| frame.token.knobs.guides)
+        .and_then(|_| crate::rrraw::guides::surfaces::capture_key());
+    let raw_route = boot_raw.is_some() || raw_eval.raw;
+    let mut raw_exit = RawExit::new(raw_eval != crate::rrraw::state::Eval::STOCK, crate::rrraw::evaluated);
+    raw_exit.boot = boot_raw;
+    let raw_reset = boot_raw.is_some() && crate::rrraw::state::boot_eval_reset();
+    let reset = read::<u8>(desc, 0x198) != 0 || raw_eval.reset || raw_reset;
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -2132,7 +2355,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
             if let Some(out_raw) = output(list, out) {
-                crate::sharpen::record(list, state, out_raw, ctx.flags & FFX_HDR != 0);
+                let target = crate::sharpen::prepare(list, out_raw, upscale, ctx.flags & FFX_HDR != 0, false);
+                crate::sharpen::record(list, state, target);
             }
         });
         if !ran {
@@ -2158,7 +2382,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let depth_inverted = ctx.flags & FFX_DEPTH_INVERTED != 0;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let color_res = input_resource(list, color);
+        let found = (color_res.map(ID3D12Resource::as_raw), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -2214,24 +2439,82 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
-        // Keep the reactive mask readable for both evaluations, then restore the title state.
-        let reactive_moved = (!reactive.is_null()
-            && crate::resource::host_side(reactive).is_some()
-            && reactive_state & crate::ffx::STATE_COMPUTE_READ == 0)
-            .then(|| {
-                let from = crate::fsr::legacy_state(reactive_state);
-                let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
-                crate::barriers::title_transition(list, reactive as usize, u32::MAX, from, to);
-                (from, to)
-            });
-        let mask = input(list, reactive);
+        // Transition reactive & transparency masks readable for combiner + NGX, then restore afterwards.
+        let move_mask = |res: This, st: u32| {
+            (!res.is_null()
+                && crate::resource::host_side(res).is_some()
+                && st & crate::ffx::STATE_COMPUTE_READ == 0)
+                .then(|| {
+                    let from = crate::fsr::legacy_state(st);
+                    let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
+                    crate::barriers::title_transition(list, res as usize, u32::MAX, from, to);
+                    (from, to)
+                })
+        };
+        let reactive_moved = move_mask(reactive, reactive_state);
+        let transparency_moved = move_mask(transparency, transparency_state);
+        crate::barriers::flush(list);
+        let reactive_tex = input_resource(list, reactive);
+        let transparency_tex = input_resource(list, transparency);
+        let sr_preset = current_preset(ngx, false);
+        let sr_mask_ptr = if reactive_mode.binds(false, sr_preset) && (reactive_tex.is_some() || transparency_tex.is_some()) {
+            mask_combine::record(list, state, reactive_tex, transparency_tex, render, wanted_render)
+        } else {
+            None
+        };
+        let rr_mask_fmt = match rr_mask_mode {
+            RrMaskMode::Bias => Some(mask_combine::RrMaskFormat::BiasR8Unorm),
+            RrMaskMode::Responsivity => Some(mask_combine::RrMaskFormat::ResponsivityR16Float),
+            RrMaskMode::Off => None,
+        };
+        let rr_sanitize = rr_sanitize_color();
+        let rr_prep = if try_rr && (rr_mask_fmt.is_some() || rr_sanitize) {
+            mask_combine::record_rr(
+                list,
+                state,
+                reactive_tex,
+                transparency_tex,
+                color_res.expect("color_res verified above"),
+                rr_mask_fmt,
+                rr_sanitize,
+                render,
+                wanted_render,
+            )
+        } else {
+            mask_combine::RrPrep { mask: None, color: None }
+        };
+        let rr_mask_ptr = rr_prep.mask.unwrap_or(std::ptr::null_mut());
+        let rr_color = rr_prep.color.unwrap_or(color);
         {
-            static GIVEN: AtomicBool = AtomicBool::new(false);
-            if mask.is_some() && !GIVEN.swap(true, Relaxed) {
-                tracing::info!("DLSS: the title's reactive mask is passed on (opt-in via LARP_DLSS_REACTIVE=1)");
+            static GIVEN_SR: AtomicBool = AtomicBool::new(false);
+            if sr_mask_ptr.is_some() && !GIVEN_SR.swap(true, Relaxed) {
+                tracing::info!(
+                    reactive = reactive_tex.is_some(),
+                    transparency = transparency_tex.is_some(),
+                    ?reactive_mode,
+                    "DLSS: combined reactive/transparency mask bound (LARP_DLSS_REACTIVE)"
+                );
+            }
+            static GIVEN_RR: AtomicBool = AtomicBool::new(false);
+            if try_rr && (rr_prep.mask.is_some() || rr_prep.color.is_some()) && !GIVEN_RR.swap(true, Relaxed) {
+                tracing::info!(
+                    reactive = reactive_tex.is_some(),
+                    transparency = transparency_tex.is_some(),
+                    ?rr_mask_mode,
+                    rr_mask_bound = rr_prep.mask.is_some(),
+                    rr_color_sanitized = rr_prep.color.is_some(),
+                    "DLSS Ray Reconstruction: continuous RR mask + HDR firefly/NaN guard active (LARP_DLSS_RR_MASK / LARP_RR_SANITIZE_COLOR)"
+                );
             }
         }
-        let evaluated = evaluate_with_sr_fallback(try_rr, |rr| {
+        let raw_depth = input_resource(list, title_depth);
+        let trace_camera = boot_raw.and_then(|frame| {
+            let depth_res = raw_depth?;
+            crate::rrraw::boot_trace_camera(frame, depth_res, render, title_jitter)
+        });
+        let mut raw_hit_recorded = false;
+        let sharpened = crate::sharpen::prepare(list, out, upscale, ctx.flags & FFX_HDR != 0, true);
+        let evaluated = sharpened.evaluate(list, |ngx_out| evaluate_with_sr_fallback(try_rr, |rr| {
             let wanted_preset = current_preset(ngx, rr);
             let (feature, old) = {
                 let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
@@ -2290,7 +2573,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             list.hold(Box::new(feature.clone()));
             let guides = if rr {
                 let Some([Some(albedo), Some(normals), Some(specular)]) = rr_targets else { return None };
-                let (guides, _) = rr_inputs.as_ref()?;
+                let (guides, camera) = rr_inputs.as_ref()?;
                 match crate::rrdecode::record(
                     list,
                     [albedo, normals, specular],
@@ -2299,10 +2582,61 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     input_resource(list, title_depth),
                     planes,
                     depth_inverted,
+                    camera,
                 ) {
+                    Ok((outputs, _)) if raw_route => {
+                        let targets = crate::rrraw::guides::Targets {
+                            specular: &outputs.specular,
+                            normals: &outputs.normal_roughness,
+                            hit: &outputs.hit_distance,
+                        };
+                        let has_hit = if let Some(frame) = boot_raw {
+                            let result = (|| {
+                                let depth = raw_depth.ok_or("the raw evaluate has no scene depth")?;
+                                let trace = crate::rrraw::boot_hit_trace(
+                                    frame,
+                                    depth,
+                                    render,
+                                    trace_camera.unwrap_or_else(|| crate::rrraw::hit::Camera::from_lh(*camera)),
+                                )?;
+                                crate::rrraw::record_surface_chain(
+                                    list,
+                                    &trace,
+                                    depth,
+                                    &outputs.albedo,
+                                    targets,
+                                    title_jitter,
+                                    frame.token,
+                                    surface_key,
+                                )
+                            })();
+                            if let Err(why) = result {
+                                crate::rrraw::state::boot_refused(frame, why);
+                                raw_rr_failed(why, None);
+                                state.after_foreign(list);
+                                return None;
+                            }
+                            true
+                        } else {
+                            crate::rrraw::guide_hit(
+                                list,
+                                raw_depth,
+                                &outputs.albedo,
+                                targets,
+                                render,
+                                title_jitter,
+                            )
+                        };
+                        raw_hit_recorded = has_hit;
+                        Some((outputs, has_hit))
+                    }
                     Ok(outputs) => Some(outputs),
-                    Err(why) => {
-                        fail_rr(why, None);
+                    Err(err) => {
+                        handle_rrdecode_error(
+                            err,
+                            |why| fail_rr(why, None),
+                            |why| rr_fell_back(Some(why)),
+                        );
                         state.after_foreign(list);
                         return None;
                     }
@@ -2337,12 +2671,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         &*kept,
                     );
                 }
-                map.set_resource(c"Color", color);
-                map.set_resource(c"Output", out);
+                map.set_resource(c"Color", if rr { rr_color } else { color });
+                map.set_resource(c"Output", ngx_out);
                 map.set_resource(c"Depth", depth);
                 map.set_resource(c"MotionVectors", vectors);
                 map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
-                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask.unwrap_or(std::ptr::null_mut()));
+                if rr {
+                    let (bias_mask, resp_mask) = rr_mask_binding(rr_mask_mode, rr_mask_ptr);
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", bias_mask);
+                    map.set_resource(c"DLSSD.ResponsivityMask", resp_mask);
+                } else {
+                    map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_mask_ptr.unwrap_or(std::ptr::null_mut()));
+                }
                 map.set_f32(c"Jitter.Offset.X", jitter[0]);
                 map.set_f32(c"Jitter.Offset.Y", jitter[1]);
                 map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -2378,17 +2718,38 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::barriers::compute_uav(list);
             }
             healthy
-        });
-        // The mask back to the title's state.
+        }));
+        // Restore mask states back to the title's states.
         if let Some((from, to)) = reactive_moved {
             crate::barriers::title_transition(list, reactive as usize, u32::MAX, to, from);
         }
+        if let Some((from, to)) = transparency_moved {
+            crate::barriers::title_transition(list, transparency as usize, u32::MAX, to, from);
+        }
+        crate::rr_sun::upscaled(evaluated.is_some_and(|(rr, _)| rr));
+        let reconstructed = evaluated.map(|(rr, _)| rr);
+        if let Some(frame) = raw_exit.boot.take() {
+            list.after_signal(move |fence| {
+                let submitted = fence.queue == crate::queues::GRAPHICS && fence.value != u64::MAX;
+                crate::rrraw::state::boot_evaluated(
+                    frame,
+                    raw_hit_recorded && submitted,
+                    reconstructed == Some(true) && submitted,
+                    submitted,
+                );
+            });
+        }
+        let raw_result = if raw_eval.raw { reconstructed.map(|rr| rr && raw_hit_recorded) } else { reconstructed };
+        let counts_as_fallback = raw_exit.report(raw_result);
         if let Some((rr, reset)) = evaluated {
+            if ctx.rr && (rr || counts_as_fallback) {
+                note_rr_evaluated(rr);
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            crate::sharpen::record(list, state, sharpened);
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
@@ -2459,6 +2820,92 @@ fn rr_broke(why: &'static str) {
     }
 }
 
+fn raw_rr_failed(why: &'static str, result: Option<u32>) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        tracing::warn!(
+            ngx = ?result.map(result_text),
+            "LARP_RR_RAW_RR_FAILED why=\"{why}\" (said once; the raw chain stands down, stock Ray Reconstruction stays available)"
+        );
+    }
+}
+
+struct RawExit {
+    owed: bool,
+    boot: Option<crate::rrraw::state::BootFrame>,
+    report: fn(Option<bool>) -> bool,
+}
+
+impl RawExit {
+    fn new(owed: bool, report: fn(Option<bool>) -> bool) -> Self {
+        Self { owed, report, boot: None }
+    }
+
+    fn report(&mut self, reconstructed: Option<bool>) -> bool {
+        self.owed = false;
+        (self.report)(reconstructed)
+    }
+}
+
+impl Drop for RawExit {
+    fn drop(&mut self) {
+        if let Some(frame) = self.boot.take() {
+            crate::rrraw::state::boot_evaluated(frame, false, false, false);
+        }
+        if self.owed {
+            (self.report)(None);
+        }
+    }
+}
+
+fn gpu_camera_matrices(
+    cam: crate::rrhit::GpuCamera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if planes.iter().any(|p| p.is_nan()) || render[0] == 0 || render[1] == 0 {
+        return None;
+    }
+    let near = f64::from(planes[0].min(planes[1]));
+    let far = f64::from(planes[0].max(planes[1]));
+    let aspect = if cam.scale[0] > 0.0 && cam.scale[1] > 0.0 {
+        f64::from(cam.scale[1] / cam.scale[0])
+    } else {
+        f64::from(render[0]) / f64::from(render[1])
+    };
+    let (to_clip_f64, _, _) = crate::dlssfg::perspective_lh(near, far, f64::from(fov), aspect, depth_inverted)?;
+    let to_clip = to_clip_f64.map(|row| row.map(|v| v as f32));
+    Some([cam.world_to_view_lh, to_clip])
+}
+
+pub(crate) fn raw_trace_camera_matrices(
+    camera: crate::rrraw::hit::Camera,
+    render: [u32; 2],
+    planes: [f32; 2],
+    fov: f32,
+    depth_inverted: bool,
+) -> Option<[[[f32; 4]; 4]; 2]> {
+    if (camera.projection[3][2] > 0.0) != depth_inverted {
+        return None;
+    }
+    let scale = [camera.projection[0][0], camera.projection[1][1]];
+    let camera = crate::rrhit::GpuCamera::from_rh_pose(camera.world_to_view, camera.position, scale)?;
+    gpu_camera_matrices(camera, render, planes, fov, depth_inverted)
+}
+
+fn handle_rrdecode_error(
+    err: crate::rrdecode::RecordError,
+    on_permanent: impl FnOnce(&'static str),
+    on_transient: impl FnOnce(&'static str),
+) {
+    match err {
+        crate::rrdecode::RecordError::Transient(why) => on_transient(why),
+        crate::rrdecode::RecordError::Permanent(why) => on_permanent(why),
+    }
+}
+
 fn rr_inputs(
     render: [u32; 2],
     planes: [f32; 2],
@@ -2524,7 +2971,8 @@ fn bind_rr_guide_params(
 #[cfg(test)]
 mod tests {
     use super::{
-        History, exposure_override, jitter_phase_count, parse_negate_jitter, parse_preset, use_auto_exposure,
+        History, ReactiveMode, RrMaskMode, exposure_override, jitter_phase_count, parse_negate_jitter,
+        parse_preset, parse_rr_mask_env, parse_rr_sanitize_color_env, use_auto_exposure,
     };
 
     #[test]
@@ -2641,15 +3089,21 @@ mod tests {
     #[test]
     fn reactive_mask_defaults_off_and_accepts_explicit_opt_in() {
         use super::parse_reactive_env;
-        assert!(!parse_reactive_env(None));
-        assert!(!parse_reactive_env(Some("0")));
-        assert!(!parse_reactive_env(Some("false")));
-        assert!(!parse_reactive_env(Some("")));
-        assert!(parse_reactive_env(Some("1")));
-        assert!(parse_reactive_env(Some("on")));
-        assert!(parse_reactive_env(Some("true")));
-        assert!(parse_reactive_env(Some("yes")));
-        assert!(parse_reactive_env(Some(" 1 ")));
+        assert_eq!(parse_reactive_env(None), ReactiveMode::Off);
+        assert_eq!(parse_reactive_env(Some("0")), ReactiveMode::Off);
+        assert_eq!(parse_reactive_env(Some("false")), ReactiveMode::Off);
+        assert_eq!(parse_reactive_env(Some("")), ReactiveMode::Off);
+        assert_eq!(parse_reactive_env(Some("1")), ReactiveMode::PresetF);
+        assert_eq!(parse_reactive_env(Some("on")), ReactiveMode::PresetF);
+        assert_eq!(parse_reactive_env(Some("true")), ReactiveMode::PresetF);
+        assert_eq!(parse_reactive_env(Some("yes")), ReactiveMode::PresetF);
+        assert_eq!(parse_reactive_env(Some(" 1 ")), ReactiveMode::PresetF);
+        assert_eq!(parse_reactive_env(Some("force")), ReactiveMode::Force);
+        assert_eq!(parse_rr_mask_env(None), RrMaskMode::Bias);
+        assert_eq!(parse_rr_mask_env(Some("responsivity")), RrMaskMode::Responsivity);
+        assert_eq!(parse_rr_mask_env(Some("off")), RrMaskMode::Off);
+        assert!(parse_rr_sanitize_color_env(None));
+        assert!(!parse_rr_sanitize_color_env(Some("0")));
     }
 }
 
@@ -2731,12 +3185,9 @@ mod rr_tests {
         ask_upscaler(Some(DLSS_RR));
         assert_ne!(asked_upscaler(), DLSS_RR);
         assert!(!startup_rr_shader_gate());
-        assert!(!larp_shader::emit::latch_rr_shader_gate(startup_rr_shader_gate()));
-        assert!(!larp_shader::emit::latch_rr_shader_gate(true));
-        assert!(!larp_shader::emit::rr_shader_gate());
         assert!(!rr_rt_blend_active());
-        assert_eq!(larp_shader::emit::rr_rt_blend_for(Some(0.0), larp_shader::emit::rr_shader_gate()), None);
-        assert!(larp_shader::emit::rr_rt_blend_excluded_hashes().is_empty());
+        assert_eq!(larp_shader::emit::parse_rr_rt_blend(None), larp_shader::emit::RrRtBlend::Off);
+        assert_eq!(larp_shader::emit::parse_rr_rt_blend(Some("raw")), larp_shader::emit::RrRtBlend::Raw);
         ask_upscaler(None);
 
         for _ in 0..120 {
@@ -2814,22 +3265,17 @@ mod rr_tests {
     }
 
     #[test]
-    fn rr_preset_hints_select_preset_e_on_balanced_and_above_and_honor_explicit_override() {
-        let default_hints = rr_preset_hints(0);
-        assert_eq!(
-            default_hints,
-            [
-                (c"RayReconstruction.Hint.Render.Preset.DLAA", 5),
-                (c"RayReconstruction.Hint.Render.Preset.UltraQuality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Quality", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Balanced", 5),
-                (c"RayReconstruction.Hint.Render.Preset.Performance", 6),
-                (c"RayReconstruction.Hint.Render.Preset.UltraPerformance", 6),
-            ]
-        );
-
-        // Explicit LARP_DLSS_RR_PRESET overrides (d=4, e=5, f=6) apply uniformly to all 6 modes.
-        for explicit in [4u32, 5, 6] {
+    fn rr_preset_driver_gating_selects_preset_f_on_580_plus_and_downgrades_older_drivers() {
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_DEFAULT, Some(580_00)), (RR_PRESET_F, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_DEFAULT, Some(621_47)), (RR_PRESET_F, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_F, Some(580_00)), (RR_PRESET_F, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_DEFAULT, Some(579_99)), (RR_PRESET_E, true));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_F, Some(566_36)), (RR_PRESET_E, true));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_D, Some(566_36)), (RR_PRESET_D, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_E, Some(566_36)), (RR_PRESET_E, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_DEFAULT, None), (RR_PRESET_DEFAULT, false));
+        assert_eq!(rr_render_preset_for_driver(RR_PRESET_DEFAULT, Some(0)), (RR_PRESET_DEFAULT, false));
+        for explicit in [0u32, 4, 5, 6] {
             let hints = rr_preset_hints(explicit);
             assert!(hints.iter().all(|&(_, v)| v == explicit));
             assert_eq!(hints.len(), 6);

@@ -21,6 +21,7 @@
 //
 
 #include "D3D12MemAlloc.h"
+#include <atomic>
 
 #include <combaseapi.h>
 #include <mutex>
@@ -4842,6 +4843,10 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
     outInfo.pPrivateData = block->PrivateData();
 }
 
+// larp: narrow any remaining `CreateAllocationRequest` search to lists that can hold
+// the allocation (`larp_d3d12ma_set_narrow_search`, LARP_TEXHEAP_FAST_SEARCH).
+std::atomic<bool> g_LarpTlsfNarrowSearch{true};
+
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
     UINT64 allocAlignment,
@@ -4875,8 +4880,10 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // larp: a failed lookup leaves the index untouched. Use the end of the
+    // lists so a miss cannot restart the fallback search at the beginning.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -4985,7 +4992,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     }
 
     // Worst case, full search has to be done
-    while (++nextListIndex < m_ListsCount)
+    // larp: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
+    // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
+    // lists are all empty: neither can hold the allocation, so only the lists between are searched,
+    // with the same result. In a pool of many heaps with fragmented free space every heap that could
+    // not take a texture walked every free block it has, 15 ms a frame in a trace.
+    UINT32 searchEnd = m_ListsCount;
+    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
+    {
+        const UINT32 lowest = GetListIndex(allocSize);
+        if (nextListIndex + 1 < lowest)
+            nextListIndex = lowest - 1;
+        UINT32 upperIndex = 0;
+        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
+            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
+    }
+    while (++nextListIndex < searchEnd)
     {
         nextListBlock = m_FreeList[nextListIndex];
         while (nextListBlock)
@@ -10835,6 +10857,52 @@ VirtualBlock::~VirtualBlock()
 }
 #endif // _D3D12MA_VIRTUAL_BLOCK_FUNCTIONS
 #endif // _D3D12MA_PUBLIC_INTERFACE
+
+// larp: Device-free regression case for the Rust test harness.
+extern "C" HRESULT larp_d3d12ma_test_tlsf_best_fit()
+{
+    const VIRTUAL_ALLOCATION_FLAGS strategies[] = {
+        VIRTUAL_ALLOCATION_FLAG_NONE,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_TIME,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_MEMORY,
+        VIRTUAL_ALLOCATION_FLAG_STRATEGY_MIN_OFFSET,
+    };
+    for (const VIRTUAL_ALLOCATION_FLAGS strategy : strategies)
+    {
+        const VIRTUAL_BLOCK_DESC blockDesc = { VIRTUAL_BLOCK_FLAG_NONE, 2048, NULL };
+        VirtualBlock* block = NULL;
+        const HRESULT created = CreateVirtualBlock(&blockDesc, &block);
+        if (FAILED(created))
+            return created;
+
+        const auto reserve = [block](UINT64 size, UINT64 expected, VirtualAllocation& allocation) {
+            const VIRTUAL_ALLOCATION_DESC desc = { VIRTUAL_ALLOCATION_FLAG_NONE, size, 1, NULL };
+            UINT64 offset;
+            return SUCCEEDED(block->Allocate(&desc, &allocation, &offset)) && offset == expected;
+        };
+        VirtualAllocation guard, fit, misaligned;
+        bool passed = reserve(16, 0, guard) && reserve(257, 16, fit) && reserve(1, 273, guard) &&
+            reserve(257, 274, misaligned) && reserve(1517, 531, guard);
+        if (passed)
+        {
+            // Free only two holes of the exact request size with no free tail.
+            // The most recently freed hole is first in the bucket but cannot align to 16.
+            block->FreeAllocation(fit);
+            block->FreeAllocation(misaligned);
+            VIRTUAL_ALLOCATION_DESC desc = { strategy, 257, 256, NULL };
+            VirtualAllocation allocation;
+            UINT64 offset;
+            passed = block->Allocate(&desc, &allocation, &offset) == E_OUTOFMEMORY;
+            desc.Alignment = 16;
+            passed = passed && SUCCEEDED(block->Allocate(&desc, &allocation, &offset)) && offset == 16;
+        }
+        block->Clear();
+        block->Release();
+        if (!passed)
+            return E_FAIL;
+    }
+    return S_OK;
+}
 } // namespace D3D12MA
 
 #if defined(__clang__) || defined(__GNUC__)

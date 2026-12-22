@@ -7,9 +7,17 @@ interface Props {
   cfg: JinxConfig;
   onFixNvHeap: (mb: number) => void;
   onAddDefenderExclusion?: () => void;
+  onFixPagefile?: () => Promise<void> | void;
+  onGrantLargePages?: () => Promise<void> | void;
 }
 
-export function SystemHealthCard({ cfg, onFixNvHeap, onAddDefenderExclusion }: Props) {
+export function SystemHealthCard({
+  cfg,
+  onFixNvHeap,
+  onAddDefenderExclusion,
+  onFixPagefile,
+  onGrantLargePages,
+}: Props) {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -27,10 +35,11 @@ export function SystemHealthCard({ cfg, onFixNvHeap, onAddDefenderExclusion }: P
     refresh();
   }, [cfg.runtimeDir]);
 
+  const heapTarget = health?.nvShaderHeapTargetMb || 1024;
   const heapNeedsFix =
     health?.nvShaderHeapMb !== null &&
     health?.nvShaderHeapMb !== undefined &&
-    health.nvShaderHeapMb < 1024;
+    health.nvShaderHeapMb < heapTarget;
 
   return (
     <div className="noir-panel rounded-xl overflow-hidden">
@@ -95,6 +104,48 @@ export function SystemHealthCard({ cfg, onFixNvHeap, onAddDefenderExclusion }: P
               </div>
             </div>
 
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">VBS / HVCI</div>
+                <div
+                  className={`text-[13px] font-mono mt-0.5 ${
+                    health.hvciEnabled || health.vbsEnabled ? "text-amber-300" : "text-emerald-400"
+                  }`}
+                >
+                  {health.hvciEnabled ? "HVCI ON" : health.vbsEnabled ? "VBS ON" : "OFF (Fast)"}
+                </div>
+                <div className="text-[10px] font-mono text-[#8E8579]">Memory Integrity</div>
+              </div>
+              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Power Plan</div>
+                <div
+                  className={`text-[13px] font-mono mt-0.5 truncate ${
+                    health.powerSaverActive ? "text-amber-300" : "text-emerald-400"
+                  }`}
+                  title={health.powerPlanName}
+                >
+                  {health.powerPlanName}
+                </div>
+                <div className="text-[10px] font-mono text-[#8E8579]">
+                  {health.powerSaverActive ? "Throttled" : "OK"}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">2 MiB Large Pages</div>
+                <div
+                  className={`text-[13px] font-mono mt-0.5 truncate ${
+                    health.largePagesGranted ? "text-emerald-400" : "text-[#D7CFC4]"
+                  }`}
+                  title={health.largePagesStatus}
+                >
+                  {health.largePagesGranted ? "Granted" : "Standard"}
+                </div>
+                <div className="text-[10px] font-mono text-[#8E8579] truncate" title={health.largePagesStatus}>
+                  {health.largePagesStatus}
+                </div>
+              </div>
+            </div>
+
             <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
               <div>
                 <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
@@ -122,6 +173,43 @@ export function SystemHealthCard({ cfg, onFixNvHeap, onAddDefenderExclusion }: P
                   2048 MB (Admin)
                 </button>
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {onFixPagefile && (
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                  <div className="text-[11.5px] text-[#C8BFB3]">
+                    <span className="font-mono text-[#E4B86A]">Pagefile</span> — top up Windows commit limit to 32 GB (16–32 GB pagefile).
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onFixPagefile();
+                      refresh();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] shrink-0 cursor-pointer"
+                  >
+                    Fix Pagefile (Admin)
+                  </button>
+                </div>
+              )}
+              {onGrantLargePages && (
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                  <div className="text-[11.5px] text-[#C8BFB3]">
+                    <span className="font-mono text-[#E4B86A]">SeLockMemoryPrivilege</span> — enable 2 MiB Large Pages for lower TLB misses.
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onGrantLargePages();
+                      refresh();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] shrink-0 cursor-pointer"
+                  >
+                    Grant Large Pages (Admin)
+                  </button>
+                </div>
+              )}
             </div>
 
             {onAddDefenderExclusion && (

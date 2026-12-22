@@ -182,6 +182,14 @@ fn lock() -> std::sync::MutexGuard<'static, Option<Ring>> {
     RING_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Drops queued `PadHaptics` audio when the title's Vibration & Haptics Strength
+/// slider is moved to 0 (#17).
+pub(super) fn clear_pending() {
+    if let Some(ring) = lock().as_mut() {
+        ring.clear();
+    }
+}
+
 /// Writes `frames` (stereo, before gain) into `out`, an interleaved buffer of
 /// `channels` channels, on channels 3 and 4; every other channel is zero.
 fn interleave(frames: &[[f32; 2]], gain: f32, channels: usize, out: &mut [f32]) {
@@ -231,7 +239,10 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
         // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
         unsafe {
             if pad_haptics_group(base) == Some(group) {
-                take(group);
+                let feedback = super::Feedback::current();
+                if feedback.enabled() {
+                    take(group, feedback);
+                }
             }
         }
     }
@@ -244,7 +255,7 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
 ///
 /// # Safety
 /// `group` is the title's `PadHaptics` group, during its output step.
-unsafe fn take(group: usize) {
+unsafe fn take(group: usize, feedback: super::Feedback) {
     // SAFETY: fields of the title's group; its buffers hold FRAME floats each.
     unsafe {
         let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32) as usize;
@@ -271,7 +282,10 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
-        if let Some(ring) = lock().as_mut() {
+        let mut guard = lock();
+        if feedback.allows()
+            && let Some(ring) = guard.as_mut()
+        {
             ring.push(left, right);
         }
     }
@@ -352,6 +366,16 @@ pub(super) fn on_playstation_connected() {
 /// Stops ring capture and signals the WASAPI player thread to stop on exit.
 /// Safe and idempotent when called repeatedly or when haptics was never started.
 #[cfg(windows)]
+pub(super) fn speaker_live() -> bool {
+    false
+}
+
+pub(super) fn streaming(bluetooth: bool) -> bool {
+    !bluetooth && PLAYER_STARTED.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_motors(_motors: (u16, u16)) {}
+
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
@@ -379,17 +403,91 @@ pub(super) fn reset_for_test() {
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and nothing of it runs yet.
 #[cfg(windows)]
+#[cfg(windows)]
+fn ps5_feel_enabled(
+    mode: super::playstation::Mode,
+    setting: Option<&str>,
+    sony_present: impl FnOnce() -> bool,
+) -> bool {
+    mode != super::playstation::Mode::Off && super::feel::wanted(setting, sony_present)
+}
+
+#[cfg(windows)]
+pub(super) unsafe fn alloc_near(base: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+    };
+    const GRANULE: usize = 0x1_0000;
+    const REACH: usize = 0x6000_0000;
+    let mut at = (base & !(GRANULE - 1)).saturating_sub(GRANULE);
+    let lowest = base.saturating_sub(REACH).max(GRANULE);
+    while at >= lowest {
+        let page = unsafe {
+            VirtualAlloc(
+                at as *const _,
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        };
+        if !page.is_null() {
+            return page.cast::<u8>();
+        }
+        at = at.saturating_sub(GRANULE);
+    }
+    std::ptr::null_mut()
+}
+
+#[cfg(windows)]
+pub(super) unsafe fn write_image(at: usize, bytes: &[u8]) -> bool {
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    unsafe {
+        if VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len());
+        VirtualProtect(at as *const _, bytes.len(), old, &mut old);
+    }
+    true
+}
+
+#[cfg(windows)]
+pub(super) fn absolute_jump(to: usize) -> [u8; 14] {
+    let mut j = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    j[6..].copy_from_slice(&(to as u64).to_le_bytes());
+    j
+}
+
 pub(super) unsafe fn apply_asked(base: usize, size: usize) {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
     };
+    let pad_mode = super::playstation::mode();
+    let ps5_feel = ps5_feel_enabled(
+        pad_mode,
+        std::env::var("LARP_DS_PS5_FEEL").ok().as_deref(),
+        super::playstation::present,
+    );
+    let feel = if ps5_feel {
+        // SAFETY: mapped title image; no title thread runs yet.
+        unsafe { super::feel::install(base, size) }
+    } else {
+        super::feel::Placed::default()
+    };
+    tracing::info!(
+        ps5_gain = feel.gain,
+        engine_haptics = feel.engine,
+        shake_levels = feel.shake,
+        "haptics: DualSense PS5 feel (LARP_DS_PS5_FEEL)"
+    );
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
     match setting {
         HapticsSetting::Off => {
             tracing::debug!("haptics: disabled by LARP_DS_HAPTICS=0");
             return;
         }
-        HapticsSetting::Auto if super::playstation::mode() == super::playstation::Mode::Off => {
+        HapticsSetting::Auto if pad_mode == super::playstation::Mode::Off => {
             tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
             return;
         }
@@ -670,6 +768,7 @@ mod player {
             let target = TARGET_FRAMES.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut band = super::super::band::Band::new();
             let mut logged = Instant::now();
             let (mut played, mut starved) = (0u64, 0u64);
             while !STOPPING.load(Ordering::Acquire) {
@@ -702,8 +801,11 @@ mod player {
                 if got > 0 {
                     let data = render.GetBuffer(got as u32)?;
                     let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                    for frame in &mut frames[..got] {
+                        *frame = band.push([frame[0] * gain, frame[1] * gain]);
+                    }
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], 1.0, channels, out);
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {

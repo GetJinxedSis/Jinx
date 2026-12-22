@@ -241,6 +241,16 @@ export function DisplaySyncPanel({
             />
           </SettingRow>
         )}
+
+        {show("noLetterbox", "Remove Cutscene Letterbox", "black bars ultrawide aspect") && (
+          <ToggleSettingRow
+            label="Remove Cutscene Letterbox Bars"
+            description="Removes top/bottom black letterbox bars during in-engine cutscenes (LARP_NO_LETTERBOX)."
+            checked={s.noLetterbox}
+            defaultValue={base.noLetterbox}
+            onChange={(v) => updateSettings({ noLetterbox: v })}
+          />
+        )}
       </SectionCard>
 
       <SectionCard
@@ -323,6 +333,21 @@ export function DisplaySyncPanel({
             />
           </SettingRow>
         )}
+
+        {show("hdrBrightness", "HDR Midtone Brightness", "hdr400 lift exposure") && (
+          <SliderSettingRow
+            label="HDR Midtone Brightness"
+            description="Non-peak HDR brightness multiplier (1.00? neutral, live in F10) to lift midtones on HDR400 displays."
+            value={s.hdrBrightness}
+            defaultValue={base.hdrBrightness}
+            min={0.5}
+            max={2.0}
+            step={0.05}
+            formatValue={(v) => `${v.toFixed(2)}?`}
+            onChange={(v) => updateSettings({ hdrBrightness: v })}
+            dimmed={!s.hdr}
+          />
+        )}
       </SectionCard>
     </div>
   );
@@ -366,9 +391,14 @@ const SHARPEN_OPTS: ChoiceOption[] = [
   { value: "1", label: "1.0" },
 ];
 
+const SHARPEN_MODE_OPTS: ChoiceOption[] = [
+  { value: "cas", label: "FidelityFX CAS (Default)", tooltip: "AMD FidelityFX Contrast Adaptive Sharpening ? crisp without ringing" },
+  { value: "nis", label: "NVIDIA NIS", tooltip: "NVIDIA Image Scaling compute sharpen pass" },
+];
+
 const TEX_BIAS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (Launcher Default)", tooltip: "Automatically adjusts mip bias for the active render scale" },
-  { value: "default", label: "Default (0 / Raw)", tooltip: "Runtime default: unmodified texture mip bias (0)" },
+  { value: "auto", label: "Auto (NVIDIA Curve)", tooltip: "NVIDIA DLSS guide curve (runtime default) ? sharp textures without moir?" },
+  { value: "nyquist", label: "Nyquist (Soft)", tooltip: "Softer Nyquist anti-shimmer auto curve (LARP_TEXTURE_BIAS=nyquist)" },
   { value: "0", label: "0 (Raw)" },
   { value: "0.25", label: "0.25" },
   { value: "0.5", label: "0.50" },
@@ -377,10 +407,27 @@ const TEX_BIAS_OPTS: ChoiceOption[] = [
 ];
 
 const RR_PRESET_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (E / F)", tooltip: "Runtime default: Preset E for Balanced+, Preset F for Performance/UltraPerf" },
+  { value: "default", label: "Default (F on 580+)", tooltip: "Runtime default: Preset F on NVIDIA 580+ drivers, auto-downgrades to Preset E on older drivers" },
   { value: "d", label: "Preset D" },
   { value: "e", label: "Preset E" },
   { value: "f", label: "Preset F" },
+];
+
+const BEER_RR_OPTS: ChoiceOption[] = [
+  { value: "off", label: "Off (Default)", tooltip: "Standard DLSS Ray Reconstruction without raw reflection chain (LARP_RR_RAW unset)" },
+  { value: "arm", label: "Arm (Hot-Swap)", tooltip: "Arms Beer RR raw reflection pipeline at boot so it can be hot-swapped live (LARP_RR_RAW=arm)" },
+  { value: "1", label: "On (Beer RR)", tooltip: "Enables Beer RR raw reflections & surface guide chain at boot (LARP_RR_RAW=1; requires Ultra reflections)" },
+];
+
+const RR_MASK_OPTS: ChoiceOption[] = [
+  { value: "bias", label: "Bias (Default)", tooltip: "Continuous reactive + spatial-contrast firefly mask bound as current-color bias" },
+  { value: "responsivity", label: "Responsivity", tooltip: "Binds continuous R16F mask to DLSSD.ResponsivityMask" },
+  { value: "off", label: "Off", tooltip: "Disables the continuous RR reactive/firefly mask" },
+];
+
+const FG_CAMERA_OPTS: ChoiceOption[] = [
+  { value: "projection", label: "Projection (Default)", tooltip: "Clean projection-only camera with identity reprojection; relies on title motion vectors" },
+  { value: "real", label: "Real CPU", tooltip: "Passes CPU-captured per-frame title camera transforms to Streamline DLSS-G" },
 ];
 
 const RR_SCALE_OPTS: ChoiceOption[] = [
@@ -556,10 +603,10 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("upscalerSharpening", "Upscaler Sharpening", "cas sharpness") && (
+        {show("upscalerSharpening", "Upscaler Sharpening", "cas nis sharpness") && (
           <SettingRow
             label="Post-Upscale Sharpening"
-            description="Subtle sharpening pass after upscaling."
+            description="Sharpening strength after upscaling (uses FidelityFX CAS or NIS under DLSS)."
             f10Live
             isModified={diff("upscalerSharpening")}
             defaultLabel={base.upscalerSharpening}
@@ -570,6 +617,24 @@ export function UpscalingPanel({
               defaultValue={base.upscalerSharpening}
               options={SHARPEN_OPTS}
               onChange={(v) => updateSettings({ upscalerSharpening: v })}
+            />
+          </SettingRow>
+        )}
+
+        {isDlss && show("sharpenMode", "Sharpening Algorithm", "cas nis fidelityfx") && (
+          <SettingRow
+            label="DLSS Sharpening Mode"
+            description="Selects FidelityFX CAS (default) or NVIDIA Image Scaling for post-DLSS sharpening."
+            f10Live
+            isModified={diff("sharpenMode")}
+            defaultLabel={base.sharpenMode}
+            onReset={() => updateSettings({ sharpenMode: base.sharpenMode })}
+          >
+            <ChoicePills
+              value={s.sharpenMode}
+              defaultValue={base.sharpenMode}
+              options={SHARPEN_MODE_OPTS}
+              onChange={(v) => updateSettings({ sharpenMode: v })}
             />
           </SettingRow>
         )}
@@ -626,6 +691,60 @@ export function UpscalingPanel({
               onChange={(v) => updateSettings({ rrPreset: v })}
             />
           </SettingRow>
+        )}
+
+        {isRr && show("dlssRrMask", "RR Reactive & Firefly Mask", "bias responsivity ghosting") && (
+          <SettingRow
+            label="RR Reactive / Firefly Mask"
+            description="Continuous mask combining title reactive/transparency masks with a 3?3 firefly contrast guard."
+            isModified={diff("dlssRrMask")}
+            defaultLabel={base.dlssRrMask}
+            onReset={() => updateSettings({ dlssRrMask: base.dlssRrMask })}
+          >
+            <ChoicePills
+              value={s.dlssRrMask}
+              defaultValue={base.dlssRrMask}
+              options={RR_MASK_OPTS}
+              onChange={(v) => updateSettings({ dlssRrMask: v })}
+            />
+          </SettingRow>
+        )}
+
+        {isRr && show("rrSanitizeColor", "RR Firefly / NaN Guard", "sanitize hdr color blobs") && (
+          <ToggleSettingRow
+            label="RR HDR Color NaN / Firefly Guard"
+            description="Sanitizes NaN/Inf/negative HDR pixels before DLSS-RR evaluation to prevent black/pink temporal blobs."
+            checked={s.rrSanitizeColor}
+            defaultValue={base.rrSanitizeColor}
+            onChange={(v) => updateSettings({ rrSanitizeColor: v })}
+          />
+        )}
+
+        {isRr && show("beerRr", "Beer RR Raw Reflections", "raw reflections rr_raw denoiser bypass") && (
+          <SettingRow
+            label="Beer RR Raw Reflections (LARP_RR_RAW)"
+            description="Feeds raw reflection rays + surface guides directly to DLSS Ray Reconstruction (holds Reflection Quality at Ultra when armed)."
+            isModified={diff("beerRr")}
+            defaultLabel={base.beerRr}
+            onReset={() => updateSettings({ beerRr: base.beerRr })}
+          >
+            <ChoicePills
+              value={s.beerRr}
+              defaultValue={base.beerRr}
+              options={BEER_RR_OPTS}
+              onChange={(v) => updateSettings({ beerRr: v })}
+            />
+          </SettingRow>
+        )}
+
+        {isRr && show("sunRr", "RR Sun Shadows", "sun shadows rr_sun") && (
+          <ToggleSettingRow
+            label="RR Sun Shadow Latch (LARP_SUN_RR)"
+            description="Coordinates per-frame sun-shadow denoising with DLSS Ray Reconstruction (default ON)."
+            checked={s.sunRr}
+            defaultValue={base.sunRr}
+            onChange={(v) => updateSettings({ sunRr: v })}
+          />
         )}
       </SectionCard>
 
@@ -743,6 +862,24 @@ export function UpscalingPanel({
               </div>
             )}
           </div>
+        )}
+
+        {show("fgCamera", "FG Camera Mode", "projection real streamline camera") && (
+          <SettingRow
+            label="FG Camera Mode"
+            description="Projection-only (default) relies cleanly on title motion vectors; Real CPU passes per-frame camera matrices."
+            isModified={diff("fgCamera")}
+            defaultLabel={base.fgCamera}
+            onReset={() => updateSettings({ fgCamera: base.fgCamera })}
+            dimmed={!fgActive}
+          >
+            <ChoicePills
+              value={s.fgCamera}
+              defaultValue={base.fgCamera}
+              options={FG_CAMERA_OPTS}
+              onChange={(v) => updateSettings({ fgCamera: v })}
+            />
+          </SettingRow>
         )}
 
         {show("fgHudless", "HUD-less Frame Masking", "sharp minimap ui") && (

@@ -570,7 +570,38 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+/// Whether `desc` matches one of the title's opaque deferred G-buffer guide targets
+/// (single-mip, single-slice, non-MSAA full-render-size RGBA8 render targets).
+fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        && desc.MipLevels <= 1
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count <= 1
+        && desc.Width >= 512
+        && desc.Height >= 288
+        && matches!(
+            desc.Format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_R8G8B8A8_UNORM
+                | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+        )
+}
+
+/// Exempts G-buffer guide targets from shared alias-pool heaps when DLSS-RR guide exemption is
+/// active so their host backing stays unpooled (`HostTexture::pooled() == false`) and RR never flaps.
+fn exempt_from_pool(desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> bool {
+    rr_enabled && is_rr_guide_target(desc)
+}
+
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
+    if exempt_from_pool(desc, crate::dlss::rr_guide_exempt()) {
+        return None;
+    }
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
@@ -1026,8 +1057,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let tiled = tiled_gate(one_heap, crate::cardmem::share_pool(), tier, host.is_amd(), crate::host::on_wine());
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+    let rr_enabled = crate::dlss::rr_guide_exempt();
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
+        if exempt_from_pool(&m.desc, rr_enabled) {
+            continue;
+        }
         // One the title gave no pages has no memory of the pool's.
         let mut its: Vec<[usize; 2]> = Vec::new();
         for page in under(address, m.end) {
@@ -1180,10 +1215,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             Alignment: alignment,
             Flags: flags[n],
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        let Some(heap) = made.as_ref().ok().and(heap) else {
+        let made = crate::cardmem::commit::retry_d3d12_oom("alias pool heap", desc.SizeInBytes, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            unsafe { host.device.CreateHeap(&desc, &mut heap) }?;
+            heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+        });
+        let Ok(heap) = made else {
             tracing::warn!(
                 error = ?made.err(),
                 bytes = desc.SizeInBytes,
@@ -1345,10 +1383,13 @@ pub(crate) fn twin_place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(
         Alignment: alignment,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
     };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain L1 heap creation on a live device.
-    let made = unsafe { host.device.CreateHeap(&heap_desc, &mut heap) };
-    let heap = made.ok().and(heap)?;
+    let heap = crate::cardmem::commit::retry_d3d12_oom("alias pool depth twin heap", heap_size, || {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain L1 heap creation on a live device.
+        unsafe { host.device.CreateHeap(&heap_desc, &mut heap) }?;
+        heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+    })
+    .ok()?;
     crate::hostmem::heap_sub(crate::hostmem::Pool::Textures, crate::hostmem::TEX_SUB_TWIN, &heap);
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
     let idx = layout.twin_heaps.len();

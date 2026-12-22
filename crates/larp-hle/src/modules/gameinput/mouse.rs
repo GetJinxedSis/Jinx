@@ -2772,6 +2772,7 @@ pub fn handle_window_message(
                 set_capture(hwnd, true);
                 return true;
             }
+            super::note_kbm_activity();
             MOUSE_BUTTONS.fetch_or(MB_LEFT, Ordering::Relaxed);
             false
         }
@@ -2780,6 +2781,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
+            super::note_kbm_activity();
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             false
         }

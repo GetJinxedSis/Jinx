@@ -117,7 +117,7 @@ const BASIC_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "UPSCALING & FG",
         &[
-            ("Super Resolution", &["upscaler", "upscaler_mode", "dlss_preset", "upscaler_sharpening"]),
+            ("Super Resolution", &["upscaler", "upscaler_mode", "dlss_preset", "upscaler_sharpening", "sharpen_mode", "texture_bias"]),
             ("Ray Reconstruction", &["rr_mode", "rr_preset"]),
             ("Frame Generation", &["frame_generation", "frame_generator", "reflex"]),
         ],
@@ -125,21 +125,21 @@ const BASIC_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "DISPLAY & HDR",
         &[
-            ("Output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "+stretch"]),
-            ("Image & HDR", &["+hdr", "+hdr_paper_white", "+hdr_max_nits", "gamma", "exposure"]),
+            ("Output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval", "+stretch", "+no_letterbox"]),
+            ("Image & HDR", &["+hdr", "+hdr_paper_white", "+hdr_max_nits", "hdr_tonemap", "hdr_brightness", "gamma", "exposure"]),
         ],
     ),
     (
         "VISUALS",
         &[
-            ("Core Quality", &["texture_detail", "taa", "+graphics_preset", "motion_blur", "motion_blur_scale"]),
+            ("Core Quality", &["texture_detail", "taa", "+graphics_preset", "vignette", "rain_fix", "motion_blur", "motion_blur_scale"]),
         ],
     ),
     (
         "OVERLAY & INPUT",
         &[
             ("HUD & Drawer", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "*drawer_side", "*overlay_mode", "*text"]),
-            ("Controls", &["+sensitivity", "+invert_y", "+wheel_invert", "first_person", "+vehicle_auto_center", "+controls", "+prompts", "+ds_triggers"]),
+            ("Controls", &["+sensitivity", "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "+controls", "+prompts", "+mixed_input", "+ds_triggers", "+ds_touchpad_map", "+ds_ps5_feel"]),
             ("Actions", &["*export", "*import", "*restart"]),
         ],
     ),
@@ -149,8 +149,17 @@ const ADVANCED_EXTRA: &[(&str, &[(&str, &[&str])])] = &[
     (
         "FG & RT TUNING",
         &[
-            ("Frame Gen Tuning", &["+fg_backend", "+fg_hudless", "+fg_target", "+fg_min_fps", "+mfg_unlocker", "+frame_warp"]),
-            ("Ray Tracing & Engine", &["+rt_ultra", "+rt_experimental", "+rt_probes", "+aniso_16", "+hair_shadows", "+weather_fix"]),
+            ("Frame Gen Tuning", &["+fg_backend", "+fg_camera", "+fg_hudless", "+fg_target", "+fg_min_fps", "+mfg_unlocker", "+frame_warp"]),
+            ("Ray Reconstruction", &["+dlss_rr_mask", "+rr_sanitize_color", "+beer_rr", "+sun_rr"]),
+            ("Ray Tracing & Engine", &["+rt_ultra", "+rt_experimental", "+rt_probes", "+aniso_16", "+hair_shadows", "+weather_mode", "+weather_variance", "+weather_fix", "+host_bounded_reap", "+aim_vignette"]),
+        ],
+    ),
+    (
+        "RENODX HDR",
+        &[
+            ("Tone Mapping & Peak", &["hdr_peak_nits", "hdr_game_nits", "hdr_black_floor", "hdr_vignette", "hdr_dither"]),
+            ("Grading", &["hdr_exposure", "hdr_highlights", "hdr_shadows", "hdr_contrast", "hdr_saturation", "hdr_highlight_saturation", "hdr_blowout", "hdr_hue_correction", "hdr_grade_strength"]),
+            ("RenoDX Controls", &["hdr_white_clip", "hdr_gamma_correction", "hdr_hue_processor", "hdr_per_channel", "hdr_blowout_restoration", "hdr_saturation_correction", "hdr_grade_hue_correction", "hdr_renodx_upgrade"]),
         ],
     ),
     (
@@ -814,10 +823,23 @@ fn view(s: &State) -> View {
                         "aniso_16" => "Anisotropic 16x",
                         "hair_shadows" => "Hair Tile Shadows",
                         "weather_fix" => "Weather Fix",
+                        "weather_mode" => "Weather Mode",
+                        "weather_variance" => "Weather Variance",
                         "stream_budget" => "Stream Pool Budget",
                         "card_budget" => "VRAM Budget Override",
                         "crash_dred" => "D3D12 DRED (GPU Diag)",
                         "crash_minidump" => "Crash Minidump (.dmp)",
+                        "no_letterbox" => "Remove Cutscene Bars",
+                        "aim_vignette" => "Aim / ADS Vignette",
+                        "fg_camera" => "FG Camera Mode",
+                        "dlss_rr_mask" => "RR Mask Mode",
+                        "rr_sanitize_color" => "RR Firefly/NaN Guard",
+                        "beer_rr" => "Beer RR (Raw Refl.)",
+                        "sun_rr" => "RR Sun Shadows",
+                        "host_bounded_reap" => "Bounded COM Reaper",
+                        "mixed_input" => "Mixed-Input Switch",
+                        "ds_touchpad_map" => "Touchpad Map Pan/Zoom",
+                        "ds_ps5_feel" => "DualSense PS5 Feel",
                         _ => o.key,
                     };
                     Line::Row {

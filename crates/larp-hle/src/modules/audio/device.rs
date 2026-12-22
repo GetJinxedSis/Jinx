@@ -2,19 +2,18 @@
 //! WASAPI stream the title asks with a shorter buffer is asked this long, so
 //! a frame that runs late leaves more queued sound before the device runs
 //! dry (a crackle). Adds up to `(this - title_buffer)` ms of latency when
-//! the title keeps its buffer full. Ported from RC11.2 / GIMZZY's larp fork
+//! the title keeps its buffer full (GPL-3.0-or-later)
 //! (`IAudioClient::Initialize` hook only).
 //!
-//! The title reaches WASAPI through the host's COM (`ole32` passes through),
-//! so there is no wrapper of ours on its path. A thread of ours creates an
-//! audio client once (never started), pins the module holding the class's
-//! method table, and points its `Initialize` slot at ours; every client in
-//! the process then calls through ours, which forwards to the original with
-//! the raised duration (falling back to the title's duration if refused).
+//! Observe the host interfaces discovered from the default render endpoint.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use windows::Win32::Foundation::E_FAIL;
+
+#[path = "spatial.rs"]
+mod spatial;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -47,8 +46,7 @@ const MAX_DEVICE_MS: i64 = 200;
 /// 100 ns REFERENCE_TIME units per millisecond.
 const HNS_PER_MS: i64 = 10_000;
 
-/// The original `IAudioClient::Initialize`.
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_CLIENT: Hook = Hook::new();
 
 /// Parses `LARP_AUDIO_DEVICE_MS` into milliseconds in `0..=200` (`0`: off).
 /// Accepts numeric values (`40`, `80`, `120`, ...) as well as launcher presets
@@ -93,8 +91,12 @@ unsafe extern "system" fn h_initialize(
     format: *const c_void,
     session: *const Guid,
 ) -> i32 {
-    // SAFETY: the original method pointer stored with Release before patching the vtable.
-    let f = unsafe { std::mem::transmute::<usize, InitFn>(ORIGINAL.load(Ordering::Acquire)) };
+    // SAFETY: this hook is installed on live IAudioClient objects.
+    let Some(address) = AUDIO_CLIENT.original(unsafe { table(this) }) else {
+        return E_FAIL.0;
+    };
+    // SAFETY: the recorded method is an IAudioClient::Initialize pointer.
+    let f = unsafe { std::mem::transmute::<usize, InitFn>(address) };
     let target = asked(mode, duration, raise_to());
     // SAFETY: the title's arguments, with only the shared-mode buffer duration raised.
     let mut hr = unsafe { f(this, mode, flags, target, period, format, session) };
@@ -104,35 +106,84 @@ unsafe extern "system" fn h_initialize(
         hr = unsafe { f(this, mode, flags, duration, period, format, session) };
     }
     static SAID: AtomicU32 = AtomicU32::new(0);
-    if target != duration && SAID.fetch_add(1, Ordering::Relaxed) < 8 {
+    if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
         tracing::info!(
             hr = format_args!("{hr:#x}"),
             title_ms = duration as f64 / 1e4,
             asked_ms = target as f64 / 1e4,
             refused,
-            "audio device (LARP_AUDIO_DEVICE_MS): a shared-mode stream's buffer asked longer than the title asked"
+            "audio WASAPI stream initialized"
         );
     }
     hr
 }
 
-/// Points `table[slot]` at `ours`, keeping the original.
-fn patch(table: *mut usize, slot: usize, ours: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
-    // SAFETY: a method table entry of a class in a pinned module; made
-    // writable for the single pointer word, then restored.
-    unsafe {
-        let entry = table.add(slot);
-        let mut old: PAGE_PROTECTION_FLAGS = 0;
-        if VirtualProtect(entry.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
+/// Original methods are published before the slot changes; only
+/// installation locks. A different implementation keeps its own original.
+struct Hook([OnceLock<(usize, usize)>; 4]);
+
+impl Hook {
+    const fn new() -> Self {
+        Self([const { OnceLock::new() }; 4])
+    }
+
+    fn original(&self, table: *mut usize) -> Option<usize> {
+        let mut originals = self.0.iter().filter_map(OnceLock::get);
+        if let Some(&(_, original)) = originals.clone().find(|(key, _)| *key == table as usize) {
+            return Some(original);
+        }
+        // A copied table retains the hook. Forward only when the original is unambiguous.
+        let &(_, original) = originals.next()?;
+        originals.all(|&(_, other)| other == original).then_some(original)
+    }
+
+    fn install(&self, table: *mut usize, slot: usize, ours: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+        static PATCH: Mutex<()> = Mutex::new(());
+        let _guard = PATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if self.0.iter().filter_map(OnceLock::get).any(|(key, _)| *key == table as usize) {
+            return true;
+        }
+        // SAFETY: callers supply a live, aligned COM vtable. PATCH serializes our writes.
+        let (entry, original) = unsafe {
+            let entry = table.add(slot);
+            (entry, entry.read())
+        };
+        if original == ours {
+            return self.original(table).is_some();
+        }
+        let Some(record) = self.0.iter().find(|record| record.get().is_none()) else {
+            return false;
+        };
+        if !pin(table as usize) {
             return false;
         }
-        ORIGINAL.store(entry.read_volatile(), Ordering::Release);
-        entry.write_volatile(ours);
-        let mut back: PAGE_PROTECTION_FLAGS = 0;
-        VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
+        // SAFETY: known COM slot in a pinned table. This pointer-sized slot
+        // is naturally aligned and made writable before the swap.
+        unsafe {
+            let mut old: PAGE_PROTECTION_FLAGS = 0;
+            if VirtualProtect(entry.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            let _ = record.set((table as usize, original));
+            AtomicUsize::from_ptr(entry).store(ours, Ordering::Release);
+            let mut back: PAGE_PROTECTION_FLAGS = 0;
+            VirtualProtect(entry.cast(), size_of::<usize>(), old, &mut back);
+        }
+        true
     }
-    true
+}
+
+unsafe fn table(obj: Obj) -> *mut usize {
+    // SAFETY: a live COM object has a vtable pointer in its first word.
+    unsafe { obj.cast::<*mut usize>().read() }
+}
+
+unsafe fn release(obj: Obj) {
+    if !obj.is_null() {
+        // SAFETY: this COM object has IUnknown::Release in slot 2.
+        unsafe { std::mem::transmute::<usize, ReleaseFn>(*table(obj).add(RELEASE))(obj) };
+    }
 }
 
 /// Keeps the module holding `address` loaded for the rest of the run.
@@ -164,23 +215,18 @@ fn ole(name: &[u8]) -> usize {
     }
 }
 
-/// With `LARP_AUDIO_DEVICE_MS` set: puts the hook in on a thread of ours
-/// (its own COM apartment); once.
+/// Discover vtables in a separate COM apartment, once.
 pub(super) fn install() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if raise_to() == 0 {
-        return;
-    }
     ONCE.call_once(|| {
-        let spawned = std::thread::Builder::new().name("larp audio device hook".into()).spawn(|| match probe() {
-            Ok(()) => tracing::info!(
-                ms = raise_to() / HNS_PER_MS,
-                "audio device (LARP_AUDIO_DEVICE_MS): shared-mode WASAPI streams asked shorter get this buffer"
-            ),
-            Err(why) => tracing::warn!("audio device (LARP_AUDIO_DEVICE_MS): not in place: {why}"),
+        let spawned = std::thread::Builder::new().name("larp audio device hook".into()).spawn(|| {
+            match probe() {
+                Ok(()) => tracing::info!(buffer_floor_ms = raise_to() / HNS_PER_MS, "audio device diagnostics ready"),
+                Err(why) => tracing::info!(%why, "audio device diagnostics unavailable"),
+            }
         });
-        if let Err(e) = spawned {
-            tracing::warn!(%e, "audio device (LARP_AUDIO_DEVICE_MS): not in place: no thread");
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "audio device diagnostics thread unavailable");
         }
     });
 }
@@ -195,22 +241,16 @@ fn probe() -> Result<(), String> {
     if init == 0 || create == 0 || uninit == 0 {
         return Err("ole32's COM entry points not found".into());
     }
-    let method = |obj: Obj, slot: usize| -> usize {
-        // SAFETY: a live COM object whose first word is its method table.
-        unsafe { *(*(obj as *const *const usize)).add(slot) }
-    };
-    // SAFETY: the exports have these signatures; every object made here is
-    // released before anything is pointed at ours.
+    // SAFETY: the exports have these signatures; every successful COM
+    // creation is released before this apartment is uninitialized.
     unsafe {
         let init: CoInit = std::mem::transmute(init);
         let create: CoCreate = std::mem::transmute(create);
         let uninit: CoUninit = std::mem::transmute(uninit);
         let com = init(std::ptr::null(), 0);
-        let release = |o: Obj| {
-            if !o.is_null() {
-                std::mem::transmute::<usize, ReleaseFn>(method(o, RELEASE))(o);
-            }
-        };
+        if com < 0 {
+            return Err(format!("COM initialization failed ({com:#x})"));
+        }
         let mut enumerator: Obj = std::ptr::null_mut();
         let mut device: Obj = std::ptr::null_mut();
         let mut client: Obj = std::ptr::null_mut();
@@ -225,42 +265,63 @@ fn probe() -> Result<(), String> {
             if hr < 0 {
                 return Err(format!("no device enumerator ({hr:#x})"));
             }
-            let hr = std::mem::transmute::<usize, GetDefaultFn>(method(enumerator, 4))(enumerator, 0, 0, &mut device);
+            let hr = std::mem::transmute::<usize, GetDefaultFn>(*table(enumerator).add(4))(enumerator, 0, 0, &mut device);
             if hr < 0 {
                 return Err(format!("no default render device ({hr:#x})"));
             }
-            let hr = std::mem::transmute::<usize, ActivateFn>(method(device, 3))(
+            let activate = std::mem::transmute::<usize, ActivateFn>(*table(device).add(3));
+            let spatial = spatial::install(device);
+            let hr = activate(
                 device,
                 &IID_AUDIO_CLIENT,
                 CLSCTX_ALL,
                 std::ptr::null(),
                 &mut client,
             );
-            if hr < 0 {
-                return Err(format!("no audio client ({hr:#x})"));
+            let wasapi = hr >= 0 && !client.is_null()
+                && AUDIO_CLIENT.install(table(client), INITIALIZE, h_initialize as InitFn as usize);
+            if spatial || wasapi {
+                tracing::info!(spatial, wasapi, "audio endpoint hooks");
+                Ok(())
+            } else {
+                Err(format!("endpoint hooks unavailable (WASAPI {hr:#x})"))
             }
-            Ok(*(client as *const *mut usize))
         })();
         release(client);
         release(device);
         release(enumerator);
-        if com >= 0 {
-            uninit();
-        }
-        let table = result?;
-        if !pin(table as usize) {
-            return Err("the module holding the method table could not be pinned".into());
-        }
-        if !patch(table, INITIALIZE, h_initialize as InitFn as usize) {
-            return Err("the method table entry could not be made writable".into());
-        }
+        uninit();
+        result
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrecorded_com_vtable_requires_an_unambiguous_original() {
+        let hook = Hook::new();
+        let unknown = std::ptr::without_provenance_mut(3);
+        assert_eq!(hook.original(unknown), None);
+        assert_eq!(hook.0[0].set((1, 10)), Ok(()));
+        assert_eq!(hook.original(unknown), Some(10));
+        assert_eq!(hook.0[1].set((2, 20)), Ok(()));
+        assert_eq!(hook.original(unknown), None);
+        assert_eq!(hook.original(std::ptr::without_provenance_mut(1)), Some(10));
+        assert_eq!(hook.original(std::ptr::without_provenance_mut(2)), Some(20));
+    }
+
+    #[test]
+    fn installing_an_already_hooked_copy_never_records_the_hook_as_an_original() {
+        let hook = Hook::new();
+        let ours = 20;
+        let mut copy = [ours];
+        assert_eq!(hook.0[0].set((1, 10)), Ok(()));
+        assert!(hook.install(copy.as_mut_ptr(), 0, ours));
+        assert!(hook.0[1].get().is_none());
+        assert_eq!(hook.original(copy.as_mut_ptr()), Some(10));
+    }
 
     #[test]
     fn device_ms_parses_numeric_aliases_and_clamps() {

@@ -1390,6 +1390,8 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    pub letterbox: Option<Letterbox>,
+    pub aim_vignette: Option<AimVignette>,
     pub weather: Option<Weather>,
     pub job_pool: Option<JobPool>,
     pub record_pools: Option<RecordPools>,
@@ -2210,6 +2212,26 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    letterbox: Some(Letterbox {
+        // `vmovsd xmm2, [rip + 0x7facd92]` (0x1914932).
+        before: (0x191_4932, &[0xc5, 0xfb, 0x10, 0x15, 0x92, 0xcd, 0xfa, 0x07]),
+        // `vmulps xmm0, xmm2, xmm0` -> `vxorps xmm0, xmm2, xmm2` (0x1914942).
+        patch: Load {
+            rva: 0x191_4942,
+            old: &[0xc5, 0xe8, 0x59, 0xc0],
+            new: &[0xc5, 0xe8, 0x57, 0xc2],
+        },
+        // `vmovlps [rip + 0x7facd8a], xmm0` (0x1914946).
+        after: (0x191_4946, &[0xc5, 0xf8, 0x13, 0x05, 0x8a, 0xcd, 0xfa, 0x07]),
+    }),
+    aim_vignette: Some(AimVignette {
+        guards: [
+            // cmp byte [rip+7700FF6h], 1; jne +27h: SPOTMETER_aiming block.
+            (0x49_6aaf, &[0x80, 0x3d, 0xf6, 0x0f, 0x70, 0x07, 0x01, 0x75, 0x27]),
+            // test al, 40h; sete cl; or cl, bl; test cl, 1; jne +43h: SPOTMETER_fast block.
+            (0x49_6b47, &[0xa8, 0x40, 0x0f, 0x94, 0xc1, 0x08, 0xd9, 0xf6, 0xc1, 0x01, 0x75, 0x43]),
+        ],
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2300,6 +2322,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             story_cond_slots: 0x9DF_7A28,
             story_cond_table_ptr: 0x9DF_7A30,
             script_mutex: 0xAAD_44E0,
+            weather_mutex: 0xAB4_5E60,
             atmos_preset_mgr_ptr: 0x856_E340,
             on_mission_flag: 0x9E4_0E38,
             clock_paused_flag: 0x7F0_28B3,
@@ -2444,6 +2467,27 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`
 /// `weather.rs`). Ported from sov87/larp-weather-fix & LarpCity PR #3715
 /// (maxdoorman, GPL-3.0-or-later).
+/// Cutscene letterbox bar removal (`apps/larp/src/letterbox.rs`, issue #65).
+#[derive(Debug, Clone, Copy)]
+pub struct Letterbox {
+    pub before: (usize, &'static [u8]),
+    pub patch: Load,
+    pub after: (usize, &'static [u8]),
+}
+
+/// Darker edge vignette when aiming or moving fast (`LARP_AIM_VIGNETTE=0` or `LARP_VIGNETTE=0`).
+#[derive(Debug, Clone, Copy)]
+pub struct AimVignette {
+    pub guards: [(usize, &'static [u8]); 2],
+}
+
+impl AimVignette {
+    pub const fn jumps(&self) -> [usize; 2] {
+        let [(aim, a), (fast, f)] = self.guards;
+        [aim + a.len() - 2, fast + f.len() - 2]
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Weather {
     pub overtime_persist_patch: Load,
@@ -2490,6 +2534,7 @@ pub struct WeatherGlobals {
     pub story_cond_slots: usize,
     pub story_cond_table_ptr: usize,
     pub script_mutex: usize,
+    pub weather_mutex: usize,
     pub atmos_preset_mgr_ptr: usize,
     pub on_mission_flag: usize,
     pub clock_paused_flag: usize,

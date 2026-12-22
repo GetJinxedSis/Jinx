@@ -7,6 +7,7 @@
 //! overlap there.
 
 mod cardwait;
+mod completion_reaper;
 pub(crate) mod sendprep;
 pub(crate) mod slow_submit;
 mod submit_batch;
@@ -1209,6 +1210,7 @@ fn sweep_worker() -> &'static std::sync::mpsc::SyncSender<(u64, u64)> {
                 crate::texevents::trim_idle_arena();
                 crate::pieces::trim_idle_upload();
                 crate::mips::trim_if_needed();
+                crate::mips::trim_idle(std::time::Instant::now(), std::time::Duration::from_secs(60));
                 crate::rt::trim_spare_slabs();
                 crate::heaps::trim_idle();
                 crate::card_pool::trim(2);
@@ -1557,6 +1559,15 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+static COMPLETION_REAPER: OnceLock<Option<std::sync::Arc<completion_reaper::Reaper>>> = OnceLock::new();
+
+#[inline(never)]
+fn completion_reaper() -> Option<&'static completion_reaper::Reaper> {
+    if !crate::perf_flags::host_bounded_reap() {
+        return None;
+    }
+    COMPLETION_REAPER.get_or_init(completion_reaper::Reaper::start).as_deref()
+}
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1567,6 +1578,13 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
+        return;
+    }
+    if crate::perf_flags::opt_release_held()
+        && let Some(reaper) = completion_reaper()
+    {
+        RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+        reaper.defer(started, bytes, Box::new(object));
         return;
     }
     let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1623,6 +1641,9 @@ fn bury(finished: u64) {
         }
     };
     drop(done);
+    if let Some(reaper) = completion_reaper() {
+        reaper.complete(finished);
+    }
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1667,6 +1688,12 @@ fn bury(finished: u64) {
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     if crate::perf_flags::opt_release_held()
+        && let Some(reaper) = completion_reaper()
+    {
+        reaper.defer(0, bytes, Box::new(object));
+        return;
+    }
+    if crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -1696,9 +1723,18 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`]).
+/// Synchronously drains already-completed GPU retirements (used by emergency OOM reclaim).
+pub(crate) fn drain_completed_retired() {
+    bury(FINISHED.load(Ordering::Acquire));
+    if let Some(reaper) = completion_reaper() {
+        let _ = reaper.flush_ready(std::time::Duration::from_millis(50));
+    }
+}
+
 pub(crate) fn retired_waiting() -> usize {
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len()
+    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    retired + release + completion_reaper().map_or(0, completion_reaper::Reaper::waiting)
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -2356,7 +2392,11 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
     match ON_FAILURE.get() {
         Some(report) => report(&text),
-        None => std::process::abort(),
+        None => {
+            #[cfg(test)]
+            eprintln!("larp_gpu::host::fail: {text}");
+            std::process::abort();
+        }
     }
 }
 
@@ -13533,9 +13573,7 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(Some((&*list.list).clone()));
-                if crate::rt::own_compaction() {
-                    list.take_after_signal(&mut signalled_work);
-                }
+                list.take_after_signal(&mut signalled_work);
                 if crate::t4::enabled() {
                     let packet = list.t4_packet.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(packet) = packet.as_ref() {
@@ -15316,6 +15354,53 @@ impl HostList {
             std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
         });
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    pub(crate) fn layout_from(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        let initial = prefix.or_else(|| copy.layout_of(subresource))?;
+        let shape = copy.shape();
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+    }
+
+    pub(crate) fn ordered_layout0(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        prefix: Option<u32>,
+    ) -> Option<u32> {
+        const SENTINEL: u32 = u32::MAX - 1;
+        let initial = if copy.pooled() { SENTINEL } else { prefix.unwrap_or(SENTINEL) };
+        self.layout_from(copy, 0, Some(initial)).filter(|&layout| layout != SENTINEL)
+    }
+
+    pub(crate) fn guide_layout_of_now(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+    ) -> Option<u32> {
+        self.layout_of_now(copy, subresource)
+    }
+
+    pub(crate) fn raw_surface_prefix_layouts(&self, views: &mut crate::rrraw::guides::surfaces::PrefixLayouts) {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        for (copy, sub, layout) in entries.iter() {
+            if !crate::barriers::subresource_in_range(copy.shape(), *sub, 0) {
+                continue;
+            }
+            for (view, prior) in &mut *views {
+                if std::sync::Arc::ptr_eq(view, copy) {
+                    *prior = Some(*layout);
+                }
+            }
+        }
     }
 
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
@@ -20695,6 +20780,7 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
                 *state = next;
             };
+            crate::hdr::refresh_metadata_if_needed(&p.swap_chain);
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
@@ -20748,6 +20834,7 @@ impl Host {
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -21261,6 +21348,13 @@ impl Host {
         self.dedicated_video_memory().unwrap_or(0)
     }
 
+    pub(crate) fn adapter_vendor(&self) -> Option<u32> {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map(|d| d.VendorId)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -21694,20 +21788,23 @@ impl Host {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
+        let made = crate::cardmem::commit::retry_d3d12_oom("card buffer", size, || {
+            let mut buffer: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a device-local buffer.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            }?;
+            buffer.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+        });
         match made {
-            Ok(()) => buffer.inspect(|b| {
+            Ok(b) => Some(b).inspect(|b| {
                 crate::hostmem::committed(pool, &heap, b);
                 crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
                 note_buffer("unordered access", b, size);
@@ -25259,6 +25356,10 @@ impl PlaneLease {
     fn keeps_title_heap(&self) -> bool {
         matches!(self, Self::Main(_))
     }
+}
+
+pub(crate) fn capture_completed(queue: usize) -> u64 {
+    host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
 
 #[cfg(test)]

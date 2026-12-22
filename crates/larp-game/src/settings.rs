@@ -45,6 +45,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Post-upscale sharpening algorithm (`larp_gpu::sharpen::ask_mode`): 0 CAS, 1 NIS.
+    SharpenMode,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -65,12 +67,21 @@ pub enum Target {
     TextureBias,
     /// Native HDR tone mapping & grading (`larp_gpu::tonemap`, `b13 space50`).
     HdrTonemap { field: u8 },
+    /// Non-peak HDR midtone brightness multiplier (`larp_gpu::tonemap::ask_brightness`, `0.25..=4.0`).
+    HdrBrightness,
+    /// Runtime SDR/HDR screen vignette toggle (`larp_gpu::tonemap::set_vignette_off`): 1 on, 0 off.
+    ScreenVignette,
+    /// Live free-roam rain fix toggle (`larp_hle::settings::set_rain_fix_enabled`): 1 on, 0 off.
+    RainFix,
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// Experimental horizontal first-person field of view at 16:9 in whole
+    /// degrees, 60 to 120 (`larp_hle::settings::set_first_person_fov`); `None` leaves the game's own.
+    FirstPersonFov,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -91,8 +102,9 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::DlssPreset => Some("default"),
             Target::RrScale => Some("as Upscaler mode"),
-            Target::RrPreset => Some("F"),
+            Target::RrPreset => Some("F (driver 580+)"),
             Target::Sharpening => Some("off"),
+            Target::SharpenMode => Some("cas"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -101,15 +113,19 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::VramLimit => Some("off"),
-            Target::TextureBias => Some("0"),
+            Target::TextureBias => Some("auto"),
             Target::HdrTonemap { field: 0 } => Some("the launcher's tone mapper, where HDR is on"),
             Target::HdrTonemap { field: 1 } => Some("the launcher's peak, else the display's"),
             Target::HdrTonemap { field: 14 } => Some("the launcher's screen vignette setting"),
             Target::HdrTonemap { field: 12 } => Some("1 (the game's hues)"),
             Target::HdrTonemap { .. } => Some("the launcher's value (no change unless set)"),
+            Target::HdrBrightness => Some("1.00"),
+            Target::ScreenVignette => Some("on"),
+            Target::RainFix => Some("on"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
         }
     }
 
@@ -125,6 +141,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -134,8 +151,12 @@ impl Target {
             | Target::VramLimit
             | Target::TextureBias
             | Target::HdrTonemap { .. }
+            | Target::HdrBrightness
+            | Target::ScreenVignette
+            | Target::RainFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::Language => false,
         }
     }
@@ -397,7 +418,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FidelityFX CAS (default) or NVIDIA Image Scaling under DLSS, FSR's own under FSR. The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -414,6 +435,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "sharpen_mode",
+        page: Page::Picture,
+        label: "Sharpening mode",
+        about: "Post-DLSS compute sharpener: FidelityFX CAS (default, cleaner contrast-adaptive sharpening) or NVIDIA Image Scaling (NIS).",
+        target: Target::SharpenMode,
+        choices: &[c("cas", 0.0), c("nis", 1.0)],
+        when: When::Now,
+        env: Some("LARP_SHARPEN_MODE"),
     },
     Setting {
         key: "hud_placement",
@@ -524,10 +555,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_bias",
         page: Page::Picture,
         label: "Texture sharpness bias",
-        about: "Upscaler mip LOD bias offset (auto adjusts by render scale to keep textures sharp without moire; 0 uses raw title bias).",
+        about: "Upscaler mip LOD bias: auto (NVIDIA DLSS guide curve), nyquist (softer anti-shimmer curve), 0 (raw title bias), or manual softening.",
         target: Target::TextureBias,
         choices: &[
             c("auto", -1.0),
+            c("nyquist", -2.0),
             c("0", 0.0),
             c("0.25", 0.25),
             c("0.5", 0.5),
@@ -781,6 +813,54 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HDR_DITHER"),
     },
     Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR midtone brightness",
+        about: "Non-peak HDR brightness multiplier (1.00 neutral): lifts midtones on HDR400 displays without shifting peak luminance.",
+        target: Target::HdrBrightness,
+        choices: &[
+            c("0.50", 0.5),
+            c("0.60", 0.6),
+            c("0.70", 0.7),
+            c("0.80", 0.8),
+            c("0.90", 0.9),
+            c("0.95", 0.95),
+            c("1.00", 1.0),
+            c("1.05", 1.05),
+            c("1.10", 1.1),
+            c("1.15", 1.15),
+            c("1.20", 1.2),
+            c("1.25", 1.25),
+            c("1.30", 1.3),
+            c("1.40", 1.4),
+            c("1.50", 1.5),
+            c("1.75", 1.75),
+            c("2.00", 2.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_BRIGHTNESS"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Screen vignette (dark edges)",
+        about: "Controls the game's darkened screen-edge vignette live in both SDR and HDR without shader recompilation.",
+        target: Target::ScreenVignette,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_VIGNETTE"),
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Free-roam rain fix",
+        about: "Restores missing free-roam rain precipitation on build 1.0.2.1 (ticks the dynamic weather emitter after updates).",
+        target: Target::RainFix,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("LARP_RAIN_FIX"),
+    },
+    Setting {
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
@@ -789,6 +869,30 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person FOV",
+        about: "Horizontal 16:9 base field of view in first-person mode (60 to 120 deg; default leaves the game's own). Zoom ratios scale proportionally.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("60", 60.0),
+            c("65", 65.0),
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_FP_FOV"),
     },
     Setting {
         key: "scaling_mode",

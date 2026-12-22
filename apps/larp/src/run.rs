@@ -185,36 +185,42 @@ pub fn run(
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("LARP_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
-            _ => auto_prompt_style(),
+        use crate::prompt_switch::{self, Selection};
+        use larp_game::prompts::{Style, hook::Looks};
+        let mode = match prompt_switch::selection(std::env::var("LARP_PROMPTS").ok().as_deref()) {
+            Selection::Live => 0,
+            Selection::Stock => 1,
+            Selection::Pinned(Style::PlayStation) => 2,
+            Selection::Pinned(Style::KeyCaps) => 3,
+            Selection::Pinned(Style::Steam) => 4,
         };
-        if let Some(style) = style {
-            let label = match style {
-                larp_game::prompts::Style::PlayStation => "PlayStation symbols",
-                larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                larp_game::prompts::use_bound_keys(
-                    larp_hle::modules::gameinput::mouse::bound_keys(),
-                );
-            }
-            
-            if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+        larp_game::prompts::hook::set_mode(mode);
+        let looks = Looks::Live(Box::new(prompt_switch::follow_inputs(auto_prompt_style())));
+        if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+            larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+        }
+        if let Some(b) = build {
+            match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, looks) } {
+                Ok(()) => println!("prompts        live button prompts: hook placed"),
+                Err(refused) => println!("prompts        live button prompts: {refused}"),
             }
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
+    if larp_game::KNOWN_BUILDS.first().is_some_and(|b| original_hash.to_hex().starts_with(b.blake3)) {
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        match events {
+            Ok(()) => {
+                // SAFETY: dispatcher installed above; title threads have not started.
+                if let Err(why) = unsafe { larp_hle::native_pause::install(&image) } {
+                    tracing::warn!(why, "pause menu: Exit Game installation skipped");
+                }
+            }
+            Err(why) => {
+                tracing::warn!(why, "pause menu: scriptevents installation skipped");
+            }
+        }
+    }
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
@@ -327,11 +333,19 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
-    crate::hooks::rt_ultra(&hash, image.base());
+    crate::hooks::rt_ultra(&hash, image.base())?;
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::aim_vignette(&hash, image.base());
+    crate::letterbox::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
+    crate::rain::install(
+        &hash,
+        image.base(),
+        image.info().size_of_image as usize,
+        crate::weather::installed(),
+    );
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
@@ -357,6 +371,9 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
         unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        // Render-side water disturber ordering against per-frame rotation (#217; LARP_WATER_DISTURBER_ORDER=0 disables).
+        // SAFETY: mapped title image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::water_order::install(&hash, image.base(), size) };
         crate::hair::install(image.base(), size);
         // Surgical native-Rust recompilation of hot pure-CPU title functions (`LARP_RECOMP=1`,
         // default ON for Mode 1 safe CPU set; `LARP_RECOMP=0` or per-subsystem `LARP_RECOMP_<MOD>=0`
@@ -404,6 +421,7 @@ pub fn run(
     // Start only after setup succeeds, immediately before title code runs.
     // Dropped & joined before `image` is unloaded (#2248).
     let image = Arc::new(image);
+    larp_loader::report_fixup_misses(image.base(), &original_hash);
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -748,6 +766,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
+            Some(larp_game::prompts::Style::Steam) => "Steam",
             None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
@@ -832,7 +851,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 29] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 42] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -841,7 +860,18 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
+            "steam" => Some("steam"),
             "keys" => Some("keys"),
+            _ => None,
+        }),
+        ("mixed_input", "LARP_MIXED_INPUT", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("ds_touchpad_map", "LARP_DS_TOUCHPAD_MAP", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
             _ => None,
         }),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
@@ -936,10 +966,71 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "1" => Some("1"),
             _ => None,
         }),
+        ("weather_mode", "LARP_WEATHER", |v| match v {
+            "off" | "0" => Some("off"),
+            "fix" => Some("fix"),
+            "varied" => Some("varied"),
+            _ => None,
+        }),
+        ("weather_variance", "LARP_WEATHER_VARIANCE", |v| match v {
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "extreme" => Some("extreme"),
+            _ => None,
+        }),
         ("crash_dred", "LARP_D3D12_DRED", |v| (v == "1" || v == "on").then_some("1")),
         ("crash_minidump", "LARP_CRASH_MINIDUMP", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),
+            _ => None,
+        }),
+        ("no_letterbox", "LARP_NO_LETTERBOX", |v| match v {
+            "1" | "on" => Some("1"),
+            "0" | "off" => Some("0"),
+            _ => None,
+        }),
+        ("aim_vignette", "LARP_AIM_VIGNETTE", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("fg_camera", "LARP_FG_CAMERA", |v| match v {
+            "projection" => Some("projection"),
+            "real" => Some("real"),
+            _ => None,
+        }),
+        ("dlss_rr_mask", "LARP_DLSS_RR_MASK", |v| match v {
+            "bias" => Some("bias"),
+            "responsivity" => Some("responsivity"),
+            "off" | "0" => Some("off"),
+            _ => None,
+        }),
+        ("rr_sanitize_color", "LARP_RR_SANITIZE_COLOR", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("beer_rr", "LARP_RR_RAW", |v| match v {
+            "arm" => Some("arm"),
+            "1" | "on" => Some("1"),
+            "0" | "off" => Some("0"),
+            _ => None,
+        }),
+        ("sun_rr", "LARP_SUN_RR", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("host_bounded_reap", "LARP_HOST_BOUNDED_REAP", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("ds_ps5_feel", "LARP_DS_PS5_FEEL", |v| match v {
+            "auto" => Some("auto"),
+            "on" | "1" => Some("on"),
+            "off" | "0" => Some("off"),
             _ => None,
         }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {

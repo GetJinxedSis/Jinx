@@ -1336,7 +1336,7 @@ impl View {
         Self::of_parts(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
     }
 
-    fn of_parts(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
+    pub(crate) fn of_parts(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -3985,18 +3985,39 @@ pub(crate) struct ForStreamline {
 /// title's camera.
 static SL_EARLIER: Mutex<Option<(View, bool)>> = Mutex::new(None);
 
-/// `LARP_FG_CAMERA=real` (default) passes exact left-handed per-frame title
-/// camera transforms to Streamline DLSS-G; `LARP_FG_CAMERA=projection` leaves
-/// camera motion solely to motion vectors (v1.2.6-rc.1 fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FgCameraMode {
+    Projection,
+    Real,
+}
+
+fn parse_fg_camera_mode(raw: Option<&str>) -> FgCameraMode {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("real" | "camera" | "1" | "on" | "true") => FgCameraMode::Real,
+        _ => FgCameraMode::Projection,
+    }
+}
+
+/// `LARP_FG_CAMERA=projection` (default) leaves camera motion cleanly to motion
+/// vectors with identity clip-to-clip matrices; `LARP_FG_CAMERA=real` passes
+/// CPU-captured per-frame title camera transforms to Streamline DLSS-G.
 fn streamline_use_camera() -> bool {
-    static REAL: OnceLock<bool> = OnceLock::new();
-    *REAL.get_or_init(|| {
-        !std::env::var("LARP_FG_CAMERA")
-            .ok()
-            .as_deref()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| matches!(v.as_str(), "projection" | "static" | "identity" | "0" | "off"))
-    })
+    static MODE: OnceLock<FgCameraMode> = OnceLock::new();
+    *MODE.get_or_init(|| parse_fg_camera_mode(std::env::var("LARP_FG_CAMERA").ok().as_deref())) == FgCameraMode::Real
+}
+
+const FG_IDENTITY: [[f32; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+fn fg_reprojection(view: &View, earlier: Option<&View>, reset: bool) -> [[[f32; 4]; 4]; 2] {
+    match earlier.filter(|_| !reset) {
+        Some(earlier) => [single(&view.clip_to_clip_of(earlier)), single(&earlier.clip_to_clip_of(view))],
+        None => [FG_IDENTITY; 2],
+    }
 }
 
 impl View {
@@ -4085,20 +4106,14 @@ impl ForStreamline {
     pub(crate) fn constants(&self, reset_history: bool) -> crate::slfg::abi::Constants {
         use crate::slfg::abi;
         let [right, up, forward, at] = self.view.axes();
-        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let (clip_to_prev, prev_to_clip) = if self.camera {
-            (
-                single(&self.view.clip_to_clip_of(&self.earlier)),
-                single(&self.earlier.clip_to_clip_of(&self.view)),
-            )
-        } else {
-            (identity, identity)
-        };
+        let reset = self.reset || reset_history;
+        let earlier = self.camera.then_some(&self.earlier);
+        let [clip_to_prev, prev_to_clip] = fg_reprojection(&self.view, earlier, reset);
         abi::Constants {
             base: abi::BaseStructure::new(abi::CONSTANTS, 2),
             camera_view_to_clip: single(&self.view.to_clip),
             clip_to_camera_view: single(&self.view.from_clip),
-            clip_to_lens_clip: identity,
+            clip_to_lens_clip: FG_IDENTITY,
             clip_to_prev_clip: clip_to_prev,
             prev_clip_to_clip: prev_to_clip,
             jitter_offset: self.jitter,
@@ -4127,7 +4142,22 @@ impl ForStreamline {
 
 #[cfg(test)]
 mod camera_math_tests {
-    use super::{M4, View, mul, perspective_lh};
+    use super::{FG_IDENTITY, FgCameraMode, M4, View, fg_reprojection, mul, parse_fg_camera_mode, perspective_lh};
+
+    #[test]
+    fn fg_camera_mode_defaults_to_projection_and_resets_reprojection_to_identity() {
+        assert_eq!(parse_fg_camera_mode(None), FgCameraMode::Projection);
+        assert_eq!(parse_fg_camera_mode(Some("")), FgCameraMode::Projection);
+        assert_eq!(parse_fg_camera_mode(Some("projection")), FgCameraMode::Projection);
+        assert_eq!(parse_fg_camera_mode(Some("off")), FgCameraMode::Projection);
+        assert_eq!(parse_fg_camera_mode(Some("real")), FgCameraMode::Real);
+        assert_eq!(parse_fg_camera_mode(Some("1")), FgCameraMode::Real);
+        let (to_clip, from_clip, far) = perspective_lh(0.15, 10000.0, 1.0, 16.0 / 9.0, true).unwrap();
+        let id = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let v = View { to_world: id, from_world: id, to_clip, from_clip, near: 0.15, far, fov: 1.0, aspect: 16.0 / 9.0 };
+        assert_eq!(fg_reprojection(&v, Some(&v), true), [FG_IDENTITY; 2]);
+        assert_eq!(fg_reprojection(&v, None, false), [FG_IDENTITY; 2]);
+    }
 
     fn mul_vec(v: [f64; 4], m: &M4) -> [f64; 4] {
         [0, 1, 2, 3].map(|j| (0..4).map(|k| v[k] * m[k][j]).sum())

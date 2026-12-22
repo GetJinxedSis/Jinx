@@ -1,6 +1,6 @@
 # Optional Shader Overrides
 
-In v0.6.0 all title shaders (ray-query sites, non-RT compute/pixel/mesh rules, and HDR/vignette
+In Jinx all title shaders (ray-query sites, non-RT compute/pixel/mesh rules, and HDR/vignette
 composites) are translated directly by `larp-shader` with zero shipped `.hlsl` replacements.
 
 This folder is kept as an optional local development hook:

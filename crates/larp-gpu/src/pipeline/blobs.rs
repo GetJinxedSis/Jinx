@@ -214,6 +214,9 @@ impl Store {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
+        if blobs_pack::sink_contains(name) {
+            return true;
+        }
         if self.pack.as_ref().is_some_and(|pack| pack.contains(name)) {
             return true;
         }
@@ -816,6 +819,20 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(store: &Store, name: &str) -> Found {
+    if let Some(outcome) = blobs_pack::sink_read(name) {
+        let began = Instant::now();
+        match outcome {
+            larp_pipeline::ReadOutcome::Hit(bytes) => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Blob(CachedBlob::Pack(bytes));
+            }
+            larp_pipeline::ReadOutcome::Corrupt => {
+                COUNTS.read.add(began.elapsed());
+                return Found::Damaged;
+            }
+            larp_pipeline::ReadOutcome::Miss | larp_pipeline::ReadOutcome::IoError => {}
+        }
+    }
     if store.entries.is_none() {
         let retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         return retained.blobs.get(name).map_or(Found::Absent, |blob| Found::Blob(CachedBlob::Pending(blob.clone())));
@@ -836,7 +853,7 @@ fn read(store: &Store, name: &str) -> Found {
                 COUNTS.read.add(began.elapsed());
                 return Found::Damaged;
             }
-            larp_pipeline::ReadOutcome::Miss => {}
+            larp_pipeline::ReadOutcome::Miss | larp_pipeline::ReadOutcome::IoError => {}
         }
     }
     let found = validate_disk_read(std::fs::read(path_of(dir, name)));
@@ -862,7 +879,7 @@ fn read_for_hydration(store: &Store, name: &str, max_payload: usize) -> Option<C
         match pack.read_persisted(name, max_payload)? {
             larp_pipeline::ReadOutcome::Hit(bytes) => return Some(CachedBlob::Pack(bytes)),
             larp_pipeline::ReadOutcome::Corrupt => return None,
-            larp_pipeline::ReadOutcome::Miss => {}
+            larp_pipeline::ReadOutcome::Miss | larp_pipeline::ReadOutcome::IoError => {}
         }
     }
     let max_len = max_payload + HEADER;

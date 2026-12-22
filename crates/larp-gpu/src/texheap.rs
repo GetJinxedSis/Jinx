@@ -64,6 +64,9 @@ unsafe extern "C" {
     fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
     fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64);
     fn larp_d3d12ma_best_fit() -> i32;
+    fn larp_d3d12ma_set_narrow_search(enabled: i32);
+    #[cfg(test)]
+    fn larp_d3d12ma_test_tlsf_best_fit() -> HRESULT;
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
     fn larp_d3d12ma_relocate(
@@ -218,6 +221,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     CHOSEN.store(block, Ordering::Relaxed);
                     let track = i32::from(compacting_card(host.adapter_memory()));
                     let mut allocator = std::ptr::null_mut();
+                    larp_d3d12ma_set_narrow_search(i32::from(crate::perf_flags::texheap_fast_search()));
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, track, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
@@ -258,7 +262,7 @@ pub(crate) fn texture(
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
-    let made = unsafe {
+    let mut made = unsafe {
         larp_d3d12ma_texture(
             allocator.0,
             host.device.as_raw(),
@@ -271,6 +275,43 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    if (made.is_err() || texture.is_null()) && crate::cardmem::commit::is_oom_hresult(made) {
+        let mut first = Some(made);
+        let retry = crate::cardmem::commit::retry_once_with(
+            crate::cardmem::commit::give_back_on(),
+            "streamed texture heap",
+            bytes,
+            |hr: &windows::core::HRESULT| crate::cardmem::commit::is_oom_hresult(*hr),
+            crate::cardmem::commit::reclaim_emergency,
+            || {
+                if let Some(hr) = first.take() {
+                    return Err(hr);
+                }
+                let (mut t, mut b, mut h, mut sv) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
+                let hr = unsafe {
+                    larp_d3d12ma_texture(
+                        allocator.0,
+                        host.device.as_raw(),
+                        desc,
+                        state.0,
+                        check_growth,
+                        &mut t,
+                        &mut b,
+                        &mut h,
+                        &mut sv,
+                    )
+                };
+                if hr.is_ok() && !t.is_null() {
+                    Ok((hr, t, b, h, sv))
+                } else {
+                    Err(if hr.is_err() { hr } else { windows::Win32::Foundation::E_OUTOFMEMORY })
+                }
+            },
+        );
+        if let Ok((hr, t, b, h, sv)) = retry {
+            (made, texture, bytes, how, saved) = (hr, t, b, h, sv);
+        }
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -919,4 +960,16 @@ mod relocate_tests {
         assert_eq!(own.blocks(), [1, TINY_CARD_BLOCK, 0], "the 4 KiB pool's sparse heap is released");
         drop((moved, ours));
     }
+    #[test]
+    fn tlsf_narrow_search_passes_exact_fit_and_alignment_regression() {
+        // SAFETY: self-contained device-free D3D12MA VirtualBlock test in D3D12MemAlloc.cpp.
+        unsafe {
+            larp_d3d12ma_set_narrow_search(1);
+            assert!(larp_d3d12ma_test_tlsf_best_fit().is_ok());
+            larp_d3d12ma_set_narrow_search(0);
+            assert!(larp_d3d12ma_test_tlsf_best_fit().is_ok());
+            larp_d3d12ma_set_narrow_search(1);
+        }
+    }
+
 }

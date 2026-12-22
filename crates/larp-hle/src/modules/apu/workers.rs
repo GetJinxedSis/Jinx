@@ -21,10 +21,10 @@ pub(crate) enum Pool {
 }
 
 impl Pool {
-    fn count(self, logical: usize) -> usize {
+    pub(crate) fn count(self, logical: usize) -> usize {
         match self {
             Self::Apu => (logical / 4).clamp(1, 4),
-            Self::Dsp => (logical / 8).clamp(1, 2),
+            Self::Dsp => (logical / 4).clamp(1, 2),
         }
     }
 }
@@ -51,16 +51,14 @@ impl Config {
             let available = std::thread::available_parallelism().map_or(4, |n| n.get());
             let cap = std::env::var("LARP_AUDIO_LOGICAL_CAP").ok();
             let config = Self::parse(available, cap.as_deref(), timing_enabled());
-            if config.timing || cap.is_some() {
-                tracing::info!(
-                    available,
-                    logical = config.logical,
-                    apu = Pool::Apu.count(config.logical),
-                    dsp = Pool::Dsp.count(config.logical),
-                    timing = config.timing,
-                    "audio: worker pool sizing"
-                );
-            }
+            tracing::info!(
+                available,
+                logical = config.logical,
+                apu = Pool::Apu.count(config.logical),
+                dsp = Pool::Dsp.count(config.logical),
+                timing = config.timing,
+                "audio: worker pool sizing"
+            );
             config
         })
     }
@@ -246,17 +244,17 @@ mod tests {
             (1, (1, 1)),
             (6, (1, 1)),
             (7, (1, 1)),
-            (8, (2, 1)),
-            (12, (3, 1)),
-            (15, (3, 1)),
+            (8, (2, 2)),
+            (12, (3, 2)),
+            (15, (3, 2)),
             (16, (4, 2)),
             (22, (4, 2)),
             (64, (4, 2)),
         ] {
             assert_eq!(sizes(logical, None), expected);
         }
-        assert_eq!(sizes(22, Some(" 8 ")), (2, 1));
-        assert_eq!(sizes(8, Some("16")), (2, 1));
+        assert_eq!(sizes(22, Some(" 8 ")), (2, 2));
+        assert_eq!(sizes(8, Some("16")), (2, 2));
         for invalid in ["", "0", "-1", "bad"] {
             assert_eq!(sizes(16, Some(invalid)), (4, 2));
         }

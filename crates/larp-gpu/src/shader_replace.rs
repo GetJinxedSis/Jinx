@@ -243,6 +243,28 @@ pub(crate) fn positions_read() -> bool {
     })
 }
 
+static REPLACEMENTS_READ_POSITIONS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+pub(crate) fn replacements_read_positions() -> bool {
+    let folder = FOLDER.get();
+    if folder.is_none() {
+        return true;
+    }
+    *REPLACEMENTS_READ_POSITIONS.get_or_init(|| {
+        let read = match folder {
+            Some(Ok(files)) => files.values().any(reads_positions_in_any_variant),
+            _ => true,
+        };
+        tracing::info!(read, "shader replacements: a variant of one binds the triangles' positions pool");
+        read
+    })
+}
+
+fn reads_positions_in_any_variant(file: &File) -> bool {
+    reads_positions(file)
+        || [&file.wide, &file.od, &file.at_6_10].into_iter().flatten().any(|variant| reads_positions_in_any_variant(variant))
+}
+
 /// Programs replaced; files refused (when the folder was read, or at a
 /// program's first use); files whose program does not translate.
 static REPLACED: AtomicU64 = AtomicU64::new(0);
@@ -274,9 +296,6 @@ struct Interface {
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
-    if larp_shader::emit::rr_rt_blend_excluded_hashes().contains(&hash) {
-        return None;
-    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     files().get(&(hash, stage))
@@ -503,14 +522,12 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
 }
 
 fn joined_variant(name: &str, tonemap: bool, join_tag: impl Fn(u64) -> Option<u64>) -> bool {
-    let tag = |hash| u64::from_str_radix(hash, 16).ok().and_then(&join_tag);
-    if let Some(hash) = name.strip_suffix(".pixel.hdr.dxil") {
-        matches!(tag(hash), Some(41 | 42)) || (!tonemap && tag(hash) == Some(43))
-    } else if let Some(hash) = name.strip_suffix(".pixel.vignette.dxil") {
-        tag(hash).is_some()
-    } else {
-        false
-    }
+    let Some(tag) = name.split('.').next().and_then(|hash| u64::from_str_radix(hash, 16).ok()).and_then(join_tag) else {
+        return false;
+    };
+    let legacy_hdr_composite =
+        name.ends_with(".pixel.hdr.dxil") || name.ends_with(".pixel.views") || name.ends_with(".pixel.interface");
+    tag != 43 || !(tonemap && legacy_hdr_composite)
 }
 
 fn read_with_effects(
@@ -1817,6 +1834,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
     };
     for p in &native.layout {
         match p.root {
@@ -2223,6 +2241,7 @@ strides
             constant_reads: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         };
 
         let mut v1_host = make_host();
@@ -2347,22 +2366,12 @@ strides
 #[cfg(test)]
 mod rr_blend_skip_tests {
     #[test]
-    fn pack_c3_skips_rr_bypassed_denoiser_hashes_only_when_rr_blend_active() {
-        let none = larp_shader::emit::rr_rt_blend_excluded_hashes_for(None);
-        assert!(!none.contains(&"71883e40620a567a"));
-        assert!(!none.contains(&"63381c3250b287fa"));
-        assert!(!none.contains(&"ff6fdf23ce0b9048"));
-
-        let capped = larp_shader::emit::rr_rt_blend_excluded_hashes_for(Some(0.5));
-        assert!(capped.contains(&"71883e40620a567a"));
-        assert!(!capped.contains(&"63381c3250b287fa"));
-        assert!(!capped.contains(&"ff6fdf23ce0b9048"));
-
-        let raw = larp_shader::emit::rr_rt_blend_excluded_hashes_for(Some(0.0));
-        assert!(raw.contains(&"71883e40620a567a"));
-        assert!(raw.contains(&"63381c3250b287fa"));
-        assert!(raw.contains(&"ff6fdf23ce0b9048"));
-        assert!(!raw.contains(&"002e93a6cc2aa355"));
+    fn rr_rt_blend_parses_off_strip_and_raw_modes() {
+        use larp_shader::emit::{RrRtBlend, parse_rr_rt_blend};
+        assert_eq!(parse_rr_rt_blend(None), RrRtBlend::Off);
+        assert_eq!(parse_rr_rt_blend(Some("off")), RrRtBlend::Off);
+        assert_eq!(parse_rr_rt_blend(Some("strip")), RrRtBlend::Strip(0.0));
+        assert_eq!(parse_rr_rt_blend(Some("raw")), RrRtBlend::Raw);
     }
 }
 
@@ -2603,6 +2612,7 @@ mod sparse_layout_tests {
             slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         }
     }
 
@@ -2676,6 +2686,7 @@ mod flat_table_space_tests {
             slot_views: vec![(0, 4)],
             flat_tables,
             promo_cbvs: vec![PromoCbv { reg: 0, table_slot: 0, entry_idx: 2, max_bytes: 256 }],
+            static_views: Vec::new(),
         }
     }
 
@@ -2776,6 +2787,7 @@ mod flat_table_space_tests {
             slot_views: Vec::new(),
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
         };
         let file = replacement_file(
             vec![binding(2, USER_DATA_SPACE, 0, 0), binding(2, FLAT_TABLE_SPACE, 0, 0)],

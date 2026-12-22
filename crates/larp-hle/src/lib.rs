@@ -30,10 +30,13 @@ macro_rules! assert_layout {
 
 pub mod crashguard;
 pub mod firstperson;
+pub mod rrtitle;
 pub mod rtultra;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
+pub mod native_pause;
+pub mod scriptevents;
 pub mod modules;
 mod registry;
 pub mod rainrange;
@@ -42,6 +45,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod vehicle;
+pub mod water_order;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

@@ -25,7 +25,17 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod band;
+mod feedback;
+mod feel;
+pub(crate) use feedback::set_feedback_strength;
+use feedback::{Feedback, Motors};
 mod haptics;
+mod touchpad;
+
+pub fn set_touchpad_map(on: bool) {
+    touchpad::set_enabled(on);
+}
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -226,6 +236,12 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
+    fn clear_all(&self) {
+        for slot in &self.0 {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
@@ -237,6 +253,111 @@ impl PadActivity {
 }
 
 static ACTIVITY: PadActivity = PadActivity::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    KeyboardMouse,
+    Pad,
+    PlayStationPad,
+    SteamPad,
+}
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+            Self::SteamPad => 4,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            4 => Some(Self::SteamPad),
+            _ => None,
+        }
+    }
+}
+
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static MIXED_INPUT_INIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MIXED_INPUT_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static INPUT_SOURCE_HOOK: Mutex<Option<fn(LastInput)>> = Mutex::new(None);
+
+pub(crate) fn parse_mixed_input_env(raw: Option<&str>, mode: mouse::ControlsMode) -> bool {
+    match raw.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if matches!(v.as_str(), "1" | "on" | "true" | "yes") => true,
+        Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no") => false,
+        _ => mode != mouse::ControlsMode::Pad,
+    }
+}
+
+fn ensure_mixed_input_init() {
+    if !MIXED_INPUT_INIT.load(Ordering::Acquire) {
+        let on = parse_mixed_input_env(
+            std::env::var("LARP_MIXED_INPUT").ok().as_deref(),
+            mouse::controls_mode(),
+        );
+        MIXED_INPUT_ENABLED.store(on, Ordering::Relaxed);
+        MIXED_INPUT_INIT.store(true, Ordering::Release);
+    }
+}
+
+pub fn mixed_input_enabled() -> bool {
+    ensure_mixed_input_init();
+    MIXED_INPUT_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn set_mixed_input_enabled(on: bool) {
+    MIXED_INPUT_ENABLED.store(on, Ordering::Relaxed);
+    MIXED_INPUT_INIT.store(true, Ordering::Release);
+}
+
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+pub fn set_input_source_hook(hook: fn(LastInput)) {
+    *lock(&INPUT_SOURCE_HOOK) = Some(hook);
+    if let Some(current) = last_input() {
+        hook(current);
+    }
+}
+
+pub(crate) fn note_input(input: LastInput) {
+    let prev = LAST_INPUT.swap(input.code(), Ordering::Relaxed);
+    if prev != input.code() {
+        let hook = *lock(&INPUT_SOURCE_HOOK);
+        if let Some(hook) = hook {
+            hook(input);
+        }
+    }
+}
+
+pub(super) fn note_kbm_activity() {
+    if !mouse::mnk_enabled() || !mixed_input_enabled() {
+        return;
+    }
+    ACTIVITY.clear_all();
+    note_input(LastInput::KeyboardMouse);
+}
+
+fn note_pad_activity(slot: usize, pad: &PadState, kind: LastInput) {
+    ACTIVITY.observe(slot, pad, now());
+    if pad.pressed() {
+        if !HOST_PAD_USED.load(Ordering::Relaxed) {
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+            tracing::debug!(slot, "input: first activity on a host pad");
+        }
+        if mixed_input_enabled() {
+            note_input(kind);
+        }
+    }
+}
 
 static ACTIVE_LOOK_PAD: AtomicU64 = AtomicU64::new(0);
 static LATE_STICK_POLLING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -347,6 +468,10 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+        self.read_kind(slot, packet, down, pad, LastInput::Pad);
+    }
+
+    fn read_kind(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, kind: LastInput) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -366,11 +491,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
+        note_pad_activity(slot, pad, kind);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
@@ -392,9 +513,26 @@ struct KeyState {
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
 
 /// The host's input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadConnection {
+    Synthetic,
+    XInput,
+    Hid(u64),
+    Sdl(u64),
+}
+
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    fn connection(&self, _: usize) -> PadConnection {
+        PadConnection::Synthetic
+    }
+    fn fingers(&self, _: usize) -> touchpad::Fingers {
+        [None; 2]
+    }
+    fn grips(&self, _: usize) -> u8 {
+        0
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -844,21 +982,25 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            let mut seen = [Feedback::current(); PADS];
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut seen);
             }
         });
         hub
     }
 
     /// Sets on the host the motor levels the title asked for since the last
-    /// time, the newest per pad.
-    fn rumble(&self) {
+    /// time, the newest per pad; on a feedback mute edge sends one explicit
+    /// `(0, 0)` stop to every slot even if the title stops calling `SetRumble`.
+    fn rumble(&self, seen: &mut [Feedback; PADS]) {
+        let now = Feedback::current();
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+            let req = Motors(wanted.swap(0, Ordering::Relaxed));
+            if req.needs_send(&mut seen[slot], now) {
+                let (low, high) = req.speeds();
+                (lock(&self.rumbler))(slot, low, high);
             }
         }
     }
@@ -870,11 +1012,17 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let touch_enabled = touchpad::enabled();
+        let (pads, connections, keys, fingers) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
-            let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let mut connections = [None; PADS];
+            let mut pads: [_; PADS] = std::array::from_fn(|slot| {
+                let pad = source.pad(slot)?;
+                connections[slot] = Some(source.connection(slot));
+                Some(pad)
+            });
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -886,7 +1034,17 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            let fingers = std::array::from_fn(|slot| {
+                if !touch_enabled {
+                    return [None; 2];
+                }
+                match connections[slot] {
+                    Some(PadConnection::Hid(id)) => playstation::fingers(id),
+                    Some(PadConnection::Sdl(_)) => source.fingers(slot),
+                    _ => [None; 2],
+                }
+            });
+            (pads, connections, keys, fingers)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -895,6 +1053,21 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if !blocked && !keys.is_empty() {
+            note_kbm_activity();
+        }
+        if touch_enabled {
+            let touch = touchpad::contact(connections, fingers);
+            if let Some(touch) = touch {
+                if !blocked && !script::host_input_isolated() && crate::mapmouse::is_map_active() {
+                    touchpad::poll(Some(touch));
+                } else {
+                    touchpad::reset();
+                }
+            } else {
+                touchpad::poll(None);
+            }
+        }
         if larp_gpu::framewarp::wanted() {
             select_late_stick(&pads, blocked);
         }
@@ -1527,6 +1700,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS {
         return;
     }
+    let feedback = Feedback::current();
+    if !feedback.enabled() {
+        return;
+    }
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1534,7 +1711,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+        playstation::set_levels(feedback, left_trigger, right_trigger);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
@@ -1542,12 +1719,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let wanted = feedback.motors(speed(low), speed(high));
+    device.hub().rumble[device.index].store(wanted.0, Ordering::Relaxed);
     stats::rumble(asked.elapsed());
 }
-
-const RUMBLE_SET: u64 = 1 << 32;
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -1806,6 +1981,13 @@ mod host {
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        xinput_only: bool,
+    }
+
+    impl Host {
+        pub(super) fn xinput_only() -> Self {
+            Self { xinput_only: true, ..Self::default() }
+        }
     }
 
     impl Source for Host {
@@ -1824,7 +2006,7 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
+                self.ps_cache = if self.xinput_only || super::playstation::mode() == super::playstation::Mode::Off {
                     Vec::new()
                 } else {
                     super::playstation::pads()
@@ -1857,7 +2039,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                super::note_pad_activity(slot, &ps_pad, super::LastInput::PlayStationPad);
                 if larp_gpu::framewarp::wanted() && super::LIVE_STICK[slot].1.load(Ordering::Relaxed) == 0 {
                     super::publish_stick(slot, Some(&ps_pad));
                 }
@@ -1865,6 +2047,13 @@ mod host {
             }
             ps_slot(slot, u64::MAX);
             None
+        }
+
+        fn connection(&self, slot: usize) -> super::PadConnection {
+            match PS_SLOT_IDS[slot].load(Ordering::Relaxed) {
+                u64::MAX => super::PadConnection::XInput,
+                id => super::PadConnection::Hid(id),
+            }
         }
 
         fn keys(&mut self) -> Vec<KeyState> {

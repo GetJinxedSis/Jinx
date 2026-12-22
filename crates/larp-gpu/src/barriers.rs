@@ -161,6 +161,7 @@ const LAYOUT_DIRECT_UNORDERED_ACCESS: u32 = 20;
 const LAYOUT_DIRECT_SHADER_RESOURCE: u32 = 21;
 const LAYOUT_DIRECT_COPY_SOURCE: u32 = 22;
 const LAYOUT_COMPUTE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_UNORDERED_ACCESS: u32 = 26;
 const LAYOUT_COMPUTE_SHADER_RESOURCE: u32 = 27;
 const LAYOUT_COMPUTE_COPY_SOURCE: u32 = 28;
 const LAYOUT_DISPLAYED: u32 = 31;
@@ -282,6 +283,13 @@ pub(crate) struct Texture {
     resource: *mut core::ffi::c_void,
     pub(crate) sub: [u32; 6],
     flags: u32,
+}
+
+#[cfg(test)]
+impl Texture {
+    pub(crate) fn resource(&self) -> *mut core::ffi::c_void {
+        self.resource
+    }
 }
 
 /// Every subresource of a texture, as a barrier's range.
@@ -639,6 +647,10 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21 | 24 | 25 | 27),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22 | 24 | 25 | 28),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23 | 24 | 29),
+        ACCESS_UNORDERED_ACCESS => matches!(
+            layout,
+            LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS
+        ),
         _ => false,
     }
 }
@@ -2374,6 +2386,131 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
     // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
     // `barrier` outlives the call, and `dst` is borrowed from the caller.
     unsafe { list.list7.Barrier(&[group]) };
+}
+
+pub(crate) fn record_buffers(list: &HostList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 {
+            pBufferBarriers: barriers.as_ptr().cast(),
+        },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // `barriers` outlives the call, and the resources are held by the caller.
+    unsafe { list.list7.Barrier(&[group]) };
+}
+
+fn card_copy_barriers_before(
+    compute: bool,
+    src: Option<(*mut core::ffi::c_void, bool)>,
+    dst: *mut core::ffi::c_void,
+    dst_was_readable: bool,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let mut barriers = [Buffer {
+        sync: [0, 0],
+        access: [0, 0],
+        resource: std::ptr::null_mut(),
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 0;
+    if dst_was_readable {
+        barriers[count] = Buffer {
+            sync: [dst_read_sync, SYNC_COPY],
+            access: [ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST],
+            resource: dst,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    if let Some((src, allow_uav)) = src {
+        let (writer_sync, writer_access) = if allow_uav {
+            (shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)
+        } else {
+            (SYNC_COPY, ACCESS_COPY_DEST)
+        };
+        barriers[count] = Buffer {
+            sync: [writer_sync, SYNC_COPY],
+            access: [writer_access, ACCESS_COPY_SOURCE],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn card_copy_barriers_after(
+    compute: bool,
+    src: Option<(*mut core::ffi::c_void, bool)>,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 2], usize) {
+    let shader_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_ALL_SHADING };
+    let dst_read_sync = if compute { SYNC_COMPUTE_SHADING | SYNC_RAYTRACING } else { SYNC_DRAW | SYNC_ALL_SHADING };
+    let mut barriers = [Buffer {
+        sync: [SYNC_COPY, dst_read_sync],
+        access: [ACCESS_COPY_DEST, ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE],
+        resource: dst,
+        offset: 0,
+        size: u64::MAX,
+    }; 2];
+    let mut count = 1;
+    if let Some((src, allow_uav)) = src {
+        let (writer_sync, writer_access) = if allow_uav {
+            (shader_sync | SYNC_CLEAR_UAV | SYNC_COPY, ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST)
+        } else {
+            (SYNC_COPY, ACCESS_COPY_DEST)
+        };
+        barriers[count] = Buffer {
+            sync: [SYNC_COPY, writer_sync],
+            access: [ACCESS_COPY_SOURCE, writer_access],
+            resource: src,
+            offset: 0,
+            size: u64::MAX,
+        };
+        count += 1;
+    }
+    (barriers, count)
+}
+
+fn resource_allows_uav(resource: &ID3D12Resource) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // SAFETY: plain descriptor query on a live resource.
+    unsafe { resource.GetDesc() }.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+}
+
+pub(crate) fn card_copy_before(
+    list: &HostList,
+    src: Option<&ID3D12Resource>,
+    dst: &ID3D12Resource,
+    dst_was_readable: bool,
+) {
+    let compute = unsafe { list.list7.GetType() }
+        == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let src_info = src.map(|r| (r.as_raw(), resource_allows_uav(r)));
+    let (barriers, count) = card_copy_barriers_before(
+        compute,
+        src_info,
+        dst.as_raw(),
+        dst_was_readable,
+    );
+    record_buffers(list, &barriers[..count]);
+}
+
+pub(crate) fn card_copy_after(list: &HostList, src: Option<&ID3D12Resource>, dst: &ID3D12Resource) {
+    let compute = unsafe { list.list7.GetType() }
+        == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let src_info = src.map(|r| (r.as_raw(), resource_allows_uav(r)));
+    let (barriers, count) = card_copy_barriers_after(compute, src_info, dst.as_raw());
+    record_buffers(list, &barriers[..count]);
 }
 
 /// Records a compute-to-compute UAV global barrier on `list`.

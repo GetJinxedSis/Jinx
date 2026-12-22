@@ -10,6 +10,7 @@ export interface RuntimeSettings {
   screenOverlay: boolean;
   vise: boolean;
   firstPerson: boolean;
+  firstPersonFov: string;
   // Display & Upscaling (PC / Rig, except rrRtBlend which is Preset-scoped)
   resolution: string;
   monitor: string;
@@ -19,17 +20,24 @@ export interface RuntimeSettings {
   noTearing: string;
   backgroundFps: string;
   borderless: boolean;
+  noLetterbox: boolean;
   upscaler: string;
   upscalerMode: string;
   upscalerSharpening: string;
+  sharpenMode: string;
   textureBias: string;
   dlssPreset: string;
   rrMode: string;
   rrPreset: string;
   rrRtBlend: string;
+  dlssRrMask: string;
+  rrSanitizeColor: boolean;
+  beerRr: string;
+  sunRr: boolean;
   streamline: boolean;
   frameGen: string;
   frameGenerator: string;
+  fgCamera: string;
   fgHudless: string;
   fgTarget: string;
   fgMinFps: string;
@@ -43,6 +51,7 @@ export interface RuntimeSettings {
   hdrPaperWhite: number;
   hdrMaxNits: string;
   hdrTonemap: string;
+  hdrBrightness: number;
   // RT & Visuals (Preset-scoped)
   rtUltra: string;
   rtExperimental: string;
@@ -51,10 +60,16 @@ export interface RuntimeSettings {
   aniso16: boolean;
   hairShadows: boolean;
   weatherFix: boolean;
+  weatherMode: string;
+  weatherVariance: string;
+  rainFix: boolean;
   depthOfField: boolean;
   darkEdges: boolean;
+  aimVignette: boolean;
   // Input, Audio & DualSense (PC / Rig)
   prompts: string;
+  mixedInput: boolean;
+  dsTouchpadMap: boolean;
   darnerMouse: boolean;
   mouseConfine: boolean;
   dsTriggers: boolean;
@@ -63,6 +78,7 @@ export interface RuntimeSettings {
   dsLightbar: string;
   dsTriggerStrength: string;
   dsTriggerRumble: string;
+  dsPs5Feel: string;
   audioBuffer: string;
   audioPriority: boolean;
   audioReverb: boolean;
@@ -138,7 +154,14 @@ export interface SystemHealth {
   gpuArch: string;
   hagsEnabled: boolean;
   nvShaderHeapMb: number | null;
+  nvShaderHeapTargetMb: number;
   nvShaderHeapStatus: string;
+  vbsEnabled: boolean;
+  hvciEnabled: boolean;
+  powerPlanName: string;
+  powerSaverActive: boolean;
+  largePagesGranted: boolean;
+  largePagesStatus: string;
   gameRunning: boolean;
   warnings: string[];
 }

@@ -141,7 +141,14 @@ pub struct SystemHealth {
     pub gpu_arch: String,
     pub hags_enabled: bool,
     pub nv_shader_heap_mb: Option<u32>,
+    pub nv_shader_heap_target_mb: u32,
     pub nv_shader_heap_status: String,
+    pub vbs_enabled: bool,
+    pub hvci_enabled: bool,
+    pub power_plan_name: String,
+    pub power_saver_active: bool,
+    pub large_pages_granted: bool,
+    pub large_pages_status: String,
     pub game_running: bool,
     pub warnings: Vec<String>,
 }
@@ -490,25 +497,51 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
         .map(|p| p.to_string_lossy().replace('\'', "''"))
         .unwrap_or_else(|| "C:\\".into());
 
+    let mut vbs_enabled = false;
+    let mut hvci_enabled = false;
+    let mut power_plan_name = "Unknown".to_owned();
+    let mut power_saver_active = false;
+    let mut large_pages_granted = false;
+    let mut large_pages_status = "Not checked".to_owned();
+
     let ps_mem = format!(
         "$os = Get-CimInstance Win32_OperatingSystem; \
          $di = [IO.DriveInfo]::new('{drive_root}'); \
-         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB))"
+         $vbs = 0; $hvci = 0; \
+         try {{ $dg = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction Stop; if ($dg.VirtualizationBasedSecurityStatus -eq 2) {{ $vbs = 1 }}; if ($dg.SecurityServicesRunning -contains 2) {{ $hvci = 1 }} }} catch {{}}; \
+         if ($hvci -eq 0) {{ try {{ $hKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity' -ErrorAction Stop; if ($hKey.Enabled -eq 1) {{ $hvci = 1 }} }} catch {{}} }}; \
+         $schemeLine = (powercfg /getactivescheme 2>$null | Out-String).Trim(); \
+         $pName = 'Unknown'; $pSaver = 0; \
+         if ($schemeLine -match '\\((.+?)\\)\\s*$') {{ $pName = $Matches[1] }}; \
+         if ($schemeLine -match 'a1841308-3541-4fab-bc81-f71556f20b4a' -or $pName -match '(?i)power saver') {{ $pSaver = 1 }}; \
+         $privOut = (whoami /priv 2>$null | Out-String); \
+         $lp = 0; $lpStat = 'Not granted'; \
+         if ($privOut -match 'SeLockMemoryPrivilege') {{ $lp = 1; if ($privOut -match 'SeLockMemoryPrivilege.*Enabled') {{ $lpStat = 'Active' }} else {{ $lpStat = 'Granted (enabled when elevated)' }} }} \
+         else {{ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if (-not $isAdmin) {{ $lpStat = 'Not visible (standard token)' }} }}; \
+         $pNameClean = $pName -replace '\\|','/'; \
+         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB), $vbs, $hvci, $pNameClean, $pSaver, $lp, $lpStat)"
     );
     if let Ok(out) = hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", &ps_mem])
         .output()
     {
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        let line = String::from_utf8_lossy(&out.stdout).lines().last().unwrap_or("").trim().to_owned();
         let parts: Vec<&str> = line.split('|').collect();
-        if parts.len() == 3 {
+        if parts.len() >= 9 {
             ram_total_gb = parts[0].parse().unwrap_or(0.0);
             commit_limit_gb = parts[1].parse().unwrap_or(0.0);
             cache_free_gb = parts[2].parse().unwrap_or(0.0);
+            vbs_enabled = parts[3] == "1";
+            hvci_enabled = parts[4] == "1";
+            power_plan_name = parts[5].to_owned();
+            power_saver_active = parts[6] == "1";
+            large_pages_granted = parts[7] == "1";
+            large_pages_status = parts[8].to_owned();
         }
     }
 
     let gpu = cached_gpu_details();
+    let nv_shader_heap_target_mb: u32 = if gpu.vram_gb > 0.0 && gpu.vram_gb < 9.5 { 1024 } else { 2048 };
 
     let mut nv_shader_heap_mb: Option<u32> = None;
     let mut nv_shader_heap_status = "Not checked".to_owned();
@@ -540,9 +573,9 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
                     }
                 }
                 nv_shader_heap_status = match nv_shader_heap_mb {
-                    Some(mb) if mb >= 1024 => format!("{exe_name} ? {mb} MiB (Healthy)"),
-                    Some(mb) => format!("{exe_name} ? {mb} MiB (Below 1024 MiB)"),
-                    None => format!("{exe_name} ? Driver default (~512 MiB)"),
+                    Some(mb) if mb >= nv_shader_heap_target_mb => format!("{exe_name}: {mb} MiB (Healthy)"),
+                    Some(mb) => format!("{exe_name}: {mb} MiB (Below {nv_shader_heap_target_mb} MiB)"),
+                    None => format!("{exe_name}: Driver default (~512 MiB)"),
                 };
             }
         }
@@ -552,27 +585,42 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     let mut warnings = Vec::new();
     if commit_limit_gb > 0.0 && commit_limit_gb < 24.0 {
         warnings.push(format!(
-            "Windows commit limit (RAM + pagefile) is {:.1} GB ? recommend ? 24 GB to avoid out-of-memory during shader builds.",
+            "Windows commit limit (RAM + pagefile) is {:.1} GB — recommend >= 24 GB to avoid out-of-memory during shader builds.",
             commit_limit_gb
         ));
     }
     if cache_free_gb > 0.0 && cache_free_gb < 10.0 {
         warnings.push(format!(
-            "Only {:.1} GB free on the runtime drive ? shader & DirectStorage caches may throttle.",
+            "Only {:.1} GB free on the runtime drive — shader & DirectStorage caches may throttle.",
             cache_free_gb
         ));
     }
     if let Some(mb) = nv_shader_heap_mb {
-        if mb < 1024 {
+        if mb < nv_shader_heap_target_mb {
             warnings.push(format!(
-                "NVIDIA shader heap is {mb} MiB (target ? 1024 MiB on 6?8 GB cards, 2048 MiB on 12 GB+)."
+                "NVIDIA shader heap is {mb} MiB (below {nv_shader_heap_target_mb} MiB target for {:.1} GB VRAM).",
+                gpu.vram_gb
             ));
         }
     }
     if gpu.vendor == "nvidia" && !gpu.hags_enabled {
         warnings.push(
-            "Hardware-Accelerated GPU Scheduling (HAGS) is OFF ? Windows requires HAGS ON for NVIDIA DLSS Frame Generation.".into(),
+            "Hardware-Accelerated GPU Scheduling (HAGS) is OFF — Windows requires HAGS ON for NVIDIA DLSS Frame Generation.".into(),
         );
+    }
+    if hvci_enabled {
+        warnings.push(
+            "Memory Integrity (HVCI) is ON — can add measurable CPU overhead during shader compilation and gameplay.".into(),
+        );
+    } else if vbs_enabled {
+        warnings.push(
+            "Virtualization-Based Security (VBS) is active — may add slight CPU overhead.".into(),
+        );
+    }
+    if power_saver_active {
+        warnings.push(format!(
+            "Windows power plan is set to '{power_plan_name}' — switch to Balanced or High Performance to avoid CPU clock throttling."
+        ));
     }
 
     SystemHealth {
@@ -585,7 +633,14 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
         gpu_arch: gpu.arch.clone(),
         hags_enabled: gpu.hags_enabled,
         nv_shader_heap_mb,
+        nv_shader_heap_target_mb,
         nv_shader_heap_status,
+        vbs_enabled,
+        hvci_enabled,
+        power_plan_name,
+        power_saver_active,
+        large_pages_granted,
+        large_pages_status,
         game_running,
         warnings,
     }
@@ -605,7 +660,14 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
             gpu_arch: "unknown".into(),
             hags_enabled: false,
             nv_shader_heap_mb: None,
+            nv_shader_heap_target_mb: 2048,
             nv_shader_heap_status: "Unavailable".into(),
+            vbs_enabled: false,
+            hvci_enabled: false,
+            power_plan_name: "Unknown".into(),
+            power_saver_active: false,
+            large_pages_granted: false,
+            large_pages_status: "Unavailable".into(),
             game_running: false,
             warnings: vec![],
         })
@@ -632,6 +694,149 @@ pub async fn add_defender_exclusion(cfg: JinxConfig) -> Result<String, String> {
             return Err(if err.is_empty() { "Defender exclusion failed.".into() } else { err });
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fix_pagefile() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let inner = [
+            "$ErrorActionPreference='Stop'",
+            "$os = Get-CimInstance Win32_OperatingSystem",
+            "$ramMib = [int64]($os.TotalVisibleMemorySize / 1024)",
+            "$init = [int][Math]::Min(32768, [Math]::Max(16384, 32768 - $ramMib))",
+            "$max  = [int][Math]::Max($init, 32768)",
+            "$drv  = $env:SystemDrive.TrimEnd('\\')",
+            "$freeMib = [int64]([IO.DriveInfo]::new($drv + '\\').AvailableFreeSpace / 1MB)",
+            "$needMib = $max + 8192",
+            "if ($freeMib -lt $needMib) { throw \"Not enough free space on $drv ($freeMib MiB free, need $needMib MiB for $init-$max MiB pagefile + 8 GiB margin).\" }",
+            "$cs = Get-CimInstance Win32_ComputerSystem",
+            "if ($cs.AutomaticManagedPagefile) { Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false } | Out-Null }",
+            "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management'",
+            "$existing = @()",
+            "try { $existing = @((Get-ItemProperty -Path $key -Name PagingFiles -ErrorAction Stop).PagingFiles) } catch {}",
+            "$kept = @($existing | Where-Object { $_ -and ($_ -notmatch ('^(?i)' + [regex]::Escape($drv) + '\\\\')) })",
+            "$target = \"$drv\\pagefile.sys $init $max\"",
+            "$merged = @($target) + $kept",
+            "Set-ItemProperty -Path $key -Name PagingFiles -Type MultiString -Value $merged",
+            "\"Pagefile set to $init-$max MiB on $drv — reboot Windows once to apply.\"",
+        ]
+        .join("\n");
+        let tmp = std::env::temp_dir().join(format!(
+            "jinx-pf-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+        let wrapped = format!(
+            "try {{ $m = & {{ {inner} }}; Set-Content -Path '{tmp_str}' -Value $m -Encoding UTF8 }} catch {{ Set-Content -Path '{tmp_str}' -Value ('ERR:' + $_.Exception.Message) -Encoding UTF8; exit 1 }}"
+        );
+        let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let enc = encode_base64(&utf16);
+        let launch = format!(
+            "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{enc}') -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        );
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launch])
+            .output()
+            .map_err(|e| format!("Failed to request elevation: {e}"))?;
+        let msg = fs::read_to_string(&tmp).unwrap_or_default().trim().to_owned();
+        let _ = fs::remove_file(&tmp);
+        if !out.status.success() || msg.starts_with("ERR:") {
+            let clean = msg.strip_prefix("ERR:").unwrap_or(&msg).trim().to_owned();
+            if !clean.is_empty() {
+                return Err(clean);
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() { "Pagefile update failed or was cancelled.".into() } else { err });
+        }
+        Ok(if msg.is_empty() { "Pagefile updated — reboot Windows once to apply.".into() } else { msg })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn grant_large_pages() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let user_sid = hidden_cmd("powershell")
+            .args(["-NoProfile", "-Command", "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"])
+            .output()
+            .map_err(|e| format!("Failed to read user SID: {e}"))?;
+        let sid = String::from_utf8_lossy(&user_sid.stdout).trim().to_owned();
+        if sid.is_empty() || !sid.starts_with("S-1-") {
+            return Err("Could not resolve current Windows user SID.".into());
+        }
+        let sid_esc = sid.replace('\'', "''");
+        let tmp = std::env::temp_dir().join(format!(
+            "jinx-lp-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+        let cs = [
+            "using System;",
+            "using System.Runtime.InteropServices;",
+            "using System.Security.Principal;",
+            "public static class LsaGrant {",
+            "    [StructLayout(LayoutKind.Sequential)]",
+            "    struct LSA_UNICODE_STRING { public ushort Length; public ushort MaximumLength; public IntPtr Buffer; }",
+            "    [StructLayout(LayoutKind.Sequential)]",
+            "    struct LSA_OBJECT_ATTRIBUTES { public uint Length; public IntPtr RootDirectory; public IntPtr ObjectName; public uint Attributes; public IntPtr SecurityDescriptor; public IntPtr SecurityQualityOfService; }",
+            "    [DllImport(\"advapi32.dll\")] static extern uint LsaOpenPolicy(IntPtr sys, ref LSA_OBJECT_ATTRIBUTES oa, uint access, out IntPtr handle);",
+            "    [DllImport(\"advapi32.dll\")] static extern uint LsaAddAccountRights(IntPtr handle, IntPtr sid, ref LSA_UNICODE_STRING right, uint count);",
+            "    [DllImport(\"advapi32.dll\")] static extern uint LsaClose(IntPtr handle);",
+            "    [DllImport(\"advapi32.dll\")] static extern uint LsaNtStatusToWinError(uint status);",
+            "    public static void Grant(string sidStr, string priv) {",
+            "        var oa = new LSA_OBJECT_ATTRIBUTES(); oa.Length = (uint)Marshal.SizeOf(oa);",
+            "        IntPtr pol; uint st = LsaOpenPolicy(IntPtr.Zero, ref oa, 0x00000800 | 0x00000010, out pol);",
+            "        if (st != 0) throw new Exception(\"LsaOpenPolicy failed: Win32 \" + LsaNtStatusToWinError(st));",
+            "        IntPtr sidPtr = IntPtr.Zero; IntPtr privBuf = IntPtr.Zero;",
+            "        try {",
+            "            var sidObj = new SecurityIdentifier(sidStr);",
+            "            byte[] bytes = new byte[sidObj.BinaryLength]; sidObj.GetBinaryForm(bytes, 0);",
+            "            sidPtr = Marshal.AllocHGlobal(bytes.Length); Marshal.Copy(bytes, 0, sidPtr, bytes.Length);",
+            "            privBuf = Marshal.StringToHGlobalUni(priv);",
+            "            var u = new LSA_UNICODE_STRING { Length = (ushort)(priv.Length * 2), MaximumLength = (ushort)((priv.Length + 1) * 2), Buffer = privBuf };",
+            "            st = LsaAddAccountRights(pol, sidPtr, ref u, 1);",
+            "            if (st != 0) throw new Exception(\"LsaAddAccountRights failed: Win32 \" + LsaNtStatusToWinError(st));",
+            "        } finally {",
+            "            if (privBuf != IntPtr.Zero) Marshal.FreeHGlobal(privBuf);",
+            "            if (sidPtr != IntPtr.Zero) Marshal.FreeHGlobal(sidPtr);",
+            "            LsaClose(pol);",
+            "        }",
+            "    }",
+            "}",
+        ]
+        .join("\n");
+        let cs_b64 = encode_base64(cs.as_bytes());
+        let wrapped = format!(
+            "try {{ $src = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cs_b64}')); Add-Type -TypeDefinition $src; [LsaGrant]::Grant('{sid_esc}', 'SeLockMemoryPrivilege'); Set-Content -Path '{tmp_str}' -Value 'Granted SeLockMemoryPrivilege (2 MiB Large Pages) — sign out/in or reboot once to activate.' -Encoding UTF8 }} catch {{ Set-Content -Path '{tmp_str}' -Value ('ERR:' + $_.Exception.Message) -Encoding UTF8; exit 1 }}"
+        );
+        let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let enc = encode_base64(&utf16);
+        let launch = format!(
+            "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{enc}') -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        );
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launch])
+            .output()
+            .map_err(|e| format!("Failed to request elevation: {e}"))?;
+        let msg = fs::read_to_string(&tmp).unwrap_or_default().trim().to_owned();
+        let _ = fs::remove_file(&tmp);
+        if !out.status.success() || msg.starts_with("ERR:") {
+            let clean = msg.strip_prefix("ERR:").unwrap_or(&msg).trim().to_owned();
+            if !clean.is_empty() {
+                return Err(clean);
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() { "Large Pages grant failed or was cancelled.".into() } else { err });
+        }
+        Ok(if msg.is_empty() { "Granted SeLockMemoryPrivilege — sign out/in or reboot once to activate.".into() } else { msg })
     })
     .await
     .map_err(|e| e.to_string())?

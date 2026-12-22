@@ -72,6 +72,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Box<Translated>>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Box<Translated>>>,
+    rr_strip: OnceLock<Option<Box<Translated>>>,
+    rr_raw: OnceLock<Option<Box<Translated>>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -131,6 +133,8 @@ fn shader_hashed(
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                rr_strip: OnceLock::new(),
+                rr_raw: OnceLock::new(),
             })
         })
         .clone()
@@ -167,13 +171,30 @@ pub(crate) struct Translated {
 enum TranslationKind {
     Base,
     Quad,
+    RrStrip(larp_shader::emit::RrRtBlend),
+    RrRaw(larp_shader::emit::RrRaw),
 }
 
 impl TranslationKind {
+    fn of(quad_masked: bool) -> Self {
+        if quad_masked { Self::Quad } else { Self::Base }
+    }
+
     fn compile(self, container: &[u8]) -> Result<larp_shader::emit::HostShader, larp_shader::ShaderError> {
         match self {
             Self::Base => larp_shader::emit::translate(container),
             Self::Quad => larp_shader::emit::translate_quad_masked(container),
+            Self::RrStrip(blend) => larp_shader::emit::translate_rr_stripped(container, blend),
+            Self::RrRaw(raw) => larp_shader::emit::translate_rr_raw(container, raw),
+        }
+    }
+
+    fn cached(self, container: &[u8]) -> Result<(larp_shader::emit::HostShader, Option<crate::shader_cache::CacheEntry>), String> {
+        match self {
+            Self::Base => crate::shader_cache::host_shader(container),
+            Self::Quad => crate::shader_cache::host_shader_quad_masked(container),
+            Self::RrStrip(blend) => crate::shader_cache::host_shader_rr_stripped(container, blend),
+            Self::RrRaw(raw) => crate::shader_cache::host_shader_rr_raw(container, raw),
         }
     }
 }
@@ -792,6 +813,80 @@ impl Shader {
             },
         ).map(Box::as_ref)
     }
+
+    pub(crate) fn rr_strip(&self) -> Option<larp_shader::emit::RrStrip> {
+        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
+        larp_shader::emit::rr_strip(hash, rr_rt_blend())
+    }
+
+    pub(crate) fn rr_strip_translated(&self) -> Option<&Translated> {
+        timed(&self.rr_strip, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            self.rr_strip()?;
+            let zone = larp_tracy::zone!("shader translation (rr strip variant)", "{}", self.hash);
+            let done = translate_for(&self.container, TranslationKind::RrStrip(rr_rt_blend()), false);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.seal_dxil(false);
+                    Some(Box::new(t))
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "rr strip variant: does not translate, the stock program stays bound");
+                    None
+                }
+            }
+        })
+        .map(Box::as_ref)
+    }
+
+    pub(crate) fn rr_raw_program(&self) -> Option<u64> {
+        let hash = u64::from_str_radix(&self.hash, 16).ok()?;
+        larp_shader::emit::rr_raw(hash).then_some(hash)
+    }
+
+    pub(crate) fn rr_raw_wanted(&self) -> Option<u64> {
+        if crate::rrraw::state::preparing() {
+            self.rr_raw_program()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn rr_raw_translated(&self) -> Option<&Translated> {
+        timed(&self.rr_raw, || self.rr_raw_translated_for(crate::rrraw::state::boot_keep())).map(Box::as_ref)
+    }
+
+    pub(crate) fn rr_raw_translated_for(&self, keep: u16) -> Option<Box<Translated>> {
+        if self.container.is_empty() {
+            return None;
+        }
+        self.rr_raw_program()?;
+        let zone = larp_tracy::zone!("shader translation (rr raw variant)", "{}", self.hash);
+        let done = translate_for(&self.container, TranslationKind::RrRaw(larp_shader::emit::RrRaw { keep }), false);
+        drop(zone);
+        match done {
+            Ok(mut t) => {
+                t.seal_dxil(false);
+                Some(Box::new(t))
+            }
+            Err(e) => {
+                tracing::warn!(hash = %self.hash, keep, error = %e, "rr raw variant: does not translate, the stock program stays bound");
+                None
+            }
+        }
+    }
+}
+
+/// The legacy denoiser override must yield before Beer RR prepares its pipelines.
+pub(crate) fn rr_rt_blend() -> larp_shader::emit::RrRtBlend {
+    if crate::rrraw::requested() || crate::rrraw::armed() {
+        larp_shader::emit::RrRtBlend::Off
+    } else {
+        larp_shader::emit::rr_rt_blend()
+    }
 }
 
 /// The time taken to have a shader's translation (or its quad mask
@@ -874,6 +969,8 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        rr_strip: OnceLock::new(),
+        rr_raw: OnceLock::new(),
     }))
 }
 
@@ -893,31 +990,25 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, quad_masked, false)
+    translate_for(container, TranslationKind::of(quad_masked), false)
 }
 
 fn translate_with_overrides(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
-    translate_for(container, quad_masked, true)
+    translate_for(container, TranslationKind::of(quad_masked), true)
 }
 
-fn translate_for(container: &[u8], quad_masked: bool, overrides: bool) -> Result<Translated, String> {
+fn translate_for(container: &[u8], kind: TranslationKind, overrides: bool) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
-    // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
     let programs = match c.part(FourCC::DXIL) {
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let kind = if quad_masked { TranslationKind::Quad } else { TranslationKind::Base };
-    // Scoped callers bypass the shared record in shedding mode. The
-    // default cache key does not encode their thread-local root ABI.
     let (host, entry) = if overrides && shed_dxil_enabled() {
         (kind.compile(container).map_err(|e| e.to_string())?, None)
-    } else if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
     } else {
-        crate::shader_cache::host_shader(container)?
+        kind.cached(container)?
     };
     let mut translated = native_half(host, programs);
     translated.dxil.entry = if overrides { None } else { entry };
@@ -1492,6 +1583,8 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+#[cfg(test)]
+pub(crate) use blobs::name_with_hdr as test_blob_name_with_hdr;
 mod catalog;
 mod created;
 pub(crate) mod host;
@@ -1523,7 +1616,7 @@ pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
 }
 
-pub use created::seed_pipelines;
+pub use created::{read_shader_containers, seed_pipelines};
 pub use make::configure_graphics_pipeline_residency;
 
 /// Keeps compiled host pipelines, and the list of the pipelines the title
@@ -1695,6 +1788,8 @@ pub(crate) fn test_indirect_split_compute_pipeline(
         translated: translated_lock,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        rr_strip: OnceLock::new(),
+        rr_raw: OnceLock::new(),
     });
     let host = host::HostPipeline::test_indirect_split_compute(shader.clone(), plan, (0, 0));
     let shaders = vec![shader];

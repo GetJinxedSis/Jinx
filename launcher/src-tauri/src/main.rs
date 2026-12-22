@@ -219,6 +219,7 @@ pub struct RuntimeSettings {
     pub screen_overlay: bool,
     pub vise: bool,
     pub first_person: bool,
+    pub first_person_fov: String,
     // Display & Upscaling
     pub resolution: String,
     pub monitor: String,
@@ -229,18 +230,25 @@ pub struct RuntimeSettings {
     pub no_tearing: String,
     pub background_fps: String,
     pub borderless: bool,
+    pub no_letterbox: bool,
     pub upscaler: String,
     pub upscaler_mode: String,
     pub upscaler_sharpening: String,
+    pub sharpen_mode: String,
     pub texture_bias: String,
     pub dlss_preset: String,
     pub rr_mode: String,
     pub rr_preset: String,
     pub rr_rt_blend: String,
+    pub dlss_rr_mask: String,
+    pub rr_sanitize_color: bool,
+    pub beer_rr: String,
+    pub sun_rr: bool,
     pub streamline: bool,
     #[serde(deserialize_with = "de_frame_gen")]
     pub frame_gen: String,
     pub frame_generator: String,
+    pub fg_camera: String,
     pub fg_hudless: String,
     pub fg_target: String,
     pub fg_min_fps: String,
@@ -255,6 +263,7 @@ pub struct RuntimeSettings {
     pub hdr_paper_white: u32,
     pub hdr_max_nits: String,
     pub hdr_tonemap: String,
+    pub hdr_brightness: f32,
     // RT & Visuals
     #[serde(deserialize_with = "de_rt_ultra")]
     pub rt_ultra: String,
@@ -265,10 +274,16 @@ pub struct RuntimeSettings {
     pub aniso_16: bool,
     pub hair_shadows: bool,
     pub weather_fix: bool,
+    pub weather_mode: String,
+    pub weather_variance: String,
+    pub rain_fix: bool,
     pub depth_of_field: bool,
     pub dark_edges: bool,
+    pub aim_vignette: bool,
     // Input, Audio & DualSense
     pub prompts: String,
+    pub mixed_input: bool,
+    pub ds_touchpad_map: bool,
     pub darner_mouse: bool,
     pub mouse_confine: bool,
     pub ds_triggers: bool,
@@ -277,6 +292,7 @@ pub struct RuntimeSettings {
     pub ds_lightbar: String,
     pub ds_trigger_strength: String,
     pub ds_trigger_rumble: String,
+    pub ds_ps5_feel: String,
     pub audio_buffer: String,
     pub audio_priority: bool,
     pub audio_reverb: bool,
@@ -306,6 +322,7 @@ impl Default for RuntimeSettings {
             screen_overlay: true,
             vise: true,
             first_person: false,
+            first_person_fov: "default".into(),
             resolution: "default".into(),
             monitor: "primary".into(),
             display_mode: "borderless".into(),
@@ -314,17 +331,24 @@ impl Default for RuntimeSettings {
             no_tearing: "default".into(),
             background_fps: "default".into(),
             borderless: true,
+            no_letterbox: false,
             upscaler: "default".into(),
             upscaler_mode: "default".into(),
             upscaler_sharpening: "default".into(),
+            sharpen_mode: "cas".into(),
             texture_bias: "auto".into(),
             dlss_preset: "default".into(),
             rr_mode: "default".into(),
             rr_preset: "default".into(),
             rr_rt_blend: "auto".into(),
+            dlss_rr_mask: "bias".into(),
+            rr_sanitize_color: true,
+            beer_rr: "off".into(),
+            sun_rr: true,
             streamline: true,
             frame_gen: "off".into(),
             frame_generator: "default".into(),
+            fg_camera: "projection".into(),
             fg_hudless: "auto".into(),
             fg_target: "off".into(),
             fg_min_fps: "off".into(),
@@ -339,6 +363,7 @@ impl Default for RuntimeSettings {
             hdr_paper_white: 150,
             hdr_max_nits: "display".into(),
             hdr_tonemap: "renodrt".into(),
+            hdr_brightness: 1.0,
             rt_ultra: "off".into(),
             rt_experimental: "off".into(),
             rt_probes: 32,
@@ -346,9 +371,15 @@ impl Default for RuntimeSettings {
             aniso_16: true,
             hair_shadows: true,
             weather_fix: true,
+            weather_mode: "fix".into(),
+            weather_variance: "high".into(),
+            rain_fix: true,
             depth_of_field: true,
             dark_edges: true,
+            aim_vignette: true,
             prompts: "auto".into(),
+            mixed_input: true,
+            ds_touchpad_map: true,
             darner_mouse: false,
             mouse_confine: true,
             ds_triggers: true,
@@ -357,6 +388,7 @@ impl Default for RuntimeSettings {
             ds_lightbar: "game".into(),
             ds_trigger_strength: "strong".into(),
             ds_trigger_rumble: "vibration".into(),
+            ds_ps5_feel: "auto".into(),
             audio_buffer: "default".into(),
             audio_priority: true,
             audio_reverb: true,
@@ -651,6 +683,9 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
         "first_person",
         if s.first_person { "on".into() } else { "off".into() },
     ));
+    if !s.first_person_fov.is_empty() {
+        f10_ini.push(("picture", "first_person_fov", s.first_person_fov.clone()));
+    }
     if s.resolution == "monitor" {
         if let Some(native_res) = features::resolve_monitor_resolution(&s.monitor) {
             f10_ini.push(("picture", "resolution", native_res));
@@ -675,6 +710,9 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     }
     if !s.upscaler_sharpening.is_empty() {
         f10_ini.push(("picture", "upscaler_sharpening", s.upscaler_sharpening.clone()));
+    }
+    if !s.sharpen_mode.is_empty() {
+        f10_ini.push(("picture", "sharpen_mode", s.sharpen_mode.to_ascii_lowercase()));
     }
     if !s.texture_bias.is_empty() {
         f10_ini.push(("picture", "texture_bias", s.texture_bias.clone()));
@@ -706,6 +744,11 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     if s.hdr && !s.hdr_tonemap.is_empty() {
         f10_ini.push(("picture", "hdr_tonemap", s.hdr_tonemap.clone()));
     }
+    if s.hdr {
+        f10_ini.push(("picture", "hdr_brightness", format!("{:.2}", s.hdr_brightness.clamp(0.5, 2.0))));
+    }
+    f10_ini.push(("picture", "vignette", if s.dark_edges { "on".into() } else { "off".into() }));
+    f10_ini.push(("picture", "rain_fix", if s.rain_fix { "on".into() } else { "off".into() }));
     if s.vram_limit == "menu" {
         f10_ini.push(("picture", "vram_limit", "default".into()));
     } else if !s.vram_limit.is_empty() {
@@ -730,7 +773,12 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
         "fg_backend",
         if use_streamline { "streamline".into() } else { "native".into() },
     ));
+    f10_ini.push(("jinx", "fg_camera", s.fg_camera.clone()));
     f10_ini.push(("jinx", "fg_hudless", s.fg_hudless.clone()));
+    f10_ini.push(("jinx", "dlss_rr_mask", s.dlss_rr_mask.clone()));
+    f10_ini.push(("jinx", "rr_sanitize_color", if s.rr_sanitize_color { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "beer_rr", s.beer_rr.clone()));
+    f10_ini.push(("jinx", "sun_rr", if s.sun_rr { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "fg_target", s.fg_target.clone()));
     f10_ini.push(("jinx", "fg_min_fps", s.fg_min_fps.clone()));
     f10_ini.push(("jinx", "frame_warp", if warp_active { "1".into() } else { "0".into() }));
@@ -743,6 +791,13 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     f10_ini.push(("jinx", "aniso_16", if s.aniso_16 { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "hair_shadows", if s.hair_shadows { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "weather_fix", if s.weather_fix { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "weather_mode", s.weather_mode.clone()));
+    f10_ini.push(("jinx", "weather_variance", s.weather_variance.clone()));
+    f10_ini.push(("jinx", "mixed_input", if s.mixed_input { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "ds_touchpad_map", if s.ds_touchpad_map { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "no_letterbox", if s.no_letterbox { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "aim_vignette", if s.aim_vignette { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "ds_ps5_feel", s.ds_ps5_feel.clone()));
     f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "console", console_arg.to_owned()));
     f10_ini
@@ -1130,6 +1185,27 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         if s.rr_rt_blend != "auto" && s.rr_rt_blend != "off" {
             cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
         }
+        if !s.dlss_rr_mask.is_empty() && s.dlss_rr_mask != "bias" {
+            cmd.env("LARP_DLSS_RR_MASK", &s.dlss_rr_mask);
+        }
+        if !s.rr_sanitize_color {
+            cmd.env("LARP_RR_SANITIZE_COLOR", "0");
+        }
+        match s.beer_rr.trim().to_ascii_lowercase().as_str() {
+            "arm" => {
+                cmd.env("LARP_RR_RAW", "arm");
+            }
+            "1" | "on" => {
+                cmd.env("LARP_RR_RAW", "1");
+            }
+            _ => {}
+        }
+        if !s.sun_rr {
+            cmd.env("LARP_SUN_RR", "0");
+        }
+    }
+    if s.fg_camera == "real" {
+        cmd.env("LARP_FG_CAMERA", "real");
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
     let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
@@ -1176,6 +1252,12 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         if s.hdr_max_nits != "display" && !s.hdr_max_nits.trim().is_empty() {
             cmd.env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim());
         }
+        if (s.hdr_brightness - 1.0).abs() > 0.005 {
+            cmd.env("LARP_HDR_BRIGHTNESS", format!("{:.2}", s.hdr_brightness.clamp(0.5, 2.0)));
+        }
+    }
+    if s.no_letterbox {
+        cmd.env("LARP_NO_LETTERBOX", "1");
     }
 
     // RT & Visuals
@@ -1185,13 +1267,38 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     cmd.env("LARP_LOD_SCALE_DEFAULT", format!("{:.2}", s.view_distance));
     cmd.env("LARP_ANISO_16", if s.aniso_16 { "1" } else { "0" });
     cmd.env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1" } else { "0" });
-    cmd.env("LARP_WEATHER_FIX", if s.weather_fix { "1" } else { "0" });
+    match s.weather_mode.trim().to_ascii_lowercase().as_str() {
+        "varied" => {
+            cmd.env("LARP_WEATHER", "varied");
+            if !s.weather_variance.trim().is_empty() && s.weather_variance != "high" {
+                cmd.env("LARP_WEATHER_VARIANCE", s.weather_variance.trim());
+            }
+        }
+        "off" => {
+            cmd.env("LARP_WEATHER", "off");
+            cmd.env("LARP_WEATHER_FIX", "0");
+        }
+        _ => {
+            let on = s.weather_fix;
+            cmd.env("LARP_WEATHER", if on { "fix" } else { "off" });
+            cmd.env("LARP_WEATHER_FIX", if on { "1" } else { "0" });
+        }
+    }
     if !s.depth_of_field {
         cmd.env("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449");
     }
     if !s.dark_edges {
         cmd.env("LARP_VIGNETTE", "0");
         cmd.env("LARP_HDR_VIGNETTE", "0");
+    }
+    if !s.aim_vignette {
+        cmd.env("LARP_AIM_VIGNETTE", "0");
+    }
+    if !s.rain_fix {
+        cmd.env("LARP_RAIN_FIX", "0");
+    }
+    if s.first_person_fov != "default" && !s.first_person_fov.trim().is_empty() {
+        cmd.env("LARP_FP_FOV", s.first_person_fov.trim());
     }
 
     // Input, DualSense & Audio
@@ -1218,6 +1325,15 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     }
     if s.ds_lightbar != "game" {
         cmd.env("LARP_DS_LIGHTBAR", &s.ds_lightbar);
+    }
+    if !s.mixed_input {
+        cmd.env("LARP_MIXED_INPUT", "0");
+    }
+    if !s.ds_touchpad_map {
+        cmd.env("LARP_DS_TOUCHPAD_MAP", "0");
+    }
+    if !s.ds_ps5_feel.is_empty() && s.ds_ps5_feel != "auto" {
+        cmd.env("LARP_DS_PS5_FEEL", &s.ds_ps5_feel);
     }
     match s.audio_buffer.as_str() {
         "low" => {
@@ -1713,6 +1829,8 @@ fn main() {
             crash_bundle::open_crash_folder,
             vram_budget::estimate_vram_fit,
             features::add_defender_exclusion,
+            features::fix_pagefile,
+            features::grant_large_pages,
             features::create_desktop_shortcut,
             features::list_vise_items,
             features::toggle_vise_item,

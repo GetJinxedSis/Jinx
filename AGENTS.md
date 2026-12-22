@@ -29,6 +29,7 @@ This document defines the architecture map, build/CI reality, measurement discip
 | `crates/larp-hle/` | Xbox system API emulation (`settings`, `crashguard`, `gameinput`, `audio`, `dstorage`). |
 | `crates/larp-loader/` | Native x86-64 title loader, detours, thread/TLS glue, and crash bundler (`crash_bundle.rs`). |
 | `crates/larp-recomp/` | Surgical Rust recompilation of hot Xbox title functions (descriptors, constant ring, memory, sync, render, culling, streaming). |
+| `crates/larp-weather/` | Built-in varied weather engine (`LARP_WEATHER=varied`, `LARP_WEATHER_VARIANCE`), ported from Beer 0.13.0. |
 | `crates/larp-game/`, `larp-pipeline/`, `larp-formats/`, `larp-deflate/`, `larp-pe/`, `larp-core/`, `larp-tracy/` | Title identities/patches, offline content-addressed data conversion, texture/audio codecs, vendored libdeflate, PE32+ reader, shared plumbing/logging, and optional Tracy client. |
 | `launcher/` | Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 desktop app (`launcher/src/`, `launcher/src-tauri/src/`). |
 | `scripts/` | `build-deploy.ps1` (Thin LTO runtime build/test/deploy) and `package-release.ps1` (release zip bundler). |
@@ -86,6 +87,7 @@ This document defines the architecture map, build/CI reality, measurement discip
 - **Zero binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, `/builds`, game dumps, keys, or proprietary SDKs.
 - **Valid `locales/*.json`:** All localization files must remain valid UTF-8 JSON.
 - **Strict credential security:** Never store tokens, PATs, or secrets in `.git/config`, tracked files, commit messages, logs, or chat output. Always use ephemeral credentials for pushes.
+- **Dual-remote commit emails:** Local `main` uses `GetJinxedSis <getjinxedsis@noreply.git.gtahub.st>` for `gtahub`, while GitHub (`origin`) uses `GetJinxedSis <369599958+GetJinxedSis@users.noreply.github.com>`. Always push with `.\scripts\push-both.ps1` (which pushes `main` to `gtahub` and deterministically maps commits to `refs/github/main` for fast-forward pushes to `origin`).
 
 ---
 

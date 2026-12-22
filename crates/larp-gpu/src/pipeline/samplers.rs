@@ -61,7 +61,7 @@ unsafe impl Send for Made {}
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 pub(crate) fn parse_aniso16(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    value.is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 pub(crate) fn aniso16_enabled() -> bool {

@@ -40,6 +40,38 @@ pub(crate) const PRECISE_COPY_WAIT: &str = "LARP_PRECISE_COPY_WAIT";
 pub(crate) const FAST_VALUE_WATCH: &str = "LARP_FAST_VALUE_WATCH";
 pub(crate) const INLINE_GFX_PIECES: &str = "LARP_INLINE_GFX_PIECES";
 pub(crate) const PLANE_MAIN_HEAP: &str = "LARP_PLANE_MAIN_HEAP";
+pub(crate) const RT_NVAPI_NATIVE: &str = "LARP_RT_NVAPI_NATIVE";
+pub(crate) const RT_NVAPI_ELIDE_COPIES: &str = "LARP_RT_NVAPI_ELIDE_COPIES";
+
+pub(crate) fn flag_on_with_default(value: Option<&str>, default_on: bool) -> bool {
+    match value.map(str::trim) {
+        None | Some("") => default_on,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+        Some(_) => default_on,
+    }
+}
+
+#[inline]
+pub(crate) fn env_bool_default_if(
+    cell: &OnceLock<bool>,
+    var: &'static str,
+    default_on: bool,
+    label: &str,
+) -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCED.with_borrow(|forced| {
+        forced.iter().rev().find(|(name, _)| *name == var).map(|&(_, on)| on)
+    }) {
+        return on;
+    }
+    *cell.get_or_init(|| {
+        let val = std::env::var(var).ok();
+        let on = flag_on_with_default(val.as_deref(), default_on);
+        tracing::info!(on, default_on, "perf: {label} ({var})");
+        on
+    })
+}
 
 #[cfg(test)]
 thread_local! {
@@ -465,4 +497,65 @@ pub(crate) fn submit_post_offload() -> bool {
 pub(crate) fn submit_spare_prefill() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool_default_off(&ON, "LARP_SUBMIT_SPARE_PREFILL", "prefill one texture upload arena")
+}
+
+#[inline]
+pub(crate) fn rt_nvapi_native() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_if(&ON, RT_NVAPI_NATIVE, !crate::host::on_wine(), "native NVAPI op98 RT triangle-vertex fetch")
+}
+
+#[inline]
+pub(crate) fn rt_nvapi_elide_copies() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_if(&ON, RT_NVAPI_ELIDE_COPIES, !crate::host::on_wine(), "elide BLAS position copies under NVAPI op98")
+}
+
+/// Narrowed D3D12MA TLSF worst-case search (`d3d12ma/D3D12MemAlloc.cpp`,
+/// `LARP_TEXHEAP_FAST_SEARCH`, default on): skips empty and too-small free lists.
+#[inline]
+pub(crate) fn texheap_fast_search() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
+}
+
+/// Pooled power-of-two mip read buffers allocated outside the handles lock
+/// (`LARP_MIPS_READ_POOL`, default on).
+#[inline]
+pub(crate) fn mips_read_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MIPS_READ_POOL", "pooled mip read buffers")
+}
+
+/// Per-list deduplication cache for constant raw SRV views created during table
+/// building (`LARP_CONST_RAW_SRV_CACHE`, default on).
+#[inline]
+pub(crate) fn const_raw_srv_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_CONST_RAW_SRV_CACHE", "per-list constant raw SRV dedup cache")
+}
+
+/// Batched 32-slot seqlock descriptor record reads during table rebuilds
+/// (`LARP_DESC_BATCH_32`, default on).
+#[inline]
+pub(crate) fn desc_batch_32() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_DESC_BATCH_32", "batched 32-slot descriptor record reads")
+}
+
+/// Single-hash placed descriptor word resolution avoiding View clones and double
+/// shape hashing (`LARP_PLACED_WORDS_FAST`, default on).
+#[inline]
+pub(crate) fn placed_words_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_PLACED_WORDS_FAST", "single-hash placed descriptor words")
+}
+
+/// Bounded background completion reaper (`LARP_HOST_BOUNDED_REAP`, default on):
+/// offloads completed release-only COM drops off submit/present threads with
+/// bounded item & byte watermarks and synchronous emergency drain support.
+#[inline]
+pub(crate) fn host_bounded_reap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_HOST_BOUNDED_REAP", "bounded completion reaper")
 }

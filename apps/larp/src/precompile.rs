@@ -1706,3 +1706,27 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn resolve_pipelines_dir(cache_dir: &Path, settings: Option<&Path>) -> PathBuf {
+    if let Some(dir) = std::env::var_os("LARP_PIPELINE_CACHE_DIR")
+        .filter(|s| !s.to_string_lossy().trim().is_empty())
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(path) = settings
+        && let Ok(text) = std::fs::read_to_string(path)
+    {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some((k, v)) = trimmed.split_once('=')
+                && k.trim() == "pipeline_cache_dir"
+            {
+                let v = v.trim();
+                if !v.is_empty() && !v.eq_ignore_ascii_case("default") {
+                    return PathBuf::from(v);
+                }
+            }
+        }
+    }
+    cache_dir.join("pipelines")
+}

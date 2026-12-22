@@ -23,6 +23,8 @@
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
+mod insertq_thunk;
+
 use iced_x86::{Code, Decoder, DecoderError, DecoderOptions, OpKind, Register};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -498,6 +500,11 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+pub(crate) fn configure() {
+    insertq_thunk::configure();
+}
+
 /// Does the work of the instruction at `ctx.Rip` if it is one the console's
 /// processor has and this one may lack. Returns -1
 /// (`EXCEPTION_CONTINUE_EXECUTION`) when it did, `ctx` then holding the
@@ -521,7 +528,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), WINDOW) };
         decoded = classify(&bytes, rip);
     }
-    let Some(op) = decoded.op else { return 0 };
+    let Some(op) = decoded.op else {
+        return if insertq_thunk::resumes(rip) { -1 } else { 0 };
+    };
     let counting = patches_counting();
     let began = if counting { now_ticks() } else { 0 };
     let len = (decoded.next.wrapping_sub(rip) as usize).min(WINDOW);
@@ -656,6 +665,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64, code: &[u8]) -> bool {
             };
         }
         Op::Insertq { dst, src, field } => {
+            if let Field::Immediate { len, index } = field {
+                // SAFETY: `ctx.Rip`..`next` is the faulting `insertq` instruction just decoded.
+                unsafe { insertq_thunk::patch(ctx.Rip, next, dst, src, len, index) };
+            }
             // SAFETY: as above.
             let xmm = unsafe { &mut ctx.Anonymous.FltSave.XmmRegisters };
             let Some(&s) = xmm.get(src) else { return false };

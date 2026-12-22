@@ -50,6 +50,15 @@ extern "C" BOOL larp_d3d12ma_best_fit() {
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
 
+namespace D3D12MA {
+// D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
+extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+}
+
+extern "C" void larp_d3d12ma_set_narrow_search(BOOL enabled) {
+    D3D12MA::g_LarpTlsfNarrowSearch.store(enabled != 0, std::memory_order_relaxed);
+}
+
 struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
@@ -199,7 +208,7 @@ struct TextureRequirements {
     bool has_small;
 };
 
-static constexpr UINT32 REQUIREMENT_SLOTS = 128;
+static constexpr UINT32 REQUIREMENT_SLOTS = 512;
 static thread_local TextureRequirements requirements[REQUIREMENT_SLOTS] = {};
 
 static bool same_description(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) {

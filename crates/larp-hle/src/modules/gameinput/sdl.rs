@@ -27,6 +27,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -35,7 +36,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
+    A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadConnection, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, playstation,
 };
 
@@ -61,6 +62,26 @@ const SDL_INIT_GAMEPAD: u32 = 0x2000;
 const SDL_HINT_OVERRIDE: c_int = 2;
 const PLAYSTATION_HINTS: [&CStr; 2] =
     [c"SDL_JOYSTICK_HIDAPI_PS4", c"SDL_JOYSTICK_HIDAPI_PS5"];
+
+const SDL_GAMEPAD_TYPE_STEAM: c_int = 12;
+const STEAM_HINTS: [&CStr; 3] = [
+    c"SDL_JOYSTICK_HIDAPI_STEAM",
+    c"SDL_JOYSTICK_HIDAPI_STEAMDECK",
+    c"SDL_JOYSTICK_HIDAPI_STEAM_HORI",
+];
+// Right and left primary grip, followed by right and left secondary grip.
+const STEAM_GRIPS: [c_int; 4] = [16, 17, 18, 19];
+const TOUCHPAD_CLICK: c_int = 20;
+
+fn input_kind(vendor: u16, product: u16, gamepad_type: c_int) -> LastInput {
+    if vendor == 0x28de || gamepad_type == SDL_GAMEPAD_TYPE_STEAM {
+        LastInput::SteamPad
+    } else if playstation::Sony::of(vendor, product).is_some() {
+        LastInput::PlayStationPad
+    } else {
+        LastInput::Pad
+    }
+}
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
@@ -139,6 +160,10 @@ api! {
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
+    gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    num_touchpads: c"SDL_GetNumGamepadTouchpads" => unsafe extern "C" fn(Gamepad) -> c_int,
+    num_fingers: c"SDL_GetNumGamepadTouchpadFingers" => unsafe extern "C" fn(Gamepad, c_int) -> c_int,
+    touchpad_finger: c"SDL_GetGamepadTouchpadFinger" => unsafe extern "C" fn(Gamepad, c_int, c_int, *mut bool, *mut f32, *mut f32, *mut f32) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
@@ -216,15 +241,20 @@ unsafe fn text(s: *const c_char) -> String {
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    connection: PadConnection,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    kind: LastInput,
+    grips: u8,
+    touchpads: [super::touchpad::Fingers; 2],
 }
 
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
+    xinput_active: AtomicBool,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
@@ -234,15 +264,38 @@ struct Shared {
 pub(super) struct Sdl {
     shared: Arc<Shared>,
     packets: Packets,
+    sampled: [Option<Snapshot>; PADS],
+    xinput: host::Host,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
+        if slot == 0 {
+            let sampled = *lock(&self.shared.pads);
+            for (slot, (previous, next)) in self.sampled.into_iter().zip(sampled).enumerate() {
+                if previous.map(|pad| pad.connection) != next.map(|pad| pad.connection) {
+                    self.packets.gone(slot);
+                }
+            }
+            self.sampled = sampled;
+            let use_xinput = self.sampled.iter().all(Option::is_none);
+            self.shared.xinput_active.store(use_xinput, Ordering::Release);
+        }
+        let Some(pad) = self.sampled[slot] else {
             self.packets.gone(slot);
-            return None;
+            return if self.shared.xinput_active.load(Ordering::Relaxed) {
+                self.xinput.pad(slot)
+            } else {
+                None
+            };
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read_kind(slot, pad.changes, pad.down, &pad.state, pad.kind);
+        if pad.kind == LastInput::SteamPad
+            && super::mixed_input_enabled()
+            && (pad.grips != 0 || pad.touchpads.into_iter().flatten().any(|finger| finger.is_some()))
+        {
+            super::note_input(LastInput::SteamPad);
+        }
         Some(pad.state)
     }
 
@@ -250,10 +303,30 @@ impl Source for Sdl {
         host::keys()
     }
 
+    fn connection(&self, slot: usize) -> PadConnection {
+        self.sampled[slot].map_or(PadConnection::XInput, |pad| pad.connection)
+    }
+
+    fn fingers(&self, slot: usize) -> super::touchpad::Fingers {
+        self.sampled[slot].filter(|pad| pad.kind == LastInput::PlayStationPad)
+            .map_or([None; 2], |pad| pad.touchpads[0])
+    }
+
+    fn grips(&self, slot: usize) -> u8 {
+        self.sampled[slot].map_or(0, |pad| pad.grips)
+    }
+
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        let mut xinput = self.xinput.rumbler();
+        Box::new(move |slot, low, high| {
+            if shared.xinput_active.load(Ordering::Acquire) {
+                xinput(slot, low, high);
+            } else {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            }
+        })
     }
 }
 
@@ -262,6 +335,7 @@ impl Source for Sdl {
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
+        xinput_active: AtomicBool::new(false),
         rumble: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
@@ -278,6 +352,8 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             Ok(Box::new(Sdl {
                 shared,
                 packets: Packets::default(),
+                sampled: [None; PADS],
+                xinput: host::Host::xinput_only(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -299,6 +375,12 @@ fn sdl(native_playstation: bool) -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        for name in STEAM_HINTS {
+            (api.set_hint)(name.as_ptr(), c"1".as_ptr());
+        }
+        for name in PLAYSTATION_HINTS {
+            (api.set_hint)(name.as_ptr(), c"1".as_ptr());
         }
         if native_playstation {
             // SDL's HIDAPI opens its devices during discovery. Reserve these
@@ -331,8 +413,11 @@ fn sdl(native_playstation: bool) -> Result<(Api, String), String> {
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
+    connection: u64,
     gamepad: Gamepad,
     name: String,
+    kind: LastInput,
+    touch_counts: [c_int; 2],
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
@@ -343,18 +428,48 @@ struct Pad {
 struct Raw {
     buttons: u32,
     axes: [i16; AXES],
+    grips: u8,
+    touchpads: [super::touchpad::Fingers; 2],
 }
 
 impl Raw {
-    fn read(api: &Api, gamepad: Gamepad) -> Raw {
-        // SAFETY: an open gamepad and SDL's button and axis numbers.
+    fn read(api: &Api, gamepad: Gamepad, kind: LastInput, touch_counts: [c_int; 2]) -> Raw {
+        // SAFETY: the owning thread has an open gamepad. SDL reports each touchpad's own finger count.
         unsafe {
+            let mut buttons = BUTTONS.iter()
+                .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
+                .fold(0, |all, (_, bit)| all | bit);
+            if kind == LastInput::PlayStationPad && (api.get_gamepad_button)(gamepad, TOUCHPAD_CLICK) {
+                buttons |= VIEW;
+            }
+            let mut grips = 0;
+            if kind == LastInput::SteamPad {
+                for (index, button) in STEAM_GRIPS.into_iter().enumerate() {
+                    if (api.get_gamepad_button)(gamepad, button) {
+                        grips |= 1 << index;
+                    }
+                }
+            }
+            let touchpads = std::array::from_fn(|pad| {
+                std::array::from_fn(|finger| {
+                    if finger as c_int >= touch_counts[pad] {
+                        return None;
+                    }
+                    let (mut down, mut x, mut y) = (false, 0.0, 0.0);
+                    let read = (api.touchpad_finger)(
+                        gamepad, pad as c_int, finger as c_int, &mut down, &mut x, &mut y, std::ptr::null_mut()
+                    );
+                    (read && down && x.is_finite() && y.is_finite()).then_some(super::touchpad::Finger {
+                        id: finger as u8,
+                        at: [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)],
+                    })
+                })
+            });
             Raw {
-                buttons: BUTTONS
-                    .iter()
-                    .filter(|&&(button, _)| (api.get_gamepad_button)(gamepad, button))
-                    .fold(0, |all, (_, bit)| all | bit),
+                buttons,
                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
+                grips,
+                touchpads,
             }
         }
     }
@@ -399,7 +514,7 @@ fn sdl_owns_pad(native_playstation: bool, vendor: u16, product: u16) -> bool {
 
 /// Keeps native connections in their slots until they go. SDL and HID IDs
 /// belong to separate backends, so only slot occupancy is shared.
-fn assign_native_slots(
+pub(super) fn assign_native_slots(
     previous: [Option<u64>; PADS],
     sdl_slots: [bool; PADS],
     connected: &[(u64, PadState)],
@@ -475,6 +590,7 @@ struct Thread<'a> {
     /// Per slot, the changes of its state seen, a pad coming counting as
     /// one: it only rises, whichever pad is in the slot.
     changes: [u32; PADS],
+    next_connection: u64,
     refused: Refused,
     /// SDL refused a rumble (said once).
     rumble_refused: bool,
@@ -498,6 +614,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
         native_slots: [None; PADS],
         next_native_poll: native_playstation.then(Instant::now),
         changes: [0; PADS],
+        next_connection: 0,
         refused: Refused::default(),
         rumble_refused: false,
     };
@@ -526,15 +643,15 @@ impl Thread<'_> {
 
     /// Closes the pads that went, opens those that came.
     fn plug(&mut self) {
-        let Some(listed) = self.api.gamepads() else {
-            return;
-        };
+        let listed = self.api.gamepads();
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
             };
             // SAFETY: an open gamepad.
-            if listed.contains(&pad.id) && unsafe { (self.api.gamepad_connected)(pad.gamepad) } {
+            if listed.as_ref().is_none_or(|ids| ids.contains(&pad.id))
+                && unsafe { (self.api.gamepad_connected)(pad.gamepad) }
+            {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
@@ -544,6 +661,7 @@ impl Thread<'_> {
             lock(&self.shared.pads)[slot] = None;
             lock(&self.shared.rumble)[slot] = None;
         }
+        let Some(listed) = listed else { return };
         self.refused.forget_unlisted(&listed);
         let now = Instant::now();
         for id in listed {
@@ -551,9 +669,9 @@ impl Thread<'_> {
                 continue;
             }
             // SAFETY: an id SDL listed, on the thread that owns SDL.
-            if !sdl_owns_pad(self.next_native_poll.is_some(), unsafe { (self.api.vendor)(id) }, unsafe {
-                (self.api.product)(id)
-            }) {
+            let vendor = unsafe { (self.api.vendor)(id) };
+            let product = unsafe { (self.api.product)(id) };
+            if !sdl_owns_pad(self.next_native_poll.is_some(), vendor, product) {
                 self.refused.leave_to_native(id);
                 continue;
             }
@@ -579,19 +697,36 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
-            let raw = Raw::read(&self.api, gamepad);
+            // SAFETY: SDL owns the open gamepad on this thread.
+            let (kind, touch_counts) = unsafe {
+                let kind = input_kind(vendor, product, (self.api.gamepad_type)(gamepad));
+                let len = (self.api.num_touchpads)(gamepad);
+                let touch_counts = std::array::from_fn(|pad| {
+                    if (pad as c_int) < len { (self.api.num_fingers)(gamepad, pad as c_int) } else { 0 }
+                });
+                (kind, touch_counts)
+            };
+            let raw = Raw::read(&self.api, gamepad, kind, touch_counts);
+            self.next_connection += 1;
             self.pads[slot] = Some(Pad {
                 id,
+                connection: self.next_connection,
                 gamepad,
                 name,
+                kind,
+                touch_counts,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                connection: PadConnection::Sdl(self.next_connection),
                 down: raw.down(),
                 changes: self.changes[slot],
+                kind,
+                grips: raw.grips,
+                touchpads: raw.touchpads,
             });
         }
     }
@@ -614,19 +749,24 @@ impl Thread<'_> {
                 lock(&self.shared.rumble)[slot] = None;
                 snapshot[slot] = None;
             }
-            let Some(state) = connected.iter().find_map(|(pad, state)| (Some(*pad) == id).then_some(*state)) else {
+            let Some(id) = id else { continue };
+            let Some((_, state)) = connected.iter().find(|(pad, _)| *pad == id) else {
                 continue;
             };
-            if snapshot[slot].is_some_and(|old| old.state == state) {
+            if snapshot[slot].is_some_and(|old| old.state == *state) {
                 continue;
             }
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             snapshot[slot] = Some(Snapshot {
-                state,
+                state: *state,
+                connection: PadConnection::Hid(id),
                 down: u32::from(host::xinput_buttons(state.buttons))
                     | u32::from(state.left_trigger >= 0.5) << 16
                     | u32::from(state.right_trigger >= 0.5) << 17,
                 changes: self.changes[slot],
+                kind: LastInput::PlayStationPad,
+                grips: 0,
+                touchpads: [[None; 2]; 2],
             });
         }
         self.native_slots = assigned;
@@ -639,14 +779,18 @@ impl Thread<'_> {
             let Some(pad) = pad else {
                 continue;
             };
-            let raw = Raw::read(&self.api, pad.gamepad);
+            let raw = Raw::read(&self.api, pad.gamepad, pad.kind, pad.touch_counts);
             if raw != pad.raw {
                 pad.raw = raw;
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    connection: PadConnection::Sdl(pad.connection),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    kind: pad.kind,
+                    grips: raw.grips,
+                    touchpads: raw.touchpads,
                 });
             }
         }
@@ -716,6 +860,17 @@ impl Thread<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_valve_and_sdl_steam_devices_choose_steam_prompts() {
+        for product in [0x1102, 0x1142, 0x1106, 0x1205, 0x1303] {
+            assert_eq!(input_kind(0x28de, product, 0), LastInput::SteamPad);
+        }
+        assert_eq!(input_kind(0x0f0d, 0, 12), LastInput::SteamPad);
+        assert_eq!(input_kind(0x0f0d, 0, 11), LastInput::Pad);
+        assert_eq!(input_kind(0x054c, 0x0ce6, 0), LastInput::PlayStationPad);
+        assert_eq!(input_kind(0x045e, 0, 3), LastInput::Pad);
+    }
 
     #[test]
     fn sdl_leaves_supported_sony_pads_to_native_hid() {

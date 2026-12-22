@@ -651,6 +651,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
             slot_views: vec![],
             flat_tables: vec![],
             promo_cbvs: vec![promo],
+            static_views: Vec::new(),
             store_provenance: larp_shader::emit::StoreProvenance::unknown(),
         },
         used: vec![],
@@ -1057,6 +1058,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
             slot_views: vec![],
             flat_tables: vec![],
             promo_cbvs: vec![],
+            static_views: Vec::new(),
             store_provenance: larp_shader::emit::StoreProvenance::unknown(),
         },
         used: vec![],
@@ -1653,7 +1655,7 @@ fn split_execute_indirect_2688x1560_matches_across_all_w4_levers() {
                     state.table_slots[1][0].built.made = false;
                 }
                 let _ = take_indirect_split_dispatches();
-                let ok = state.execute_indirect(&list, (2 /* DISPATCH */, 12, 1), args_addr, None);
+                let ok = state.execute_indirect(&list, (2 /* DISPATCH */, 12, 1), (args_addr, args_addr), None);
                 assert!(ok, "State::execute_indirect failed (all_on={all_on}, step={step})");
                 assert!(!state.bind_cache[1].valid, "split execute_indirect must invalidate compute bind_cache");
                 let parts_run = take_indirect_split_dispatches();

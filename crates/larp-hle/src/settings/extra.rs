@@ -60,9 +60,11 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("steam", "Steam"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
+    Start { key: "mixed_input", store: Store::Menu, values: ON_OFF, first: Some("LARP_MIXED_INPUT") },
+    Start { key: "ds_touchpad_map", store: Store::Menu, values: ON_OFF, first: Some("LARP_DS_TOUCHPAD_MAP") },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
@@ -238,6 +240,18 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_WEATHER_FIX"),
     },
     Start {
+        key: "weather_mode",
+        store: Store::Menu,
+        values: &[("fix", "Fix"), ("varied", "Varied"), ("off", "Off")],
+        first: Some("LARP_WEATHER"),
+    },
+    Start {
+        key: "weather_variance",
+        store: Store::Menu,
+        values: &[("high", "High"), ("low", "Low"), ("medium", "Medium"), ("extreme", "Extreme")],
+        first: Some("LARP_WEATHER_VARIANCE"),
+    },
+    Start {
         key: "crash_dred",
         store: Store::Menu,
         values: OFF_ON,
@@ -248,6 +262,60 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: ON_OFF,
         first: Some("LARP_CRASH_MINIDUMP"),
+    },
+    Start {
+        key: "no_letterbox",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_NO_LETTERBOX"),
+    },
+    Start {
+        key: "aim_vignette",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_AIM_VIGNETTE"),
+    },
+    Start {
+        key: "fg_camera",
+        store: Store::Menu,
+        values: &[("projection", "Projection"), ("real", "Real CPU")],
+        first: Some("LARP_FG_CAMERA"),
+    },
+    Start {
+        key: "dlss_rr_mask",
+        store: Store::Menu,
+        values: &[("bias", "Bias"), ("responsivity", "Responsivity"), ("off", "Off")],
+        first: Some("LARP_DLSS_RR_MASK"),
+    },
+    Start {
+        key: "rr_sanitize_color",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_RR_SANITIZE_COLOR"),
+    },
+    Start {
+        key: "beer_rr",
+        store: Store::Menu,
+        values: &[("off", "Off"), ("arm", "Arm"), ("1", "On")],
+        first: Some("LARP_RR_RAW"),
+    },
+    Start {
+        key: "sun_rr",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_SUN_RR"),
+    },
+    Start {
+        key: "host_bounded_reap",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_HOST_BOUNDED_REAP"),
+    },
+    Start {
+        key: "ds_ps5_feel",
+        store: Store::Menu,
+        values: &[("auto", "Auto (Sony VID)"), ("on", "On"), ("off", "Off")],
+        first: Some("LARP_DS_PS5_FEEL"),
     },
 ];
 

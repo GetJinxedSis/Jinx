@@ -46,17 +46,34 @@ fn is_rig_game_key(key: &str) -> bool {
             | "desired_fps"
             | "upscaler"
             | "upscaler_mode"
-            | "dlss_preset" | "upscaler_sharpening"
+            | "dlss_preset"
+            | "upscaler_sharpening"
+            | "sharpen_mode"
             | "texture_bias"
             | "frame_generation"
             | "frame_generator"
             | "fg_backend"
+            | "fg_camera"
+            | "dlss_rr_mask"
+            | "rr_sanitize_color"
+            | "beer_rr"
+            | "sun_rr"
+            | "mixed_input"
+            | "ds_touchpad_map"
+            | "weather_mode"
+            | "weather_variance"
             | "rr_mode"
             | "rr_preset"
             | "reflex"
             | "vram_limit"
             | "nvapi_cvv"
             | "first_person"
+            | "first_person_fov"
+            | "no_letterbox"
+            | "vignette"
+            | "aim_vignette"
+            | "rain_fix"
+            | "ds_ps5_feel"
             | "hud_placement"
             | "hud_scale"
             | "exposure"
@@ -233,6 +250,9 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                     serde_json::Value::String(val_lc),
                 );
             }
+            "sharpen_mode" => {
+                runtime_patch.insert("sharpenMode".into(), serde_json::Value::String(val_lc));
+            }
             "texture_bias" => {
                 runtime_patch.insert("textureBias".into(), serde_json::Value::String(val_lc));
             }
@@ -267,8 +287,43 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "fg_backend" => {
                 fg_backend_seen = Some(val_lc);
             }
+            "fg_camera" => {
+                runtime_patch.insert("fgCamera".into(), serde_json::Value::String(val_lc));
+            }
             "fg_hudless" => {
                 runtime_patch.insert("fgHudless".into(), serde_json::Value::String(val_lc));
+            }
+            "dlss_rr_mask" => {
+                runtime_patch.insert("dlssRrMask".into(), serde_json::Value::String(val_lc));
+            }
+            "rr_sanitize_color" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("rrSanitizeColor".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "beer_rr" => {
+                runtime_patch.insert("beerRr".into(), serde_json::Value::String(val_lc));
+            }
+            "sun_rr" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("sunRr".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "mixed_input" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("mixedInput".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "ds_touchpad_map" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("dsTouchpadMap".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "weather_mode" => {
+                runtime_patch.insert("weatherMode".into(), serde_json::Value::String(val_lc));
+            }
+            "weather_variance" => {
+                runtime_patch.insert("weatherVariance".into(), serde_json::Value::String(val_lc));
             }
             "fg_target" => {
                 runtime_patch.insert("fgTarget".into(), serde_json::Value::String(val_lc));
@@ -318,6 +373,36 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "hdr_tonemap" => {
                 runtime_patch.insert("hdrTonemap".into(), serde_json::Value::String(val_lc));
             }
+            "hdr_brightness" => {
+                if let Ok(n) = val_lc.parse::<f64>() {
+                    if let Some(num) = serde_json::Number::from_f64(n.clamp(0.5, 2.0)) {
+                        runtime_patch.insert("hdrBrightness".into(), serde_json::Value::Number(num));
+                    }
+                }
+            }
+            "vignette" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("darkEdges".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "aim_vignette" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("aimVignette".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "rain_fix" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("rainFix".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "no_letterbox" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("noLetterbox".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "ds_ps5_feel" => {
+                runtime_patch.insert("dsPs5Feel".into(), serde_json::Value::String(val_lc));
+            }
             "vram_limit" => {
                 let stripped = val_lc.trim_end_matches('%').to_owned();
                 let mapped = if stripped == "default" {
@@ -336,6 +421,9 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                 if let Some(b) = parse_bool_str(&val_lc) {
                     runtime_patch.insert("firstPerson".into(), serde_json::Value::Bool(b));
                 }
+            }
+            "first_person_fov" => {
+                runtime_patch.insert("firstPersonFov".into(), serde_json::Value::String(val_lc));
             }
             _ => {
                 // 3. Any other non-rig, non-default visual cvar (from community .ini presets)

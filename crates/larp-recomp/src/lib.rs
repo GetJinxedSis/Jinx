@@ -48,6 +48,7 @@ pub mod lod;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod lookup;
 pub mod mem;
+pub mod occlusion;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
 pub mod ring;
@@ -105,6 +106,9 @@ pub struct Config {
     pub jobs: bool,
     /// Replace streaming slot cache & script GC handle release/flush (`stream_gc` module).
     pub stream_gc: bool,
+    /// Replace `CPreScanGraph` (#12) CPU software occlusion rasterizer & triangle binner
+    /// (`occlusion` module, AVX-512 with AVX2+FMA fallback; `LARP_OCCLUSION_AVX512=0` or `LARP_RECOMP=0` disables).
+    pub occlusion: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
@@ -126,6 +130,7 @@ impl Config {
             || self.core_rt
             || self.jobs
             || self.stream_gc
+            || self.occlusion
     }
 
     /// Parse configuration from environment-style values.
@@ -168,6 +173,7 @@ impl Config {
                         cfg.core_rt = true;
                         cfg.jobs = true;
                         cfg.stream_gc = true;
+                        cfg.occlusion = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -182,6 +188,7 @@ impl Config {
                         cfg.core_rt = true;
                         cfg.jobs = true;
                         cfg.stream_gc = true;
+                        cfg.occlusion = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -196,6 +203,7 @@ impl Config {
                         cfg.core_rt = false;
                         cfg.jobs = false;
                         cfg.stream_gc = false;
+                        cfg.occlusion = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -209,6 +217,7 @@ impl Config {
                     "core" | "core_rt" => cfg.core_rt = true,
                     "jobs" => cfg.jobs = true,
                     "stream" | "stream_gc" => cfg.stream_gc = true,
+                    "occlusion" | "occ" => cfg.occlusion = true,
                     _ => {}
                 }
             }
@@ -265,7 +274,7 @@ impl Config {
     pub fn from_env() -> Self {
         let get = |k: &str| std::env::var(k).ok();
         let master = get("LARP_RECOMP");
-        Self::parse(
+        let mut cfg = Self::parse(
             Some(master.as_deref().unwrap_or("1")),
             get("LARP_RECOMP_TABLES").as_deref(),
             get("LARP_RECOMP_RING").as_deref(),
@@ -280,7 +289,14 @@ impl Config {
             get("LARP_RECOMP_JOBS").as_deref(),
             get("LARP_RECOMP_STREAM").as_deref(),
             get("LARP_RECOMP_SKIP_SAME").as_deref(),
-        )
+        );
+        if let Some(v) = get("LARP_RECOMP_OCCLUSION").as_deref().and_then(parse_bool) {
+            cfg.occlusion = v;
+        }
+        if let Some(v) = get("LARP_OCCLUSION_AVX512").as_deref().and_then(parse_bool) {
+            cfg.occlusion = v;
+        }
+        cfg
     }
 }
 
@@ -337,6 +353,8 @@ pub struct Applied {
     pub jobs_replaced: usize,
     /// Streaming slot cache & script GC handle functions replaced (out of 3).
     pub stream_gc_replaced: usize,
+    /// `CPreScanGraph` software occlusion functions replaced (out of 4).
+    pub occlusion_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -856,6 +874,15 @@ pub unsafe fn apply_with_config(
             tracing::info!(replaced, "surgical recomp [stream_gc]: active");
         }
     }
+    if cfg.occlusion {
+        // SAFETY: delegated to caller.
+        let (replaced, isa) = unsafe { occlusion::apply(base, size, &mut pool) };
+        applied.occlusion_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [occlusion]: {replaced} of 4 CPreScanGraph software occlusion functions replaced in Rust ({isa})");
+            tracing::info!(replaced, isa, "surgical recomp [occlusion]: active (LARP_OCCLUSION_AVX512=0 disables)");
+        }
+    }
     applied
 }
 
@@ -868,109 +895,49 @@ mod tests {
         assert_eq!(
             Config::parse(None, None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
-                tables: false,
-                ring: false,
-                readback: 0,
-                sync: false,
-                render: false,
-                lookup: false,
-                alloc: false,
-                lod: false,
-                spatial: false,
-                core_rt: false,
-                jobs: false,
-                stream_gc: false,
-                skip_same: false,
+                tables: false, ring: false, readback: 0, sync: false, render: false, lookup: false,
+                alloc: false, lod: false, spatial: false, core_rt: false, jobs: false, stream_gc: false,
+                occlusion: false, skip_same: false,
             }
         );
         assert_eq!(
             Config::parse(Some("1"), None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
-                tables: false,
-                ring: false,
-                readback: 0,
-                sync: true,
-                render: false,
-                lookup: true,
-                alloc: true,
-                lod: true,
-                spatial: true,
-                core_rt: true,
-                jobs: true,
-                stream_gc: true,
-                skip_same: false,
+                tables: false, ring: false, readback: 0, sync: true, render: false, lookup: true,
+                alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
+                occlusion: true, skip_same: false,
             }
         );
         assert_eq!(
             Config::parse(Some("2"), None, None, None, None, None, None, None, None, None, None, None, None, None),
             Config {
-                tables: true,
-                ring: true,
-                readback: 2,
-                sync: true,
-                render: true,
-                lookup: true,
-                alloc: true,
-                lod: true,
-                spatial: true,
-                core_rt: true,
-                jobs: true,
-                stream_gc: true,
-                skip_same: false,
+                tables: true, ring: true, readback: 2, sync: true, render: true, lookup: true,
+                alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
+                occlusion: true, skip_same: false,
             }
         );
         assert_eq!(
             Config::parse(Some("tables,sync,alloc,spatial,core,jobs,stream"), None, None, None, None, None, None, None, None, None, None, None, None, Some("1")),
             Config {
-                tables: true,
-                ring: false,
-                readback: 0,
-                sync: true,
-                render: false,
-                lookup: false,
-                alloc: true,
-                lod: false,
-                spatial: true,
-                core_rt: true,
-                jobs: true,
-                stream_gc: true,
-                skip_same: true,
+                tables: true, ring: false, readback: 0, sync: true, render: false, lookup: false,
+                alloc: true, lod: false, spatial: true, core_rt: true, jobs: true, stream_gc: true,
+                occlusion: false, skip_same: true,
             }
         );
         assert_eq!(
             Config::parse(Some("1"), Some("0"), None, Some("2"), None, Some("0"), None, None, Some("0"), Some("0"), Some("0"), None, Some("0"), None),
             Config {
-                tables: false,
-                ring: false,
-                readback: 2,
-                sync: true,
-                render: false,
-                lookup: true,
-                alloc: true,
-                lod: false,
-                spatial: false,
-                core_rt: false,
-                jobs: true,
-                stream_gc: false,
-                skip_same: false,
+                tables: false, ring: false, readback: 2, sync: true, render: false, lookup: true,
+                alloc: true, lod: false, spatial: false, core_rt: false, jobs: true, stream_gc: false,
+                occlusion: true, skip_same: false,
             }
         );
         assert_eq!(
             Config::parse(Some("0"), None, None, Some("1"), None, None, Some("1"), None, Some("1"), Some("1"), Some("1"), Some("1"), Some("1"), None),
             Config {
-                tables: false,
-                ring: false,
-                readback: 1,
-                sync: false,
-                render: false,
-                lookup: true,
-                alloc: false,
-                lod: true,
-                spatial: true,
-                core_rt: true,
-                jobs: true,
-                stream_gc: true,
-                skip_same: false,
+                tables: false, ring: false, readback: 1, sync: false, render: false, lookup: true,
+                alloc: false, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
+                occlusion: false, skip_same: false,
             }
         );
     }

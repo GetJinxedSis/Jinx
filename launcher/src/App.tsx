@@ -2484,6 +2484,22 @@ export default function App() {
                         notify(String(e), "err");
                       }
                     }}
+                    onFixPagefile={async () => {
+                      try {
+                        const res = await invoke<string>("fix_pagefile");
+                        notify(res);
+                      } catch (e) {
+                        notify(String(e), "err");
+                      }
+                    }}
+                    onGrantLargePages={async () => {
+                      try {
+                        const res = await invoke<string>("grant_large_pages");
+                        notify(res);
+                      } catch (e) {
+                        notify(String(e), "err");
+                      }
+                    }}
                   />
                 ) : setSec === "dlls" ? (
                   <div className="noir-panel rounded-xl overflow-hidden">

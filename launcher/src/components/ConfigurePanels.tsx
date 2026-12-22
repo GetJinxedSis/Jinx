@@ -60,10 +60,24 @@ const RR_BLEND_OPTS: ChoiceOption[] = [
   { value: "0", label: "Bypass (Raw 1-Frame)" },
 ];
 
+const WEATHER_MODE_OPTS: ChoiceOption[] = [
+  { value: "fix", label: "Fix (Default)", tooltip: "Community seasonal weather-transition fix (LARP_WEATHER=fix)" },
+  { value: "varied", label: "Varied (Beer 0.13)", tooltip: "Dynamic varied weather cycles independent of story chapter (LARP_WEATHER=varied)" },
+  { value: "off", label: "Off (Stock)", tooltip: "Uses the game's unmodified chapter-locked weather (LARP_WEATHER=off)" },
+];
+
+const WEATHER_VARIANCE_OPTS: ChoiceOption[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High (Default)" },
+  { value: "extreme", label: "Extreme" },
+];
+
 const PROMPTS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto" },
+  { value: "auto", label: "Auto (Live)" },
   { value: "xbox", label: "Xbox" },
   { value: "playstation", label: "PS5" },
+  { value: "steam", label: "Steam" },
   { value: "keys", label: "KB/M" },
 ];
 
@@ -105,9 +119,26 @@ const COMPILE_THREADS_OPTS: ChoiceOption[] = [
 ];
 
 const CPU_CORES_OPTS: ChoiceOption[] = [
-  { value: "fast", label: "Fast (Hybrid / Default)" },
+  { value: "fast", label: "Fast (Auto Hybrid)", tooltip: "Auto-selects free on 2-tier Intel hybrid CPUs (P+E cores) and fast P-core placement elsewhere" },
+  { value: "tiers", label: "Tiers (Explicit P/E)", tooltip: "Explicit 2-tier P-core / E-core affinity scheduling (LARP_CORES=tiers)" },
   { value: "free", label: "Free (OS)" },
   { value: "title", label: "Title" },
+];
+
+const FP_FOV_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (Game)" },
+  { value: "70", label: "70?" },
+  { value: "80", label: "80?" },
+  { value: "90", label: "90?" },
+  { value: "100", label: "100?" },
+  { value: "110", label: "110?" },
+  { value: "120", label: "120?" },
+];
+
+const DS_PS5_FEEL_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto (Sony VID)", tooltip: "Activates PS5 haptics/triggers only for Sony VID 0x054C pads ? preserves Xbox controller rumble" },
+  { value: "on", label: "Force On" },
+  { value: "off", label: "Off" },
 ];
 
 const PIPE_WAIT_OPTS: ChoiceOption[] = [
@@ -275,13 +306,48 @@ export function ConsoleRtPanel({
           />
         )}
 
-        {show("weatherFix", "Weather Fix", "atmosphere rain clouds") && (
+        {show("weatherMode", "Weather Mode", "weather fix varied beer atmosphere clouds") && (
+          <SettingRow
+            label="Weather System (LARP_WEATHER)"
+            description="Choose seasonal transition fixes, Beer 0.13 varied dynamic weather, or stock chapter-locked weather."
+            isModified={diff("weatherMode") || diff("weatherFix")}
+            defaultLabel={base.weatherMode}
+            onReset={() => updateSettings({ weatherMode: base.weatherMode, weatherFix: base.weatherFix })}
+          >
+            <ChoicePills
+              value={s.weatherMode || (s.weatherFix ? "fix" : "off")}
+              defaultValue={base.weatherMode}
+              options={WEATHER_MODE_OPTS}
+              onChange={(v) => updateSettings({ weatherMode: v, weatherFix: v !== "off" })}
+            />
+          </SettingRow>
+        )}
+
+        {(s.weatherMode === "varied") && show("weatherVariance", "Weather Variance", "storms rain frequency") && (
+          <SettingRow
+            label="Varied Weather Variance (LARP_WEATHER_VARIANCE)"
+            description="Controls how often varied weather shifts between fair spells, rain, and storms."
+            isModified={diff("weatherVariance")}
+            defaultLabel={base.weatherVariance}
+            onReset={() => updateSettings({ weatherVariance: base.weatherVariance })}
+          >
+            <ChoicePills
+              value={s.weatherVariance}
+              defaultValue={base.weatherVariance}
+              options={WEATHER_VARIANCE_OPTS}
+              onChange={(v) => updateSettings({ weatherVariance: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("rainFix", "Free-Roam Rain Fix", "precipitation rain storm") && (
           <ToggleSettingRow
-            label="Weather & Atmosphere Fix"
-            description="Volumetric weather and rain shader translation fixes."
-            checked={s.weatherFix}
-            defaultValue={base.weatherFix}
-            onChange={(v) => updateSettings({ weatherFix: v })}
+            label="Free-Roam Rain Fix"
+            description="Restores missing free-roam rain precipitation on build 1.0.2.1 (LARP_RAIN_FIX)."
+            f10Live
+            checked={s.rainFix}
+            defaultValue={base.rainFix}
+            onChange={(v) => updateSettings({ rainFix: v })}
           />
         )}
 
@@ -298,10 +364,21 @@ export function ConsoleRtPanel({
         {show("darkEdges", "Screen Vignette", "dark edges corners") && (
           <ToggleSettingRow
             label="Screen Vignette (Dark Edges)"
-            description="Disable to remove darkened screen borders in SDR and HDR."
+            description="Disable to remove darkened screen borders live in both SDR and HDR."
+            f10Live
             checked={s.darkEdges}
             defaultValue={base.darkEdges}
             onChange={(v) => updateSettings({ darkEdges: v })}
+          />
+        )}
+
+        {show("aimVignette", "Aim / ADS Vignette", "scope zoom dark edges") && (
+          <ToggleSettingRow
+            label="Aim / ADS Vignette"
+            description="Controls the separate darkening vignette when aiming down sights (LARP_AIM_VIGNETTE)."
+            checked={s.aimVignette}
+            defaultValue={base.aimVignette}
+            onChange={(v) => updateSettings({ aimVignette: v })}
           />
         )}
       </SectionCard>
@@ -384,6 +461,24 @@ export function StartupPanel({
             defaultValue={base.firstPerson}
             onChange={(v) => updateSettings({ firstPerson: v })}
           />
+        )}
+
+        {show("firstPersonFov", "First-Person FOV", "field of view 90 100 110") && (
+          <SettingRow
+            label="First-Person Base FOV (16:9)"
+            description="Horizontal base field of view in first-person mode (zoom scales proportionally)."
+            f10Live
+            isModified={diff("firstPersonFov")}
+            defaultLabel={base.firstPersonFov}
+            onReset={() => updateSettings({ firstPersonFov: base.firstPersonFov })}
+          >
+            <ChoicePills
+              value={s.firstPersonFov}
+              defaultValue={base.firstPersonFov}
+              options={FP_FOV_OPTS}
+              onChange={(v) => updateSettings({ firstPersonFov: v })}
+            />
+          </SettingRow>
         )}
       </SectionCard>
 
@@ -478,6 +573,16 @@ export function InputAudioPanel({
             checked={s.darnerMouse}
             defaultValue={base.darnerMouse}
             onChange={(v) => updateSettings({ darnerMouse: v })}
+          />
+        )}
+
+        {show("mixedInput", "Mixed-Input Prompt Switching", "live prompts gamepad keyboard mouse switch") && (
+          <ToggleSettingRow
+            label="Dynamic Mixed-Input Switching (LARP_MIXED_INPUT)"
+            description="Automatically switches live button prompts and input priority between KB+M, Xbox, PlayStation, and Steam controllers."
+            checked={s.mixedInput}
+            defaultValue={base.mixedInput}
+            onChange={(v) => updateSettings({ mixedInput: v })}
           />
         )}
 
@@ -586,6 +691,33 @@ export function InputAudioPanel({
             />
           </SettingRow>
         )}
+
+        {show("dsTouchpadMap", "DualSense Touchpad Map", "touchpad pan pinch zoom map") && (
+          <ToggleSettingRow
+            label="DualSense Touchpad Map Pan & Pinch (LARP_DS_TOUCHPAD_MAP)"
+            description="Single-finger pan and two-finger pinch zoom on the world map using the DualSense/DS4 touchpad."
+            checked={s.dsTouchpadMap}
+            defaultValue={base.dsTouchpadMap}
+            onChange={(v) => updateSettings({ dsTouchpadMap: v })}
+          />
+        )}
+
+        {show("dsPs5Feel", "DualSense PS5 Feel Gate", "xbox rumble sony vid") && (
+          <SettingRow
+            label="PS5 DualSense Feel Mode"
+            description="Auto gates PS5 haptics/triggers to Sony VID 0x054C pads so Xbox controller rumble stays intact."
+            isModified={diff("dsPs5Feel")}
+            defaultLabel={base.dsPs5Feel}
+            onReset={() => updateSettings({ dsPs5Feel: base.dsPs5Feel })}
+          >
+            <ChoicePills
+              value={s.dsPs5Feel}
+              defaultValue={base.dsPs5Feel}
+              options={DS_PS5_FEEL_OPTS}
+              onChange={(v) => updateSettings({ dsPs5Feel: v })}
+            />
+          </SettingRow>
+        )}
       </SectionCard>
 
       <SectionCard
@@ -680,12 +812,41 @@ const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
     ],
   },
   {
+    title: "v0.8.1 Engine, RT & CPU Hot Paths",
+    subtitle: "Default ON ? NVAPI RT VRAM savings, AVX2 occlusion, Intel SSE4a & descriptor/heap speedups",
+    flags: [
+      { key: "LARP_RT_NVAPI_NATIVE", desc: "Native NVAPI op98 RT triangle-vertex fetch (NVIDIA)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_RT_NVAPI_ELIDE_COPIES", desc: "Elide BLAS positions pool copies under NVAPI op98 (-42% RT VRAM)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_RECOMP_OCCLUSION", desc: "AVX2+FMA / AVX-512 CPreScanGraph software occlusion", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
+      { key: "LARP_PATCH_INSERTQ", desc: "Patch faulting console SSE4a insertq with SSE2 thunk on Intel CPUs", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_TEXHEAP_FAST_SEARCH", desc: "Narrow D3D12MA TLSF worst-case free-list search on fragmented pools", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_MIPS_READ_POOL", desc: "Pool mip streaming read buffers outside the handles lock", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_CONST_RAW_SRV_CACHE", desc: "Per-list deduplication cache for constant raw SRV descriptors", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_DESC_BATCH_32", desc: "Batched 32-slot seqlock descriptor record reads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_PLACED_WORDS_FAST", desc: "Single-hash zero-clone placed descriptor word resolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_COMMIT_GIVE_BACK", desc: "Emergency synchronous VRAM reclaim + single retry on E_OUTOFMEMORY", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_D16_BIAS", desc: "Scale 16-bit depth bias (D16_S8 -> D24) to fix headlight shadow ripples", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_WATER_DISTURBER_ORDER", desc: "Per-frame water disturber foam/ripple ordering fix (#217)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_CUBE_ARRAYS", desc: "Cube-array sampling fix for distant lamps past ~80 m (#248)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_RT_DROP_UNBUILT", desc: "Drop RT dispatches naming an unbuilt TLAS (auto ON on AMD/Intel, OFF on NVIDIA)", defaultLabel: "Auto", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_HOST_BOUNDED_REAP", desc: "Bounded background COM completion reaper off submit/present threads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_WAVEC_OPT", desc: "Wave C Bucket D shader IR optimizer passes (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_FAST_FP", desc: "Fast-math float flags in shader codegen (full on NVIDIA, off on AMD)", defaultLabel: "Auto (NV full)", options: [{ value: "full", label: "full" }, { value: "safe", label: "safe" }, { value: "off", label: "off" }] },
+      { key: "LARP_FLM3_FAST", desc: "Depth-3 finite-taint legacy-mul pruning in shaders (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_WAVE_FAST_SKIP", desc: "Dynamic waveAnyTrue fast-skip branches in shaders (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_F1_FAST_SCAN", desc: "Fast shader constant/resource pre-scan", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_RR_RAW_TITLE", desc: "Beer RR title hook mode when LARP_RR_RAW is armed/on", defaultLabel: "beer", options: [{ value: "beer", label: "beer" }, { value: "hooks", label: "hooks" }, { value: "full", label: "full" }] },
+    ],
+  },
+  {
     title: "Audio DSP & Subrender Scheduler",
     subtitle: "Default ON — async SIMD audio & wake optimizations",
     flags: [
       { key: "LARP_DSP_AHEAD", desc: "Async convolution reverb helper thread", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_CONV_SIMD", desc: "8-wide SIMD audio convolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
       { key: "LARP_AUDIO_HELPER", desc: "Run audio helper threads as Pro Audio MMCSS", defaultLabel: "fast", options: [{ value: "fast", label: "fast" }, { value: "0", label: "off" }] },
+      { key: "LARP_DSP_SILENCE_SKIP", desc: "Skip silent convolution reverb partitions", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
+      { key: "LARP_AUDIO_MIXER_DEMOTE", desc: "Keep audio mixer priority below render threads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_SUBRENDER_UNLOCK_WAKE", desc: "Fire subrender worker wakes after mutex unlock", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
     ],
   },

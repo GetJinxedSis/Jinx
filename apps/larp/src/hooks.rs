@@ -2218,6 +2218,10 @@ extern "system" fn upscaler_mode_picked() -> u32 {
     let caps = unsafe { (UPSCALER_CAPS.load(Ordering::Relaxed) as *const u8).read_volatile() };
     let answered = map_upscaler_mode(picked, caps, larp_hle::dlss::answers());
     larp_hle::dlss::mode_picked(picked, answered);
+    if !larp_hle::rrtitle::route_picked(answered) {
+        tracing::error!(answered, "Beer RR raw lost the FidelityFX route and requires a restart");
+        std::process::exit(1);
+    }
     answered
 }
 
@@ -2774,18 +2778,21 @@ pub fn settings(blake3_hex: &str, base: usize) {
 }
 
 /// Installs always-on Q3 RT guards, Experimental RT (Q2+/Q3), and live RT Ultra denoiser preset.
-pub fn rt_ultra(blake3_hex: &str, base: usize) {
+pub fn rt_ultra(blake3_hex: &str, base: usize) -> anyhow::Result<()> {
     if larp_game::hooks::hooks(blake3_hex)
         .and_then(|h| h.lod_scale.as_ref())
         .is_none()
     {
         tracing::warn!("RT Ultra: skipped (not the retail build)");
-        return;
+        larp_hle::rrtitle::refuse_at_boot("not_retail_build");
+        return Ok(());
     }
-    larp_hle::rtultra::install(base);
+    let reset_hooked = larp_hle::rtultra::install(base);
+    larp_hle::rrtitle::arm_at_boot(base, reset_hooked).map_err(anyhow::Error::msg)?;
     if larp_hle::settings::live() {
-        return;
+        return Ok(());
     }
+    larp_hle::rrtitle::probe_unavailable("no_frame_hook");
     let started = std::thread::Builder::new()
         .name("larp-rt-ultra".to_owned())
         .spawn(|| loop {
@@ -2795,6 +2802,7 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) {
     if let Err(error) = started {
         tracing::warn!("RT Ultra: fallback thread did not start: {error}");
     }
+    Ok(())
 }
 
 /// Registers the title's world LOD scale global (`larpcity #1937`) so `lod_scale` sticks across
@@ -2902,7 +2910,11 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: mapped idle title image; selector hook just succeeded.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -2931,6 +2943,73 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
         Err(e) => tracing::warn!(
             "hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short",
             l.rva
+        ),
+    }
+}
+
+fn aim_vignette_enabled(aim_value: Option<&str>, vignette_value: Option<&str>) -> bool {
+    let is_off = |v: &str| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no");
+    if let Some(v) = aim_value.map(str::trim).filter(|v| !v.is_empty()) {
+        return !is_off(v);
+    }
+    if let Some(v) = vignette_value.map(str::trim).filter(|v| !v.is_empty()) {
+        return !is_off(v);
+    }
+    true
+}
+
+fn apply_aim_vignette_patches<FRead, FPatch>(
+    p: &larp_game::hooks::AimVignette,
+    base: usize,
+    mut read_guard: FRead,
+    mut patch_bytes: FPatch,
+) -> Result<[usize; 2], String>
+where
+    FRead: FnMut(usize, usize) -> Vec<u8>,
+    FPatch: FnMut(usize, &[u8], &[u8]) -> Result<(), String>,
+{
+    for (rva, bytes) in p.guards {
+        let found = read_guard(base + rva, bytes.len());
+        if found.as_slice() != bytes {
+            return Err(format!("title+{rva:#x} is {found:02x?}, expected {bytes:02x?}"));
+        }
+    }
+    let [aim, fast] = p.jumps();
+    let [(_, a), (_, f)] = p.guards;
+    let jne = |g: &[u8]| [g[g.len() - 2], g[g.len() - 1]];
+    let jmp = |g: &[u8]| [0xEB, g[g.len() - 1]];
+    patch_bytes(base + aim, &jne(a), &jmp(a))?;
+    if let Err(err) = patch_bytes(base + fast, &jne(f), &jmp(f)) {
+        let _ = patch_bytes(base + aim, &jmp(a), &jne(a));
+        return Err(err);
+    }
+    Ok([aim, fast])
+}
+
+/// Removes the aiming/high-speed spotmeter edge vignette when `LARP_AIM_VIGNETTE=0`
+/// (or `LARP_VIGNETTE=0` unless `LARP_AIM_VIGNETTE=1`). Startup-only; call before title runs.
+pub fn aim_vignette(blake3_hex: &str, base: usize) {
+    let aim_env = std::env::var("LARP_AIM_VIGNETTE").ok();
+    let vig_env = std::env::var("LARP_VIGNETTE").ok();
+    if aim_vignette_enabled(aim_env.as_deref(), vig_env.as_deref()) {
+        return;
+    }
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.aim_vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (aim and speed vignette): disabled setting does nothing");
+        return;
+    };
+    let done = apply_aim_vignette_patches(
+        p,
+        base,
+        |addr, len| unsafe { std::slice::from_raw_parts(addr as *const u8, len) }.to_vec(),
+        |addr, old, new| unsafe { larp_loader::patch(addr, old, new) }.map_err(|e| e.to_string()),
+    );
+    match done {
+        Ok([aim, fast]) => tracing::info!(
+            "hook: aim and speed vignette left out: jne -> jmp at title+{aim:#x} and title+{fast:#x}"
+        ),
+        Err(err) => tracing::warn!(
+            "hook: aim and speed vignette not patched ({err}); leaving spotmeter vignette untouched"
         ),
     }
 }

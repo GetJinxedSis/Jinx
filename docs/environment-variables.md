@@ -11,6 +11,7 @@
 | `jinx.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `jinx.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `jinx.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
+| `jinx.exe shader-cert <subcommand>` | Produces or inspects `VICCERT2` incremental shader translation certificates. |
 | `jinx.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
 ---
@@ -29,7 +30,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_WHEEL_SCROLL_INVERT` | `0`, `1` | `0` | Inverts scroll-wheel weapon/radio cycling direction. |
 | `LARP_VEHICLE_AUTO_CENTER` | `1`/`on`, `auto`, `0`/`off` | `1` (on) | `0` keeps the vehicle camera where you left it (no auto-center); `auto` holds it free for 1.5 s after mouse motion, then auto-centers smoothly (build 1.0.2.1). Also `vehicle_auto_center` in `controls.ini`. |
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
-| `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
+| `LARP_PROMPTS` | `auto`, `xbox`, `playstation`, `steam`, `keys` | `auto` | Live in-game button prompt style. `auto` switches dynamically with a 400 ms debounce across KB+M, Xbox, PlayStation, and Steam controllers when `LARP_MIXED_INPUT` is enabled; setting a named style pins it. |
+| `LARP_MIXED_INPUT` | `0`/`off`, `1`/`on` | `1` (except `LARP_CONTROLS=pad`) | Enables automatic live switching of button prompts and input priority between KB+M and gamepads (`#66`). |
+| `LARP_DS_TOUCHPAD_MAP` | `0`/`off`, `1`/`on` | `1` (on) | Enables single-finger pan and two-finger pinch zoom on the world map using the DualSense/DS4 touchpad. |
+| `LARP_DS_PS5_FEEL` | `auto`, `on`, `off` | `auto` | Gates PS5 haptics/adaptive triggers to Sony VID `0x054C` controllers in `auto` mode so Xbox controller rumble stays intact. |
 | `LARP_DS_TRIGGERS` | `0`/`off`, `1`/`on`, `2`, `3` | auto (active while a PS pad is connected, including late-connected pads) | `1` forces the title's native PS5 adaptive triggers (`ps5_trigger`), dynamic light bar, R2 vehicle throttle notch, and PS5 rumble curve (build 1.0.2.1); `0` disables all hooks; `2` fixed strong test; `3` PS5 preset demo. Triggers are automatically released (`0x05`) and motors stopped on exit. |
 | `LARP_DS_TRIGGER_RUMBLE` | `wall` | dynamic vibration (`0x26`) | Scalar trigger rumble fallback style: default uses dynamic 28–80 Hz vibration (`0x26`); set `wall` for rigid feedback (`0x21`). |
 | `LARP_DS_LIGHTBAR` | `#RRGGBB`, `off`, `red`, `amber`, `magenta`, `white` | dynamic (title-controlled) | Overrides the DualSense LED lightbar with a fixed color (or `off` to disable the LED); leave unset to follow the title's live PS5 light bar (police lights, character colors). |
@@ -182,3 +186,29 @@ The switches below control Jinx's ported CPU render-layer remake, native descrip
 | `LARP_SL_TAG_DROP_GRACE` | `0..=8` | `0` | Consecutive untagged frames to hold `DLSSG_ON` before switching `DLSSG_OFF`. Default `0` switches `DLSSG_OFF` immediately (`~0.1 ms` with retained resources) on cutscene/video/menu transitions to prevent missing-tag errors and skipped presents. Zero effect when Frame Generation is off. |
 | `LARP_DEFER_RO_BARRIER` | `1`/`on`/`true`/`yes` to enable | `0` (off) | Experimental opt-in deferral of read-only texture barriers on lazy-deferred textures (`resource.rs`). Keep off for maximum cutscene/mission stability. |
 | `LARP_VRAM_AUDIT` | `1` to enable | `0` (off) | Emits detailed per-pool `vram_audit` breakdowns (geometry pieces, RT sparse/slabs, deferred textures, live heap free bytes, depth twins, descriptor heaps) every 30 s. **Diagnostic only:** adds periodic `~350–400 ms` lock walks; leave unset for normal gameplay. |
+| `LARP_RR_RAW` | `off`, `arm`, `1` | `off` | Beer RR raw reflection chain (`rrraw/`, `rrtitle.rs`) feeding raw reflection rays and surface guides directly into DLSS Ray Reconstruction. Holds Reflection Quality at Ultra when armed. |
+| `LARP_RR_RAW_TITLE` | `beer`, `hooks`, `full` | `beer` | Selects the retail title hook strategy when `LARP_RR_RAW` is armed/enabled. |
+| `LARP_SUN_RR` | `0`/`off`, `1`/`on` | `1` (on) | Coordinates per-frame sun-shadow denoising with DLSS Ray Reconstruction (`rr_sun.rs`). |
+| `LARP_DLSS_RR_MASK` | `bias`, `responsivity`, `off` | `bias` | Controls the continuous reactive + spatial-contrast firefly mask bound to DLSS Ray Reconstruction. |
+| `LARP_RR_SANITIZE_COLOR` | `0`/`off`, `1`/`on` | `1` (on) | Sanitizes NaN/Inf/negative HDR pixels before DLSS-RR evaluation to prevent temporal artifacts. |
+| `LARP_WEATHER` | `fix`, `varied`, `off` | `fix` | Selects the weather system: `fix` (seasonal transition fixes), `varied` (Beer 0.13.0 varied weather engine), or `off` (stock chapter-locked weather). |
+| `LARP_WEATHER_VARIANCE` | `low`, `medium`, `high`, `extreme` | `high` | Controls how frequently `LARP_WEATHER=varied` shifts between fair spells, rain, and storms. |
+| `LARP_RAIN_FIX` | `0`/`off`, `1`/`on` | `1` (on) | Restores missing free-roam rain precipitation on build `1.0.2.1`. |
+| `LARP_NO_LETTERBOX` | `0`/`off`, `1`/`on` | `0` (off) | Removes cinematic black letterbox bars during cutscenes (`#65`). |
+| `LARP_FP_FOV` | `60..120` | unset (title default) | Overrides first-person camera field of view in degrees on build `1.0.2.1`. |
+| `LARP_AIM_VIGNETTE` | `0`/`off`, `1`/`on` | `1` (on) | Toggles aim/ADS screen-edge vignette (`0` disables). |
+| `LARP_HOST_BOUNDED_REAP` | `0`/`off`, `1`/`on` | `1` (on) | Runs the bounded background COM completion reaper (`host/completion_reaper.rs`) off submit/present threads. |
+| `LARP_RT_NVAPI_NATIVE` | `0`/`off`, `1`/`on` | `1` (NVIDIA) | Uses native NVAPI op98 ray-tracing triangle-vertex fetch on NVIDIA GPUs. |
+| `LARP_RT_NVAPI_ELIDE_COPIES` | `0`/`off`, `1`/`on` | `1` (NVIDIA) | Elides BLAS positions-pool copies under NVAPI op98 (`-42%` RT pool VRAM). |
+| `LARP_RT_DROP_UNBUILT` | `0`/`off`, `1`/`on` | auto (AMD/Intel ON, NVIDIA OFF) | Drops RT dispatches referencing an unbuilt TLAS to avoid device removal. |
+| `LARP_COMMIT_GIVE_BACK` | `0`/`off`, `1`/`on` | `1` (on) | Enables emergency synchronous VRAM reclaim + single retry on `E_OUTOFMEMORY`. |
+| `LARP_D16_BIAS` | `0`/`off`, `1`/`on` | `1` (on) | Scales 16-bit depth bias (`D16_S8` hosted as `D24`) to eliminate headlight shadow ripples. |
+| `LARP_WATER_DISTURBER_ORDER` | `0`/`off`, `1`/`on` | `1` (on) | Fixes per-frame water disturber foam/ripple ordering (`#217`). |
+| `LARP_CUBE_ARRAYS` | `0`/`off`, `1`/`on` | `1` (on) | Fixes distant `TextureCubeArray` point/capsule lamp lighting past ~80 m (`#248`). |
+| `LARP_RECOMP_OCCLUSION` | `0`/`off`, `1`/`on`, `check` | `1` (on) | Enables AVX2+FMA / AVX-512 recompiled `CPreScanGraph` software occlusion culling. |
+| `LARP_PATCH_INSERTQ` | `0`/`off`, `1`/`on` | `1` (on) | Patches faulting console SSE4a `insertq` instructions with an SSE2 thunk on Intel CPUs. |
+| `LARP_WAVEC_OPT` | `0`/`off`, `1`/`on` | `1` (NVIDIA/non-AMD), `0` (AMD) | Master switch for Bucket D shader IR optimizer passes. |
+| `LARP_FAST_FP` | `full`, `safe`, `off` | `full` (NVIDIA/non-AMD), `off` (AMD) | Controls fast-math float flags in DXIL codegen while preserving unfused `v_mac`/`v_mad`. |
+| `LARP_FLM3_FAST` | `0`/`off`, `1`/`on` | `1` (NVIDIA/non-AMD), `0` (AMD) | Enables depth-3 finite-taint legacy-mul pruning in shader translation. |
+| `LARP_WAVE_FAST_SKIP` | `0`/`off`, `1`/`on` | `1` (NVIDIA/non-AMD), `0` (AMD) | Enables dynamic `waveAnyTrue` fast-skip branches in shader translation. |
+| `LARP_F1_FAST_SCAN` | `0`/`off`, `1`/`on` | `1` (on) | Enables fast shader constant/resource pre-scan behind wave meetings. |

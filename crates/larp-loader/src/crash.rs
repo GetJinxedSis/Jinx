@@ -132,6 +132,7 @@ pub fn report_crashes() {
         larp_core::logging::flush(std::time::Duration::from_secs(2));
         EXCEPTION_CONTINUE_SEARCH
     }
+    crate::console_insn::configure();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -400,6 +401,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
+        // SAFETY: as above.
+        unsafe { crate::fixup_miss::report(&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         // SAFETY: as above.
@@ -743,7 +746,11 @@ const WORDS_NEAR: usize = 16;
 /// Whether `len` bytes at `address` are committed memory that reads do not
 /// fault on (no guard page, some access), by the address space's
 /// bookkeeping: nothing at `address` is read.
-fn readable(address: usize, len: usize) -> bool {
+pub(crate) fn default_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|off| v.trim().eq_ignore_ascii_case(off)))
+}
+
+pub(crate) fn readable(address: usize, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };

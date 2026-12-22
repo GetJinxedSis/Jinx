@@ -328,10 +328,13 @@ fn adaptive_pc_heaps(dedicated: u64) -> bool {
 fn take(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let retry_pc = !kind.on_card() && adaptive_pc_heaps(dedicated());
     take_with(&POOLS, kind, heap_size, len, retry_pc, Instant::now, |desc| {
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: the heap description and output are live across the call.
-        unsafe { device.CreateHeap(desc, &mut heap) }.ok()?;
-        let heap = heap?;
+        let heap = crate::cardmem::commit::retry_d3d12_oom("placed buffer heap", heap_size, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: the heap description and output are live across the call.
+            unsafe { device.CreateHeap(desc, &mut heap) }?;
+            heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+        })
+        .ok()?;
         CREATED[kind as usize].fetch_add(1, Ordering::Relaxed);
         crate::made::at("heap of placed buffers", heap_size);
         crate::hostmem::heap_of_pieces(kind.place(), heap_size);

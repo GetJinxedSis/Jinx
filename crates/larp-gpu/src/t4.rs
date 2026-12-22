@@ -177,6 +177,7 @@ pub(crate) struct Build<'a> {
     pub(crate) scratch_bytes: u64,
     pub(crate) result_bytes: u64,
     pub(crate) snapshot: Option<&'a Snapshot>,
+    pub(crate) nvapi_triangles: bool,
 }
 
 struct Recording {
@@ -218,7 +219,13 @@ impl Recording {
                 {
                     crate::barriers::t4_order_builds(&self.list);
                 }
-                self.list.BuildRaytracingAccelerationStructure(&desc, None);
+                if build.nvapi_triangles {
+                    if !crate::nvapi::build_blas_ex(&self.list, &desc, None) {
+                        return Err(windows::Win32::Foundation::E_FAIL.into());
+                    }
+                } else {
+                    self.list.BuildRaytracingAccelerationStructure(&desc, None);
+                }
             }
             crate::barriers::t4_order_builds(&self.list);
             self.list.ResourceBarrier(&[crate::host::transition(scratch, uav, common)]);
@@ -455,8 +462,8 @@ mod tests {
             ..Default::default()
         });
         let packet = Packet::record(host, &[
-            Build { desc: &blas, scratch_bytes: blas_sizes.ScratchDataSizeInBytes, result_bytes: blas_sizes.ResultDataMaxSizeInBytes, snapshot: None },
-            Build { desc: &tlas, scratch_bytes: tlas_sizes.ScratchDataSizeInBytes, result_bytes: tlas_sizes.ResultDataMaxSizeInBytes, snapshot: Some(&snapshot) },
+            Build { desc: &blas, scratch_bytes: blas_sizes.ScratchDataSizeInBytes, result_bytes: blas_sizes.ResultDataMaxSizeInBytes, snapshot: None, nvapi_triangles: false },
+            Build { desc: &tlas, scratch_bytes: tlas_sizes.ScratchDataSizeInBytes, result_bytes: tlas_sizes.ResultDataMaxSizeInBytes, snapshot: Some(&snapshot), nvapi_triangles: false },
         ]).expect("record paired BLAS/TLAS packet");
         unsafe {
             assert_eq!(packet.direct.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);

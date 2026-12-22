@@ -549,9 +549,14 @@ impl Drop for Heap {
         if let Some(Some(host)) = self.host.take() {
             crate::draw::forget_heap(&host);
             crate::memory::forget_heap(&host);
-            crate::host::retire(host);
+            retire_host_heap(Box::new(host), crate::host::retire);
         }
     }
+}
+
+pub(crate) fn retire_host_heap(mut host: Box<host::HostHeap>, retire: impl FnOnce(Box<host::HostHeap>)) {
+    drop(host.sampler_registration.take());
+    retire(host);
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
@@ -982,6 +987,19 @@ fn named_words(view: &View, shape: Shape, address: u64) -> Option<[u32; 2]> {
     shape_number(shape).map(|n| placed_words(n, address))
 }
 
+fn named_words_hashed(view: &View, shape: Shape, h: u64, address: u64) -> Option<[u32; 2]> {
+    if let Some(n) = shape_known(&shape, h) {
+        return Some(placed_words(n, address));
+    }
+    if !stage::per_frame(view) || setnames::recurring(h) {
+        return shape_number_hashed(shape, h).map(|n| placed_words(n, address));
+    }
+    if let Some(name) = setnames::name(view) {
+        return Some(placed_words(setnames::FRAMED_SHAPE, name));
+    }
+    shape_number_hashed(shape, h).map(|n| placed_words(n, address))
+}
+
 /// Whether the record words `i`, `generation` name a view by the ring of
 /// `LARP_VIEW_SHAPES` ([`setnames`]).
 fn is_ring_named(i: u32, generation: u32) -> bool {
@@ -1257,8 +1275,20 @@ impl Views {
 
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
-fn words_for(view: View) -> [u32; 2] {
-    match &view {
+fn interned_words(view: &View) -> [u32; 2] {
+    // Fast read-lock lookup: avoids exclusive lock contention across 8
+    // recording workers for the 99%+ of views already interned in `VIEWS`.
+    {
+        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&i) = views.index.get(view) {
+            return [i, views.list[i as usize].1];
+        }
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+}
+
+fn words_for(view: &View) -> [u32; 2] {
+    match view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
                 #[cfg(feature = "diagnostics")]
@@ -1276,7 +1306,7 @@ fn words_for(view: View) -> [u32; 2] {
             if setnames::on()
                 && address >> PLACED_ADDRESS_BITS == 0
                 && resource[0] == 1
-                && let Some(words) = named_words(&view, shape, address)
+                && let Some(words) = named_words(view, shape, address)
             {
                 return words;
             }
@@ -1290,15 +1320,34 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    // Fast read-lock lookup: avoids exclusive lock contention across 8
-    // recording workers for the 99%+ of views already interned in `VIEWS`.
+    interned_words(view)
+}
+
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    let View::Placed(unordered, resource, desc) = view else {
+        return words_for(view);
+    };
+    let (shape, address) = shape_of(*unordered, resource, desc);
+    let h = shape_hash(&shape);
+    if crate::mips::is_handle(address)
+        && let Some(n) = shape_number_hashed(shape, h)
     {
-        let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(&i) = views.index.get(&view) {
-            return [i, views.list[i as usize].1];
+        return mip_words(n, address);
+    }
+    if address >> PLACED_ADDRESS_BITS == 0 {
+        if setnames::on()
+            && resource[0] == 1
+            && let Some(words) = named_words_hashed(view, shape, h, address)
+        {
+            return words;
+        }
+        if let Some(n) = shape_number_hashed(shape, h) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
         }
     }
-    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
+    interned_words(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1630,7 +1679,7 @@ fn write_record(handle: u64, view: View) -> bool {
     // A sampler's slot is 16 bytes; a view's 32, whose words past the
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
-    let [i, generation] = words_for(view);
+    let [i, generation] = words_for(&view);
     write_words(handle, i, generation, carried);
     true
 }
@@ -1831,6 +1880,78 @@ pub(crate) fn log_read_record_stats(always: bool) {
 pub(crate) fn record_words(handle: u64) -> [u64; 4] {
     // SAFETY: `[u32; 8]` and `[u64; 4]` are both 32 bytes with every bit pattern valid.
     unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+const RECORD_BATCH: usize = 32;
+
+pub(crate) fn read_records_table_batch(
+    table: u64,
+    in_heap: u32,
+    entries: &[u32],
+    index_mask: u32,
+    out: &mut Vec<[u64; 4]>,
+) {
+    out.clear();
+    out.resize(entries.len(), [0; 4]);
+    read_records_batch(
+        entries,
+        out,
+        |&entry| table_record_handle(table, in_heap, entry & index_mask),
+        read_words::<8>,
+        read_record::<8>,
+    );
+}
+
+#[inline]
+fn table_record_handle(table: u64, in_heap: u32, k: u32) -> u64 {
+    if table == 0 || k >= in_heap {
+        return 0;
+    }
+    table.checked_add(u64::from(k) * 32).filter(|&handle| handle <= u64::MAX - 31).unwrap_or(0)
+}
+
+fn read_records_batch<T>(
+    entries: &[T],
+    out: &mut [[u64; 4]],
+    handle_of: impl Fn(&T) -> u64,
+    mut read: impl FnMut(u64) -> [u32; 8],
+    mut again: impl FnMut(u64) -> [u32; 8],
+) {
+    use std::sync::atomic::{Ordering, fence};
+    debug_assert_eq!(entries.len(), out.len());
+    let mut pending: [(u64, Option<&'static Stripe>, u64); RECORD_BATCH] = [(0, None, 0); RECORD_BATCH];
+    for (entries, out) in entries.chunks(RECORD_BATCH).zip(out.chunks_mut(RECORD_BATCH)) {
+        let batch = &mut pending[..entries.len()];
+        for (slot, entry) in batch.iter_mut().zip(entries) {
+            let handle = handle_of(entry);
+            *slot = if handle == 0 {
+                (0, None, 0)
+            } else {
+                let stripe = stripe(handle);
+                (handle, Some(stripe), stripe.sequence.load(Ordering::Acquire))
+            };
+        }
+        for (&(handle, stripe, before), words) in batch.iter().zip(out.iter_mut()) {
+            *words = if stripe.is_some() && before.is_multiple_of(STRIPE_DONE) {
+                record_u64s(read(handle))
+            } else {
+                [0; 4]
+            };
+        }
+        fence(Ordering::Acquire);
+        for (&(handle, stripe, before), words) in batch.iter().zip(out.iter_mut()) {
+            if let Some(stripe) = stripe
+                && (!before.is_multiple_of(STRIPE_DONE) || stripe.sequence.load(Ordering::Relaxed) != before)
+            {
+                *words = record_u64s(again(handle));
+            }
+        }
+    }
+}
+
+#[inline]
+fn record_u64s(words: [u32; 8]) -> [u64; 4] {
+    std::array::from_fn(|i| u64::from(words[2 * i]) | u64::from(words[2 * i + 1]) << 32)
 }
 
 /// The first `N` words of the record at `handle` (3: tag, index,
@@ -2717,9 +2838,12 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = if crate::perf_flags::placed_words_fast() {
+        words_for_placed_normalized(&view)
+    } else {
+        words_for(&view)
+    };
+    let carried = stage::carry(&view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -2885,8 +3009,7 @@ pub(crate) fn placed_buffer(
 }
 
 fn placed_record_named(handle: u64, host: &View, i: u32, generation: u32) {
-    let host = host.clone();
-    let carried = stage::carry(&host, i, generation);
+    let carried = stage::carry(host, i, generation);
     write_words(handle, i, generation, Some(carried));
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
@@ -2901,9 +3024,12 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = if crate::perf_flags::placed_words_fast() {
+        words_for_placed_normalized(&view)
+    } else {
+        words_for(&view)
+    };
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -3197,5 +3323,34 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn words_for_placed_normalized_matches_words_for_across_placed_kinds() {
+        use super::{View, words_for, words_for_placed_normalized};
+        let make = |unordered: bool, buffer: bool, address: u64, format: u32| {
+            let mut resource = [0u32; 14];
+            resource[0] = if buffer { 1 } else { 3 };
+            resource[1] = 123;
+            resource[4] = 256;
+            resource[13] = 456;
+            let mut desc = [0u32; 16];
+            desc[0] = format;
+            desc[1] = if buffer { 1 } else { 4 };
+            desc[10] = address as u32;
+            desc[11] = (address >> 32) as u32;
+            View::Placed(unordered, crate::resource::placed_desc_key(&resource), normalize_placed_desc(unordered, &desc))
+        };
+        let samples = [
+            make(false, true, 0x1000_2000, 39),
+            make(true, true, 0x1000_3000, 39),
+            make(false, false, 0x2000_4000, 28),
+            make(true, false, 0x2000_5000, 28),
+            make(false, false, 0x4000_0000_0001_0001, 28),
+            make(false, true, 1u64 << 50, 39),
+        ];
+        for view in samples {
+            assert_eq!(words_for_placed_normalized(&view), words_for(&view));
+        }
     }
 }

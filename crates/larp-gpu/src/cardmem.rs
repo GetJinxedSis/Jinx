@@ -40,6 +40,8 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
+pub(crate) mod commit;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -518,7 +520,7 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 /// nothing else, so a card with room keeps a host copy of its own for each
 /// resource. `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
 /// `false`/`off`/`no`) says it for the run, whatever the card.
-pub(crate) fn share_pool() -> bool {
+pub fn share_pool() -> bool {
     share_pool_why().is_some()
 }
 
@@ -760,7 +762,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[REUSED_ALLOCATION_INFO],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    ) + &commit::summary_line()
 }
 
 #[cfg(test)]

@@ -252,6 +252,7 @@ fn make_ready() -> Option<Ready> {
     let tier = if asked.is_ok() { options.RaytracingTier.0 } else { 0 };
     TIER.store(tier as u64, Ordering::Relaxed);
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
+    crate::nvapi::qualify_rt_positions();
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
@@ -2122,11 +2123,11 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
-    list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
+        list.note_rt_read();
         list.keep(&s.resource);
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
@@ -2145,9 +2146,100 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
+    if resolve_structure_action(false, title, drops_unbuilt()) == StructureAction::DropUnbuilt {
+        count(hash, P_DROPPED);
+        return None;
+    }
+    list.note_rt_read();
     list.keep(&ready.empty);
     count(hash, P_BOUND_EMPTY);
     Some((ready.empty_gpu, pool))
+}
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StructureAction {
+    BindHost,
+    DropUnbuilt,
+    BindEmpty,
+}
+
+fn names_unbuilt(title: Option<u64>) -> bool {
+    title.is_some_and(|at| at != 0)
+}
+
+fn resolve_structure_action(has_built_tlas: bool, title: Option<u64>, drop_unbuilt: bool) -> StructureAction {
+    if has_built_tlas {
+        StructureAction::BindHost
+    } else if names_unbuilt(title) && drop_unbuilt {
+        StructureAction::DropUnbuilt
+    } else {
+        StructureAction::BindEmpty
+    }
+}
+
+fn drops_unbuilt_default_for_vendor(vendor: Option<u32>) -> bool {
+    matches!(vendor, Some(0x1002 | 0x8086))
+}
+
+fn parse_drop_unbuilt_word(raw: Option<&str>) -> Option<bool> {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "false" | "no") => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a program bound to a top level that is not built yet is dropped instead of
+/// running over the empty one: auto-enabled on AMD (`0x1002`) and Intel (`0x8086`),
+/// off by default on NVIDIA (`0x10de`). `LARP_RT_DROP_UNBUILT=0/1` overrides.
+fn drops_unbuilt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if let Some(&on) = ON.get() {
+        return on;
+    }
+    let raw = std::env::var("LARP_RT_DROP_UNBUILT").ok();
+    if let Some(explicit) = parse_drop_unbuilt_word(raw.as_deref()) {
+        return *ON.get_or_init(|| {
+            tracing::info!(
+                on = explicit,
+                override_env = true,
+                "host ray tracing: programs wait for their top level (LARP_RT_DROP_UNBUILT)"
+            );
+            explicit
+        });
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return false;
+    };
+    let vendor = host.adapter_vendor();
+    *ON.get_or_init(|| {
+        let on = drops_unbuilt_default_for_vendor(vendor);
+        tracing::info!(
+            on,
+            vendor = format_args!("{:#06x}", vendor.unwrap_or(0)),
+            "host ray tracing: programs wait for their top level (LARP_RT_DROP_UNBUILT)"
+        );
+        on
+    })
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    use super::*;
+
+    #[test]
+    fn unbuilt_tlas_drops_on_amd_and_intel_by_default_and_never_on_nvidia() {
+        assert!(drops_unbuilt_default_for_vendor(Some(0x1002)));
+        assert!(drops_unbuilt_default_for_vendor(Some(0x8086)));
+        assert!(!drops_unbuilt_default_for_vendor(Some(0x10de)));
+        assert!(!drops_unbuilt_default_for_vendor(None));
+        assert_eq!(resolve_structure_action(true, Some(0x1000), true), StructureAction::BindHost);
+        assert_eq!(resolve_structure_action(false, Some(0x1000), true), StructureAction::DropUnbuilt);
+        assert_eq!(resolve_structure_action(false, Some(0x1000), false), StructureAction::BindEmpty);
+        assert_eq!(resolve_structure_action(false, None, true), StructureAction::BindEmpty);
+        assert_eq!(resolve_structure_action(false, Some(0), true), StructureAction::BindEmpty);
+    }
 }
 
 // ---- the prebuilt structures' buffers ----
@@ -4694,6 +4786,55 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
+fn elide_native_position_copies_with(
+    op98_active: bool,
+    elide_requested: bool,
+    replace_clean: impl FnOnce() -> bool,
+) -> bool {
+    op98_active && elide_requested && replace_clean()
+}
+
+fn elide_native_position_copies() -> bool {
+    elide_native_position_copies_with(
+        larp_shader::emit::sites::nvapi_op98(),
+        crate::perf_flags::rt_nvapi_elide_copies(),
+        || !crate::shader_replace::replacements_read_positions(),
+    )
+}
+
+fn nvapi_triangles(geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    larp_shader::emit::sites::nvapi_op98()
+        && geometries.iter().any(|g| g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES)
+}
+
+fn host_prebuild(
+    ready: &Ready,
+    mut inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+    let native = nvapi_triangles(geometries);
+    let flags = inputs.Flags.0 as u32;
+    if native {
+        inputs.Flags.0 |= crate::nvapi::NVAPI_BUILD_FLAG_ALLOW_DATA_ACCESS_EX as i32;
+    }
+    if !opt::prebuild_known(&inputs, geometries, &mut info) {
+        if native {
+            if !crate::nvapi::prebuild_blas_ex(&ready.device, flags, geometries, &mut info)
+                || info.ResultDataMaxSizeInBytes == 0
+            {
+                tracing::warn!("NVAPI triangle BLAS prebuild refused");
+                return None;
+            }
+        } else {
+            // SAFETY: the geometry descriptions referenced by inputs live through the call.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        }
+        opt::prebuild_asked(&info);
+    }
+    Some(info)
+}
+
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
@@ -4708,12 +4849,9 @@ fn size_job(ready: &Ready, job: &mut Job) {
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    if opt::prebuild_known(&inputs, &geometries, &mut job.info) {
-        return;
+    if let Some(info) = host_prebuild(ready, inputs, &geometries) {
+        job.info = info;
     }
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
-    opt::prebuild_asked(&job.info);
 }
 
 thread_local! {
@@ -4972,13 +5110,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
         let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        if opt::prebuild_known(&inputs, &geometries, &mut info) {
-            return Ok((h.top, h.top.then_some(h.count), info));
-        }
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        opt::prebuild_asked(&info);
+        let info = host_prebuild(ready, inputs, &geometries).unwrap_or_default();
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -5216,7 +5348,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         if jobs.iter().any(|job| job.flags & ALLOW_COMPACTION != 0) {
             crate::t4::rejected(Reject::Compaction);
             None
-        } else if jobs.iter().any(|job| job.early_refused || !job.posts.is_empty()) {
+        } else if jobs.iter().any(|job| job.early_refused || !job.posts.is_empty() || nvapi_triangles(&job.geometries)) {
             crate::t4::rejected(Reject::BuildEffects);
             None
         } else {
@@ -5999,7 +6131,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
                     .filter(|r| can_reuse_range_in_place(r.is_exclusive(), r.len, len))
                     .map(RangeOwner::arc);
                 // No replacement in use reads copies (shader model 6.10): none is made.
-                let range = if triangles == 0 || !crate::shader_replace::positions_read() {
+                let range = if triangles == 0 || !crate::shader_replace::positions_read() || elide_native_position_copies() {
                     None
                 } else if let Some(own) = own {
                     POS[X_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -6364,7 +6496,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
             Err(Reject::BuildEffects)
         } else {
             let builds = descs.iter().zip(&build_memory).map(|((desc, k, _), &(_, scratch_bytes, result_bytes))| {
-                crate::t4::Build { desc, scratch_bytes, result_bytes, snapshot: t4_snapshots[*k].as_ref() }
+                crate::t4::Build {
+                    desc,
+                    scratch_bytes,
+                    result_bytes,
+                    snapshot: t4_snapshots[*k].as_ref(),
+                    nvapi_triangles: nvapi_triangles(&jobs[*k].geometries),
+                }
             }).collect::<Vec<_>>();
             host().ok_or(Reject::Allocation).and_then(|host| crate::t4::Packet::record(host, &builds))
         };
@@ -6543,7 +6681,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool,
                     DestBuffer: post_gpu + 8 * u64::from(s),
                     InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
                 });
-                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+                if nvapi_triangles(&jobs[*k].geometries) {
+                    if !crate::nvapi::build_blas_ex(&l4, desc, info.as_ref()) {
+                        tracing::warn!(dest = jobs[*k].dest, "NVAPI triangle BLAS build refused");
+                        break;
+                    }
+                } else {
+                    l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+                }
             }
             if parallel_rt {
                 // Loom C50A/C67A: defer the post-build RT barrier until opposite-level RT,

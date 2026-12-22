@@ -230,6 +230,15 @@ fn gi_ultra_allowed(opt_in: Option<&str>) -> bool {
     opt_in.is_some_and(|v| v.trim() == "1")
 }
 
+pub(crate) fn gi_ultra_requested() -> bool {
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    *REQUESTED.get_or_init(|| gi_ultra_allowed(std::env::var("LARP_RT_GI_ULTRA").ok().as_deref()))
+}
+
+fn raw_reflections_held(key: &str, armed: bool) -> bool {
+    armed && key == "reflection_quality"
+}
+
 /// Holds `global_illumination_quality` at High even when `rtultra::q3_ready()` is true
 /// unless `LARP_RT_GI_ULTRA=1` is explicitly set (prevents outdoor white fog at Ultra GI).
 fn clamp_gi_ultra(
@@ -263,6 +272,11 @@ fn clamp_ultra_setting(
     local_free: bool,
     gi_ultra_free: bool,
 ) -> Option<f64> {
+    if raw_reflections_held(key, crate::rrtitle::armed()) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| println!("settings       reflection_quality held at Ultra: raw reflections run only at that level"));
+        return Some(3.0);
+    }
     if !sun_free && key == "rt_directional_shadows" && written.or(title).is_some_and(|v| v > 0.0) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -476,12 +490,18 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (0.0..=1.0).contains(v)),
         },
+        Target::SharpenMode => match text.trim().to_ascii_lowercase().as_str() {
+            "cas" | "fidelityfx" | "ffx" | "default" | "auto" => Some(0.0),
+            "nis" | "nvidia" => Some(1.0),
+            _ => None,
+        },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         Target::TextureBias => match text.trim() {
-            t if t.eq_ignore_ascii_case("auto") => Some(-1.0),
+            t if t.eq_ignore_ascii_case("auto") || t.eq_ignore_ascii_case("nvidia") => Some(-1.0),
+            t if t.eq_ignore_ascii_case("nyquist") || t.eq_ignore_ascii_case("soft") => Some(-2.0),
             t => t.parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=2.0).contains(v)),
         },
         Target::HdrTonemap { field: 0 } => {
@@ -501,6 +521,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::HdrTonemap { field: 2 } => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
         Target::HdrTonemap { field: 16 } => text.trim().parse::<f64>().ok().filter(|v| (1.0..=500.0).contains(v)),
         Target::HdrTonemap { .. } => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.0..=4.0).contains(v)),
+        Target::HdrBrightness => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (0.25..=4.0).contains(v)),
+        Target::ScreenVignette | Target::RainFix => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "on" | "true" | "yes" => Some(1.0),
+            _ => None,
+        },
+        Target::FirstPersonFov => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (60.0..=120.0).contains(v)),
         Target::VramLimit => match text.trim() {
             t if t.eq_ignore_ascii_case("off") || t == "0" => Some(0.0),
             t => t
@@ -613,16 +640,28 @@ fn ours(target: Target, value: Option<f64>) {
         Target::RrScale => larp_gpu::dlss::ask_rr_scale(value),
         Target::RrPreset => larp_gpu::dlss::ask_rr_preset(value.map(|v| v.round() as u32)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
+        Target::SharpenMode => larp_gpu::sharpen::ask_mode(match value {
+            Some(v) if v >= 0.5 => Some("nis"),
+            Some(_) => Some("cas"),
+            None => None,
+        }),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::VramLimit => larp_gpu::cardmem::ask_percent(value.unwrap_or(0.0).round() as u32),
-        Target::TextureBias => larp_gpu::sampler::set_upscaler_bias(value.map_or(0.0, |v| v as f32)),
+        Target::TextureBias => larp_gpu::sampler::ask_upscaler_bias(value),
         Target::HdrTonemap { field } => larp_gpu::tonemap::ask(field, value),
+        Target::HdrBrightness => larp_gpu::tonemap::ask_brightness(value),
+        Target::ScreenVignette => larp_gpu::tonemap::set_vignette_off(value == Some(0.0)),
+        Target::RainFix => match value {
+            Some(v) => set_rain_fix_enabled(v >= 0.5),
+            None => RAIN_FIX.store(0, std::sync::atomic::Ordering::Release),
+        },
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::FirstPersonFov => set_first_person_fov(value.map(|v| v.round() as u32)),
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -670,14 +709,23 @@ fn ours_status(target: Target) -> String {
         Target::Reflex => larp_gpu::reflex::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale | Target::DlssPreset => larp_gpu::dlss::status(),
-        Target::Sharpening => larp_gpu::sharpen::status(),
+        Target::Sharpening | Target::SharpenMode => larp_gpu::sharpen::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::HdrTonemap { .. } => larp_gpu::tonemap::status(),
-        Target::RrScale | Target::RrPreset | Target::VramLimit | Target::TextureBias | Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::HdrTonemap { .. } | Target::HdrBrightness | Target::ScreenVignette => larp_gpu::tonemap::status(),
+        Target::RrScale
+        | Target::RrPreset
+        | Target::VramLimit
+        | Target::TextureBias
+        | Target::RainFix
+        | Target::FirstPersonFov
+        | Target::Language
+        | Target::FirstPerson
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -796,6 +844,66 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
 /// title runs.
 /// Returns the explicitly requested output resolution `(width, height)` from
 /// `LARP_RESOLUTION` or `settings.ini`, or `None` when left at default.
+/// Live free-roam rain fix choice (`0` = unset / follow startup `LARP_RAIN_FIX` default, `1` = off, `2` = on).
+static RAIN_FIX: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static RAIN_HOOK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn set_rain_fix_enabled(on: bool) {
+    RAIN_FIX.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Release);
+}
+
+pub fn set_rain_hook_available(available: bool) {
+    RAIN_HOOK.store(available, std::sync::atomic::Ordering::Release);
+}
+
+/// First-person horizontal 16:9 base FOV in whole degrees (`60..=120`), or `0` for native.
+/// Initialized from `LARP_FP_FOV` on first read if unset.
+static FIRST_PERSON_FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+static APPLIED: AtomicBool = AtomicBool::new(false);
+
+pub fn applied() -> bool {
+    APPLIED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn boot_upscaler() -> Option<u32> {
+    let guard = state();
+    let opt = guard.as_ref()?.opts.iter().find(|o| o.def.target == Target::Upscaler)?;
+    opt.written().map(|v| v as u32)
+}
+
+pub fn first_person_fov() -> Option<f32> {
+    let mut raw = FIRST_PERSON_FOV.load(std::sync::atomic::Ordering::Acquire);
+    if raw == u32::MAX {
+        let parsed = std::env::var("LARP_FP_FOV")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&d| (60..=120).contains(&d))
+            .unwrap_or(0);
+        let _ = FIRST_PERSON_FOV.compare_exchange(
+            u32::MAX,
+            parsed,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+        raw = FIRST_PERSON_FOV.load(std::sync::atomic::Ordering::Acquire);
+    }
+    (60..=120).contains(&raw).then_some(raw as f32)
+}
+
+pub fn set_first_person_fov(degrees: Option<u32>) {
+    let v = degrees.filter(|&d| (60..=120).contains(&d)).unwrap_or(0);
+    FIRST_PERSON_FOV.store(v, std::sync::atomic::Ordering::Release);
+}
+
 pub fn requested_resolution() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -884,8 +992,17 @@ pub fn load(path: PathBuf) {
         }
     }
     for o in &mut opts {
-        // Live layer options start at launcher env vars (`LARP_HDR_*` / `LARP_TEXTURE_BIAS`) but remain editable via F10.
-        if matches!(o.def.target, Target::HdrTonemap { .. } | Target::TextureBias) {
+        // Live layer options start at launcher env vars (`LARP_HDR_*` / `LARP_TEXTURE_BIAS` / etc.) but remain editable via F10.
+        if matches!(
+            o.def.target,
+            Target::HdrTonemap { .. }
+                | Target::HdrBrightness
+                | Target::ScreenVignette
+                | Target::RainFix
+                | Target::FirstPersonFov
+                | Target::SharpenMode
+                | Target::TextureBias
+        ) {
             o.env = None;
         }
     }
@@ -1182,6 +1299,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1191,8 +1309,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::VramLimit
             | Target::TextureBias
             | Target::HdrTonemap { .. }
+            | Target::HdrBrightness
+            | Target::ScreenVignette
+            | Target::RainFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::Language => None,
         }
     }
@@ -1234,6 +1356,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::SharpenMode
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1243,8 +1366,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::VramLimit
             | Target::TextureBias
             | Target::HdrTonemap { .. }
+            | Target::HdrBrightness
+            | Target::ScreenVignette
+            | Target::RainFix
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::Language => {}
         }
     }
@@ -1258,14 +1385,22 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // In-game Vibration & Haptics Strength (0..=10 at block+0x230, confirmed at
+    // all 11 slider positions in build 1.0.2.1; copied by the title at +0x1d708fe).
+    // Observe even when no launcher settings override is active (#17).
+    // SAFETY: caller guarantees `block` is BLOCK_SIZE bytes (0x234 <= BLOCK_SIZE).
+    let feedback_strength = unsafe { block.add(0x230).cast::<u32>().read_unaligned() };
+    crate::modules::gameinput::set_feedback_strength(feedback_strength);
     let mut guard = state();
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    APPLIED.store(true, Ordering::Relaxed);
     let mut ours = Vec::new();
     let mut startup_frame_rate: Option<u32> = None;
     let ext_upscaler = larp_gpu::dlss::external_active();
     let keep_taa = keep_game_taa();
+    let (mut reflection_val, mut gi_val) = (None, None);
     for o in &mut s.opts {
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
@@ -1308,12 +1443,18 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+        if o.def.key == "reflection_quality" {
+            reflection_val = Some(effective.unwrap_or(was));
+        } else if o.def.key == "global_illumination_quality" {
+            gi_val = Some(effective.unwrap_or(was));
+        }
         if first && o.def.key == "rt_local_shadows" {
             let booted = effective.unwrap_or(was).round().max(0.0) as u32;
             RT_LOCAL_BOOT.store(booted.saturating_add(1), Ordering::Relaxed);
         }
     }
     drop(guard);
+    crate::rrtitle::settings_applied(reflection_val, gi_val);
     if let Some(fps) = startup_frame_rate {
         larp_gpu::frame::apply_startup_fps(Some(fps));
     }
@@ -1362,6 +1503,7 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     crate::rtultra::frame();
+    crate::rrtitle::probe();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

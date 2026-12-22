@@ -60,7 +60,10 @@ fn null_kind_buf_uav(view: &View) -> u8 {
     }
 }
 
+static NEXT_HOST_HEAP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) struct HostHeap {
+    paging_id: u64,
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
@@ -76,6 +79,7 @@ pub(crate) struct HostHeap {
     dynamic_base: u32,
     ring: Option<std::sync::Arc<crate::host::PlaneRing>>,
     sampler: bool,
+    pub(super) sampler_registration: Option<crate::sampler::Registration>,
     null_raw: std::sync::OnceLock<Option<u32>>,
     words: std::sync::OnceLock<Option<(u32, Vec<(ID3D12Resource, usize, u32, usize, u64)>)>>,
     /// View heaps: the title memory the raw view at the first dynamic slot
@@ -511,6 +515,7 @@ impl HostHeap {
         } else {
             larp_shader::emit::view_heap_limit()
         };
+        let mut sampler_registration = None;
         let (heap, count, size) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
@@ -542,7 +547,7 @@ impl HostHeap {
                                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
                             );
                         }
-                        crate::sampler::note_heap(&heap, start, size as usize * step);
+                        sampler_registration = Some(crate::sampler::note_heap(&heap, start, size as usize * step));
                     }
                     (heap, count, size)
                 }
@@ -637,6 +642,7 @@ impl HostHeap {
         let mode = descriptor_stripes_mode();
         let stripes = Stripes::new(count as usize, mode);
         let h = HostHeap {
+            paging_id: NEXT_HOST_HEAP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             heap,
             cpu,
             gpu,
@@ -646,6 +652,7 @@ impl HostHeap {
             dynamic_base,
             ring,
             sampler,
+            sampler_registration,
             null_raw: std::sync::OnceLock::new(),
             words: std::sync::OnceLock::new(),
             heap_view: Default::default(),
@@ -1943,6 +1950,10 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_fast(index, buffer, offset, len, true);
+    }
+
+    pub(crate) fn raw_at_fast(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64, keep_in_slot: bool) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1960,7 +1971,9 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        if keep_in_slot {
+            self.keep_shown(index, buffer);
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2100,6 +2113,11 @@ impl HostHeap {
     }
 
     /// The shader-visible handle of slot `index`.
+    #[inline]
+    pub(crate) fn paging_id(&self) -> u64 {
+        self.paging_id
+    }
+
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),

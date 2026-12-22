@@ -1590,7 +1590,11 @@ fn xma_command(command: u32, word: impl Fn(usize) -> Option<u32>) -> bool {
                 }
             }
         }
-        ADVANCE_XMA_READ => xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0)),
+        ADVANCE_XMA_READ => {
+            #[cfg(windows)]
+            scheduling::mixer_read();
+            xma.advance_read(word(0).unwrap_or(u32::MAX), word(1).unwrap_or(0));
+        }
         _ => return false,
     }
     true
@@ -1830,9 +1834,15 @@ pub extern "system" fn AcpHalCreate(out: *mut *mut Acp) -> HRESULT {
 /// `LARP_AUDIO_DEVICE_MS`: shared-mode WASAPI buffer floor (ported from RC11.2 / GIMZZY).
 #[path = "audio/device.rs"]
 mod device;
+pub(super) mod scheduling;
+pub(super) mod telemetry;
 
 pub(crate) fn module() -> HleModule {
-    device::install();
+    #[cfg(windows)]
+    {
+        telemetry::install();
+        device::install();
+    }
     HleModule {
         name: "audio",
         dlls: &["acphal.dll"],

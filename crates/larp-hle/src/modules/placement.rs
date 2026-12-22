@@ -10,9 +10,9 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
-//! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
+//! - `fast`, the default: when the host can supply a preferred subset of at
+//!   least fourteen logical processors, the title's threads and the layer's
+//!   frame threads are bound to it. The title's masks are not passed on: the
 //!   host's scheduler spreads those threads over those cores. Every other
 //!   thread runs on all the processors the process was started with, so
 //!   that compiles and writes do not take processors from the title's
@@ -31,15 +31,17 @@
 //!     routines) as each starts ([`title_thread`]);
 //!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
 //!
-//!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
-//!   video library's, for its own threads: one console processor) is not
-//!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
+//!   With an active placement plan, the video library's
+//!   [`SetThreadAffinityMask`] calls report the existing placement. Where
+//!   fast mode leaves threads unbound, those calls reach Windows.
 //!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
-//!   all of the process's processors unless a bound thread created it. A host
-//!   whose cores are all alike to the process binds nothing.
+//!   all of the process's processors unless a bound thread created it.
+//! - `tiers`: opt in to soft CPU-set tiers on hybrid hosts. Frame-critical
+//!   threads use Tier A, other title threads use Tier B, and Tier C leaves
+//!   room for background work. The tier masks exclude L3-less LP-E cores.
+//!   On homogeneous hosts, use the same placement as `fast`.
 //! - `title`: the process is not bound, and a mask of console processors is
 //!   translated: each console processor is one host core, taken in the
 //!   host's order, and the thread may run on every hardware thread of the
@@ -60,7 +62,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
-use larp_core::thread_policy::{HybridTier, HybridTopology, PlacementOutcome};
+use larp_core::thread_policy::{
+    CpuVendor, HybridTier, HybridTopology, PlacementOutcome, apply_soft_cpuset_mask_to_thread,
+    cpu_vendor,
+};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
@@ -252,15 +257,26 @@ fn better() -> Option<u64> {
     better_from(&cores, &caches)
 }
 
-/// Active thread placement strategy chosen once in [`Mode::Fast`].
+/// Active thread placement strategy chosen once in [`Mode::Auto`], [`Mode::Fast`],
+/// [`Mode::NoLpe`], or [`Mode::Tiers`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PlacementPlan {
-    /// Hard-affinity `SetThreadAffinityMask` on homogeneous multi-domain CPUs
-    /// when the best L3 domain has `>= CONSOLE_PROCESSORS` (14) LPs and is a
-    /// strict subset of `allowed` (e.g. 2-CCD Ryzen 9 9950X3D).
+    /// Hard affinity via `SetThreadAffinityMask` when the preferred mask
+    /// has at least fourteen allowed LPs and is a strict subset of `allowed`.
     HardAffinity(u64),
-    /// Soft 3-tier `SetThreadSelectedCpuSets` on hybrid CPUs (both skinny
-    /// Core Ultra / i5 and wide 8P/16T Raptor Lake). Tier A = P-cores,
+    /// Soft LP-E exclusion via `SetThreadSelectedCpuSets` on 3-tier hybrid CPUs
+    /// (`Core Ultra 185H` / `285H` / Lunar Lake). Allows `P | RingE` and
+    /// excludes L3-less SoC `lpe_mask` ONLY — never uses hard affinity.
+    NoLpe {
+        non_lpe_mask: u64,
+        lpe_mask: u64,
+        p_count: usize,
+        ring_e_count: usize,
+        lpe_count: usize,
+    },
+    /// Soft 3-tier `SetThreadSelectedCpuSets` on hybrid CPUs with a useful
+    /// partition. Tier A = full P-cores when there are at least 16 P LPs,
+    /// otherwise P + Ring E to leave room for the synchronous job pool.
     /// Tier B = P + Ring E, Tier C = Ring E (or P + Ring E when `< 4` Ring E).
     /// L3-less SoC LP-E cores are NEVER included in any tier.
     HybridSoft {
@@ -273,82 +289,168 @@ enum PlacementPlan {
         ring_e_count: usize,
         lpe_count: usize,
     },
-    /// Homogeneous single-domain CPU (e.g. Ryzen 7 9800X3D) or unsupported topology.
+    /// Homogeneous single-domain CPU (e.g. Ryzen 7 9800X3D), 2-tier Intel
+    /// hybrid default (`free`), or unsupported topology.
     None,
 }
 
+fn cores_are_hybrid(cores: &[(u8, u64)]) -> bool {
+    cores.first().is_some_and(|first| cores.iter().any(|core| core.0 != first.0))
+}
+
 #[cfg(test)]
-fn choose_placement_plan(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> PlacementPlan {
-    let topology = HybridTopology::from_masks(cores, caches, allowed);
-    placement_for_topology(topology.as_ref(), cores, caches, allowed)
+fn choose_placement_plan_for_vendor(
+    mode: Mode,
+    vendor: CpuVendor,
+    cores: &[(u8, u64)],
+    caches: &[(u64, u64)],
+    allowed: u64,
+) -> PlacementPlan {
+    let topology = matches!(mode, Mode::Auto | Mode::NoLpe | Mode::Tiers)
+        .then(|| HybridTopology::from_masks(cores, caches, allowed))
+        .flatten();
+    placement_for_topology(mode, vendor, topology.as_ref(), cores, caches, allowed)
+}
+
+#[cfg(test)]
+fn choose_placement_plan(mode: Mode, cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> PlacementPlan {
+    let vendor = if cores_are_hybrid(cores) { CpuVendor::Intel } else { CpuVendor::Amd };
+    choose_placement_plan_for_vendor(mode, vendor, cores, caches, allowed)
+}
+
+fn no_lpe_plan(topo: &HybridTopology, allowed: u64) -> PlacementPlan {
+    if topo.lpe_lps.is_empty() {
+        return PlacementPlan::None;
+    }
+    let non_lpe_mask = topo.p_l3_mask & allowed;
+    let lpe_mask = topo.lpe_mask & allowed;
+    if non_lpe_mask != 0 && lpe_mask != 0 && non_lpe_mask != allowed {
+        return PlacementPlan::NoLpe {
+            non_lpe_mask,
+            lpe_mask,
+            p_count: topo.p_lps.len(),
+            ring_e_count: topo.ring_e_lps.len(),
+            lpe_count: topo.lpe_lps.len(),
+        };
+    }
+    PlacementPlan::None
+}
+
+fn leaves_the_console_its_processors(topo: &HybridTopology, allowed: u64) -> bool {
+    !topo.ring_e_lps.is_empty() && (topo.p_l3_mask & allowed).count_ones() >= CONSOLE_PROCESSORS as u32
 }
 
 fn placement_for_topology(
+    mode: Mode,
+    vendor: CpuVendor,
     topology: Option<&HybridTopology>,
     cores: &[(u8, u64)],
     caches: &[(u64, u64)],
     allowed: u64,
 ) -> PlacementPlan {
-    // Classify hybrid hardware before the homogeneous hard-affinity shortcut.
-    if let Some(topo) = topology.filter(|topo| topo.is_hybrid) {
-        let tier_a = topo.tier_mask(HybridTier::TierA);
-        let tier_b = topo.tier_mask(HybridTier::TierB);
-        let tier_c = topo.tier_mask(HybridTier::TierC);
-        let has_partition = (tier_a != 0 && (tier_a != allowed || topo.lpe_mask != 0))
-            || (tier_b != 0 && topo.lpe_mask != 0);
-        if has_partition {
-            return PlacementPlan::HybridSoft {
-                tier_a,
-                tier_b,
-                tier_c,
-                ring_e_mask: topo.ring_e_mask,
-                lpe_mask: topo.lpe_mask,
-                p_count: topo.p_lps.len(),
-                ring_e_count: topo.ring_e_lps.len(),
-                lpe_count: topo.lpe_lps.len(),
-            };
+    match mode {
+        Mode::Free | Mode::Title | Mode::Spread => return PlacementPlan::None,
+        Mode::NoLpe => {
+            if let Some(topo) = topology.filter(|topo| topo.is_hybrid && !topo.lpe_lps.is_empty()) {
+                return no_lpe_plan(topo, allowed);
+            }
+            return PlacementPlan::None;
         }
-        return PlacementPlan::None;
+        Mode::Auto => {
+            // Intel hybrid CPUs never default to HardAffinity (which starves
+            // non-HT Arrow Lake and direct/3rd-party launches on 8P hybrids):
+            // 3-tier Core Ultra (lpe_count > 0) defaults to soft `no-lpe`,
+            // while 2-tier 12th-14th gen / Arrow Lake desktop defaults to `free`.
+            // AMD Zen (uniform & dual-CCD X3D) and non-hybrid CPUs keep exact
+            // `fast` placement unchanged.
+            if vendor == CpuVendor::Intel && cores_are_hybrid(cores) {
+                if let Some(topo) = topology.filter(|topo| {
+                    topo.is_hybrid && !topo.lpe_lps.is_empty() && leaves_the_console_its_processors(topo, allowed)
+                }) {
+                    return no_lpe_plan(topo, allowed);
+                }
+                return PlacementPlan::None;
+            }
+        }
+        Mode::Tiers => {
+            if let Some(topo) = topology.filter(|topo| topo.is_hybrid) {
+                return hybrid_plan(topo, allowed);
+            }
+
+            // Tiers requires a valid hybrid topology before placing hybrid threads.
+            if cores_are_hybrid(cores) {
+                return PlacementPlan::None;
+            }
+        }
+        Mode::Fast => {}
     }
 
-    // Hybrid hardware with incomplete canonical topology must never fall back
-    // to a hard P-only bind.
-    if cores.first().is_some_and(|first| cores.iter().any(|core| core.0 != first.0)) {
-        return PlacementPlan::None;
-    }
     let Some(better_mask) = better_from(cores, caches) else {
         return PlacementPlan::None;
     };
     let wanted = better_mask & allowed;
-    if wanted != 0 && wanted != allowed && wanted.count_ones() >= CONSOLE_PROCESSORS as u32 {
+    if wanted != allowed && wanted.count_ones() >= CONSOLE_PROCESSORS as u32 {
         return PlacementPlan::HardAffinity(wanted);
     }
     PlacementPlan::None
 }
 
+fn hybrid_plan(topo: &HybridTopology, allowed: u64) -> PlacementPlan {
+    let tier_a = topo.tier_mask(HybridTier::TierA);
+    let tier_b = topo.tier_mask(HybridTier::TierB);
+    let has_partition = tier_b != 0 && (tier_b != allowed || tier_a != tier_b);
+    if has_partition {
+        return PlacementPlan::HybridSoft {
+            tier_a,
+            tier_b,
+            tier_c: topo.tier_mask(HybridTier::TierC),
+            ring_e_mask: topo.ring_e_mask,
+            lpe_mask: topo.lpe_mask,
+            p_count: topo.p_lps.len(),
+            ring_e_count: topo.ring_e_lps.len(),
+            lpe_count: topo.lpe_lps.len(),
+        };
+    }
+    PlacementPlan::None
+}
+
 /// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    /// Unset `LARP_CORES`: Intel hybrids default to `no-lpe` (when `lpe_count > 0`)
+    /// or `free` (2-tier); AMD Zen and non-hybrid CPUs use `fast`.
+    Auto,
     Fast,
+    NoLpe,
+    Tiers,
     Title,
     Spread,
     Free,
+}
+
+fn parse_mode(raw: Option<&str>) -> Mode {
+    match raw.map(str::trim) {
+        None | Some("") => Mode::Auto,
+        Some("fast") => Mode::Fast,
+        Some("no-lpe" | "nolpe" | "no_lpe") => Mode::NoLpe,
+        Some("tiers") => Mode::Tiers,
+        Some("title") => Mode::Title,
+        Some("spread") => Mode::Spread,
+        Some("free") => Mode::Free,
+        Some(other) => {
+            tracing::warn!(
+                "thread placement: unknown LARP_CORES={other}; expected fast, no-lpe, tiers, title, spread or free; using auto"
+            );
+            Mode::Auto
+        }
+    }
 }
 
 /// The mode, read when first asked ([`start`]).
 fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
-        let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
-            Ok("title") => Mode::Title,
-            Ok("spread") => Mode::Spread,
-            Ok("free") => Mode::Free,
-            Ok("fast") | Err(_) => Mode::Fast,
-            Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title, spread and free; fast is used");
-                Mode::Fast
-            }
-        };
+        let mode = parse_mode(std::env::var("LARP_CORES").ok().as_deref());
         if mode == Mode::Free {
             tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
         }
@@ -356,27 +458,91 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and registers placement for the layer's frame threads.
+/// Called once, before any title code runs.
 pub fn start() {
-    let plan = placement_plan();
-    let shield = dpc_shield_mask();
-    if plan != PlacementPlan::None || shield.is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
+    larp_gpu::on_frame_thread(frame_thread);
+    #[cfg(feature = "diagnostics")]
+    if binds_frame_threads() {
         larp_gpu::on_report(report);
     }
     boost_start();
 }
 
-/// Active placement plan for [`Mode::Fast`].
-fn placement_plan() -> PlacementPlan {
-    static PLAN: OnceLock<PlacementPlan> = OnceLock::new();
-    *PLAN.get_or_init(|| if mode() == Mode::Fast { chosen_plan() } else { PlacementPlan::None })
+fn binds_frame_threads() -> bool {
+    placement_plan() != PlacementPlan::None || dpc_shield_mask().is_some()
 }
 
-fn chosen_plan() -> PlacementPlan {
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
+const RAISED_FRAME_THREADS: [&str; 2] = ["larp-relay", "larp-land"];
+
+fn raised_frame_thread_priority(name: Option<&str>, current: i32) -> Option<i32> {
+    let named = name.is_some_and(|name| RAISED_FRAME_THREADS.contains(&name));
+    (named && current != THREAD_PRIORITY_ERROR_RETURN && current < THREAD_PRIORITY_ABOVE_NORMAL)
+        .then_some(THREAD_PRIORITY_ABOVE_NORMAL)
+}
+
+fn raise_relay_and_land(thread: *mut c_void) {
+    let get = host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32);
+    let Some(priority) = raised_frame_thread_priority(std::thread::current().name(), get(thread)) else {
+        return;
+    };
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    if set(thread, priority) == 0 {
+        tracing::warn!(
+            thread = std::thread::current().name(),
+            error = %std::io::Error::last_os_error(),
+            "thread placement: could not raise a submission thread to ABOVE_NORMAL"
+        );
+    }
+}
+
+/// Active placement plan for [`Mode::Auto`], [`Mode::Fast`], [`Mode::NoLpe`],
+/// or [`Mode::Tiers`].
+fn placement_plan() -> PlacementPlan {
+    static PLAN: OnceLock<PlacementPlan> = OnceLock::new();
+    *PLAN.get_or_init(|| match mode() {
+        mode @ (Mode::Auto | Mode::Fast | Mode::NoLpe | Mode::Tiers) => chosen_plan(mode),
+        Mode::Title | Mode::Spread | Mode::Free => PlacementPlan::None,
+    })
+}
+
+/// Short human-readable label for the active placement mode (startup telemetry).
+#[must_use]
+pub fn active_placement_mode() -> &'static str {
+    match (mode(), placement_plan()) {
+        (Mode::Free, _) => "free",
+        (Mode::Title, _) => "title",
+        (Mode::Spread, _) => "spread",
+        (Mode::Auto, PlacementPlan::NoLpe { .. }) => "auto(no-lpe)",
+        (Mode::Auto, PlacementPlan::HardAffinity(_)) => "auto(hard-affinity)",
+        (Mode::Auto, PlacementPlan::None) => "auto(free)",
+        (Mode::Auto, PlacementPlan::HybridSoft { .. }) => "auto(tiers)",
+        (Mode::Fast, PlacementPlan::HardAffinity(_)) => "fast(hard-affinity)",
+        (Mode::Fast, _) => "fast(unbound)",
+        (Mode::NoLpe, PlacementPlan::NoLpe { .. }) => "no-lpe",
+        (Mode::NoLpe, _) => "no-lpe(unbound)",
+        (Mode::Tiers, PlacementPlan::HybridSoft { .. }) => "tiers(hybrid-soft)",
+        (Mode::Tiers, PlacementPlan::HardAffinity(_)) => "tiers(hard-affinity)",
+        (Mode::Tiers, _) => "tiers(unbound)",
+    }
+}
+
+/// The processor mask shared by title-main and recording threads. On a
+/// 9950X3D the process mask can span both CCDs while these threads share
+/// only the V-Cache CCD.
+pub(crate) fn critical_title_mask(process_mask: usize) -> usize {
+    let preferred = match placement_plan() {
+        PlacementPlan::HardAffinity(mask) => mask,
+        PlacementPlan::NoLpe { non_lpe_mask, .. } => non_lpe_mask,
+        PlacementPlan::HybridSoft { tier_a, .. } => tier_a,
+        PlacementPlan::None => process_mask as u64,
+    };
+    process_mask & preferred as usize
+}
+
+fn chosen_plan(mode: Mode) -> PlacementPlan {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -389,12 +555,14 @@ fn chosen_plan() -> PlacementPlan {
         return PlacementPlan::None;
     };
     let caches = l3_caches();
-    let plan = placement_for_topology(
-        larp_core::thread_policy::hybrid_topology(),
-        &cores,
-        &caches,
-        allowed as u64,
-    );
+    let topology = if matches!(mode, Mode::Auto | Mode::NoLpe | Mode::Tiers) {
+        larp_core::thread_policy::hybrid_topology()
+            .cloned()
+            .or_else(|| HybridTopology::from_masks(&cores, &caches, allowed as u64))
+    } else {
+        None
+    };
+    let plan = placement_for_topology(mode, cpu_vendor(), topology.as_ref(), &cores, &caches, allowed as u64);
     match plan {
         PlacementPlan::HardAffinity(wanted) => {
             tracing::info!(
@@ -403,6 +571,19 @@ fn chosen_plan() -> PlacementPlan {
                 "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
                  as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
                  libraries' threads) runs on all of the process's processors"
+            );
+        }
+        PlacementPlan::NoLpe {
+            non_lpe_mask,
+            lpe_mask,
+            p_count,
+            ring_e_count,
+            lpe_count,
+        } => {
+            tracing::info!(
+                non_lpe = listed(non_lpe_mask),
+                lpe_excluded = listed(lpe_mask),
+                "thread placement: soft LP-E exclusion active (P={p_count}, RingE={ring_e_count}, LPE={lpe_count} excluded)"
             );
         }
         PlacementPlan::HybridSoft {
@@ -421,25 +602,14 @@ fn chosen_plan() -> PlacementPlan {
                 tier_c = listed(tier_c),
                 ring_e = listed(ring_e_mask),
                 lpe_excluded = listed(lpe_mask),
-                "thread placement: hybrid 3-tier active (P={p_count}, RingE={ring_e_count}, LPE={lpe_count} excluded)"
+                "thread placement: hybrid CPU sets active (P={p_count}, RingE={ring_e_count}, LPE={lpe_count} excluded)"
             );
         }
         PlacementPlan::None => {
-            let wanted = better_from(&cores, &caches).unwrap_or(0) & allowed as u64;
-            if wanted == 0 || wanted == allowed as u64 {
-                tracing::info!(
-                    processors = listed(allowed as u64),
-                    "thread placement: the host's cores are all alike to the process; nothing is bound"
-                );
-            } else {
-                tracing::info!(
-                    fastest = listed(wanted),
-                    processors = wanted.count_ones(),
-                    required = CONSOLE_PROCESSORS,
-                    "thread placement: the fastest host core class has fewer processors than the console title needs; \
-                     nothing is bound"
-                );
-            }
+            tracing::info!(
+                processors = listed(allowed as u64),
+                "thread placement: no automatic binding on this topology"
+            );
         }
     }
     plan
@@ -472,6 +642,29 @@ fn bind_tier(thread: *mut c_void, side: Side, tier: HybridTier) {
             }
             BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
         }
+        PlacementPlan::NoLpe { non_lpe_mask, .. } => {
+            if non_lpe_mask == 0 {
+                return;
+            }
+            let label = match side {
+                Side::Title => "title-no-lpe",
+                Side::Layer => "frame-no-lpe",
+            };
+            match apply_soft_cpuset_mask_to_thread(thread, label, non_lpe_mask, true) {
+                PlacementOutcome::Applied => {
+                    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+                }
+                PlacementOutcome::TemporarilyIneligible => {}
+                PlacementOutcome::Unsupported | PlacementOutcome::ApiError => {
+                    if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+                        tracing::warn!(
+                            error = %std::io::Error::last_os_error(),
+                            "thread placement: SetThreadSelectedCpuSets unavailable for no-lpe; leaving OS default"
+                        );
+                    }
+                }
+            }
+        }
         PlacementPlan::HybridSoft { tier_a, tier_b, tier_c, .. } => {
             let mask = match tier {
                 HybridTier::TierA => tier_a,
@@ -489,7 +682,7 @@ fn bind_tier(thread: *mut c_void, side: Side, tier: HybridTier) {
                 (Side::Layer, HybridTier::TierB) => "frame-tier-b",
                 (Side::Layer, HybridTier::TierC) => "frame-tier-c",
             };
-            match apply_soft_cpuset(thread, label, mask) {
+            match apply_soft_cpuset_mask_to_thread(thread, label, mask, true) {
                 PlacementOutcome::Applied => {
                     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
                 }
@@ -585,6 +778,10 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     let thread = current_thread();
+    raise_relay_and_land(thread);
+    if !binds_frame_threads() {
+        return;
+    }
     bind_tier(thread, Side::Layer, HybridTier::TierA);
     if let Some(mask) = dpc_shield_mask() {
         apply_dpc_shield(thread, mask);
@@ -613,7 +810,7 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// Maps `CreateThread` handle -> real RAGE 9 thread entry RVA (when started
+/// Maps `CreateThread` handle -> real guest engine thread entry RVA (when started
 /// via the title's trampoline at `title+0x2215ea0`) so `SetThreadPriority`
 /// can fix console-vs-PC priority inversions.
 static THREAD_ENTRY_RVA: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
@@ -635,8 +832,8 @@ fn record_thread_entry(thread: *mut c_void, start: *const c_void, parameter: *mu
 }
 
 /// Maps a known title entry RVA to its hybrid 3-tier execution class:
-/// - `Render` (`0x23cefb0`/`0x23cefe0`) and `Subrender` (`0x43c4140`) -> Tier A (P-cores)
-/// - `SysDependency` job workers & title audio mix (`0x221c1f0`) and other helpers -> Tier B (P + Ring E, NEVER LP-E)
+/// Render and Subrender use the frame CPU set. SysDependency and the mixer
+/// share a start address and are classified by their priority request.
 fn hybrid_tier_for_title_rva(rva: Option<usize>) -> HybridTier {
     match rva {
         Some(0x43c_4140 | 0x23c_efb0 | 0x23c_efe0) => HybridTier::TierA,
@@ -644,21 +841,10 @@ fn hybrid_tier_for_title_rva(rva: Option<usize>) -> HybridTier {
     }
 }
 
-const TITLE_MIX_WORKER: usize = 0x221_c1f0;
+use super::audio::scheduling::{self, TITLE_MIX_WORKER};
 
-fn title_mix_priority(rva: usize, priority: i32, override_value: Option<&str>) -> Option<i32> {
-    use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL};
-    (rva == TITLE_MIX_WORKER && priority == THREAD_PRIORITY_TIME_CRITICAL).then(|| {
-        override_value.and_then(|s| s.trim().parse().ok()).unwrap_or(THREAD_PRIORITY_ABOVE_NORMAL)
-    })
-}
-
-/// Adjusts console thread priorities that cause severe priority inversion on
-/// 8-core PCs: boosts `Subrender:%02u` (`0x43c4140`) and `Render` (`0x23cefb0`
-/// wrapper -> `0x23cefe0`) to `THREAD_PRIORITY_HIGHEST` (+2), and lowers the
-/// pure-CPU audio mix worker (`0x221c1f0` at `TIME_CRITICAL` +15) and
-/// `SysDependency` job workers (`0x221c1f0` at +2) so they don't preempt
-/// Render & Subrender workers.
+/// Preserve the title mixer's deadline priority by default. Boost recording
+/// and render workers, and keep SysDependency jobs below them.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
     let rva = THREAD_ENTRY_RVA
@@ -675,10 +861,11 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
             0x23c_efb0 | 0x23c_efe0 if priority < 2 => priority = 2,
             TITLE_MIX_WORKER if priority == 15 => {
                 use larp_core::thread_policy::{AudioThread, place_audio_thread};
-                let override_value = std::env::var("LARP_AUDIO_PRIO").ok();
-                if let Some(mix_priority) = title_mix_priority(rva, priority, override_value.as_deref()) {
-                    priority = mix_priority;
+                if let Some(policy) = scheduling::title_policy(rva, priority) {
                     place_audio_thread(thread, AudioThread::Mixer, "title audio mixer");
+                    let result = set(thread, policy.priority);
+                    scheduling::note_mixer(thread, policy, result != 0);
+                    return result;
                 }
             }
             // SysDependency job workers (+2 -> 0 NORMAL by default,
@@ -687,7 +874,7 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, mut priority: i32)
             // while remaining above dstorage/pipelines (7) and BVH (6).
             TITLE_MIX_WORKER if priority == 2 => {
                 if matches!(placement_plan(), PlacementPlan::HybridSoft { .. }) {
-                    bind_tier(thread, Side::Title, HybridTier::TierB);
+                    bind_tier(thread, Side::Title, HybridTier::TierA);
                 }
                 priority = std::env::var("LARP_JOB_PRIO")
                     .ok()
@@ -766,9 +953,8 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread. An active placement plan reports the
+/// existing placement. Without a plan, the call goes to the host.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match placement_plan() {
@@ -781,11 +967,11 @@ pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -
             });
             bound as usize
         }
-        PlacementPlan::HybridSoft { .. } => {
+        PlacementPlan::NoLpe { .. } | PlacementPlan::HybridSoft { .. } => {
             SAID.call_once(|| {
                 tracing::debug!(
                     asked = listed(mask as u64),
-                    "thread placement: hybrid 3-tier active; title SetThreadAffinityMask not passed on"
+                    "thread placement: soft hybrid CPU sets active; title SetThreadAffinityMask not passed on"
                 )
             });
             // Preserve Windows' previous hard affinity mask contract (and return 0
@@ -1130,14 +1316,6 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn title_mixer_runs_above_normal() {
-        assert_eq!(super::title_mix_priority(0x221c1f0, 15, None), Some(1));
-        assert_eq!(super::title_mix_priority(0x221c1f0, 2, None), None);
-        assert_eq!(super::title_mix_priority(0x43c4140, 15, None), None);
-        assert_eq!(super::title_mix_priority(0x221c1f0, 15, Some("0")), Some(0));
-    }
-
     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
 
     #[test]
@@ -1375,15 +1553,18 @@ fn apply_dpc_shield(thread: *mut c_void, shielded_mask: usize) {
     let plan = placement_plan();
     let target = match plan {
         PlacementPlan::HybridSoft { tier_a, .. } if tier_a != 0 => (shielded_mask as u64) & tier_a,
+        PlacementPlan::NoLpe { non_lpe_mask, .. } if non_lpe_mask != 0 => (shielded_mask as u64) & non_lpe_mask,
         _ => shielded_mask as u64,
     };
     if target == 0 {
         return;
     }
-    match apply_soft_cpuset(thread, "dpc-shield", target) {
+    // The hybrid frame set keeps parked siblings eligible for later work.
+    let hybrid = matches!(plan, PlacementPlan::HybridSoft { .. } | PlacementPlan::NoLpe { .. });
+    match apply_soft_cpuset_mask_to_thread(thread, "dpc-shield", target, hybrid) {
         PlacementOutcome::Applied | PlacementOutcome::TemporarilyIneligible => {}
         PlacementOutcome::Unsupported | PlacementOutcome::ApiError => {
-            if !matches!(plan, PlacementPlan::HybridSoft { .. }) {
+            if !hybrid {
                 let effective = larp_core::thread_policy::query_thread_hard_affinity(thread)
                     .map_or(target, |cur| cur & target);
                 if effective != 0 {
@@ -1395,8 +1576,44 @@ fn apply_dpc_shield(thread: *mut c_void, shielded_mask: usize) {
     }
 }
 
-fn apply_soft_cpuset(thread: *mut c_void, name: &str, target_mask: u64) -> PlacementOutcome {
-    larp_core::thread_policy::apply_soft_cpuset_mask_to_thread(thread, name, target_mask)
+#[cfg(test)]
+mod relay_priority_tests {
+    use super::*;
+
+    #[test]
+    fn only_relay_and_land_are_raised_and_never_lowered() {
+        for name in ["larp-relay", "larp-land"] {
+            assert_eq!(raised_frame_thread_priority(Some(name), 0), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert_eq!(raised_frame_thread_priority(Some(name), -2), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+            assert_eq!(raised_frame_thread_priority(Some(name), 1), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), 2), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), 15), None);
+            assert_eq!(raised_frame_thread_priority(Some(name), THREAD_PRIORITY_ERROR_RETURN), None);
+        }
+        for name in [None, Some("larp-late-wait"), Some("larp-relayx"), Some("larp-mip-sent"), Some("")] {
+            assert_eq!(raised_frame_thread_priority(name, 0), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_submission_threads_run_above_normal_without_mmcss() {
+        let priority_after_start = |name: &str| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(|| {
+                    let thread = current_thread();
+                    raise_relay_and_land(thread);
+                    host!("kernel32.dll", "GetThreadPriority": extern "system" fn(*mut c_void) -> i32)(thread)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        assert_eq!(priority_after_start("larp-relay"), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_after_start("larp-land"), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(priority_after_start("larp-late-wait"), 0);
+    }
 }
 
 #[cfg(test)]
@@ -1434,178 +1651,243 @@ mod dpc_shield_tests {
     }
 
     #[test]
-    fn hybrid_3tier_placement_activates_below_14_p_lps_and_preserves_amd() {
-        // 1. Core Ultra 9 185H: 6P/12T (0-1, 10-19) + 8E (2-9) + 2LP-E (20-21)
-        let u185h_cores = [
-            (1u8, 0b11u64 << 0),
-            (0, 1u64 << 2),
-            (0, 1u64 << 3),
-            (0, 1u64 << 4),
-            (0, 1u64 << 5),
-            (0, 1u64 << 6),
-            (0, 1u64 << 7),
-            (0, 1u64 << 8),
-            (0, 1u64 << 9),
-            (1, 0b11u64 << 10),
-            (1, 0b11u64 << 12),
-            (1, 0b11u64 << 14),
-            (1, 0b11u64 << 16),
-            (1, 0b11u64 << 18),
-            (0, 1u64 << 20),
-            (0, 1u64 << 21),
+    fn cores_mode_defaults_to_auto_and_parses_no_lpe_and_explicit_modes() {
+        assert_eq!(parse_mode(None), Mode::Auto);
+        assert_eq!(parse_mode(Some("")), Mode::Auto);
+        assert_eq!(parse_mode(Some("fast")), Mode::Fast);
+        assert_eq!(parse_mode(Some("no-lpe")), Mode::NoLpe);
+        assert_eq!(parse_mode(Some(" nolpe ")), Mode::NoLpe);
+        assert_eq!(parse_mode(Some("no_lpe")), Mode::NoLpe);
+        assert_eq!(parse_mode(Some("hybrid")), Mode::Auto);
+        assert_eq!(parse_mode(Some(" tiers ")), Mode::Tiers);
+        assert_eq!(parse_mode(Some("title")), Mode::Title);
+        assert_eq!(parse_mode(Some("spread")), Mode::Spread);
+        assert_eq!(parse_mode(Some("free")), Mode::Free);
+    }
+
+    #[test]
+    fn fast_placement_matches_shipping_cpu_topologies() {
+        // name, P or CCD0 physical cores, threads per core, E cores,
+        // second CCD cores, first L3 MiB, expected hard mask (0 for none), workers.
+        let cases = [
+            ("12600KF", 6, 2, 4, 0, 20, 0, 8),
+            ("13600K / 14600KF", 6, 2, 8, 0, 24, 0, 8),
+            ("13900K / 14900K", 8, 2, 16, 0, 36, 0x0000_ffff, 8),
+            ("285K", 8, 1, 16, 0, 36, 0, 8),
+            ("5800X", 8, 2, 0, 0, 32, 0, 8),
+            ("5700X3D / 7800X3D / 9800X3D / 9850X3D", 8, 2, 0, 0, 96, 0, 8),
+            ("5900X / 7900X / 9900X", 6, 2, 0, 6, 32, 0, 8),
+            ("7900X3D / 9900X3D", 6, 2, 0, 6, 96, 0, 8),
+            ("7950X3D / 9950X3D", 8, 2, 0, 8, 96, 0x0000_ffff, 8),
+            ("5600X / 7600X / 12400F", 6, 2, 0, 0, 32, 0, 5),
         ];
-        let u185h_l3 = [(24 * 1024 * 1024u64, (1u64 << 20) - 1)];
-        let lpe_mask = (1u64 << 20) | (1u64 << 21);
-        let p_mask = 0b11u64 | (0x3FFu64 << 10);
-        let ring_e_mask = 0xFFu64 << 2;
-        assert_eq!(
-            choose_placement_plan(&u185h_cores, &u185h_l3, (1u64 << 22) - 1),
-            PlacementPlan::HybridSoft {
-                tier_a: p_mask,
-                tier_b: p_mask | ring_e_mask,
-                tier_c: ring_e_mask,
-                ring_e_mask,
-                lpe_mask,
-                p_count: 12,
-                ring_e_count: 8,
-                lpe_count: 2,
+        for (name, first, smt, e_cores, second, l3, hard_mask, workers) in cases {
+            let first_lps = first * smt;
+            let total = first_lps + e_cores + second * smt;
+            let allowed = (1u64 << total) - 1;
+            let first_mask = (1u64 << first_lps) - 1;
+            let mut cores: Vec<_> = (0..first + second)
+                .map(|i| (u8::from(e_cores != 0), ((1u64 << smt) - 1) << (i * smt)))
+                .collect();
+            cores.extend((first_lps..first_lps + e_cores).map(|lp| (0, 1u64 << lp)));
+            let caches = if second == 0 {
+                vec![(l3 << 20, allowed)]
+            } else {
+                vec![(l3 << 20, first_mask), (32 << 20, allowed & !first_mask)]
+            };
+            let topology = HybridTopology::from_masks(&cores, &caches, allowed).unwrap();
+            let expected_plan = if hard_mask == 0 {
+                PlacementPlan::None
+            } else {
+                PlacementPlan::HardAffinity(hard_mask)
+            };
+            assert_eq!(
+                choose_placement_plan(Mode::Fast, &cores, &caches, allowed),
+                expected_plan,
+                "{name}"
+            );
+            assert_eq!(larp_core::thread_policy::recommended_subrender_workers(total), workers, "{name}");
+            let expected_tiers = match (hard_mask != 0, e_cores) {
+                (_, 0) => expected_plan,
+                (false, _) => PlacementPlan::None,
+                (true, _) => PlacementPlan::HybridSoft {
+                    tier_a: first_mask,
+                    tier_b: allowed,
+                    tier_c: allowed & !first_mask,
+                    ring_e_mask: allowed & !first_mask,
+                    lpe_mask: 0,
+                    p_count: first_lps,
+                    ring_e_count: e_cores,
+                    lpe_count: 0,
+                },
+            };
+            assert_eq!(
+                choose_placement_plan(Mode::Tiers, &cores, &caches, allowed),
+                expected_tiers,
+                "{name}"
+            );
+            if e_cores != 0 {
+                assert_eq!(topology.p_mask, first_mask, "{name}");
+                assert_eq!(
+                    topology.tier_mask(HybridTier::TierA),
+                    if hard_mask == 0 { allowed } else { first_mask },
+                    "{name}"
+                );
+                assert_eq!(topology.tier_mask(HybridTier::TierB), allowed, "{name}");
+                assert_eq!(topology.tier_mask(HybridTier::TierC), allowed & !first_mask, "{name}");
             }
-        );
+        }
+    }
 
-        // 2. Core Ultra 9 285K: 8P/8T + 16E
-        let mut u285k_cores = Vec::new();
-        for p in 0..8u8 {
-            u285k_cores.push((1u8, 1u64 << p));
-        }
-        for e in 0..16u8 {
-            u285k_cores.push((0u8, 1u64 << (8 + e)));
-        }
-        let all_24 = (1u64 << 24) - 1;
+    #[test]
+    fn fast_hybrid_placement_counts_only_allowed_processors() {
+        let p_mask = 0xffff;
+        let mut cores: Vec<_> = (0..8).map(|i| (1, 0b11u64 << (2 * i))).collect();
+        cores.push((0, 1 << 16));
+        let allowed = p_mask | (1 << 16);
         assert_eq!(
-            choose_placement_plan(&u285k_cores, &[(36 * 1024 * 1024, all_24)], all_24),
-            PlacementPlan::HybridSoft {
-                tier_a: 0xFF,
-                tier_b: all_24,
-                tier_c: 0xFFFF << 8,
-                ring_e_mask: 0xFFFF << 8,
-                lpe_mask: 0,
-                p_count: 8,
-                ring_e_count: 16,
-                lpe_count: 0,
-            }
+            choose_placement_plan(Mode::Fast, &cores, &[], allowed & !0b11),
+            PlacementPlan::HardAffinity(p_mask & !0b11)
         );
+        assert_eq!(choose_placement_plan(Mode::Fast, &cores, &[], allowed & !0b111), PlacementPlan::None);
+        assert_eq!(choose_placement_plan(Mode::Fast, &cores, &[], p_mask), PlacementPlan::None);
+    }
 
-        // 3. Core Ultra 5 245K: 6P/6T + 8E
-        let mut u245k_cores = Vec::new();
-        for p in 0..6u8 {
-            u245k_cores.push((1u8, 1u64 << p));
+    #[test]
+    fn only_tiers_excludes_lpe_on_an_undersized_hybrid() {
+        // 185H: 6P/12T, 8 ring E and two L3-less LP-E.
+        let mut cores: Vec<_> = (0..6).map(|i| (1, 0b11u64 << (2 * i))).collect();
+        cores.extend((12..22).map(|lp| (0, 1u64 << lp)));
+        let ring_e = 0x000f_f000;
+        let lpe = 0x0030_0000;
+        let caches = [(24 << 20, 0x000f_ffff)];
+        for p_mask in [0x0fff, 0] {
+            let frame = p_mask | ring_e;
+            assert_eq!(
+                choose_placement_plan(Mode::Fast, &cores, &caches, frame | lpe),
+                PlacementPlan::None
+            );
+            assert_eq!(
+                choose_placement_plan(Mode::Tiers, &cores, &caches, frame | lpe),
+                PlacementPlan::HybridSoft {
+                    tier_a: frame,
+                    tier_b: frame,
+                    tier_c: ring_e,
+                    ring_e_mask: ring_e,
+                    lpe_mask: lpe,
+                    p_count: p_mask.count_ones() as usize,
+                    ring_e_count: 8,
+                    lpe_count: 2,
+                }
+            );
         }
-        for e in 0..8u8 {
-            u245k_cores.push((0u8, 1u64 << (6 + e)));
-        }
-        let all_14 = (1u64 << 14) - 1;
-        assert_eq!(
-            choose_placement_plan(&u245k_cores, &[(24 * 1024 * 1024, all_14)], all_14),
-            PlacementPlan::HybridSoft {
-                tier_a: 0x3F,
-                tier_b: all_14,
-                tier_c: 0xFF << 6,
-                ring_e_mask: 0xFF << 6,
-                lpe_mask: 0,
-                p_count: 6,
-                ring_e_count: 8,
-                lpe_count: 0,
-            }
-        );
+        assert_eq!(choose_placement_plan(Mode::Tiers, &cores, &caches, lpe), PlacementPlan::None);
+    }
 
-        // 4. i5-13400: 6P/12T + 4E
-        let mut i5_cores = Vec::new();
-        for p in 0..6u8 {
-            i5_cores.push((1u8, 0b11u64 << (p * 2)));
-        }
-        for e in 0..4u8 {
-            i5_cores.push((0u8, 1u64 << (12 + e)));
-        }
-        let all_16 = (1u64 << 16) - 1;
-        assert_eq!(
-            choose_placement_plan(&i5_cores, &[(20 * 1024 * 1024, all_16)], all_16),
-            PlacementPlan::HybridSoft {
-                tier_a: 0x0FFF,
-                tier_b: all_16,
-                tier_c: 0xF000,
-                ring_e_mask: 0xF000,
-                lpe_mask: 0,
-                p_count: 12,
-                ring_e_count: 4,
-                lpe_count: 0,
-            }
-        );
-
-        // 5. Ryzen 9 9950X3D (2-CCD: 16T X3D + 16T freq): exact HardAffinity on CCD0!
-        let r9950_cores: Vec<(u8, u64)> = (0..16u8).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
-        let r9950_l3 = [
-            (96 * 1024 * 1024, 0x0000_FFFF),
-            (32 * 1024 * 1024, 0xFFFF_0000),
-        ];
-        assert_eq!(
-            choose_placement_plan(&r9950_cores, &r9950_l3, 0xFFFF_FFFF),
-            PlacementPlan::HardAffinity(0x0000_FFFF)
-        );
-
-        // 6. Wide hybrid i9-14900K (8P/16T + 16E): MUST choose 3-tier HybridSoft
-        // BEFORE the >=14-LP HardAffinity shortcut so Tier B workers can spill onto Ring E.
-        let mut i9_14900k_cores = Vec::new();
-        for p in 0..8u8 {
-            i9_14900k_cores.push((1u8, 0b11u64 << (p * 2)));
-        }
-        for e in 0..16u8 {
-            i9_14900k_cores.push((0u8, 1u64 << (16 + e)));
-        }
-        let all_32 = 0xFFFF_FFFFu64;
-        assert_eq!(
-            choose_placement_plan(&i9_14900k_cores, &[(36 * 1024 * 1024, all_32)], all_32),
-            PlacementPlan::HybridSoft {
-                tier_a: 0x0000_FFFF,
-                tier_b: all_32,
-                tier_c: 0xFFFF_0000,
-                ring_e_mask: 0xFFFF_0000,
-                lpe_mask: 0,
-                p_count: 16,
-                ring_e_count: 16,
-                lpe_count: 0,
-            }
-        );
-
-        // 7. Masked-off P-cores on 185H: Ring-E + LP-E must keep LP-E excluded and never promote E to P.
-        assert_eq!(
-            choose_placement_plan(&u185h_cores, &u185h_l3, ring_e_mask | lpe_mask),
-            PlacementPlan::HybridSoft {
-                tier_a: 0,
-                tier_b: ring_e_mask,
-                tier_c: ring_e_mask,
-                ring_e_mask,
-                lpe_mask,
-                p_count: 0,
-                ring_e_count: 8,
-                lpe_count: 2,
-            }
-        );
-        // LP-E-only mask must yield None rather than binding onto LP-E or falling back to HardAffinity.
-        assert_eq!(choose_placement_plan(&u185h_cores, &u185h_l3, lpe_mask), PlacementPlan::None);
-
-        // 6. Ryzen 7 9800X3D (1-CCD: 8C/16T): homogeneous -> PlacementPlan::None!
-        let r9800_cores: Vec<(u8, u64)> = (0..8u8).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
-        let r9800_l3 = [(96 * 1024 * 1024, 0xFFFF)];
-        assert_eq!(
-            choose_placement_plan(&r9800_cores, &r9800_l3, 0xFFFF),
-            PlacementPlan::None
-        );
-
-        // 7. Title RVA tier classification: Render/Subrender -> TierA, SysDep/other -> TierB
+    #[test]
+    fn render_and_recorders_use_the_frame_cpu_set() {
         assert_eq!(hybrid_tier_for_title_rva(Some(0x43c_4140)), HybridTier::TierA);
         assert_eq!(hybrid_tier_for_title_rva(Some(0x23c_efb0)), HybridTier::TierA);
         assert_eq!(hybrid_tier_for_title_rva(Some(0x23c_efe0)), HybridTier::TierA);
-        assert_eq!(hybrid_tier_for_title_rva(Some(0x221_c1f0)), HybridTier::TierB);
         assert_eq!(hybrid_tier_for_title_rva(None), HybridTier::TierB);
+    }
+
+    #[test]
+    fn auto_mode_protects_intel_hybrids_and_preserves_amd_zen() {
+        // 1. 2-tier Intel hybrids (lpe_count == 0) default to `None` (free) under Mode::Auto,
+        //    including 8P/16T 14900K (never HardAffinity on direct/3rd-party launches)
+        //    and 8P no-HT Arrow Lake 285K/275HX.
+        for (name, p_cores, smt, e_cores) in [
+            ("i5-12600K", 6, 2, 4),
+            ("i5-14600KF", 6, 2, 8),
+            ("Core Ultra 9 285K/275HX", 8, 1, 16),
+            ("i9-14900K", 8, 2, 16),
+        ] {
+            let p_lps = p_cores * smt;
+            let total = p_lps + e_cores;
+            let allowed = (1u64 << total) - 1;
+            let mut cores: Vec<_> = (0..p_cores)
+                .map(|i| (1u8, ((1u64 << smt) - 1) << (i * smt)))
+                .collect();
+            cores.extend((p_lps..total).map(|lp| (0u8, 1u64 << lp)));
+            let caches = [(36u64 << 20, allowed)];
+            assert_eq!(
+                choose_placement_plan_for_vendor(Mode::Auto, CpuVendor::Intel, &cores, &caches, allowed),
+                PlacementPlan::None,
+                "{name}: 2-tier Intel hybrid must default to free"
+            );
+            assert_eq!(
+                choose_placement_plan_for_vendor(Mode::NoLpe, CpuVendor::Intel, &cores, &caches, allowed),
+                PlacementPlan::None,
+                "{name}: no-lpe without LP-E cores is a no-op"
+            );
+        }
+
+        for (name, p_cores, smt, ring_e, lpe, auto_excludes_lpe) in [
+            ("Core Ultra 9 185H", 6, 2, 8, 2, true),
+            ("Core Ultra 9 285H", 6, 1, 8, 2, true),
+            ("Core Ultra 7 155U", 2, 2, 8, 2, false),
+            ("Core Ultra Lunar Lake", 4, 1, 0, 4, false),
+        ] {
+            let p_lps = p_cores * smt;
+            let non_lpe_count = p_lps + ring_e;
+            let total = non_lpe_count + lpe;
+            let allowed = (1u64 << total) - 1;
+            let non_lpe_mask = (1u64 << non_lpe_count) - 1;
+            let lpe_mask = allowed & !non_lpe_mask;
+            let mut cores: Vec<_> = (0..p_cores)
+                .map(|i| (1u8, ((1u64 << smt) - 1) << (i * smt)))
+                .collect();
+            cores.extend((p_lps..total).map(|lp| (0u8, 1u64 << lp)));
+            let caches = [(24u64 << 20, non_lpe_mask)];
+            let expected = PlacementPlan::NoLpe {
+                non_lpe_mask,
+                lpe_mask,
+                p_count: p_lps,
+                ring_e_count: ring_e,
+                lpe_count: lpe,
+            };
+            let auto = choose_placement_plan_for_vendor(Mode::Auto, CpuVendor::Intel, &cores, &caches, allowed);
+            if auto_excludes_lpe {
+                assert_eq!(auto, expected, "{name}: 3-tier Core Ultra must default to soft NoLpe");
+            } else {
+                assert_eq!(auto, PlacementPlan::None, "{name}: too few non-LP-E processors to confine by default");
+            }
+            assert_eq!(
+                choose_placement_plan_for_vendor(Mode::NoLpe, CpuVendor::Intel, &cores, &caches, allowed),
+                expected,
+                "{name}: explicit no-lpe matches"
+            );
+            assert_eq!(
+                choose_placement_plan_for_vendor(Mode::Free, CpuVendor::Intel, &cores, &caches, allowed),
+                PlacementPlan::None,
+                "{name}: explicit free disables NoLpe"
+            );
+        }
+
+        let mut meteor_lake_h: Vec<_> = (0..6).map(|i| (1u8, 0b11u64 << (i * 2))).collect();
+        meteor_lake_h.extend((12..22).map(|lp| (0u8, 1u64 << lp)));
+        let meteor_lake_l3 = [(24u64 << 20, 0x000F_FFFF)];
+        let narrowed = 0x0030_F0FF;
+        assert_eq!(
+            choose_placement_plan_for_vendor(Mode::Auto, CpuVendor::Intel, &meteor_lake_h, &meteor_lake_l3, narrowed),
+            PlacementPlan::None,
+            "185H narrowed to 12 non-LP-E processors must stay unbound by default"
+        );
+
+        // 3. AMD Zen (uniform 9800X3D & dual-CCD 9950X3D) behavior is 100% unchanged!
+        let zen_9800x3d: Vec<_> = (0..8).map(|i| (0u8, 0b11u64 << (i * 2))).collect();
+        assert_eq!(
+            choose_placement_plan_for_vendor(Mode::Auto, CpuVendor::Amd, &zen_9800x3d, &[(96 << 20, 0xFFFF)], 0xFFFF),
+            PlacementPlan::None,
+            "9800X3D must remain unbound"
+        );
+        let zen_9950x3d: Vec<_> = (0..16).map(|i| (0u8, 0b11u64 << (i * 2))).collect();
+        let caches_9950 = [(96u64 << 20, 0x0000_FFFF), (32u64 << 20, 0xFFFF_0000)];
+        assert_eq!(
+            choose_placement_plan_for_vendor(Mode::Auto, CpuVendor::Amd, &zen_9950x3d, &caches_9950, 0xFFFF_FFFF),
+            PlacementPlan::HardAffinity(0x0000_FFFF),
+            "9950X3D must retain V-Cache CCD HardAffinity"
+        );
     }
 }
