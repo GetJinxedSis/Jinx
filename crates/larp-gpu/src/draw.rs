@@ -806,9 +806,9 @@ static PLAN_CHECKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn fast_bind_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !matches!(
+        matches!(
             std::env::var("LARP_FAST_BIND").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
+            Some("1" | "true" | "on" | "yes")
         )
     })
 }
@@ -1041,8 +1041,11 @@ fn tls_tonemap_draw() {
 
 struct SampledRoot(Option<(usize, std::time::Instant)>);
 impl SampledRoot {
-    #[inline]
+    #[inline(always)]
     fn enter(bucket: usize) -> Self {
+        if !crate::perf_flags::submit_phase_clocks_enabled() {
+            return Self(None);
+        }
         let sample = REC_SAMPLE_COUNT.with(|c| {
             let n = c.get().wrapping_add(1);
             c.set(n);
@@ -1060,7 +1063,7 @@ impl SampledRoot {
     }
 }
 impl Drop for SampledRoot {
-    #[inline]
+    #[inline(always)]
     fn drop(&mut self) {
         if let Some((bucket, started)) = self.0 {
             REC_SAMPLE_ACTIVE.with(|a| a.set(false));
@@ -1078,8 +1081,11 @@ impl Drop for SampledRoot {
 
 struct SampledSub(Option<(usize, std::time::Instant)>);
 impl SampledSub {
-    #[inline]
+    #[inline(always)]
     fn enter(bucket: usize) -> Self {
+        if !crate::perf_flags::submit_phase_clocks_enabled() {
+            return Self(None);
+        }
         if REC_SAMPLE_ACTIVE.with(|a| a.get()) {
             Self(Some((bucket, std::time::Instant::now())))
         } else {
@@ -5301,7 +5307,7 @@ impl State {
                 return true;
             }
             tls_fast_bind(1);
-        } else {
+        } else if fast_bind_enabled() {
             tls_fast_bind(2);
         }
         #[cfg(not(feature = "diagnostics"))]

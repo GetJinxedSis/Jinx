@@ -16,7 +16,28 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
-### Unreleased — Upstream `v0.8.1` Engine Parity, Beer RR, `VSH4`/`VICCERT2`, Varied Weather, Live Prompts & Launcher Pre-Flight Suite
+### Unreleased — Series X CPU Frame-Time Optimization, Sharded `O(1)` Descriptor Reverse Index & Native Flat-Table Defaults
+*Shader cache impact: **NONE** (pure host CPU/runtime changes; existing `VSH4` shader cache and Windows pipeline blobs remain 100% warm).*
+See [`docs/frametime-and-cpu-optimization-findings.md`](frametime-and-cpu-optimization-findings.md) for the full sterile Series X A/B matrix, LLVM profile hotspots, and reverted experiments.
+
+- **Default-ON Native Flat Descriptor Tables (`crates/larp-gpu/src/port.rs`)**:
+  - Promoted `LARP_FLAT_NATIVE`, `LARP_FLAT_MEMO`, `LARP_UNPACKED_NATIVE`, and `LARP_FED_PLACED_ONCE` to default-ON whenever `LARP_TABLE_NATIVE` is active (resolving a `0 / 18.87M` stage refusal where native word buffers were allocated without flat-table binding) and gated `stage_bound` / `HOT_SHARED` stats behind `LARP_NATIVE_COUNTS=1` or `=check` modes. Lifted native stage adoption to **`99.52%` (`20.95M / 21.05M`)**, cutting `rec.stand` (`9.59 -> 0.88 ms`) and `rec.tbl` (`12.07 -> 7.03 ms`).
+- **Promoted Verified Lock-Free Shadow, Heap & Submit Flags (`crates/larp-gpu/src/{perf_flags.rs, queue.rs}`)**:
+  - Promoted 9 hardware-verified, visually lossless flags to default-ON (`LARP_WHOLE_ATOMIC`, `LARP_SHADOW_FAST_LOOKUP`, `LARP_PLANE_MAIN_HEAP`, `LARP_ECL_COALESCE`, `LARP_SUBMIT_POST_OFFLOAD`, `LARP_ASYNC_METER`, `LARP_PRECISE_COPY_WAIT`, `LARP_FAST_VALUE_WATCH`, `LARP_FIX_BOUND_SPLIT_RENDER_RES`).
+- **Gated Always-On Release Hot-Path Telemetry & Dead Branches (`crates/larp-gpu/src/{draw.rs, host.rs, host/slow_submit.rs, rt.rs, perf_flags.rs}`, `apps/larp/src/remake.rs`)**:
+  - Added `LARP_SUBMIT_PHASE_CLOCKS` (default OFF) to gate release QPC calls in `draw::SampledRoot`/`SampledSub`, `slow_submit::Stages` summary, 12 `Host` `SUBMIT_SUB_US` spans, and `rt::record_jobs::RecordTimer`.
+  - Defaulted dead 0-hit `LARP_FAST_BIND` to OFF and gated `apps/larp/src/remake.rs::Count::fetch_add` (`~330M` TLS updates/90 s) behind `LARP_REMAKE_COUNTS` (default OFF; auto-ON in any `=check` mode).
+- **64-Sharded `O(1)` Descriptor Reverse Index & Zero-TLS Staging Fast Path (`crates/larp-gpu/src/descriptor/{host.rs, stage.rs}`, `crates/larp-gpu/src/port.rs`)**:
+  - Replaced `HostHeap::by_table_entry`'s single global `Mutex<HashMap<u32, Vec<(u32, u64)>>>` (identified via `89.73B`-block LLVM IR profiling as burning **`1.049 billion`** linear `Vec::contains` + `Vec::retain` iterations in 90 s) with a 64-sharded, cache-line-aligned `ReverseIndex` using `FastMap<u32, ReverseBucket>` (`Small(Vec)` `<= 8` entries with `swap_remove` -> auto-promotes to `O(1)` `Large(FastSet)`), excluding `REMADE_AWAY`, with unit test `reverse_index_promotes_to_o1_set_and_removes_ended_entries`.
+  - Eliminated `~346M` TLS `QUICK_DYNAMIC` `Cell<bool>` swaps by returning `(Option<Fast>, bool)` directly in registers via `stage::fast_with_dynamic` / `quick_plain_with_dynamic`.
+- **Hybrid 4P+4E Topology Fix (`crates/larp-hle/src/modules/placement.rs`)**:
+  - Fixed `hybrid_plan()` to recognize `tier_c != allowed` on 4P+4E CPUs (e.g., i5-13420H) so explicit `LARP_CORES=tiers` partitions cleanly instead of returning `PlacementPlan::None`.
+- **Verified Series X Hardware Gains (6 GB RTX 4050 + i5-13420H, Frozen Save, FG Off)**:
+  - **Overall:** `20.82` -> **`22.82?22.88 fps`** (`48.03 -> 43.71?43.82 ms`), median `p50` `46.2 -> 42.4 ms`, `p95` `59.1 -> 54.2 ms`, `flight to_ph` `9.0 -> 5.4 ms`, median GPU busy `92% -> 96%`, peak VRAM **`4,659 / 5,152 MB`** (`0 OVER_BUDGET`).
+  - **Heavy draw spikes:** `4.5?6k` draws improved `50.1 -> 45.9 ms` (`p95 65.2 -> 55.2 ms`, GPU busy `82% -> 96%`); `~8k`-draw peaks improved **`59.5 -> 41.3 ms`** (`-18.2 ms`, `p95 -24.0 ms`).
+  - **Evaluated & Rejected:** Decoupled `present_lock` + `CardClock` OFF + `RemakeBatch` SRV cache (regressed to `19.91 fps`, reverted), Thin-LTO LLVM PGO (`22.00` vs `22.88 fps`, skipped), and global default-OFF Ada shader switches (`-0.45 ms` GPU vs full cache invalidation, skipped).
+
+### Earlier — Upstream `v0.8.1` Engine Parity, Beer RR, `VSH4`/`VICCERT2`, Varied Weather, Live Prompts & Launcher Pre-Flight Suite
 *Shader cache impact: **FULL** (`VSH4` record format + `VICCERT2` incremental certificates allow migrating unchanged shaders cleanly without full cold recompilation).*
 
 - **Beer RR Raw Reflections & Sun Shadow Latch (`crates/larp-gpu/src/{rrraw.rs, rrraw/, rr_sun.rs, rrdecode.rs, rrhit.rs, pipeline.rs, pipeline/host.rs, draw.rs, dlss.rs, barriers.rs, host.rs}`, `crates/larp-hle/src/{rrtitle.rs, rtultra.rs, settings.rs}`, `crates/larp-loader/src/tls.rs`, `apps/larp/src/hooks.rs`)**:

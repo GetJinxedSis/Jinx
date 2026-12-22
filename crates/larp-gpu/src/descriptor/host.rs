@@ -92,9 +92,9 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
-    /// Reverse index from `VIEWS` table entry index (`key as u32`) to the
-    /// shader-visible `(slot_index, key)` pairs written from that entry (#2640).
-    by_table_entry: Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
+    /// Sharded O(1) reverse index from `VIEWS` table entry index (`key as u32`) to
+    /// the shader-visible `(slot_index, key)` pairs written from that entry (#2640).
+    by_table_entry: ReverseIndex,
     /// Deduplicated `(slot_index, expected_key)` pairs whose view has ended
     /// but whose unmake was deferred because `texevents::linger_over` was false.
     deferred_ended: Mutex<Vec<(u32, u64)>>,
@@ -167,6 +167,117 @@ pub(crate) struct HostHeap {
 /// and no record of another kind can: their generations carry the kind's
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
+
+const REVERSE_SHARDS: usize = 64;
+const REVERSE_SMALL_CAP: usize = 8;
+
+enum ReverseBucket {
+    Small(Vec<(u32, u64)>),
+    Large(crate::host::FastSet<(u32, u64)>),
+}
+
+impl Default for ReverseBucket {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl ReverseBucket {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Small(v) => v.is_empty(),
+            Self::Large(s) => s.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, pair: (u32, u64)) {
+        match self {
+            Self::Small(v) => {
+                if !v.contains(&pair) {
+                    if v.len() >= REVERSE_SMALL_CAP {
+                        let mut set = crate::host::FastSet::with_capacity_and_hasher(
+                            v.len() + 1,
+                            Default::default(),
+                        );
+                        set.extend(v.drain(..));
+                        set.insert(pair);
+                        *self = Self::Large(set);
+                    } else {
+                        v.push(pair);
+                    }
+                }
+            }
+            Self::Large(s) => {
+                s.insert(pair);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, pair: &(u32, u64)) {
+        match self {
+            Self::Small(v) => {
+                if let Some(pos) = v.iter().position(|x| x == pair) {
+                    v.swap_remove(pos);
+                }
+            }
+            Self::Large(s) => {
+                s.remove(pair);
+            }
+        }
+    }
+
+    fn extend_tracked(&self, out: &mut Vec<(u32, u32, u32)>) {
+        match self {
+            Self::Small(v) => {
+                out.extend(v.iter().map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)));
+            }
+            Self::Large(s) => {
+                out.extend(s.iter().map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)));
+            }
+        }
+    }
+}
+
+#[repr(align(64))]
+struct ReverseShard(Mutex<crate::host::FastMap<u32, ReverseBucket>>);
+
+struct ReverseIndex {
+    shards: Box<[ReverseShard]>,
+}
+
+impl ReverseIndex {
+    fn new() -> Self {
+        Self {
+            shards: (0..REVERSE_SHARDS)
+                .map(|_| ReverseShard(Mutex::new(crate::host::FastMap::default())))
+                .collect(),
+        }
+    }
+
+    #[inline]
+    fn shard_idx(bucket_key: u32) -> usize {
+        (bucket_key.wrapping_mul(0x9E37_79B9) >> 26) as usize
+    }
+
+    #[inline]
+    fn remove_in(map: &mut crate::host::FastMap<u32, ReverseBucket>, index: u32, key: u64) {
+        let bucket_key = key as u32;
+        if let Some(bucket) = map.get_mut(&bucket_key) {
+            bucket.remove(&(index, key));
+            if bucket.is_empty() {
+                map.remove(&bucket_key);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_in(map: &mut crate::host::FastMap<u32, ReverseBucket>, index: u32, key: u64) {
+        map.entry(key as u32).or_default().insert((index, key));
+    }
+}
 
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,7 +772,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
-            by_table_entry: Mutex::new(std::collections::HashMap::new()),
+            by_table_entry: ReverseIndex::new(),
             deferred_ended: Mutex::new(Vec::new()),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
@@ -1447,7 +1558,7 @@ impl HostHeap {
     }
 
     fn update_reverse_index(
-        map: &Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
+        reverse: &ReverseIndex,
         index: u32,
         prev_key: u64,
         new_key: u64,
@@ -1455,57 +1566,80 @@ impl HostHeap {
         if prev_key == new_key {
             return;
         }
-        let prev_tracked = prev_key != 0 && super::is_table_generation((prev_key >> 32) as u32);
-        let new_tracked = new_key != 0 && super::is_table_generation((new_key >> 32) as u32);
+        let tracked = |key: u64| {
+            key != 0 && key != REMADE_AWAY && super::is_table_generation((key >> 32) as u32)
+        };
+        let prev_tracked = tracked(prev_key);
+        let new_tracked = tracked(new_key);
         if !prev_tracked && !new_tracked {
             return;
         }
-        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-        if prev_tracked {
-            let bucket_key = prev_key as u32;
-            if let Some(slots) = map.get_mut(&bucket_key) {
-                slots.retain(|&(s, k)| !(s == index && k == prev_key));
-                if slots.is_empty() {
-                    map.remove(&bucket_key);
-                }
+        if prev_tracked && new_tracked {
+            let prev_shard = ReverseIndex::shard_idx(prev_key as u32);
+            let new_shard = ReverseIndex::shard_idx(new_key as u32);
+            if prev_shard == new_shard {
+                let mut map = reverse.shards[prev_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+                ReverseIndex::remove_in(&mut map, index, prev_key);
+                ReverseIndex::insert_in(&mut map, index, new_key);
+                return;
             }
         }
+        if prev_tracked {
+            let prev_shard = ReverseIndex::shard_idx(prev_key as u32);
+            let mut map = reverse.shards[prev_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+            ReverseIndex::remove_in(&mut map, index, prev_key);
+        }
         if new_tracked {
-            let slots = map.entry(new_key as u32).or_default();
-            if !slots.contains(&(index, new_key)) {
-                slots.push((index, new_key));
-            }
+            let new_shard = ReverseIndex::shard_idx(new_key as u32);
+            let mut map = reverse.shards[new_shard].0.lock().unwrap_or_else(|e| e.into_inner());
+            ReverseIndex::insert_in(&mut map, index, new_key);
         }
     }
 
     fn take_ended_candidates(
-        map: &Mutex<std::collections::HashMap<u32, Vec<(u32, u64)>>>,
+        reverse: &ReverseIndex,
         ended_entries: Option<&[u32]>,
         filter: impl FnOnce(&[(u32, u32, u32)]) -> Vec<(u32, u64)>,
     ) -> Vec<(u32, u64)> {
-        let tracked: Vec<(u32, u32, u32)> = {
-            let map = map.lock().unwrap_or_else(|e| e.into_inner());
-            match ended_entries {
-                Some(entries) => {
-                    if entries.is_empty() {
-                        return Vec::new();
-                    }
-                    let mut seen_buckets = std::collections::HashSet::with_capacity(entries.len());
-                    let mut out = Vec::new();
-                    for &entry in entries {
-                        if seen_buckets.insert(entry)
-                            && let Some(slots) = map.get(&entry)
-                        {
-                            out.extend(slots.iter().map(|&(slot, key)| (slot, key as u32, (key >> 32) as u32)));
-                        }
-                    }
-                    out
+        let tracked: Vec<(u32, u32, u32)> = match ended_entries {
+            Some(entries) => {
+                if entries.is_empty() {
+                    return Vec::new();
                 }
-                None => map
-                    .values()
-                    .flat_map(|v| v.iter().copied())
-                    .map(|(slot, key)| (slot, key as u32, (key >> 32) as u32))
-                    .collect(),
+                let mut seen_buckets = crate::host::FastSet::with_capacity_and_hasher(
+                    entries.len(),
+                    Default::default(),
+                );
+                let mut by_shard: Vec<(usize, u32)> = Vec::with_capacity(entries.len());
+                for &entry in entries {
+                    if seen_buckets.insert(entry) {
+                        by_shard.push((ReverseIndex::shard_idx(entry), entry));
+                    }
+                }
+                by_shard.sort_unstable_by_key(|&(shard, _)| shard);
+                let mut out = Vec::new();
+                let mut i = 0;
+                while i < by_shard.len() {
+                    let shard = by_shard[i].0;
+                    let map = reverse.shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+                    while i < by_shard.len() && by_shard[i].0 == shard {
+                        if let Some(bucket) = map.get(&by_shard[i].1) {
+                            bucket.extend_tracked(&mut out);
+                        }
+                        i += 1;
+                    }
+                }
+                out
+            }
+            None => {
+                let mut out = Vec::new();
+                for shard in reverse.shards.iter() {
+                    let map = shard.0.lock().unwrap_or_else(|e| e.into_inner());
+                    for bucket in map.values() {
+                        bucket.extend_tracked(&mut out);
+                    }
+                }
+                out
             }
         };
         if tracked.is_empty() {
@@ -1515,18 +1649,18 @@ impl HostHeap {
         if ended.is_empty() {
             return Vec::new();
         }
-        let mut by_bucket: std::collections::HashMap<u32, std::collections::HashSet<(u32, u64)>> =
-            std::collections::HashMap::new();
-        for &(slot, key) in &ended {
-            by_bucket.entry(key as u32).or_default().insert((slot, key));
-        }
-        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
-        for (bucket_key, remove_set) in by_bucket {
-            if let Some(slots) = map.get_mut(&bucket_key) {
-                slots.retain(|pair| !remove_set.contains(pair));
-                if slots.is_empty() {
-                    map.remove(&bucket_key);
-                }
+        let mut by_shard: Vec<(usize, u32, u64)> = ended
+            .iter()
+            .map(|&(slot, key)| (ReverseIndex::shard_idx(key as u32), slot, key))
+            .collect();
+        by_shard.sort_unstable_by_key(|&(shard, _, _)| shard);
+        let mut i = 0;
+        while i < by_shard.len() {
+            let shard = by_shard[i].0;
+            let mut map = reverse.shards[shard].0.lock().unwrap_or_else(|e| e.into_inner());
+            while i < by_shard.len() && by_shard[i].0 == shard {
+                ReverseIndex::remove_in(&mut map, by_shard[i].1, by_shard[i].2);
+                i += 1;
             }
         }
         ended
@@ -6572,5 +6706,47 @@ mod readable_view_tests {
         assert_eq!(parse_descriptor_stripes_mode(Some(" 2 
 ")), 2);
         assert_eq!(parse_descriptor_stripes_mode(Some("invalid")), 0);
+    }
+
+    #[test]
+    fn reverse_index_promotes_to_o1_set_and_removes_ended_entries() {
+        let rev = ReverseIndex::new();
+        let entry: u32 = 42;
+        let generation: u32 = 1; // table generation (low bits, < PLACED_TAG)
+        let key = (u64::from(generation) << 32) | u64::from(entry);
+        // Insert 20 slots into the same entry (crosses REVERSE_SMALL_CAP=8 -> Large FastSet)
+        for slot in 0..20u32 {
+            HostHeap::update_reverse_index(&rev, slot, 0, key);
+            // Duplicate insert is a no-op
+            HostHeap::update_reverse_index(&rev, slot, 0, key);
+        }
+        // Verify bucket promoted to Large
+        {
+            let map = rev.shards[ReverseIndex::shard_idx(entry)].0.lock().unwrap();
+            assert!(matches!(map.get(&entry), Some(ReverseBucket::Large(s)) if s.len() == 20));
+        }
+        // Transition slot 3 to REMADE_AWAY -> removes old key, does not track REMADE_AWAY
+        HostHeap::update_reverse_index(&rev, 3, key, REMADE_AWAY);
+        // End even slots via targeted entry list
+        let ended = HostHeap::take_ended_candidates(&rev, Some(&[entry, entry, 999]), |tracked| {
+            assert_eq!(tracked.len(), 19);
+            tracked
+                .iter()
+                .filter(|&&(slot, _, _)| slot % 2 == 0)
+                .map(|&(slot, e, g)| (slot, (u64::from(g) << 32) | u64::from(e)))
+                .collect()
+        });
+        assert_eq!(ended.len(), 10);
+        // Remaining 9 odd slots (1, 5, 7, 9, 11, 13, 15, 17, 19) found by full scan
+        let rest = HostHeap::take_ended_candidates(&rev, None, |tracked| {
+            tracked
+                .iter()
+                .map(|&(slot, e, g)| (slot, (u64::from(g) << 32) | u64::from(e)))
+                .collect()
+        });
+        assert_eq!(rest.len(), 9);
+        // Bucket removed once empty
+        let map = rev.shards[ReverseIndex::shard_idx(entry)].0.lock().unwrap();
+        assert!(!map.contains_key(&entry));
     }
 }

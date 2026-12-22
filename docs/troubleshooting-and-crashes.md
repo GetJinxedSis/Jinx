@@ -157,6 +157,10 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Stutter Every 5 Seconds / Progressive Slowdown & Audio Crackle Over Time:**
   - **Update to v1.1.8+**, which removes the blocking 5-second GPU `settle()` hitch (`#464`), fixes the progressive host RAM leak (`#795`/`#826`), decouples XMA audio decoding from mixer stalls (`#515`), and adds `LARP_AUDIO_LOCK=1` (`#860`).
   - For shader-compile hitches while driving, launch with `LARP_PIPELINE_WAIT_MS=8`, keep your Windows pagefile on an SSD with room, and check pacing data in the `F9` panel.
+- **Exact-Interval `~350–400 ms` Single-Frame Freezes on Laptops (e.g., Every 45 Seconds):**
+  - If `play.log` shows clean `~40–45 ms` medians with a single `~345–385 ms` `longest` frame repeating at an exact cadence (such as every 45.0 s), check laptop fan-control or hardware-monitoring daemons (e.g., `Ohman` with `HeartbeatSec=45`, OMEN Gaming Hub, HWiNFO EC polling). BIOS Embedded Controller ACPI/SMI reads stall all CPU cores briefly regardless of game settings. Pausing the EC polling daemon or lengthening its heartbeat interval eliminates the freeze.
+- **Unexpected `+350 MB` `unnamed_card` VRAM Overhead on 6 GB GPUs (`OVER_BUDGET`):**
+  - Third-party DXGI/D3D12 proxy DLLs placed next to `jinx.exe` (such as `version.dll` / `MFGUnlocker`) allocate `~350 MB` of local VRAM outside Jinx's pools, which can push a 6 GB GPU over its `~5,152 MB` DXGI budget in Series X mode and trigger mip-churn submit stutters. Temporarily rename `version.dll` (e.g., `version.dll.off`) to verify whether VRAM drops cleanly under budget.
 
 ---
 

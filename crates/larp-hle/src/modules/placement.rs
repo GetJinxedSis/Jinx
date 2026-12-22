@@ -398,12 +398,13 @@ fn placement_for_topology(
 fn hybrid_plan(topo: &HybridTopology, allowed: u64) -> PlacementPlan {
     let tier_a = topo.tier_mask(HybridTier::TierA);
     let tier_b = topo.tier_mask(HybridTier::TierB);
-    let has_partition = tier_b != 0 && (tier_b != allowed || tier_a != tier_b);
+    let tier_c = topo.tier_mask(HybridTier::TierC);
+    let has_partition = tier_b != 0 && (tier_b != allowed || tier_a != tier_b || (tier_c != 0 && tier_c != allowed));
     if has_partition {
         return PlacementPlan::HybridSoft {
             tier_a,
             tier_b,
-            tier_c: topo.tier_mask(HybridTier::TierC),
+            tier_c,
             ring_e_mask: topo.ring_e_mask,
             lpe_mask: topo.lpe_mask,
             p_count: topo.p_lps.len(),
@@ -1670,6 +1671,7 @@ mod dpc_shield_tests {
         // name, P or CCD0 physical cores, threads per core, E cores,
         // second CCD cores, first L3 MiB, expected hard mask (0 for none), workers.
         let cases = [
+            ("13420H", 4, 2, 4, 0, 12, 0, 5),
             ("12600KF", 6, 2, 4, 0, 20, 0, 8),
             ("13600K / 14600KF", 6, 2, 8, 0, 24, 0, 8),
             ("13900K / 14900K", 8, 2, 16, 0, 36, 0x0000_ffff, 8),
@@ -1709,9 +1711,9 @@ mod dpc_shield_tests {
             assert_eq!(larp_core::thread_policy::recommended_subrender_workers(total), workers, "{name}");
             let expected_tiers = match (hard_mask != 0, e_cores) {
                 (_, 0) => expected_plan,
-                (false, _) => PlacementPlan::None,
-                (true, _) => PlacementPlan::HybridSoft {
-                    tier_a: first_mask,
+                (false, e) if e < 4 => PlacementPlan::None,
+                (hard, _) => PlacementPlan::HybridSoft {
+                    tier_a: if hard { first_mask } else { allowed },
                     tier_b: allowed,
                     tier_c: allowed & !first_mask,
                     ring_e_mask: allowed & !first_mask,

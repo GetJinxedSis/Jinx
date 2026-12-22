@@ -1526,10 +1526,15 @@ mod tests {
     }
 
     #[test]
-    fn value_watch_stays_off_unless_asked_for() {
+    fn value_watch_defaults_on_and_honors_override() {
         if std::env::var_os(crate::perf_flags::FAST_VALUE_WATCH).is_none() {
-            assert!(!crate::perf_flags::fast_value_watch());
+            assert!(crate::perf_flags::fast_value_watch());
         }
+        assert!(!crate::perf_flags::with_forced(
+            crate::perf_flags::FAST_VALUE_WATCH,
+            false,
+            crate::perf_flags::fast_value_watch
+        ));
         assert!(crate::perf_flags::with_forced(
             crate::perf_flags::FAST_VALUE_WATCH,
             true,

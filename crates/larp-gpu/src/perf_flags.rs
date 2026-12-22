@@ -285,25 +285,27 @@ pub(crate) fn barriers_sorted_rt() -> bool {
 }
 
 /// Replace the global `WHOLE` mutex in `draw::update_heap_buffers` with per-`Shadow`
-/// lock-free `AtomicU64` CAS frame claim (`LARP_WHOLE_ATOMIC`, default OFF).
+/// lock-free `AtomicU64` CAS frame claim (`LARP_WHOLE_ATOMIC`, default ON).
 #[inline]
 pub(crate) fn whole_atomic() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         "LARP_WHOLE_ATOMIC",
+        true,
         "per-shadow atomic whole-frame claim (drop global WHOLE mutex)",
     )
 }
 
 /// 1-descent `shadow::holding_entry` + lazy `until` + uninitialized spare-capacity
-/// title read buffers (`LARP_SHADOW_FAST_LOOKUP`, default OFF).
+/// title read buffers (`LARP_SHADOW_FAST_LOOKUP`, default ON).
 #[inline]
 pub(crate) fn shadow_fast_lookup() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         "LARP_SHADOW_FAST_LOOKUP",
+        true,
         "1-descent shadow BTree lookup and zero-fill-free title reads",
     )
 }
@@ -322,50 +324,54 @@ pub(crate) fn desc_read_yield() -> bool {
 
 /// Move the 5-second frame-meter report onto a dedicated background thread so
 /// `Present` never waits on DXGI memory queries, shadow locks, or stderr flush
-/// (`LARP_ASYNC_METER`, default OFF).
+/// (`LARP_ASYNC_METER`, default ON).
 #[inline]
 pub(crate) fn async_meter() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         "LARP_ASYNC_METER",
+        true,
         "async 5-second frame-meter writer thread",
     )
 }
 
 /// Pass live DLSS/upscaler internal render dimensions (e.g. `1920x1088`) to
 /// `LARP_SMART_SPLIT` instead of swapchain output dimensions (`3840x2160`)
-/// (`LARP_FIX_BOUND_SPLIT_RENDER_RES`, default OFF).
+/// (`LARP_FIX_BOUND_SPLIT_RENDER_RES`, default ON).
 #[inline]
 pub(crate) fn fix_bound_split_render_res() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         "LARP_FIX_BOUND_SPLIT_RENDER_RES",
+        true,
         "use live DLSS internal render resolution for LARP_SMART_SPLIT",
     )
 }
 
 /// Wait on the copy queue only up to the copies a submission names, and carry
-/// copy waits transitively across inter-queue fences (`LARP_PRECISE_COPY_WAIT`, default OFF).
+/// copy waits transitively across inter-queue fences (`LARP_PRECISE_COPY_WAIT`, default ON).
 #[inline]
 pub(crate) fn precise_copy_wait() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         PRECISE_COPY_WAIT,
+        true,
         "a host queue waits for the copy queue only up to the copies it names",
     )
 }
 
 /// Spin-poll the memory value a queue stands at for up to 250 us before
-/// falling back to 100 us sleeps (`LARP_FAST_VALUE_WATCH`, default OFF).
+/// falling back to 100 us sleeps (`LARP_FAST_VALUE_WATCH`, default ON).
 #[inline]
 pub(crate) fn fast_value_watch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         FAST_VALUE_WATCH,
+        true,
         "spin-poll the memory value a queue stands at before sleeping",
     )
 }
@@ -384,14 +390,27 @@ pub(crate) fn inline_gfx_pieces() -> bool {
 
 /// Draw depth-plane passes from a submission-guarded 256-slot ring carved out
 /// of the bound view heap instead of swapping descriptor heaps
-/// (`LARP_PLANE_MAIN_HEAP`, default OFF).
+/// (`LARP_PLANE_MAIN_HEAP`, default ON).
 #[inline]
 pub(crate) fn plane_main_heap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(
+    env_bool_default_if(
         &ON,
         PLANE_MAIN_HEAP,
+        true,
         "depth plane pass views in the bound view heap",
+    )
+}
+
+/// Enable per-stage `Host::submit` QPC breakdown clocks (`LARP_SUBMIT_PHASE_CLOCKS`,
+/// default OFF) and sampled `draw.rs` / `rt.rs` recording timers.
+#[inline]
+pub(crate) fn submit_phase_clocks_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_default_off(
+        &ON,
+        "LARP_SUBMIT_PHASE_CLOCKS",
+        "host submit phase timings & sampled recording clocks",
     )
 }
 
@@ -408,6 +427,7 @@ pub(crate) fn log_crown_cpu_flags() {
         let _ = fast_value_watch();
         let _ = inline_gfx_pieces();
         let _ = plane_main_heap();
+        let _ = submit_phase_clocks_enabled();
         let card_times = crate::cardzones::times();
         tracing::info!(
             card_times,
@@ -450,16 +470,19 @@ mod tests {
             assert!(flag_on_default_off(Some(OsStr::new(on))), "{on:?}");
         }
         if std::env::var_os(super::PRECISE_COPY_WAIT).is_none() {
-            assert!(!super::precise_copy_wait());
+            assert!(super::precise_copy_wait());
         }
         if std::env::var_os(super::FAST_VALUE_WATCH).is_none() {
-            assert!(!super::fast_value_watch());
+            assert!(super::fast_value_watch());
         }
         if std::env::var_os(super::INLINE_GFX_PIECES).is_none() {
             assert!(!super::inline_gfx_pieces());
         }
         if std::env::var_os(super::PLANE_MAIN_HEAP).is_none() {
-            assert!(!super::plane_main_heap());
+            assert!(super::plane_main_heap());
+        }
+        if std::env::var_os("LARP_SUBMIT_PHASE_CLOCKS").is_none() {
+            assert!(!super::submit_phase_clocks_enabled());
         }
     }
 
@@ -478,7 +501,7 @@ mod tests {
 #[inline]
 pub(crate) fn ecl_coalesce() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(&ON, "LARP_ECL_COALESCE", "append independent DIRECT preludes in place")
+    env_bool_default_if(&ON, "LARP_ECL_COALESCE", true, "append independent DIRECT preludes in place")
 }
 
 #[inline]
@@ -490,7 +513,7 @@ pub(crate) fn sendprep() -> bool {
 #[inline]
 pub(crate) fn submit_post_offload() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_bool_default_off(&ON, "LARP_SUBMIT_POST_OFFLOAD", "return completed submit allocator leases off-thread")
+    env_bool_default_if(&ON, "LARP_SUBMIT_POST_OFFLOAD", true, "return completed submit allocator leases off-thread")
 }
 
 #[inline]

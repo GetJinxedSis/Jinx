@@ -272,6 +272,18 @@ static SUBMIT_SUB_US: [std::sync::atomic::AtomicU64; 12] = [
     12
 ];
 
+#[inline(always)]
+fn sub_clock() -> Option<std::time::Instant> {
+    crate::perf_flags::submit_phase_clocks_enabled().then(std::time::Instant::now)
+}
+
+#[inline(always)]
+fn sub_clock_end(idx: usize, started: Option<std::time::Instant>) {
+    if let Some(started) = started {
+        SUBMIT_SUB_US[idx].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Wave 17B: shares a single open DIRECT prelude command list across `mips_send`,
 /// `texture_drain`, `inline_copies_into_batch`, and `owned` readback uploads
 /// within a submission so we perform one `small_list()` open/reset/close and
@@ -9498,11 +9510,11 @@ impl Host {
         mut prelude: Option<&mut SharedPrelude>,
     ) -> bool {
         let _zone = larp_tracy::zone!("small_and_heap_send");
-        let t_pcs = std::time::Instant::now();
+        let t_pcs = sub_clock();
         let mut inlined_sends = false;
         let pieces = crate::pieces::take();
-        SUBMIT_SUB_US[6].fetch_add(t_pcs.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let t_own = std::time::Instant::now();
+        sub_clock_end(6, t_pcs);
+        let t_own = sub_clock();
         let owned_all = if crate::shadow::owned_sends_waiting() {
             crate::shadow::owned_sends(number)
         } else {
@@ -9511,21 +9523,21 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
-        SUBMIT_SUB_US[7].fetch_add(t_own.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let t_heap = std::time::Instant::now();
+        sub_clock_end(7, t_own);
+        let t_heap = sub_clock();
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
-        SUBMIT_SUB_US[8].fetch_add(t_heap.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(8, t_heap);
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             let mut inlined_all = false;
             if queue == crate::queues::GRAPHICS || pieces.is_empty() {
                 if let Some(batch) = gfx_batch.as_deref_mut() {
-                    let t_inl = std::time::Instant::now();
+                    let t_inl = sub_clock();
                     if !pieces.is_empty() {
                         crate::sparse::send(self);
                     }
@@ -9570,11 +9582,11 @@ impl Host {
                     } else {
                         copies.clear();
                     }
-                    SUBMIT_SUB_US[9].fetch_add(t_inl.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    sub_clock_end(9, t_inl);
                 }
             }
             if !inlined_all {
-                let t_cq = std::time::Instant::now();
+                let t_cq = sub_clock();
                 let mut inline = false;
                 if !pieces.is_empty() {
                     crate::sparse::send(self);
@@ -9621,7 +9633,7 @@ impl Host {
                 crate::poolheap::send(self);
                 self.copies_behind_tiles();
                 self.copy_send_refs(number, &copies);
-                SUBMIT_SUB_US[10].fetch_add(t_cq.elapsed().as_micros() as u64, Ordering::Relaxed);
+                sub_clock_end(10, t_cq);
             }
             drop(copies);
             if !pieces.is_empty() {
@@ -9661,7 +9673,7 @@ impl Host {
         if owned.is_empty() {
             return inlined_sends;
         }
-        let t_owned = std::time::Instant::now();
+        let t_owned = sub_clock();
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
                 .iter()
@@ -9758,7 +9770,7 @@ impl Host {
         } else if let Some(small) = owned_standalone {
             keep_small(number, small, held);
         }
-        SUBMIT_SUB_US[11].fetch_add(t_owned.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(11, t_owned);
         inlined_sends
     }
 
@@ -10487,7 +10499,7 @@ impl Host {
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, gfx_batch, prelude);
         }
-        let t_due = std::time::Instant::now();
+        let t_due = sub_clock();
         let due = slow_submit::measure(slow_submit::Detail::TexEventsDue, crate::texevents::due);
         if !due.is_empty() {
             let began = std::time::Instant::now();
@@ -10511,7 +10523,7 @@ impl Host {
                 crate::texevents::nulled();
             }
         }
-        SUBMIT_SUB_US[5].fetch_add(t_due.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(5, t_due);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -10522,7 +10534,7 @@ impl Host {
         gfx_batch: &mut Vec<Option<ID3D12CommandList>>,
         prelude: &mut SharedPrelude,
     ) {
-        let t_drain_copy = std::time::Instant::now();
+        let t_drain_copy = sub_clock();
         // Slots showing a texture whose memory was released keep it for
         // the lists that may still read them (`crate::texevents::linger`).
         crate::texevents::linger_batch(drained.unbind, number);
@@ -10657,8 +10669,8 @@ impl Host {
         if !unique_uploads.is_empty() {
             retire(unique_uploads);
         }
-        SUBMIT_SUB_US[3].fetch_add(t_drain_copy.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let t_drain_remake = std::time::Instant::now();
+        sub_clock_end(3, t_drain_copy);
+        let t_drain_remake = sub_clock();
         let mut to_remake = drained.mirrors;
         to_remake.extend(drained.remakes);
         if to_remake.len() > 1 {
@@ -10666,7 +10678,7 @@ impl Host {
             to_remake.dedup();
         }
         crate::descriptor::remake_batch(&to_remake, crate::descriptor::host::By::Drain);
-        SUBMIT_SUB_US[4].fetch_add(t_drain_remake.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(4, t_drain_remake);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -10693,14 +10705,14 @@ impl Host {
         use crate::mips::Op;
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
-        let t_sub = std::time::Instant::now();
+        let t_sub = sub_clock();
         crate::mips::submission();
-        SUBMIT_SUB_US[0].fetch_add(t_sub.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(0, t_sub);
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
-        let t_body = std::time::Instant::now();
+        let t_body = sub_clock();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen<'a> {
             hosted: &'a Hosted,
@@ -10909,14 +10921,14 @@ impl Host {
         drop(seen);
         drop(ops);
         drop(shows);
-        SUBMIT_SUB_US[1].fetch_add(t_body.elapsed().as_micros() as u64, Ordering::Relaxed);
-        let t_remake = std::time::Instant::now();
+        sub_clock_end(1, t_body);
+        let t_remake = sub_clock();
         crate::mips::remade(slots.len() as u64);
         if slots.len() > 1 {
             slots.sort_unstable();
         }
         crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain);
-        SUBMIT_SUB_US[2].fetch_add(t_remake.elapsed().as_micros() as u64, Ordering::Relaxed);
+        sub_clock_end(2, t_remake);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of
@@ -20251,6 +20263,9 @@ mod meter_tests {
     /// Presents `frames` frames to `hwnd` as one second's: the last of them
     /// finds a second gone by, and `since_logged` since the last logged line.
     fn second(meter: &mut Meter, hwnd: HWND, frames: u32, since_logged: Duration) {
+        // Keep the first `frames - 1` calls inside the same synthetic second even if an
+        // earlier call's DXGI/hostmem initialization took > 1 s of wall clock.
+        meter.since = std::time::Instant::now();
         for _ in 1..frames {
             meter.frame(hwnd);
         }
@@ -20261,7 +20276,8 @@ mod meter_tests {
         meter.logged = now
             .checked_sub(since_logged)
             .expect("a clock past the time between logged lines");
-        meter.frame(hwnd);
+        // Emit synchronously on the test thread so `tracing::subscriber::with_default` captures the lines.
+        crate::perf_flags::with_forced("LARP_ASYNC_METER", false, || meter.frame(hwnd));
     }
 
     /// The first line that starts with `prefix`.

@@ -5455,13 +5455,15 @@ pub(crate) fn record_jobs_ns_delta() -> u64 {
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
 fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool, try_t4: bool) -> bool {
-    struct RecordTimer(std::time::Instant);
+    struct RecordTimer(Option<std::time::Instant>);
     impl Drop for RecordTimer {
         fn drop(&mut self) {
-            RECORD_JOBS_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if let Some(started) = self.0 {
+                RECORD_JOBS_NS.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
     }
-    let _rec_timer = RecordTimer(std::time::Instant::now());
+    let _rec_timer = RecordTimer(crate::perf_flags::submit_phase_clocks_enabled().then(std::time::Instant::now));
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);

@@ -169,8 +169,24 @@ The switches below control Jinx's ported CPU render-layer remake, native descrip
 | `LARP_ONCE_WIDE` | `0`/`off`/`false` to disable | `1` (on) | Expands the dynamic hosted-view cache from 16,384 to 65,536 slots (`port.rs`) for fed-heap table fills. |
 | `LARP_BUFFER_SEQ_ISOLATE` | `0`/`off`/`false` to disable | `1` (on) | Prevents texture registry/object updates from invalidating pure buffer `shadow::find` caches. |
 | `LARP_TABLE_NATIVE` | `0`/`off`/`false` to disable, `check` | `1` (on) | Allocates per-frame view-word buffers (`VERSIONS=5`) so stages read view tables natively where the title wrote them. |
-| `LARP_FLAT_NATIVE` | `0`/`off`/`false` to disable | `1` (on) | Binds flat descriptor tables directly from native per-frame word buffers when eligible. |
+| `LARP_FLAT_NATIVE` | `0`/`off`/`false` to disable, `check` | `1` (on, requires `LARP_TABLE_NATIVE=1`) | Binds flat descriptor tables directly from native per-frame word buffers (`99.5%` stage adoption vs `0%` when disabled). |
 | `LARP_FLAT_MEMO` | `0`/`off`/`false` to disable | `1` (on) | Per-thread, per-list memoization of flat-table scratch copies keyed by `(version, at, len)`. |
+| `LARP_UNPACKED_NATIVE` | `0`/`off`/`false` to disable | `1` (on, requires `LARP_FLAT_NATIVE=1`) | Lets stages taking unpacked view slots read native per-frame word buffers directly when no table word carries a packed shift. |
+| `LARP_FED_PLACED_ONCE` | `0`/`off`/`false` to disable | `1` (on) | Answers placed views of fed-heap bytes whose descriptor records do not carry an inline slot using once-made hosted views. |
+| `LARP_NATIVE_COUNTS` | `1` to enable | `0` (off) | Enables periodic `port::stage_bound` and `HOT_SHARED` native descriptor adoption telemetry (auto-active in `=check` modes). |
+| `LARP_REMAKE_COUNTS` | `1`/`on`/`true`/`yes` to enable | `0` (off) | Enables periodic `jinx::remake::Count` TLS counters (auto-active when any `LARP_REMAKE_*=check` mode is set). |
+| `LARP_WHOLE_ATOMIC` | `0`/`off`/`false`/`no` to disable | `1` (on) | Replaces the global `WHOLE` mutex in `draw::update_heap_buffers` with per-`Shadow` lock-free `AtomicU64` CAS frame claims. |
+| `LARP_SHADOW_FAST_LOOKUP` | `0`/`off`/`false`/`no` to disable | `1` (on) | Enables 1-descent `shadow::holding_entry` BTree lookup, lazy `until`, and zero-fill-free title read buffers. |
+| `LARP_PLANE_MAIN_HEAP` | `0`/`off`/`false`/`no` to disable | `1` (on) | Draws depth-plane passes from a submission-guarded 256-slot ring carved out of the bound view heap instead of swapping descriptor heaps. |
+| `LARP_ECL_COALESCE` | `0`/`off`/`false`/`no` to disable | `1` (on) | Appends independent DIRECT preludes in place to reduce `ExecuteCommandLists` submission overhead. |
+| `LARP_SUBMIT_POST_OFFLOAD` | `0`/`off`/`false`/`no` to disable | `1` (on) | Returns completed submit command-allocator leases off the submission thread. |
+| `LARP_ASYNC_METER` | `0`/`off`/`false`/`no` to disable | `1` (on) | Moves the 5-second frame-meter report (DXGI memory queries, shadow locks, log flush) onto a dedicated background thread off `Present`. |
+| `LARP_PRECISE_COPY_WAIT` | `0`/`off`/`false`/`no` to disable | `1` (on) | Waits on the copy queue only up to the copies a submission names and carries copy waits transitively across inter-queue fences. |
+| `LARP_FAST_VALUE_WATCH` | `0`/`off`/`false`/`no` to disable | `1` (on) | Spin-polls memory value waits for up to `250 µs` before falling back to `100 µs` sleeps (`queue.rs`). |
+| `LARP_FIX_BOUND_SPLIT_RENDER_RES` | `0`/`off`/`false`/`no` to disable | `1` (on) | Feeds live DLSS/upscaler internal render dimensions into `LARP_SMART_SPLIT` instead of swapchain output dimensions. |
+| `LARP_SUBMIT_PHASE_CLOCKS` | `1`/`on`/`true`/`yes` to enable | `0` (off) | Enables release-build per-stage `Host::submit` QPC breakdown clocks (`SUBMIT_SUB_US`, `slow_submit::Stages` summary) and sampled `draw.rs` / `rt.rs` recording timers. Diagnostic only. |
+| `LARP_FAST_BIND` | `1`/`on`/`true`/`yes` to enable | `0` (off) | Opt-in fast-bind descriptor shortcut in `draw.rs` (default OFF after telemetry showed 0 hits on Series X). |
+| `LARP_CORES` | `default`, `tiers` | `default` | Controls hybrid CPU thread-placement policy (`placement.rs`). `tiers` partitions background work onto E-cores (`tier_c`, including 4P+4E CPUs); keep `default` on 4P+4E systems unless profiling shows background contention. |
 | `LARP_CONV_SIMD` | `0`/`off`/`false` to disable, `check` | `1` (on) | Replaces the title's audio convolver (`chad.dll`) with an 8-wide SIMD FFT/sum convolver (`dsp_hooks.rs`). |
 | `LARP_DSP_AHEAD` | `0`/`off`/`false` to disable | `1` (on) | Runs audio DSP convolutions asynchronously off the submission thread. |
 | `LARP_AUDIO_HELPER` | `0`/`off`/`false`/`default` to disable | `1` (on) | Keeps the helper audio worker active for APU processing. |

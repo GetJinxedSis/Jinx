@@ -1138,16 +1138,25 @@ pub(crate) enum Fast {
 /// view's slot; none for any other record, which the bind's general path takes.
 #[inline]
 pub(crate) fn fast(r: &[u64; 4], slots: bool, unordered: bool) -> Option<Fast> {
+    fast_with_dynamic(r, slots, unordered).0
+}
+
+/// [`fast`], also returning whether the answer came from a dynamic (non-key-plain)
+/// source (per-frame view, buffer object copy, or unordered view) directly without
+/// touching thread-local storage.
+#[inline]
+pub(crate) fn fast_with_dynamic(r: &[u64; 4], slots: bool, unordered: bool) -> (Option<Fast>, bool) {
     if r[0] as u32 != super::VIEW_TAG {
-        return None;
+        return (None, false);
     }
     let generation = r[1] as u32;
     if generation >> KIND_SHIFT == super::CONSTANT {
-        return match super::constant_of((r[0] >> 32) as u32, generation) {
+        let ans = match super::constant_of((r[0] >> 32) as u32, generation) {
             View::Constant(address, size) if address != 0 && size != 0 => Some(Fast::Constants(address, size)),
             View::Constant(..) => Some(Fast::NoConstants),
             _ => None,
         };
+        return (ans, false);
     }
     let record = Record {
         i: (r[0] >> 32) as u32,
@@ -1155,12 +1164,20 @@ pub(crate) fn fast(r: &[u64; 4], slots: bool, unordered: bool) -> Option<Fast> {
         carried: [(r[1] >> 32) as u32, r[2] as u32, (r[2] >> 32) as u32, r[3] as u32, (r[3] >> 32) as u32],
     };
     if let Some((at, len)) = carried_bytes(&record) {
-        return Some(Fast::Bytes(at, len));
+        return (Some(Fast::Bytes(at, len)), false);
     }
     if !slots {
-        return None;
+        return (None, false);
     }
-    quick_plain(&record, unordered).map(|(index, texture)| if index & FAST_FRAMED != 0 { Fast::Framed(index & !FAST_FRAMED) } else { Fast::Slot(index, texture) })
+    let (plain, dynamic) = quick_plain_with_dynamic(&record, unordered);
+    let fast = plain.map(|(index, texture)| {
+        if index & FAST_FRAMED != 0 {
+            Fast::Framed(index & !FAST_FRAMED)
+        } else {
+            Fast::Slot(index, texture)
+        }
+    });
+    (fast, dynamic)
 }
 
 /// `LARP_PLAIN_VIEWS=1`: the slot of the calling thread's own view, in its set, of the view of per-frame
@@ -1387,55 +1404,67 @@ pub(crate) const FAST_FRAMED: u32 = 1 << 31;
 ///
 /// `unordered`: the entry is of the unordered kind (shaders may write through the view): only a view that is
 /// plain for that too ([`Kept::plain_unordered`]).
-pub(crate) fn quick_plain(r: &Record, unordered: bool) -> Option<(u32, bool)> {
+#[inline]
+pub(crate) fn quick_plain_with_dynamic(r: &Record, unordered: bool) -> (Option<(u32, bool)>, bool) {
     let (e, generation) = match r.generation >> KIND_SHIFT {
-        0 => (entry_made(r.i)?, r.generation),
+        0 => match entry_made(r.i) {
+            Some(e) => (e, r.generation),
+            None => return (None, false),
+        },
         PLACED | MIP => {
             if r.generation >> KIND_SHIFT == PLACED
                 && let Some(c) = carried(r)
             {
-                QUICK_DYNAMIC.set(true);
-                return (!unordered && c.position & FRAMED_PLAIN != 0).then_some((c.index | FAST_FRAMED, false));
+                return (
+                    (!unordered && c.position & FRAMED_PLAIN != 0).then_some((c.index | FAST_FRAMED, false)),
+                    true,
+                );
             }
             let Some((i, generation)) = carried_entry(r) else {
                 // A view of per-frame memory whose record carries no slot of a set still there (made in a
                 // frame before): the calling thread's own view of it in its set, as [`take_placed`] finds it.
-                QUICK_DYNAMIC.set(true);
-                return (r.generation >> KIND_SHIFT == PLACED)
-                    .then(|| quick_framed(r.i, r.generation, unordered))
-                    .flatten()
-                    .map(|index| (index | FAST_FRAMED, false));
+                return (
+                    (r.generation >> KIND_SHIFT == PLACED)
+                        .then(|| quick_framed(r.i, r.generation, unordered))
+                        .flatten()
+                        .map(|index| (index | FAST_FRAMED, false)),
+                    true,
+                );
             };
-            (PLACED_TABLE.made(i)?, generation)
+            match PLACED_TABLE.made(i) {
+                Some(e) => (e, generation),
+                None => return (None, false),
+            }
         }
-        _ => return None,
+        _ => return (None, false),
     };
     let key = e.key.load(Acquire);
     let flags = (key >> 32) as u32;
     if !answers(key, generation) {
-        return None;
+        return (None, false);
     }
+    let mut dynamic = false;
     if flags & PLAIN == 0 || unordered {
-        QUICK_DYNAMIC.set(true);
+        dynamic = true;
         // A buffer object's copy: a list owes it only the note of a use made while a write lock on the object
         // is open (`Shadow::owned_use`). With none open now it is plain; with one open the bind's general path
         // takes it and notes the use. (The caller's list is live: the kept view is read with no lock.)
         let words = (r.generation >> KIND_SHIFT != 0).then(|| u64::from(r.generation) << 32 | u64::from(r.i));
         let kept = e.view.load(Acquire).cast_const();
         if kept.is_null() {
-            return None;
+            return (None, true);
         }
         let k = live_ref(kept);
         if !kept_answers(k, key, generation, words) {
-            return None;
+            return (None, true);
         }
         if unordered {
             if flags & PLAIN == 0 || !k.plain_unordered() {
-                return None;
+                return (None, true);
             }
         } else {
             if !k.quiet_object() && !(quiet_collecting() && k.object_copy()) {
-                return None;
+                return (None, true);
             }
             if let Some(object) = k.resolved.as_ref().and_then(|(copy, _, _)| copy.uploaded_object()) {
                 note_quiet(object);
@@ -1443,7 +1472,7 @@ pub(crate) fn quick_plain(r: &Record, unordered: bool) -> Option<(u32, bool)> {
         }
     }
     touch_entry(&e.used, now());
-    Some((key as u32, flags & TEXTURE != 0))
+    (Some((key as u32, flags & TEXTURE != 0)), dynamic)
 }
 
 /// `LARP_PREFETCH=1` (off by default): the loads that carry the time of
@@ -1506,16 +1535,7 @@ pub(crate) fn slot_memo() -> u8 {
     })
 }
 
-thread_local! {
-    /// [`slot_memo`]: the calling thread's last [`quick_plain`] answered by more than a plain key (a buffer
-    /// object's copy, an unordered view, a view of per-frame memory): not for the memo.
-    static QUICK_DYNAMIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Whether the thread's last [`fast`] answer was of the kind the memo does not keep; cleared by the asking.
-pub(crate) fn quick_dynamic() -> bool {
-    QUICK_DYNAMIC.replace(false)
-}
+// `fast_with_dynamic` returns the dynamic flag directly in registers (no TLS cell).
 
 /// With [`stay`]: whether the staging slots are short (uses are noted again).
 pub(crate) fn stay_short() -> bool {

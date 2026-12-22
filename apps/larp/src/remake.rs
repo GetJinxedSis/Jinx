@@ -41,9 +41,41 @@ const fn counts<const K: usize>(base: usize) -> [Count; K] {
     out
 }
 
+/// Whether `remake::Count` diagnostic counters are active (`LARP_REMAKE_COUNTS=1` or any
+/// `=check` validation mode). Off by default so hot draw/flush loops skip ~330M TLS updates.
+static REMAKE_COUNTS_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_remake_counts() -> bool {
+    let on = matches!(
+        std::env::var("LARP_REMAKE_COUNTS").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes")
+    ) || fill_mode() == 2
+        || bind_mode() == 2
+        || address_mode() == 2
+        || words_mode() == 2
+        || model_mode() == 2
+        || keep_mode() == 2;
+    REMAKE_COUNTS_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline(always)]
+fn remake_counts_on() -> bool {
+    match REMAKE_COUNTS_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_remake_counts(),
+    }
+}
+
 impl Count {
     #[inline(always)]
     fn fetch_add(&self, by: u64, _: std::sync::atomic::Ordering) -> u64 {
+        if !remake_counts_on() {
+            return 0;
+        }
         MINE.with(|mine| {
             let (total, owed) = mine[self.id].get();
             let now = total + by;

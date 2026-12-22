@@ -492,18 +492,21 @@ fn view_once(
 /// made once for every list ([`persistent_placed`]). `LARP_FLAT_NATIVE`: with `LARP_TABLE_NATIVE`, a stage that
 /// reads its tables through flat root constant views (their translator's `W11-FLAT-TABLE-ULDC`) is bound
 /// natively too: each flat table's words are copied from the processor's copy of the frame's words to a
-/// 256-byte place of the list's scratch, in place of the bind's walk. `1` on; `check`: the walk still runs and
-/// its words are compared with the copy's. Off by default.
+/// 256-byte place of the list's scratch, in place of the bind's walk. `1` on (default); `check`: the walk still
+/// runs and its words are compared with the copy's; `0`/`off`/`false` disables.
 pub(crate) fn flat_native() -> u8 {
     static ON: OnceLock<u8> = OnceLock::new();
     *ON.get_or_init(|| {
-        let mode = match std::env::var("LARP_FLAT_NATIVE").as_deref().map(str::trim) {
-            Ok("1") => 1,
-            Ok("check") => 2,
-            _ => 0,
+        let explicit = std::env::var("LARP_FLAT_NATIVE").ok();
+        let mode = match explicit.as_deref().map(str::trim) {
+            Some("0" | "off" | "false") => 0,
+            Some("check") => 2,
+            _ => 1,
         };
         if mode != 0 && native() == 0 {
-            tracing::warn!("LARP_FLAT_NATIVE: needs LARP_TABLE_NATIVE, it is off");
+            if explicit.is_some() {
+                tracing::warn!("LARP_FLAT_NATIVE: needs LARP_TABLE_NATIVE, it is off");
+            }
             return 0;
         }
         if mode != 0 {
@@ -643,7 +646,9 @@ pub(crate) fn persistent_placed(
         Some(s.now(list))
     });
     if let Some(placed) = mine {
-        hot(HOT_SHARED);
+        if counts_on() || native() == 2 || flat_native() == 2 {
+            hot(HOT_SHARED);
+        }
         return placed;
     }
     let mut all = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -784,6 +789,9 @@ pub(crate) static TAKEN_AT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static REFUSED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 pub(crate) fn stage_bound(which: usize) {
+    if !counts_on() && native() != 2 && flat_native() != 2 {
+        return;
+    }
     static ALL: AtomicU64 = AtomicU64::new(0);
     if !hot(which) {
         return;
@@ -1216,13 +1224,10 @@ fn words_of(heap0: u64, table: u64, described: Described, place: Option<Option<u
                     }
                     remembered = Some(m.word);
                 }
-                if memo_mode != 0 {
-                    stage::quick_dynamic();
-                }
                 // (A persistent table's entry whose view is not staged yet: staged now, once for every list.)
-                let mut answer = stage::fast(&r, true, unordered);
+                let (mut answer, dynamic) = stage::fast_with_dynamic(&r, true, unordered);
                 if let (Some(m), Some((_, memo))) = (memo_at, slots_kept.as_mut()) {
-                    let plain = !stage::quick_dynamic();
+                    let plain = !dynamic;
                     if memo_mode == 2 {
                         let n = MEMO_N[0].fetch_add(1, Relaxed) + 1;
                         if let Some(word) = remembered {
@@ -1415,12 +1420,18 @@ thread_local! {
     static TAKEN_MINE: RefCell<(u64, std::collections::HashMap<u64, std::sync::Arc<Taken>>)> = RefCell::new((u64::MAX, Default::default()));
 }
 
-/// [`Taken`] of `layout`, if a bind told any ([`take`]). `LARP_UNPACKED_NATIVE=1` (off by default; needs
-/// `LARP_FLAT_NATIVE`): a program that takes the words' slots unpacked reads the frame's words where none of its
-/// tables' words carries a packed shift.
+/// [`Taken`] of `layout`, if a bind told any ([`take`]). `LARP_UNPACKED_NATIVE` (default ON when
+/// `LARP_FLAT_NATIVE` is active; `0`/`off`/`false` disables): a program that takes the words' slots unpacked
+/// reads the frame's words where none of its tables' words carries a packed shift.
 pub(crate) fn unpacked_native() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| flat_native() != 0 && std::env::var("LARP_UNPACKED_NATIVE").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| {
+        flat_native() != 0
+            && !matches!(
+                std::env::var("LARP_UNPACKED_NATIVE").ok().as_deref().map(str::trim),
+                Some("0" | "off" | "false")
+            )
+    })
 }
 
 /// Probe: whether entry `k` of `layout` is learnt as taken as a slot.
@@ -1434,12 +1445,15 @@ pub(crate) static PROMO_WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// `LARP_FLAT_MEMO` (counts on): flat copies answered by one made before in the list.
 pub(crate) static FLAT_MEMO: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
 
-/// `LARP_FLAT_MEMO=1`, off by default: a flat table's copy made once a list for the same dwords of the same
-/// version (`crate::draw`'s native lists).
+/// `LARP_FLAT_MEMO` (default ON; `0`/`off`/`false` disables): a flat table's copy made once a list for the same
+/// dwords of the same version (`crate::draw`'s native lists).
 pub(crate) fn flat_memo() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FLAT_MEMO").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(
+            std::env::var("LARP_FLAT_MEMO").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        );
         if on {
             tracing::info!("bandaid (LARP_FLAT_MEMO=1): a flat table's copy is made once a list for the same words of a version");
         }
@@ -1451,12 +1465,15 @@ pub(crate) fn flat_memo() -> bool {
 /// made once; not given one.
 pub(crate) static FED_PLACED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// `LARP_FED_PLACED_ONCE=1`, off by default: [`placed_once`] answers a placed view of fed-heap bytes whose
-/// record carries nothing.
+/// `LARP_FED_PLACED_ONCE` (default ON; `0`/`off`/`false` disables): [`placed_once`] answers a placed view of
+/// fed-heap bytes whose record carries nothing.
 pub(crate) fn fed_placed_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FED_PLACED_ONCE").is_ok_and(|v| v.trim() == "1");
+        let on = !matches!(
+            std::env::var("LARP_FED_PLACED_ONCE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        );
         if on {
             tracing::info!("bandaid (LARP_FED_PLACED_ONCE=1): placed views of fed-heap bytes their record does not carry get a view made once");
         }
@@ -1610,9 +1627,7 @@ impl Gather {
             return (Some(self.null), GOT_ONCE);
         }
         let host = self.host;
-        stage::quick_dynamic();
-        let found = stage::fast(r, true, unordered);
-        let dynamic = stage::quick_dynamic();
+        let (found, dynamic) = stage::fast_with_dynamic(r, true, unordered);
         let by_place = |a: u64, len: u32| host.heap_view(a, len).filter(|_| crate::heapfeed::made_holding(a, u64::from(len)));
         match found {
             Some(stage::Fast::Bytes(a, len)) if self.as_slot(k) => {

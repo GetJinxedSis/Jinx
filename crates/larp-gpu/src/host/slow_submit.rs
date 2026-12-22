@@ -70,6 +70,7 @@ pub(super) fn threshold_from(raw: Option<&str>) -> Option<Duration> {
 struct Settings {
     threshold: Option<Duration>,
     detailed: bool,
+    summary: bool,
 }
 
 fn detailed_from(raw: Option<&str>) -> bool {
@@ -83,6 +84,7 @@ fn settings() -> &'static Settings {
         Settings {
             threshold: threshold_from(raw.as_deref()),
             detailed: detailed_from(raw.as_deref()),
+            summary: crate::perf_flags::submit_phase_clocks_enabled(),
         }
     })
 }
@@ -344,7 +346,9 @@ impl Stages {
     pub(super) fn begin(late: bool, lists: usize) -> Self {
         let settings = settings();
         let mut s = Self::begin_with(settings.threshold, settings.detailed, writer, late, lists);
-        s.summary = Some((Instant::now(), STAGES - 1));
+        if settings.summary {
+            s.summary = Some((Instant::now(), STAGES - 1));
+        }
         s
     }
 
