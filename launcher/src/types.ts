@@ -55,10 +55,14 @@ export interface RuntimeSettings {
   // RT & Visuals (Preset-scoped)
   rtUltra: string;
   rtExperimental: string;
+  rtGiUltra: boolean;
+  sunShadowsAboveMedium: boolean;
   rtProbes: number;
   viewDistance: number;
   aniso16: boolean;
   hairShadows: boolean;
+  waterDisturberOrder: boolean;
+  uiHalf: string;
   weatherFix: boolean;
   weatherMode: string;
   weatherVariance: string;
@@ -99,10 +103,13 @@ export interface PresetVisualPayload {
   consoleTarget: string;
   rtUltra: string;
   rtExperimental: string;
+  rtGiUltra: boolean;
+  sunShadowsAboveMedium: boolean;
   rtProbes: number;
   viewDistance: number;
   aniso16: boolean;
   hairShadows: boolean;
+  waterDisturberOrder: boolean;
   weatherFix: boolean;
   depthOfField: boolean;
   darkEdges: boolean;
@@ -290,21 +297,37 @@ export interface ParsedIniPreset {
   visualCvarCount: number;
   rigSettingCount: number;
   bindingCount: number;
+  unsupportedKeys: string[];
 }
 
 export interface ControlsConfig {
   exists: boolean;
   filePath: string;
+  enabled: boolean;
   profile: string;
   sensitivity: number;
   adsSensitivity: number;
   invertY: boolean;
   wheelInvert: boolean;
-  vehicleAutoCenter: boolean;
+  vehicleAutoCenter: string;
   keyboardDriving: boolean;
   lmbMelee: boolean;
   flightMouse: boolean;
   bindings: Record<string, string>;
+}
+
+export interface BindingsConfigDto {
+  exists: boolean;
+  filePath: string;
+  scheme: string;
+  sensitivity: number;
+  aimSensitivity: number;
+  invertY: boolean;
+  nativeAim: boolean;
+  menuMouse: boolean;
+  buttons: Record<string, string>;
+  actionRules: string;
+  ruleCount: number;
 }
 
 export interface SystemStatus {
@@ -337,6 +360,55 @@ export interface TelemetrySummary {
   vramText: string | null;
   samples: TelemetrySample[];
   tailLines: string[];
+}
+
+export interface ActiveSessionInfo {
+  running: boolean;
+  pid: number | null;
+  startedUnix: number;
+  safeMode: boolean;
+}
+
+export interface LiveTelemetryDelta {
+  fpsEstimate: number | null;
+  gapMs: number | null;
+  submitSpanMs: number | null;
+  maxSubmitMs: number | null;
+  vramText: string | null;
+  newSamples: TelemetrySample[];
+  newLines: string[];
+}
+
+export interface GpuRecommendation {
+  gpuName: string;
+  vendor: string;
+  dedicatedVramMb: number;
+  tierLabel: string;
+  profileId: string;
+  settingsPatch: Record<string, string | boolean | number>;
+  reasons: string[];
+}
+
+export interface BenchmarkRun {
+  id: string;
+  startedUnix: number;
+  durationSecs: number;
+  frameCount: number;
+  badge: string;
+  avgFps: number;
+  avgMs: number;
+  low1Fps: number;
+  low1Ms: number;
+  low01Fps: number;
+  low01Ms: number;
+  medianMs: number;
+  maxMs: number;
+  hitchCount: number;
+  peakVramMb: number;
+  budgetVramMb: number;
+  avgTempC: number | null;
+  avgPowerW: number | null;
+  sparklineMs: number[];
 }
 
 export interface ModEntry {
@@ -468,10 +540,13 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       consoleTarget: "series-x",
       rtUltra: "off",
       rtExperimental: "off",
+      rtGiUltra: false,
+      sunShadowsAboveMedium: false,
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
       hairShadows: true,
+      waterDisturberOrder: true,
       weatherFix: true,
       depthOfField: true,
       darkEdges: true,
@@ -489,10 +564,13 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       consoleTarget: "series-s",
       rtUltra: "off",
       rtExperimental: "off",
+      rtGiUltra: false,
+      sunShadowsAboveMedium: false,
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
       hairShadows: true,
+      waterDisturberOrder: true,
       weatherFix: true,
       depthOfField: true,
       darkEdges: true,
@@ -504,30 +582,58 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
     id: "ps5-pro",
     name: "PS5 Pro",
     tag: "PS5 PRO · RT",
-    summary: "Accurate PS5 Pro deltas over base PS5/Series X: High GI, Ultra BVH, High RT shadows & High alpha shadows.",
+    summary: "PS5 Pro profile: High GI (GI Ultra unlocked), Ultra BVH, Crisp RT, High shadows/hair/water/mirrors & tuned streaming.",
     vram: "10–16 GB",
     visuals: {
       consoleTarget: "series-x",
-      rtUltra: "off",
+      rtUltra: "crisp",
       rtExperimental: "off",
+      rtGiUltra: true,
+      sunShadowsAboveMedium: false,
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
       hairShadows: true,
+      waterDisturberOrder: true,
       weatherFix: true,
       depthOfField: true,
       darkEdges: true,
-      rrRtBlend: "auto",
+      rrRtBlend: "off",
       gameSettings: {
-        global_illumination_quality: "high",
-        directional_shadow_quality: "low",
-        local_shadow_quality: "low",
+        motion_blur: "off",
+        motion_blur_limit: "4",
+        motion_blur_scale: "0.25",
+        directional_shadow_quality: "high",
+        local_shadow_quality: "high",
+        reflection_quality: "low",
+        shadow_soft_shadows: "low",
+        tree_tessellation_enabled: "off",
+        texture_detail: "full",
         bvh_quality: "ultra",
-        rt_directional_shadows: "high",
-        rt_local_shadows: "high",
+        decoration_resolution_shift: "0",
+        global_illumination_quality: "high",
+        hair_gpu_memory_budget: "high",
+        hair_simulation_quality: "high",
+        lens_flares_screen_res_div_exponent: "2",
+        lighting_quality: "medium",
+        mirror_quality: "high",
         rt_lod_light_shadows: "on",
         shadow_alpha_shadow_quality: "high",
-        motion_blur_scale: "1.5",
+        shadow_alpha_tinted_shadows: "on",
+        shadow_grass_shadows: "medium",
+        tessellation: "high",
+        texture_quality: "high",
+        texture_streaming_quality: "medium",
+        timecycle_quality: "medium",
+        tree_quality: "medium",
+        vehicle_hd_count: "2",
+        vehicle_max_texture_quality: "ultra",
+        volumetrics_lighting_quality: "medium",
+        water_lighting_quality: "high",
+        water_reflection_ssr: "on",
+        water_simulation_quality: "high",
+        water_surface_wave_sim_quality: "high",
+        weapon_max_texture_quality: "medium",
       },
     },
   },
@@ -541,10 +647,13 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       consoleTarget: "series-s",
       rtUltra: "off",
       rtExperimental: "off",
+      rtGiUltra: false,
+      sunShadowsAboveMedium: false,
       rtProbes: 16,
       viewDistance: 1.0,
       aniso16: true,
       hairShadows: true,
+      waterDisturberOrder: true,
       weatherFix: true,
       depthOfField: true,
       darkEdges: true,
@@ -562,10 +671,13 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       consoleTarget: "series-x",
       rtUltra: "auto",
       rtExperimental: "default",
+      rtGiUltra: false,
+      sunShadowsAboveMedium: false,
       rtProbes: 32,
       viewDistance: 1.15,
       aniso16: true,
       hairShadows: true,
+      waterDisturberOrder: true,
       weatherFix: true,
       depthOfField: true,
       darkEdges: true,

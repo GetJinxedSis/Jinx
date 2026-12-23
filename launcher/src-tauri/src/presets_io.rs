@@ -27,6 +27,7 @@ pub struct ParsedIniPreset {
     pub visual_cvar_count: usize,
     pub rig_setting_count: usize,
     pub binding_count: usize,
+    pub unsupported_keys: Vec<String>,
 }
 
 fn parse_bool_str(val: &str) -> Option<bool> {
@@ -84,6 +85,10 @@ fn is_rig_game_key(key: &str) -> bool {
             | "sync_interval"
             | "scaling_mode"
             | "vehicle_camera"
+            | "rt_gi_ultra"
+            | "sun_shadows_above_medium"
+            | "water_disturber_order"
+            | "ui_half"
     ) || key.starts_with("hdr_")
 }
 
@@ -342,6 +347,16 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "rt_experimental" => {
                 runtime_patch.insert("rtExperimental".into(), serde_json::Value::String(val_lc));
             }
+            "rt_gi_ultra" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("rtGiUltra".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "sun_shadows_above_medium" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("sunShadowsAboveMedium".into(), serde_json::Value::Bool(b));
+                }
+            }
             "rt_probes" => {
                 if let Ok(n) = val_lc.parse::<u32>() {
                     runtime_patch.insert("rtProbes".into(), serde_json::Value::Number(n.into()));
@@ -356,6 +371,19 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                 if let Some(b) = parse_bool_str(&val_lc) {
                     runtime_patch.insert("hairShadows".into(), serde_json::Value::Bool(b));
                 }
+            }
+            "water_disturber_order" => {
+                if let Some(b) = parse_bool_str(&val_lc) {
+                    runtime_patch.insert("waterDisturberOrder".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "ui_half" => {
+                let mapped = match val_lc.as_str() {
+                    "1" | "on" | "true" => "on",
+                    "0" | "off" | "false" => "off",
+                    _ => "default",
+                };
+                runtime_patch.insert("uiHalf".into(), serde_json::Value::String(mapped.into()));
             }
             "weather_fix" => {
                 if let Some(b) = parse_bool_str(&val_lc) {
@@ -471,10 +499,487 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
 #[tauri::command]
 pub fn pick_preset_ini_file() -> Option<String> {
     rfd::FileDialog::new()
-        .set_title("Import Preset (.ini)")
-        .add_filter("Preset INI", &["ini"])
+        .set_title("Import Preset (.ini, .toml, .txt)")
+        .add_filter("Preset Files", &["ini", "toml", "txt"])
         .pick_file()
         .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn strip_inline_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut quote_char = '\0';
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == quote_char {
+                in_quotes = false;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quotes = true;
+            quote_char = ch;
+        } else if ch == ';' || ch == '#' {
+            return line[..i].trim();
+        }
+    }
+    line.trim()
+}
+
+fn unquote_value(v: &str) -> String {
+    let trimmed = v.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[trimmed.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[trimmed.len() - 1] == b'\'')
+        {
+            return trimmed[1..trimmed.len() - 1].to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn normalize_cvar_value(v: &str) -> String {
+    let lc = v.trim().to_ascii_lowercase();
+    match lc.as_str() {
+        "true" => "on".into(),
+        "false" => "off".into(),
+        _ => {
+            if let Ok(n) = lc.parse::<f64>() {
+                if n.is_finite() && (n - n.trunc()).abs() < 1e-6 && lc.contains('.') {
+                    return format!("{}", n.trunc() as i64);
+                }
+            }
+            v.trim().to_owned()
+        }
+    }
+}
+
+fn is_toml_section_preset(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        let s = line.trim();
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "[meta]" | "[display]" | "[graphics]" | "[controls]" | "[ui]" | "[achievements]" | "[raw_block]"
+        )
+    })
+}
+
+fn parse_toml_preset_str(raw: &str, file_path: &str, fallback_name: String) -> ParsedIniPreset {
+    let mut suggested_name = fallback_name;
+    let mut visuals = PresetVisualPayload::default();
+    let mut rig_settings: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let bindings: BTreeMap<String, String> = BTreeMap::new();
+    let mut unsupported_keys: Vec<String> = Vec::new();
+    let mut section = String::new();
+    let mut upscaler_base: Option<String> = None;
+    let mut ray_reconstruction: Option<bool> = None;
+
+    for line in raw.lines() {
+        let code = strip_inline_comment(line);
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') && code.ends_with(']') {
+            section = code[1..code.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((raw_k, raw_v)) = code.split_once('=') else {
+            continue;
+        };
+        let k_lc = raw_k.trim().to_ascii_lowercase();
+        let v = unquote_value(raw_v);
+        let v_lc = v.to_ascii_lowercase();
+
+        match section.as_str() {
+            "meta" => match k_lc.as_str() {
+                "console" => {
+                    visuals.console_target = match v_lc.as_str() {
+                        "s" | "series-s" => "series-s".into(),
+                        _ => "series-x".into(),
+                    };
+                }
+                "name" => {
+                    if !v.trim().is_empty() && !v.eq_ignore_ascii_case("custom") {
+                        suggested_name = v.trim().to_owned();
+                    }
+                }
+                _ => unsupported_keys.push(format!("meta.{k_lc}")),
+            },
+            "display" => match k_lc.as_str() {
+                "resolution" => {
+                    if v_lc != "default" && !v_lc.is_empty() {
+                        rig_settings.insert("resolution".into(), serde_json::Value::String(v_lc));
+                    }
+                }
+                "frame_rate" => {
+                    let mapped = if v_lc == "0" || v_lc == "unlimited" {
+                        "unlimited".to_owned()
+                    } else if v_lc == "default" {
+                        "menu".to_owned()
+                    } else {
+                        v_lc
+                    };
+                    rig_settings.insert("fpsCap".into(), serde_json::Value::String(mapped));
+                }
+                "background_fps" => {
+                    rig_settings.insert("backgroundFps".into(), serde_json::Value::String(v_lc));
+                }
+                "vsync" => {
+                    let mapped = match parse_bool_str(&v_lc) {
+                        Some(true) => "on",
+                        Some(false) => "off",
+                        None => v_lc.as_str(),
+                    };
+                    rig_settings.insert("vsync".into(), serde_json::Value::String(mapped.into()));
+                }
+                "no_tearing" => {
+                    let mapped = match parse_bool_str(&v_lc) {
+                        Some(true) => "on",
+                        Some(false) => "off",
+                        None => v_lc.as_str(),
+                    };
+                    rig_settings.insert("noTearing".into(), serde_json::Value::String(mapped.into()));
+                }
+                "window_mode" => {
+                    rig_settings.insert("displayMode".into(), serde_json::Value::String(v_lc.clone()));
+                    rig_settings.insert(
+                        "borderless".into(),
+                        serde_json::Value::Bool(v_lc == "borderless"),
+                    );
+                }
+                "hdr" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("hdr".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "hdr_auto" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("hdrAuto".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "hdr_brightness" => {
+                    if let Ok(n) = v_lc.parse::<f64>() {
+                        if let Some(num) = serde_json::Number::from_f64(n.clamp(0.5, 2.0)) {
+                            rig_settings.insert("hdrBrightness".into(), serde_json::Value::Number(num));
+                        }
+                    }
+                }
+                "hdr_paper_white" => {
+                    if let Ok(n) = v_lc.parse::<u32>() {
+                        rig_settings.insert("hdrPaperWhite".into(), serde_json::json!(n));
+                    }
+                }
+                "hdr_peak_nits" | "hdr_max_nits" => {
+                    let mapped = if v_lc == "0" || v_lc.is_empty() {
+                        "display".to_owned()
+                    } else {
+                        v_lc
+                    };
+                    rig_settings.insert("hdrMaxNits".into(), serde_json::Value::String(mapped));
+                }
+                "hdr_tonemap" => {
+                    rig_settings.insert("hdrTonemap".into(), serde_json::Value::String(v_lc));
+                }
+                "gamma" => {
+                    // Display gamma is stored in settings.ini [picture], skip adding as extra_cvar
+                }
+                _ => unsupported_keys.push(format!("display.{k_lc}")),
+            },
+            "graphics" => match k_lc.as_str() {
+                // Preset-scoped visual & RT toggles
+                "rt_ultra" => visuals.rt_ultra = v_lc,
+                "rt_experimental" => visuals.rt_experimental = v_lc,
+                "rt_gi_ultra" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.rt_gi_ultra = b;
+                    }
+                }
+                "sun_shadows_above_medium" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.sun_shadows_above_medium = b;
+                    }
+                }
+                "rt_q3_probes" | "rt_probes" => {
+                    if let Ok(n) = v_lc.parse::<u32>() {
+                        visuals.rt_probes = n;
+                    }
+                }
+                "view_distance" => {
+                    if let Ok(f) = v_lc.parse::<f32>() {
+                        visuals.view_distance = f;
+                    }
+                }
+                "aniso_16" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.aniso_16 = b;
+                    }
+                }
+                "hair_tile_shadows" | "hair_shadows" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.hair_shadows = b;
+                    }
+                }
+                "weather_fix" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.weather_fix = b;
+                    }
+                }
+                "water_disturber_order" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.water_disturber_order = b;
+                    }
+                }
+                "depth_of_field" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.depth_of_field = b;
+                    }
+                }
+                "vignette" | "dark_edges" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.dark_edges = b;
+                    }
+                }
+                "rr_rt_blend" => visuals.rr_rt_blend = v_lc,
+
+                // Preset-scoped game/engine cvars
+                "soft_shadows" => {
+                    if v_lc != "default" {
+                        visuals.game_settings.insert("shadow_soft_shadows".into(), normalize_cvar_value(&v));
+                    }
+                }
+                "tree_tessellation" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals
+                            .game_settings
+                            .insert("tree_tessellation_enabled".into(), if b { "on" } else { "off" }.into());
+                    }
+                }
+                "motion_blur"
+                | "motion_blur_limit"
+                | "motion_blur_scale"
+                | "directional_shadow_quality"
+                | "local_shadow_quality"
+                | "reflection_quality"
+                | "lod_scale"
+                | "taa"
+                | "texture_detail"
+                | "volumetrics_quality"
+                | "water_quality" => {
+                    if v_lc != "default" && !v.is_empty() {
+                        visuals.game_settings.insert(k_lc, normalize_cvar_value(&v));
+                    }
+                }
+
+                // PC / Rig upscaling, FG, RR, latency & shader knobs
+                "upscaler" => upscaler_base = Some(v_lc),
+                "ray_reconstruction" => ray_reconstruction = parse_bool_str(&v_lc),
+                "upscaler_mode" => {
+                    rig_settings.insert("upscalerMode".into(), serde_json::Value::String(v_lc));
+                }
+                "dlss_preset" => {
+                    rig_settings.insert("dlssPreset".into(), serde_json::Value::String(v_lc));
+                }
+                "sharpen_mode" => {
+                    rig_settings.insert("sharpenMode".into(), serde_json::Value::String(v_lc));
+                }
+                "sharpening" | "upscaler_sharpening" => {
+                    rig_settings.insert("upscalerSharpening".into(), serde_json::Value::String(v_lc));
+                }
+                "texture_bias" => {
+                    rig_settings.insert("textureBias".into(), serde_json::Value::String(v_lc));
+                }
+                "fg_backend" => match v_lc.as_str() {
+                    "streamline" | "sl" => {
+                        rig_settings.insert("streamline".into(), serde_json::Value::Bool(true));
+                    }
+                    "dlss_ngx" | "native" | "ngx" => {
+                        rig_settings.insert("streamline".into(), serde_json::Value::Bool(false));
+                    }
+                    _ => {}
+                },
+                "fg_camera" => {
+                    rig_settings.insert("fgCamera".into(), serde_json::Value::String(v_lc));
+                }
+                "fg_multiplier" | "frame_generation" => {
+                    rig_settings.insert("frameGen".into(), serde_json::Value::String(v_lc));
+                }
+                "frame_warp_with_fg" | "frame_warp" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("frameWarp".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "mfg_unlocker" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("mfgUnlocker".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "latency_mode" | "reflex" => {
+                    let mapped = match v_lc.as_str() {
+                        "reflex_boost" | "boost" => "boost",
+                        "reflex_on" | "on" => "on",
+                        "off" => "off",
+                        _ => v_lc.as_str(),
+                    };
+                    rig_settings.insert("reflex".into(), serde_json::Value::String(mapped.into()));
+                }
+                "rr_mode" => {
+                    rig_settings.insert("rrMode".into(), serde_json::Value::String(v_lc));
+                }
+                "rr_raw" => {
+                    let mapped = match parse_bool_str(&v_lc) {
+                        Some(true) => "1",
+                        Some(false) => "off",
+                        None => v_lc.as_str(),
+                    };
+                    rig_settings.insert("beerRr".into(), serde_json::Value::String(mapped.into()));
+                }
+                "aim_vignette" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("aimVignette".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "rain_fix" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("rainFix".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "ui_half" => {
+                    let mapped = match v_lc.as_str() {
+                        "1" | "on" | "true" => "on",
+                        "0" | "off" | "false" => "off",
+                        _ => "default",
+                    };
+                    rig_settings.insert("uiHalf".into(), serde_json::Value::String(mapped.into()));
+                }
+                "vram_limit" => {
+                    let mapped = if v_lc == "default" { "menu".to_owned() } else { v_lc };
+                    rig_settings.insert("vramLimit".into(), serde_json::Value::String(mapped));
+                }
+                "stream_budget" => {
+                    if let Ok(mb) = v_lc.parse::<u32>() {
+                        if mb > 0 {
+                            rig_settings.insert("streamBudgetMb".into(), serde_json::json!(mb));
+                        }
+                    }
+                }
+                "scaling_mode" => {
+                    if v_lc != "default" && !v.is_empty() {
+                        visuals.game_settings.insert("scaling_mode".into(), v);
+                    }
+                }
+                _ => unsupported_keys.push(format!("graphics.{k_lc}")),
+            },
+            "controls" => match k_lc.as_str() {
+                "ds_haptics" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("dsHaptics".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "ds_haptics_gain" => {
+                    if let Ok(n) = v_lc.parse::<u32>() {
+                        rig_settings.insert("dsHapticsGain".into(), serde_json::json!(n));
+                    }
+                }
+                "ds_lightbar" => {
+                    let mapped = match parse_bool_str(&v_lc) {
+                        Some(true) => "game",
+                        Some(false) => "off",
+                        None => v_lc.as_str(),
+                    };
+                    rig_settings.insert("dsLightbar".into(), serde_json::Value::String(mapped.into()));
+                }
+                "ds_ps5_feel" => {
+                    rig_settings.insert("dsPs5Feel".into(), serde_json::Value::String(v_lc));
+                }
+                "ds_touchpad_map" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("dsTouchpadMap".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "ds_trigger_rumble" => {
+                    let mapped = match parse_bool_str(&v_lc) {
+                        Some(true) => "vibration",
+                        Some(false) => "off",
+                        None => v_lc.as_str(),
+                    };
+                    rig_settings.insert("dsTriggerRumble".into(), serde_json::Value::String(mapped.into()));
+                }
+                "ds_trigger_strength" => {
+                    rig_settings.insert("dsTriggerStrength".into(), serde_json::Value::String(v_lc));
+                }
+                "ds_triggers" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("dsTriggers".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "first_person" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("firstPerson".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "first_person_fov" => {
+                    rig_settings.insert("firstPersonFov".into(), serde_json::Value::String(v_lc));
+                }
+                "mixed_input" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        rig_settings.insert("mixedInput".into(), serde_json::Value::Bool(b));
+                    }
+                }
+                "prompts" => {
+                    rig_settings.insert("prompts".into(), serde_json::Value::String(v_lc));
+                }
+                _ => unsupported_keys.push(format!("controls.{k_lc}")),
+            },
+            "raw_block" => {
+                // Skip keys with no title reader or unsupported by Jinx's settings table
+                if matches!(k_lc.as_str(), "ambient_lighting_quality" | "particle_lighting_quality") {
+                    unsupported_keys.push(format!("raw_block.{k_lc}"));
+                } else if k_lc == "desired_fps" {
+                    // Tracked as rig key / no reader found in title
+                } else if !is_rig_game_key(&k_lc) && v_lc != "default" && !v.is_empty() {
+                    visuals.game_settings.insert(k_lc, normalize_cvar_value(&v));
+                }
+            }
+            "ui" | "achievements" => {
+                unsupported_keys.push(format!("{section}.{k_lc}"));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(base) = upscaler_base {
+        let effective = if base == "dlss" && ray_reconstruction == Some(true) {
+            "dlss-rr".to_owned()
+        } else {
+            base
+        };
+        rig_settings.insert("upscaler".into(), serde_json::Value::String(effective));
+    } else if ray_reconstruction == Some(true) {
+        rig_settings.insert("upscaler".into(), serde_json::Value::String("dlss-rr".into()));
+    }
+
+    let visual_cvar_count = visuals.game_settings.len();
+    let rig_setting_count = rig_settings.len();
+    let binding_count = bindings.len();
+
+    ParsedIniPreset {
+        suggested_name,
+        file_path: file_path.to_owned(),
+        visuals,
+        rig_settings,
+        bindings,
+        visual_cvar_count,
+        rig_setting_count,
+        binding_count,
+        unsupported_keys,
+    }
 }
 
 #[tauri::command]
@@ -488,6 +993,10 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
         .unwrap_or("Imported Preset")
         .trim()
         .to_owned();
+
+    if is_toml_section_preset(&raw) {
+        return Ok(parse_toml_preset_str(&raw, &path, suggested_name));
+    }
 
     let mut visuals = PresetVisualPayload::default();
     let mut rig_settings: BTreeMap<String, serde_json::Value> = BTreeMap::new();
@@ -540,6 +1049,16 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
                 }
                 "rt_ultra" => visuals.rt_ultra = v_lc,
                 "rt_experimental" => visuals.rt_experimental = v_lc,
+                "rt_gi_ultra" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.rt_gi_ultra = b;
+                    }
+                }
+                "sun_shadows_above_medium" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.sun_shadows_above_medium = b;
+                    }
+                }
                 "rt_q3_probes" => {
                     if let Ok(n) = v_lc.parse::<u32>() {
                         visuals.rt_probes = n;
@@ -558,6 +1077,11 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
                 "hair_tile_shadows" => {
                     if let Some(b) = parse_bool_str(&v_lc) {
                         visuals.hair_shadows = b;
+                    }
+                }
+                "water_disturber_order" => {
+                    if let Some(b) = parse_bool_str(&v_lc) {
+                        visuals.water_disturber_order = b;
                     }
                 }
                 "weather_fix" => {
@@ -805,6 +1329,7 @@ pub fn parse_preset_ini(path: String) -> Result<ParsedIniPreset, String> {
         visual_cvar_count,
         rig_setting_count,
         binding_count,
+        unsupported_keys: Vec::new(),
     })
 }
 
@@ -855,10 +1380,16 @@ pub fn export_preset_ini(
         ));
         out.push_str(&format!("launcher.rt_ultra = {}\r\n", visuals.rt_ultra));
         out.push_str(&format!("launcher.rt_experimental = {}\r\n", visuals.rt_experimental));
+        out.push_str(&format!("launcher.rt_gi_ultra = {}\r\n", b(visuals.rt_gi_ultra)));
+        out.push_str(&format!(
+            "launcher.sun_shadows_above_medium = {}\r\n",
+            b(visuals.sun_shadows_above_medium)
+        ));
         out.push_str(&format!("launcher.rt_q3_probes = {}\r\n", visuals.rt_probes));
         out.push_str(&format!("launcher.view_distance = {:.2}\r\n", visuals.view_distance));
         out.push_str(&format!("launcher.aniso_16 = {}\r\n", b(visuals.aniso_16)));
         out.push_str(&format!("launcher.hair_tile_shadows = {}\r\n", b(visuals.hair_shadows)));
+        out.push_str(&format!("launcher.water_disturber_order = {}\r\n", b(visuals.water_disturber_order)));
         out.push_str(&format!("launcher.weather_fix = {}\r\n", b(visuals.weather_fix)));
         out.push_str(&format!("launcher.depth_of_field = {}\r\n", b(visuals.depth_of_field)));
         out.push_str(&format!("launcher.dark_edges = {}\r\n", b(visuals.dark_edges)));
@@ -994,4 +1525,92 @@ pub fn write_extra_cvars_to_ini(
     }
 
     fs::write(&path, lines.join("\r\n") + "\r\n").map_err(|e| format!("write settings.ini: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_toml_ps5_pro_preset_maps_supported_and_reports_unsupported() {
+        let sample = r#"
+[meta]
+console = "series-x"
+name = "Custom"
+
+[display]
+frame_pacing = "manual"
+frame_rate = 60
+hdr_peak_nits = 0
+resolution = "3840x2160"
+window_mode = "borderless"
+
+[graphics]
+dlss_nr = false
+fg_backend = "dlss_ngx"
+fg_multiplier = "off"
+heatwave = false
+latency_mode = "reflex_boost"
+motion_blur = false
+motion_blur_limit = 4.0
+motion_blur_scale = 0.25
+ray_reconstruction = true
+reflection_quality = "low"
+rr_raw = true
+rt_gi_ultra = true
+rt_ultra = "crisp"
+sharpening = 0.2
+soft_shadows = "low"
+tree_tessellation = false
+ui_half = "default"
+upscaler = "dlss"
+water_disturber_order = true
+
+[controls]
+ds_police_radio = true
+mixed_input = true
+
+[ui]
+boot_hint = true
+
+[achievements]
+enabled = true
+
+[raw_block]
+ambient_lighting_quality = "medium"
+bvh_quality = "ultra"
+desired_fps = "60"
+global_illumination_quality = "high"
+particle_lighting_quality = "high"
+rt_lod_light_shadows = true
+shadow_alpha_tinted_shadows = true
+water_reflection_ssr = true
+"#;
+        let parsed = parse_toml_preset_str(sample, "PS5 PRO PRESET NEW.txt", "PS5 PRO PRESET NEW".into());
+        assert_eq!(parsed.suggested_name, "PS5 PRO PRESET NEW");
+        assert_eq!(parsed.visuals.console_target, "series-x");
+        assert_eq!(parsed.visuals.rt_ultra, "crisp");
+        assert!(parsed.visuals.rt_gi_ultra);
+        assert!(parsed.visuals.water_disturber_order);
+        assert_eq!(parsed.visuals.game_settings.get("motion_blur").map(String::as_str), Some("off"));
+        assert_eq!(parsed.visuals.game_settings.get("motion_blur_limit").map(String::as_str), Some("4"));
+        assert_eq!(parsed.visuals.game_settings.get("motion_blur_scale").map(String::as_str), Some("0.25"));
+        assert_eq!(parsed.visuals.game_settings.get("shadow_soft_shadows").map(String::as_str), Some("low"));
+        assert_eq!(parsed.visuals.game_settings.get("tree_tessellation_enabled").map(String::as_str), Some("off"));
+        assert_eq!(parsed.visuals.game_settings.get("bvh_quality").map(String::as_str), Some("ultra"));
+        assert_eq!(parsed.visuals.game_settings.get("rt_lod_light_shadows").map(String::as_str), Some("on"));
+        assert_eq!(parsed.visuals.game_settings.get("shadow_alpha_tinted_shadows").map(String::as_str), Some("on"));
+        assert_eq!(parsed.visuals.game_settings.get("water_reflection_ssr").map(String::as_str), Some("on"));
+        assert!(!parsed.visuals.game_settings.contains_key("ambient_lighting_quality"));
+        assert!(!parsed.visuals.game_settings.contains_key("particle_lighting_quality"));
+        assert_eq!(parsed.rig_settings.get("upscaler").and_then(|v| v.as_str()), Some("dlss-rr"));
+        assert_eq!(parsed.rig_settings.get("streamline").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(parsed.rig_settings.get("reflex").and_then(|v| v.as_str()), Some("boost"));
+        assert_eq!(parsed.rig_settings.get("beerRr").and_then(|v| v.as_str()), Some("1"));
+        assert_eq!(parsed.rig_settings.get("hdrMaxNits").and_then(|v| v.as_str()), Some("display"));
+        assert!(parsed.unsupported_keys.contains(&"graphics.dlss_nr".into()));
+        assert!(parsed.unsupported_keys.contains(&"graphics.heatwave".into()));
+        assert!(parsed.unsupported_keys.contains(&"raw_block.ambient_lighting_quality".into()));
+        assert!(parsed.unsupported_keys.contains(&"raw_block.particle_lighting_quality".into()));
+    }
 }

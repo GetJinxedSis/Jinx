@@ -16,6 +16,8 @@ pub(super) struct Snapshot {
     pub(super) badge: String,
     /// Current DXGI local VRAM used / budget in MB (if available).
     pub(super) vram_mb: Option<(u64, u64)>,
+    /// Active F12 benchmark recording status `(elapsed_s, target_s)`.
+    pub(super) bench_status: Option<(u32, u32)>,
     pub(super) height: u32,
 }
 
@@ -28,6 +30,8 @@ pub struct DeckSnapshot {
     pub low1_ms: Option<f32>,
     pub low01_ms: Option<f32>,
     pub longest_ms: Option<f32>,
+    /// Rolling 60-second stutter/hitch count (frames > 1.5x median).
+    pub hitch_count: u32,
     /// Up to 120 recent frame times (ms), oldest first.
     pub sparkline: Vec<f32>,
     pub upscaler_badge: String,
@@ -35,6 +39,10 @@ pub struct DeckSnapshot {
     pub framewarp_status: Option<String>,
     pub gpu_busy_pct: Option<f32>,
     pub copied_mb_per_frame: Option<f32>,
+    /// Live NVML hardware sensors (when available on NVIDIA GPUs).
+    pub gpu_temp_c: Option<u32>,
+    pub gpu_power_w: Option<f32>,
+    pub gpu_clock_mhz: Option<u32>,
     pub commit_bytes: u64,
     /// (used_bytes, target_bytes, budget_bytes)
     pub vram: Option<(u64, u64, u64)>,
@@ -43,4 +51,6 @@ pub struct DeckSnapshot {
     pub shared_vram: Option<(u64, u64)>,
     pub pipelines_ready: u64,
     pub pipelines_compiling: (u64, u64),
+    /// Active F12 benchmark recording status `(elapsed_s, target_s)`.
+    pub bench_status: Option<(u32, u32)>,
 }

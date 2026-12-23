@@ -14,6 +14,7 @@
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod bench;
 mod font;
 pub mod perf;
 mod painted;
@@ -152,6 +153,17 @@ pub enum DrawerAnchor {
 }
 
 static DRAWER_ANCHOR: AtomicU8 = AtomicU8::new(DrawerAnchor::Right as u8);
+/// Last observed swap chain output dimensions `(width << 32) | height` so background
+/// overlay painters can rasterize at the exact display size off the present thread.
+static LAST_OUTPUT: AtomicU64 = AtomicU64::new((1920u64 << 32) | 1080u64);
+
+/// Returns the most recently presented output `(width, height)`.
+pub fn output_size() -> (u32, u32) {
+    let v = LAST_OUTPUT.load(Ordering::Relaxed);
+    let w = (v >> 32) as u32;
+    let h = v as u32;
+    if w >= 320 && h >= 200 { (w, h) } else { (1920, 1080) }
+}
 
 pub fn set_drawer_anchor(anchor: DrawerAnchor) {
     DRAWER_ANCHOR.store(anchor as u8, Ordering::Release);
@@ -961,13 +973,27 @@ mod copy {
 
     use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
-    /// A place's drawn panel: an upload buffer laid out as a texture of the
+/// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
+    /// it. A small 4-slot ring of upload buffers is reused across repaints so
+    /// hover/scroll and telemetry ticks avoid per-frame D3D12 allocations while
+    /// keeping in-flight swapchain frames safe.
+    struct UploadSlot {
+        resource: ID3D12Resource,
+        ptr: *mut u8,
+        capacity: u64,
+    }
+    // SAFETY: `ID3D12Resource` is free-threaded and mapped upload memory is only
+    // written under the `DRAWN[place]` mutex before GPU execution reads it.
+    unsafe impl Send for UploadSlot {}
+
+    const RING_SLOTS: usize = 4;
+
     struct Drawn {
         output: (u32, u32, i32, (u32, u32)),
         buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        ring: Vec<UploadSlot>,
+        ring_next: usize,
         number: u64,
         /// How far the picture stands in from the output's edges (the
         /// corner's panel).
@@ -975,6 +1001,41 @@ mod copy {
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
     }
+
+    impl Drawn {
+        fn acquire_upload(
+            &mut self,
+            host: &crate::host::Host,
+            needed: u64,
+        ) -> Option<(ID3D12Resource, *mut u8)> {
+            if self.ring.len() < RING_SLOTS {
+                let (resource, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+                self.ring.push(UploadSlot {
+                    resource: resource.clone(),
+                    ptr,
+                    capacity: needed,
+                });
+                self.ring_next = self.ring.len() % RING_SLOTS;
+                return Some((resource, ptr));
+            }
+            let idx = self.ring_next % self.ring.len();
+            self.ring_next = (idx + 1) % self.ring.len();
+            let slot = &mut self.ring[idx];
+            if slot.capacity >= needed && slot.capacity <= needed.saturating_mul(2).max(256 * 1024) {
+                return Some((slot.resource.clone(), slot.ptr));
+            }
+            let (resource, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, needed)?;
+            *slot = UploadSlot {
+                resource: resource.clone(),
+                ptr,
+                capacity: needed,
+            };
+            Some((resource, ptr))
+        }
+    }
+
+    /// Last rendered corner (F9 HUD) height in pixels, so toasts can stack cleanly below it.
+    static CORNER_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
@@ -1017,6 +1078,9 @@ mod copy {
         width: u32,
         height: u32,
     ) -> Option<Vec<ID3D12Resource>> {
+        if width >= 320 && height >= 200 {
+            super::LAST_OUTPUT.store((u64::from(width) << 32) | u64::from(height), std::sync::atomic::Ordering::Relaxed);
+        }
         let texel = texel(format)?;
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
@@ -1044,7 +1108,15 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            buffer: None,
+            ring: Vec::with_capacity(RING_SLOTS),
+            ring_next: 0,
+            number: 0,
+            inset: 0,
+            blend: false,
+        });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -1065,8 +1137,9 @@ mod copy {
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+                let needed = pitch * u64::from(picture.height);
+                let (resource, data) = d.acquire_upload(host, needed)?;
+                // SAFETY: the ring slot is mapped for `needed` bytes and not read by the next command list yet.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
@@ -1078,6 +1151,9 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
+                if place == Place::Corner {
+                    CORNER_HEIGHT.store(picture.height, std::sync::atomic::Ordering::Relaxed);
+                }
                 d.buffer = Some((resource, footprint));
                 d.number = number;
                 d.inset = 0;
@@ -1087,7 +1163,8 @@ mod copy {
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let needed = pitch * u64::from(picture.height);
+            let (resource, data) = d.acquire_upload(host, needed)?;
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1161,13 +1238,30 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, margin),
             Place::Toast => {
                 let drawer_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
-                let drawer_right = drawer_open && super::drawer_anchor() == super::DrawerAnchor::Right;
-                let x = if drawer_right {
-                    margin
-                } else {
+                let drawer_anchor = super::drawer_anchor();
+                let drawer_right = drawer_open && drawer_anchor == super::DrawerAnchor::Right;
+                let corner_open = SLOTS[Place::Corner as usize].shown.load(std::sync::atomic::Ordering::Acquire);
+                let (corner_right, corner_bottom) = super::panels::sides();
+                let toast_right = !drawer_right;
+                let x = if toast_right {
                     width.saturating_sub(f.Width + margin)
+                } else {
+                    margin
                 };
-                (x, margin)
+                // Avoid colliding with the F9 HUD when both occupy the same top corner:
+                // stack below the F9 HUD, or move to the bottom of the same side if tall.
+                let y = if corner_open && !corner_bottom && corner_right == toast_right {
+                    let ch = CORNER_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
+                    let stacked = margin + ch + (12 * height).div_ceil(1080);
+                    if stacked + f.Height + margin <= height {
+                        stacked
+                    } else {
+                        height.saturating_sub(f.Height + margin)
+                    }
+                } else {
+                    margin
+                };
+                (x, y)
             }
             Place::Middle => match super::drawer_anchor() {
                 super::DrawerAnchor::Right => (width.saturating_sub(f.Width), (height - f.Height) / 2),

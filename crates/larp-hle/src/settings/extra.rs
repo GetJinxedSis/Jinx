@@ -206,8 +206,32 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "rt_ultra",
         store: Store::Menu,
-        values: &[("off", "Off"), ("on", "On"), ("high", "High")],
+        values: &[("off", "Off"), ("auto", "Auto"), ("crisp", "Crisp"), ("max", "Max"), ("raw", "Raw")],
         first: Some("LARP_RT_ULTRA"),
+    },
+    Start {
+        key: "rt_gi_ultra",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_RT_GI_ULTRA"),
+    },
+    Start {
+        key: "sun_shadows_above_medium",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_SUN_SHADOWS_ABOVE_MEDIUM"),
+    },
+    Start {
+        key: "water_disturber_order",
+        store: Store::Menu,
+        values: ON_OFF,
+        first: Some("LARP_WATER_DISTURBER_ORDER"),
+    },
+    Start {
+        key: "ui_half",
+        store: Store::Menu,
+        values: &[("default", "Default"), ("off", "Off"), ("on", "On")],
+        first: Some("LARP_UI_HALF"),
     },
     Start {
         key: "rt_experimental",
@@ -448,8 +472,32 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
+            use crate::modules::gameinput::mouse;
+            let live = match o.key {
+                "vehicle_auto_center" => mouse::AutoCenterMode::parse(value)
+                    .map(mouse::set_vehicle_auto_center_mode),
+                "sensitivity" => value
+                    .parse::<f32>()
+                    .ok()
+                    .map(mouse::set_sensitivity),
+                "invert_y" => Some(mouse::set_invert_y(value == "1")),
+                "wheel_invert" => Some(mouse::set_wheel_invert(value == "1")),
+                _ => None,
+            };
+            match live {
+                Some(Ok(_)) => {
+                    println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+                    return;
+                }
+                Some(Err(e)) => {
+                    println!("settings       menu: controls.ini not written ({e})");
+                    return;
+                }
+                None => {
+                    if let Err(e) = set_controls_value(o.key, value) {
+                        println!("settings       menu: controls.ini not written ({e})");
+                    }
+                }
             }
         }
     }

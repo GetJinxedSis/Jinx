@@ -132,7 +132,14 @@ fn should_bypass_auto_center() -> bool {
 
 /// Updates the live vehicle camera auto-center mode (used by `F10 -> Controls`).
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
-    AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
+    let prev = AUTO_CENTER_MODE.swap(mode as u8, Ordering::AcqRel);
+    if prev != mode as u8 {
+        tracing::info!(
+            mode = mode.as_str(),
+            hook_active = AC_HOOKED.load(Ordering::Relaxed),
+            "vehicle controls: camera auto-center mode changed live"
+        );
+    }
 }
 
 /// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).

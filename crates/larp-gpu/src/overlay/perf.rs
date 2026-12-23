@@ -93,6 +93,12 @@ fn poll_key() {
     if ours {
         // SAFETY: as above.
         key(unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0);
+        // F12 (0x7B) toggles a 30-second timed benchmark capture cleanly from any screen.
+        static F12_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let f12 = unsafe { GetAsyncKeyState(0x7B) } as u16 & 0x8000 != 0;
+        if F12_HELD.swap(f12, Ordering::AcqRel) != f12 && f12 {
+            super::bench::toggle(super::bench::DEFAULT_DURATION_SECS);
+        }
     }
 }
 
@@ -278,6 +284,14 @@ mod sampler {
     /// path).
     pub(crate) fn frame() {
         super::poll_key();
+        if super::super::bench::is_recording() {
+            static LAST_BENCH: Mutex<Option<Instant>> = Mutex::new(None);
+            let now = Instant::now();
+            let prev = LAST_BENCH.lock().unwrap_or_else(|e| e.into_inner()).replace(now);
+            if let Some(last) = prev {
+                super::super::bench::record_frame(now.duration_since(last).as_secs_f32() * 1000.0);
+            }
+        }
         let size = Size::of(toggles());
         if size == Size::Off {
             return;
@@ -488,6 +502,17 @@ mod sampler {
                 .filter(|g| g[1][1] >= (1 << 29))
                 .map(|g| (g[1][1], g[1][0]));
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+            // Compute rolling 60-second stutter/hitch count (> 1.5x median frame time).
+            let hitch_count = if self.minute.len() >= 10 {
+                let mut msorted: Vec<f32> = self.minute.iter().copied().collect();
+                msorted.sort_by(f32::total_cmp);
+                let median = msorted[msorted.len() / 2].max(1.0);
+                let thresh = median * 1.5;
+                self.minute.iter().filter(|&&v| v > thresh).count() as u32
+            } else {
+                0
+            };
+            let hw = crate::nvapi::gpu_telemetry();
             super::super::painted::paint::DeckSnapshot {
                 fps,
                 screen_fps,
@@ -495,18 +520,23 @@ mod sampler {
                 low1_ms: lows.map(|[a, _, _]| a),
                 low01_ms: lows.map(|[_, b, _]| b),
                 longest_ms: lows.map(|[_, _, c]| c),
+                hitch_count,
                 sparkline: self.times.iter().copied().collect(),
                 upscaler_badge: crate::dlss::active_badge(),
                 fg_badge: crate::dlssfg::active_badge(),
                 framewarp_status: crate::framewarp::status(),
                 gpu_busy_pct: (!copied.is_nan()).then_some(busy),
                 copied_mb_per_frame: (!copied.is_nan()).then_some(copied),
+                gpu_temp_c: hw.and_then(|h| h.temp_c),
+                gpu_power_w: hw.and_then(|h| h.power_w),
+                gpu_clock_mhz: hw.and_then(|h| h.core_clock_mhz),
                 commit_bytes: crate::host::private_bytes(),
                 vram,
                 pools,
                 shared_vram,
                 pipelines_ready: made + loaded,
                 pipelines_compiling: (making, waiting.saturating_sub(making)),
+                bench_status: super::super::bench::status(),
             }
         }
 

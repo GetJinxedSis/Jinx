@@ -257,6 +257,42 @@ fn clamp_gi_ultra(
     written
 }
 
+fn directional_shadow_allowed(opt_in: Option<&str>) -> bool {
+    opt_in.is_some_and(|v| v.trim() == "1")
+}
+
+/// Holds `directional_shadow_quality` at Medium (`1280x5120` CSM atlas) unless
+/// `LARP_SUN_SHADOWS_ABOVE_MEDIUM=1` is set (`High` = `2048x8192`, `Ultra` = `4096x16384`).
+/// Static IDA analysis (`sub_141CE8BB0` / `sub_140CC38A0` / `sub_145AD09F0`) shows no direct
+/// night local-shadow disable branch, so this opt-in keeps the default guard safe while
+/// logging the active CSM dimensions for hardware verification at night.
+fn clamp_directional_shadow_quality(
+    written: Option<f64>,
+    title: Option<f64>,
+    sun_above_medium_free: bool,
+) -> Option<f64> {
+    if written.or(title).is_some_and(|v| v > 1.0) {
+        if !sun_above_medium_free {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                println!(
+                    "settings       directional_shadow_quality held at Medium (1280x5120): local shadows can disappear at night above it (LARP_SUN_SHADOWS_ABOVE_MEDIUM=1 overrides)"
+                );
+            });
+            return Some(1.0);
+        }
+        static SAID_FREE: std::sync::Once = std::sync::Once::new();
+        let req = written.or(title).unwrap_or(1.0);
+        SAID_FREE.call_once(|| {
+            let dims = if req >= 3.0 { "4096x16384" } else { "2048x8192" };
+            println!(
+                "settings       directional_shadow_quality unlocked above Medium (CSM atlas {dims}, LARP_SUN_SHADOWS_ABOVE_MEDIUM=1)"
+            );
+        });
+    }
+    written
+}
+
 /// Safety clamps preventing broken retail Ultra settings from corrupting visuals (glowing hair,
 /// blocky shadows, vanishing trees, magenta face noise, blocky lamp tiles, white GI fog), each
 /// with an explicit env opt-out (`LARP_*_ABOVE_*=1` / `LARP_RT_GI_ULTRA=1`).
@@ -284,16 +320,10 @@ fn clamp_ultra_setting(
         });
         return Some(0.0);
     }
-    if key == "directional_shadow_quality" && written.or(title).is_some_and(|v| v > 1.0) {
+    if key == "directional_shadow_quality" {
         static FREE: OnceLock<bool> = OnceLock::new();
-        let free = *FREE.get_or_init(|| std::env::var("LARP_SUN_SHADOWS_ABOVE_MEDIUM").is_ok_and(|v| v.trim() == "1"));
-        if !free {
-            static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| {
-                println!("settings       directional_shadow_quality held at Medium: local shadows can disappear at night above it (LARP_SUN_SHADOWS_ABOVE_MEDIUM=1 overrides)");
-            });
-            return Some(1.0);
-        }
+        let free = *FREE.get_or_init(|| directional_shadow_allowed(std::env::var("LARP_SUN_SHADOWS_ABOVE_MEDIUM").ok().as_deref()));
+        return clamp_directional_shadow_quality(written, title, free);
     }
     if key == "global_illumination_quality" {
         return clamp_gi_ultra(written, title, gi_ultra_free, crate::rtultra::q3_ready());
@@ -832,11 +862,97 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
+/// Timestamp (unix millis) of our own last `settings.ini` write so the hot-push watcher
+/// ignores self-initiated writes.
+static LAST_SELF_WRITE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
+    LAST_SELF_WRITE_MS.store(now_unix_ms(), Ordering::Release);
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
-    std::fs::rename(&new, path)
+    let res = std::fs::rename(&new, path);
+    LAST_SELF_WRITE_MS.store(now_unix_ms(), Ordering::Release);
+    res
+}
+
+/// Spawns a lightweight background watcher that checks `settings.ini` mtime every 600ms
+/// and hot-applies live edits written externally by Jinx Launcher without needing a restart.
+fn spawn_settings_watcher(path: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("larp-settings-watch".into())
+        .spawn(move || {
+            let mut last_mod = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                let cur_mod = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                if cur_mod.is_none() || cur_mod == last_mod {
+                    continue;
+                }
+                last_mod = cur_mod;
+                // Skip self-initiated saves (within 1.5s of our own write).
+                if now_unix_ms().saturating_sub(LAST_SELF_WRITE_MS.load(Ordering::Acquire)) < 1500 {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let parsed = file::File::parse(&raw);
+                let mut guard = state();
+                let Some(s) = guard.as_mut() else {
+                    continue;
+                };
+                let mut applied = 0usize;
+                for o in 0..s.opts.len() {
+                    if s.opts[o].env.is_some() {
+                        continue;
+                    }
+                    let key = s.opts[o].def.key;
+                    let wanted_str = parsed
+                        .entries()
+                        .filter(|e| e.key == key)
+                        .last()
+                        .map(|e| e.value);
+                    let new_pick = match wanted_str {
+                        Some(v) => match parse(s.opts[o].def, v) {
+                            Some(p) => p,
+                            None => continue,
+                        },
+                        None => None,
+                    };
+                    if new_pick != s.opts[o].wanted {
+                        s.opts[o].wanted = new_pick;
+                        if !matches!(s.opts[o].when(s.live), When::Start(_)) {
+                            s.opts[o].running = new_pick;
+                            if s.opts[o].def.target.in_block() {
+                                s.opts[o].queued = Some(new_pick);
+                                QUEUED.store(true, Ordering::Release);
+                            } else {
+                                ours(s.opts[o].def.target, s.opts[o].written());
+                            }
+                            applied += 1;
+                        }
+                    }
+                }
+                s.file = parsed;
+                if applied > 0 {
+                    if menu_open() {
+                        let _ = look::show(s);
+                    }
+                    larp_gpu::overlay::toasts::push(
+                        "Launcher Hot-Push",
+                        format!("Applied {applied} live setting{} from settings.ini", if applied == 1 { "" } else { "s" }),
+                        larp_gpu::overlay::toasts::ToastKind::Gold,
+                    );
+                }
+            }
+        });
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -1065,6 +1181,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let watch_path = path.clone();
     *state() = Some(State {
         path,
         file,
@@ -1075,6 +1192,7 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    spawn_settings_watcher(watch_path);
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
@@ -1786,6 +1904,23 @@ mod tests {
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, true), Some(3.0));
         assert_eq!(clamp_gi_ultra(Some(3.0), Some(2.0), true, false), Some(3.0));
         assert_eq!(clamp_ultra_setting("global_illumination_quality", Some(3.0), Some(2.0), false, false, false, false, false, true), Some(3.0));
+    }
+
+    #[test]
+    fn directional_shadow_quality_holds_at_medium_unless_opted_in() {
+        use super::{clamp_directional_shadow_quality, directional_shadow_allowed};
+        assert!(!directional_shadow_allowed(None));
+        assert!(!directional_shadow_allowed(Some("0")));
+        assert!(directional_shadow_allowed(Some("1")));
+        assert!(directional_shadow_allowed(Some(" 1 ")));
+        // Default holds High (2.0) and Ultra (3.0) at Medium (1.0), leaving Low (0.0) untouched.
+        assert_eq!(clamp_directional_shadow_quality(Some(0.0), Some(1.0), false), Some(0.0));
+        assert_eq!(clamp_directional_shadow_quality(Some(1.0), Some(1.0), false), Some(1.0));
+        assert_eq!(clamp_directional_shadow_quality(Some(2.0), Some(1.0), false), Some(1.0));
+        assert_eq!(clamp_directional_shadow_quality(Some(3.0), Some(1.0), false), Some(1.0));
+        // Explicit LARP_SUN_SHADOWS_ABOVE_MEDIUM=1 releases High (2048x8192) and Ultra (4096x16384).
+        assert_eq!(clamp_directional_shadow_quality(Some(2.0), Some(1.0), true), Some(2.0));
+        assert_eq!(clamp_directional_shadow_quality(Some(3.0), Some(1.0), true), Some(3.0));
     }
 
     #[test]

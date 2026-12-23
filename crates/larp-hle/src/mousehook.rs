@@ -59,9 +59,10 @@ const LOOK_HOLD_US: u64 = 150_000;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
-/// Adaptive anti-judder mode (`LARP_MOUSE_SMOOTH=auto|off|0|<0.35..1.0>`):
-/// exact-conservation residual carry that eliminates integer-count and frame-interval
-/// judder during smooth pans while emitting 100% immediately on direction reversals and flicks.
+/// Adaptive anti-judder mode (`LARP_MOUSE_SMOOTH=off|auto|<0.35..1.0>`):
+/// defaults to `Off` (pure raw 1:1 — zero carry, zero speed ramp, zero acceleration,
+/// instant start and instant stop). Set `LARP_MOUSE_SMOOTH=auto` to opt into
+/// exact-conservation residual anti-judder.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SmoothMode {
     Off,
@@ -72,15 +73,15 @@ enum SmoothMode {
 impl SmoothMode {
     fn parse(value: Option<&str>) -> Self {
         match value.map(|v| v.trim().to_ascii_lowercase()) {
-            None => Self::Auto,
-            Some(v) if v.is_empty() || v == "auto" || v == "on" || v == "1" => Self::Auto,
-            Some(v) if matches!(v.as_str(), "0" | "off" | "false" | "no" | "raw") => Self::Off,
+            None => Self::Off,
+            Some(v) if v.is_empty() || matches!(v.as_str(), "0" | "off" | "false" | "no" | "raw") => Self::Off,
+            Some(v) if matches!(v.as_str(), "auto" | "on" | "1") => Self::Auto,
             Some(v) => v
                 .parse::<f32>()
                 .ok()
                 .filter(|a| a.is_finite() && (0.35..=1.0).contains(a))
                 .map(|a| if a >= 0.999 { Self::Off } else { Self::Fixed(a) })
-                .unwrap_or(Self::Auto),
+                .unwrap_or(Self::Off),
         }
     }
 
@@ -165,6 +166,25 @@ impl MotionSmoother {
     }
 
     fn filter(&mut self, mode: SmoothMode, raw_dx: i32, raw_dy: i32, dt_us: u64, now_us: u64) -> (f32, f32, f32) {
+        if mode == SmoothMode::Off {
+            self.rem_x = 0.0;
+            self.rem_y = 0.0;
+            let ex = raw_dx as f32;
+            let ey = raw_dy as f32;
+            self.prev_emit_x = ex;
+            self.prev_emit_y = ey;
+            // Pure 1:1 raw mode: start immediately on motion, stop dead-still with zero
+            // residual carry or 150 ms hold tail the instant the mouse stops.
+            let moving = raw_dx != 0 || raw_dy != 0;
+            if moving {
+                self.last_motion_us = now_us;
+                self.hold_mag = 1.0;
+                return (ex, ey, 1.0);
+            }
+            self.last_motion_us = 0;
+            self.hold_mag = 0.0;
+            return (0.0, 0.0, 0.0);
+        }
         let dt_s = (dt_us.clamp(1_000, 100_000) as f32) * 1e-6;
         let rx = raw_dx as f32;
         let ry = raw_dy as f32;
@@ -373,6 +393,10 @@ fn warp_input() -> larp_gpu::framewarp::Input {
 
 /// Total raw packets received since last diagnostic log.
 static RAW_PKTS: AtomicU64 = AtomicU64::new(0);
+/// One-shot diagnostic milestones so `play.log` proves camera flow even with `LARP_MOUSE_DIAG=0`.
+static LOGGED_FIRST_LOOK_CALL: AtomicBool = AtomicBool::new(false);
+static LOGGED_FIRST_LOOK_APPLY: AtomicBool = AtomicBool::new(false);
+static LAST_SKIP_REASON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// Multi-camera blend latch + residual smoother.
@@ -644,12 +668,36 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
     if !mouse::mouse_captured() {
         clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        // Do NOT bump LAST_LOOK_US while uncaptured; otherwise `camera_live()`
+        // stays true and zeros stick fallback in `mnk_pad`.
+        if LAST_SKIP_REASON.swap(1, Ordering::Relaxed) != 1 {
+            tracing::info!("mouse camera: paused (mouse not captured)");
+        }
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if cached_radial_wheel_active() {
         clear_motion();
+        if LAST_SKIP_REASON.swap(2, Ordering::Relaxed) != 2 {
+            tracing::info!("mouse camera: paused (radial wheel active)");
+        }
         return;
+    }
+    if mouse::right_stick_mouse_active() {
+        clear_motion();
+        if LAST_SKIP_REASON.swap(3, Ordering::Relaxed) != 3 {
+            tracing::info!(
+                mode = mouse::stick_lock_mode_label(),
+                minigame = ?crate::native_keys::active_stick_minigame(),
+                "mouse camera: paused (virtual stick / minigame active)"
+            );
+        }
+        return;
+    }
+    if !LOGGED_FIRST_LOOK_CALL.swap(true, Ordering::Relaxed) {
+        tracing::info!(block = format_args!("{block:#x}"), "mouse camera: first captured look_pull call");
+    }
+    if LAST_SKIP_REASON.swap(0, Ordering::Relaxed) != 0 {
+        tracing::info!("mouse camera: active");
     }
     let base = BASE.load(Ordering::Relaxed);
     // SAFETY: `base + ENGINE_TIME_MS` lies inside the known build's mapped `.data`.
@@ -658,6 +706,9 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     let (dx, dy, hold, counts) = take_motion(block as usize, now_ms, warp);
     if !warp && dx == 0.0 && dy == 0.0 && hold <= 0.0 {
         return;
+    }
+    if (dx != 0.0 || dy != 0.0) && !LOGGED_FIRST_LOOK_APPLY.swap(true, Ordering::Relaxed) {
+        tracing::info!(dx, dy, "mouse camera: first non-zero delta applied to LookInputBlock");
     }
     let _ = std::panic::catch_unwind(|| {
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
@@ -885,6 +936,19 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn raw_mode_is_default_and_stops_immediately_with_zero_tail() {
+        assert_eq!(SmoothMode::parse(None), SmoothMode::Off);
+        assert_eq!(SmoothMode::parse(Some("")), SmoothMode::Off);
+        assert_eq!(SmoothMode::parse(Some("auto")), SmoothMode::Auto);
+        let mut s = MotionSmoother::default();
+        assert_eq!(s.filter(SmoothMode::Off, 3, -2, 25_000, 100_000), (3.0, -2.0, 1.0));
+        assert_eq!(s.filter(SmoothMode::Off, 40, 0, 25_000, 125_000), (40.0, 0.0, 1.0));
+        assert_eq!(s.filter(SmoothMode::Off, 0, 0, 25_000, 150_000), (0.0, 0.0, 0.0));
+        assert_eq!(s.rem_x, 0.0);
+        assert_eq!(s.rem_y, 0.0);
     }
 
     #[test]

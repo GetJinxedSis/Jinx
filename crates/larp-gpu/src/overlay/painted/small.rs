@@ -1,6 +1,6 @@
 //! Compact Warm Noir & Champagne Gold F9 Performance Pill.
 //! One crisp translucent obsidian capsule showing FPS, FG FPS, active pipeline badge,
-//! frametime, 1% low, and a subtle bottom VRAM budget bar.
+//! frametime, 1% low, active F12 benchmark recording dot, and a subtle bottom VRAM budget bar.
 
 use super::super::panels::{self, Part};
 use super::canvas::{Align, Canvas, noir};
@@ -16,10 +16,13 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     let k = scale(height) * panels::scale();
     let opacity = (0.35 + 0.58 * panels::opacity()).clamp(0.25, 0.96);
 
-    let mut items: Vec<(String, i32, [u8; 3], bool)> = vec![
-        (format!("{:.0}", s.fps), 700, noir::IVORY, false),
-        ("FPS".into(), 400, noir::MUTED, false),
-    ];
+    let mut items: Vec<(String, i32, [u8; 3], bool)> = Vec::new();
+    if let Some((el, tgt)) = s.bench_status {
+        items.push((format!("● REC {el}/{tgt}s"), 700, noir::CORAL, false));
+        items.push(("|".into(), 400, noir::BORDER, false));
+    }
+    items.push((format!("{:.0}", s.fps), 700, noir::IVORY, false));
+    items.push(("FPS".into(), 400, noir::MUTED, false));
     if s.generation.0 > 1 {
         items.push(("→".into(), 400, noir::GOLD_DIM, false));
         items.push((format!("{:.0}", s.screen_fps), 700, noir::GOLD_BRIGHT, false));
@@ -68,6 +71,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
     c.k = k;
 
     let radius = (h as f32 * 0.5).min(12.0 * k);
+    let border_col = if s.bench_status.is_some() { noir::CORAL } else { noir::GOLD };
     c.rounded_card(
         0.5,
         0.5,
@@ -77,12 +81,12 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         noir::BG_TOP,
         noir::BG_BOT,
         opacity,
-        Some(noir::GOLD),
-        0.38,
+        Some(border_col),
+        0.45,
         (1.0 * k).max(1.0),
     );
 
-    // Subtle top gold sheen
+    // Subtle top sheen
     c.rect(radius, 1.0, (w as f32 - radius * 2.0).max(0.0), (1.0 * k).max(1.0), noir::GOLD_BRIGHT, 0.22);
 
     let mut x = pad_x;

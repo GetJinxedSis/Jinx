@@ -4,7 +4,7 @@ Jinx publishes tagged Windows x64 builds on [GitHub Releases](https://github.com
 
 ## Versioning
 
-Jinx uses semantic versioning (`v0.1.0`, `v0.2.0`, …, `v0.5.0`). Each release notes its shader cache compatibility (`Cache: NONE`, `PARTIAL`, or `FULL`) and verified benchmark/VRAM numbers.
+Jinx uses semantic versioning (`v0.1.0`, `v0.2.0`, …, `v0.6.0`). Each release notes its shader cache compatibility (`Cache: NONE`, `PARTIAL`, or `FULL`) and verified benchmark/VRAM numbers.
 
 ## Release Assets
 
@@ -39,7 +39,7 @@ npm install
 npm run tauri build
 
 # Package release bundle + SHA256SUMS.txt
-.\scripts\package-release.ps1 -Version "v0.5.0"
+.\scripts\package-release.ps1 -Version "v0.6.0"
 ```
 
 See [`README.md`](../README.md) and [`AGENTS.md`](../AGENTS.md) for toolchain requirements and build invariants.

@@ -9,8 +9,8 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - While captured, a sampled short button/trigger press remains available to the next current pad reading for up to 100 ms. This does not change key bindings, extend mouse movement or generate repeated presses.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **Capture mouse:** In `LARP_CONTROLS=mnk` (or `auto` with no active pad), the mouse now **auto-captures** when the game window is focused and receives movement/click/focus input (or click inside the window). `F6` toggles manual capture release; `F10` opens the overlay and releases the cursor.
+- **Release mouse:** Press **`F10`** (opens the settings overlay), **`F6`** (manual release/recapture), or **`Alt+Tab`** out of the window.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -55,15 +55,19 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 
 These need build 1.0.2.1 (checked at start) and change nothing when left off.
 
-### Puzzle drag (swipe / drag / turn minigames)
-Mouse movement normally feeds the right stick as a *speed* (it springs back to the center about 40 ms after the mouse stops) or, with `LARP_MOUSE_CAMERA=direct`, the camera only; the move keys give the left stick eight full-length directions. Minigames that want a stick *held* at an angle, pushed part-way, or turned round smoothly are hard that way.
+### Puzzle drag / hotwiring / lockpicking (persistent virtual stick)
+Mouse movement normally turns the camera (`LARP_MOUSE_CAMERA=direct`) or feeds the right stick as a *speed* (snapping back to center ~40 ms after the mouse stops). Minigames like **hotwiring cars, lockpicking, safe cracking, or fishing** require holding a stick at an angle, pushing part-way past the `0.24` deadzone, or circling around the rim smoothly.
 
-`left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`, the side buttons): hold the key and move the mouse; that stick follows the mouse like a thumb on the stick, stays where you leave it while the key is held, and recenters on release. Circling the mouse turns the stick round its rim. The camera pauses while a drag key is held. `stick_drag_range` (mouse counts from center to a full stick, default 400; `LARP_STICK_DRAG_RANGE`) sets how far to move. A side button bound to a drag no longer presses `LB` / `RB` (Tab / Q still do in the Classic PC profile).
+Three seamless options handle them:
+1. **Automatic (`INPUT_LOCKPICK_*`):** On build `1.0.2.1` with `bindings.ini`, when the title explicitly enables any lockpick action (`INPUT_LOCKPICK_RIGHT_LR/UD`, `INPUT_LOCKPICK_SINGLE_STICK_LR/UD`, or `INPUT_LOCKPICK_LEFT_LR/UD`), camera look pauses automatically and the mouse becomes a **persistent radial stick** (lifts past `0.24`, clamps to the unit circle, holds position when stopped, recenters when the minigame ends). Both `INPUT_LOCKPICK_*` and raw `PadState` sticks receive the same position.
+2. **Hold `Alt` (`right_stick_mouse`):** Immediately pauses camera look and switches the mouse to the **persistent radial Right Stick** for *any* script-driven minigame (hotwiring, fishing, dials). Releases back to center when `Alt` is released. Guarded against `Alt+Enter`, `Alt+Tab`, and `Alt+F4`.
+3. **Toggle `F4` (hands-free):** Cycles persistent mouse stick mode **`Off → Right Stick → Left Stick → Off`** (guarded against `Alt+F4`). Press **Middle Mouse Button (`MMB`)** while in `F4` or auto-minigame mode to recenter the stick immediately. `WASD` (Left Stick) and `I/J/K/L` / `Arrow Keys` (Right Stick) also normalize onto the unit circle for smooth sweeps.
 
-### Customizing Keybinds & Sensitivity (`controls.ini`)
-`controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
-1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
-2. Edit any key or sensitivity value and restart the game.
+`left_stick_drag` / `right_stick_drag` (unbound by default; the **Classic PC** profile binds `Mouse4` / `Mouse5`) remain supported identically. `stick_drag_range` (default `400` counts from center to rim; `LARP_STICK_DRAG_RANGE`) sets the sensitivity.
+
+### Customizing Keybinds & Sensitivity (`controls.ini` & Native `bindings.ini`)
+- **`controls.ini`** (pad-button layer) is **optional** (defaults work automatically without creating it). Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
+- **Native per-action `bindings.ini`** (`larp_hle::native_keys`, build `1.0.2.1` only): binds individual RAGE `INPUT_*` actions, axes, scroll-wheel actions, `@ INPUT_CONTEXT` gating, `none` channel suppression, and `Alias` rules directly into the title's `ioValue` action system without fighting shared controller buttons. Auto-enables whenever a `bindings.ini` with `INPUT_*` / `Axis` rules is found (override with `LARP_NATIVE_KEYS=0|1` and `LARP_BINDINGS_INI=<path>`). An **RDR2-adapted preset** is shipped at [`docs/bindings.rdr2.ini`](bindings.rdr2.ini) (and `packaging/frontier-launcher/bin/presets/rdr2.ini`).
 
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:

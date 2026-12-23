@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Check, Copy, FolderOpen, Package, X } from "lucide-react";
+import { AlertTriangle, Check, Copy, FolderOpen, Package, ShieldAlert, X } from "lucide-react";
 
 export interface CrashBundleInfo {
   id: string;
@@ -21,6 +21,7 @@ interface CrashReporterModalProps {
   onClose: () => void;
   onExportZip: (bundleDir: string, includeMinidump: boolean) => Promise<string | null>;
   onOpenFolder: (path: string) => void;
+  onSafeModeRelaunch?: () => void;
 }
 
 export function CrashReporterModal({
@@ -28,6 +29,7 @@ export function CrashReporterModal({
   onClose,
   onExportZip,
   onOpenFolder,
+  onSafeModeRelaunch,
 }: CrashReporterModalProps) {
   const [includeDmp, setIncludeDmp] = useState(true);
   const [copied, setCopied] = useState(false);
@@ -154,6 +156,18 @@ export function CrashReporterModal({
             </button>
           </div>
           <div className="flex items-center gap-2">
+            {onSafeModeRelaunch && (
+              <button
+                onClick={() => {
+                  onClose();
+                  onSafeModeRelaunch();
+                }}
+                title="Single-boot Safe Mode: disables RT Ultra, Experimental RT, Frame Gen, and VISE, enables DRED, and trims VRAM budget by 512 MB without altering your saved config."
+                className="px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-[12px] font-medium text-amber-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" /> Safe Mode Relaunch
+              </button>
+            )}
             <button
               onClick={onClose}
               className="px-3.5 py-2 rounded-xl text-[12px] text-[#9C9388] hover:text-[#F5F1EB] cursor-pointer"

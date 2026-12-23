@@ -35,6 +35,7 @@ pub mod rtultra;
 mod host;
 pub mod joinwake;
 pub mod mousehook;
+pub mod native_keys;
 pub mod native_pause;
 pub mod scriptevents;
 pub mod modules;

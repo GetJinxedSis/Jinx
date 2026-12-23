@@ -394,6 +394,19 @@ pub fn vram_used_budget_mb() -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
+/// Immediately trims idle card heaps and kept streamed mip caches on user request
+/// (from the F10 overlay "Emergency VRAM Trim" button). Returns `(before_mb, after_mb)`.
+pub fn emergency_vram_trim() -> (u32, u32) {
+    let (before_mb, _) = vram_used_budget_mb();
+    crate::mips::trim_if_needed();
+    crate::heaps::trim_idle();
+    crate::texheap::keep_empty(spare_least());
+    let (after_mb, _) = vram_used_budget_mb();
+    tracing::info!(before_mb, after_mb, "card memory: emergency VRAM trim completed");
+    (before_mb, after_mb)
+}
+
+
 pub(crate) fn figures() -> Option<Figures> {
     let (l, refreshed) = look();
     let figures = l.figures;

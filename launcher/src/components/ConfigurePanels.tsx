@@ -230,6 +230,28 @@ export function ConsoleRtPanel({
           </SettingRow>
         )}
 
+        {show("rtGiUltra", "Unlock Ultra GI", "global illumination fog LARP_RT_GI_ULTRA") && (
+          <ToggleSettingRow
+            label="Unlock Ultra GI (LARP_RT_GI_ULTRA)"
+            description="Allows global_illumination_quality above High (off by default to prevent outdoor white fog)."
+            f10Live
+            checked={s.rtGiUltra}
+            defaultValue={base.rtGiUltra}
+            onChange={(v) => updateSettings({ rtGiUltra: v })}
+          />
+        )}
+
+        {show("sunShadowsAboveMedium", "Sun Shadows Above Medium", "directional_shadow_quality night LARP_SUN_SHADOWS_ABOVE_MEDIUM") && (
+          <ToggleSettingRow
+            label="Sun Shadows Above Medium (LARP_SUN_SHADOWS_ABOVE_MEDIUM)"
+            description="Releases the Medium safety clamp on directional_shadow_quality (local shadows may disappear at night above Medium)."
+            f10Live
+            checked={s.sunShadowsAboveMedium}
+            defaultValue={base.sunShadowsAboveMedium}
+            onChange={(v) => updateSettings({ sunShadowsAboveMedium: v })}
+          />
+        )}
+
         {show("rtProbes", "RT Q3 Probes", "global illumination probes") && (
           <SettingRow
             label="RT GI Probes"
@@ -304,6 +326,37 @@ export function ConsoleRtPanel({
             defaultValue={base.hairShadows}
             onChange={(v) => updateSettings({ hairShadows: v })}
           />
+        )}
+
+        {show("waterDisturberOrder", "Water Disturber Ordering", "foam ripple LARP_WATER_DISTURBER_ORDER") && (
+          <ToggleSettingRow
+            label="Water Disturber Ordering"
+            description="Fixes per-frame water foam/ripple disturber rotation order on build 1.0.2.1 (LARP_WATER_DISTURBER_ORDER)."
+            checked={s.waterDisturberOrder}
+            defaultValue={base.waterDisturberOrder}
+            onChange={(v) => updateSettings({ waterDisturberOrder: v })}
+          />
+        )}
+
+        {show("uiHalf", "Half-Size UI Targets", "interface memory LARP_UI_HALF") && (
+          <SettingRow
+            label="Half-Size UI Targets (LARP_UI_HALF)"
+            description="Allows half-size host copies of 1080p shared interface targets to trim memory."
+            isModified={diff("uiHalf")}
+            defaultLabel={base.uiHalf}
+            onReset={() => updateSettings({ uiHalf: base.uiHalf })}
+          >
+            <ChoicePills
+              value={s.uiHalf}
+              defaultValue={base.uiHalf}
+              options={[
+                { value: "default", label: "Default" },
+                { value: "off", label: "Off" },
+                { value: "on", label: "On" },
+              ]}
+              onChange={(v) => updateSettings({ uiHalf: v })}
+            />
+          </SettingRow>
         )}
 
         {show("weatherMode", "Weather Mode", "weather fix varied beer atmosphere clouds") && (

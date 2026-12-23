@@ -2,17 +2,16 @@ import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getVersion } from "@tauri-apps/api/app";
 import {
   Play,
+  Square,
+  ExternalLink,
   Minus,
   X,
   Image as ImageIcon,
   ShieldCheck,
   AlertTriangle,
-  Wrench,
-  FileArchive,
-  Trash2,
-  FolderOpen,
   RefreshCw,
   Gamepad2,
   Monitor,
@@ -25,7 +24,6 @@ import {
   SlidersHorizontal,
   Keyboard,
   RotateCcw,
-  Upload,
   Search,
   Filter,
   FileUp,
@@ -37,18 +35,18 @@ import {
   GripVertical,
   Pencil,
   Check,
-  Camera,
-  Package,
-  HardDrive,
-  Activity,
-  Terminal,
   CloudDownload,
-  Laptop,
+  Command as CommandIcon,
+  Wand2,
 } from "lucide-react";
 import {
+  ActiveSessionInfo,
+  BenchmarkRun,
   ControlsConfig,
   GameSettingsIni,
+  GpuRecommendation,
   JinxConfig,
+  LiveTelemetryDelta,
   ModEntry,
   MonitorInfo,
   ParsedIniPreset,
@@ -60,7 +58,6 @@ import {
   SaveScanResult,
   SyncFromIniResult,
   SystemStatus,
-  TelemetrySample,
   TelemetrySummary,
   TrimAction,
   UpdateInfo,
@@ -86,9 +83,6 @@ import {
 } from "./presets";
 import { GameSettingsPanel } from "./components/GameSettingsPanel";
 import { ControlsPanel } from "./components/ControlsPanel";
-import { SystemHealthCard } from "./components/SystemHealthCard";
-import { ScreenshotsPanel } from "./components/ScreenshotsPanel";
-import { SavesPanel } from "./components/SavesPanel";
 import { DisplaySyncPanel, UpscalingPanel } from "./components/DisplayPanel";
 import {
   ConsoleRtPanel,
@@ -99,9 +93,12 @@ import {
 import { PresetImportModal } from "./components/PresetImportModal";
 import { PresetExportModal } from "./components/PresetExportModal";
 import { VramFitBar } from "./components/VramFitBar";
-import { CrashCard } from "./components/CrashCard";
 import { CrashReporterModal, type CrashBundleInfo } from "./components/CrashReporterModal";
-import { UpdatesPanel } from "./components/UpdatesPanel";
+import { TelemetryStage } from "./components/TelemetryStage";
+import { LibraryStage } from "./components/LibraryStage";
+import { SettingsStage } from "./components/SettingsStage";
+import { CommandPalette, type CommandItem } from "./components/CommandPalette";
+import { ConflictBanner, computeSettingConflicts } from "./components/ConflictBanner";
 
 type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
 type ConfigSection =
@@ -114,113 +111,20 @@ type ConfigSection =
   | "keybinds"
   | "memory";
 
-function SparklineChart({
-  title,
-  unit,
-  samples,
-  accessor,
-  color,
-  higherIsBetter,
-}: {
-  title: string;
-  unit: string;
-  samples: TelemetrySample[];
-  accessor: (s: TelemetrySample) => number | null;
-  color: string;
-  higherIsBetter?: boolean;
-}) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-
-  const points = useMemo(() => {
-    return samples
-      .map((s, i) => ({ i, v: accessor(s) }))
-      .filter((p): p is { i: number; v: number } => p.v !== null && Number.isFinite(p.v));
-  }, [samples, accessor]);
-
-  if (points.length < 2) {
-    return (
-      <div className="noir-panel rounded-2xl p-5 flex flex-col justify-between h-[185px]">
-        <div className="text-[11.5px] uppercase tracking-[0.14em] text-[#A39A8E]">{title}</div>
-        <div className="text-[12.5px] text-[#787066] text-center my-auto">
-          Run Jinx to populate live {title.toLowerCase()} samples from play.log.
-        </div>
-      </div>
-    );
-  }
-
-  const values = points.map((p) => p.v);
-  const min = Math.min(...values);
-  const max = Math.max(...values);
-  const avg = values.reduce((a, b) => a + b, 0) / values.length;
-  const span = Math.max(max - min, 0.5);
-  const padMin = Math.max(0, min - span * 0.12);
-  const padMax = max + span * 0.12;
-  const padSpan = Math.max(padMax - padMin, 0.5);
-
-  const W = 420;
-  const H = 96;
-  const coords = points.map((p, idx) => {
-    const x = (idx / (points.length - 1)) * W;
-    const y = H - ((p.v - padMin) / padSpan) * (H - 8) - 4;
-    return { x, y, v: p.v };
-  });
-
-  const linePath = coords
-    .map((c, idx) => `${idx === 0 ? "M" : "L"} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
-    .join(" ");
-  const areaPath = `${linePath} L ${W} ${H} L 0 ${H} Z`;
-  const active = hoverIdx !== null ? coords[hoverIdx] : coords[coords.length - 1];
-  const gradId = `grad-${title.replace(/[^a-z0-9]/gi, "")}`;
-
-  return (
-    <div className="noir-panel rounded-2xl p-5 flex flex-col justify-between">
-      <div className="flex items-start justify-between">
-        <div>
-          <div className="text-[11px] uppercase tracking-[0.14em] text-[#A39A8E] font-medium">
-            {title}
-          </div>
-          <div className="text-2xl font-semibold text-[#F5F1EB] font-mono mt-1">
-            {active.v.toFixed(1)}
-            <span className="text-[12px] text-[#A39A8E] ml-1">{unit}</span>
-          </div>
-        </div>
-        <div className="text-right font-mono text-[11px] text-[#8E8579] space-y-0.5">
-          <div>avg {avg.toFixed(1)}</div>
-          <div>
-            {higherIsBetter ? "peak" : "min"} {(higherIsBetter ? max : min).toFixed(1)} ·{" "}
-            {higherIsBetter ? "low" : "max"} {(higherIsBetter ? min : max).toFixed(1)}
-          </div>
-        </div>
-      </div>
-
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="w-full h-[96px] mt-3 overflow-visible"
-        onMouseLeave={() => setHoverIdx(null)}
-        onMouseMove={(e) => {
-          const rect = e.currentTarget.getBoundingClientRect();
-          const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-          setHoverIdx(Math.round(frac * (coords.length - 1)));
-        }}
-      >
-        <defs>
-          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor={color} stopOpacity="0.32" />
-            <stop offset="100%" stopColor={color} stopOpacity="0.0" />
-          </linearGradient>
-        </defs>
-        <path d={areaPath} fill={`url(#${gradId})`} />
-        <path d={linePath} fill="none" stroke={color} strokeWidth="2" strokeLinecap="round" />
-        <circle cx={active.x} cy={active.y} r="3.8" fill={color} stroke="#0B0A09" strokeWidth="2" />
-      </svg>
-    </div>
-  );
-}
-
 export default function App() {
   const [tab, setTab] = useState<TabId>("play");
   const [cfgSec, setCfgSec] = useState<ConfigSection>("visuals");
-  const [telView, setTelView] = useState<"charts" | "log">("charts");
+  const [telView, setTelView] = useState<"charts" | "log" | "bench">("charts");
+  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [session, setSession] = useState<ActiveSessionInfo>({
+    running: false,
+    pid: null,
+    startedUnix: 0,
+    safeMode: false,
+  });
+  const [sessionElapsedSec, setSessionElapsedSec] = useState(0);
+  const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
   const [setSec, setSetSec] = useState<"health" | "dlls" | "updates" | "paths">("health");
   const [cfg, setCfg] = useState<JinxConfig | null>(null);
@@ -399,6 +303,7 @@ export default function App() {
     invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: c }).then(setCrashDiag).catch(() => {});
     invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg: c }).then(setLatestCrashBundle).catch(() => {});
     invoke<ViseItem[]>("list_vise_items", { cfg: c }).then(setViseItems).catch(() => {});
+    invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg: c }).then(setBenchmarks).catch(() => {});
   }, []);
 
   const cfgRef = useRef<JinxConfig | null>(null);
@@ -439,11 +344,112 @@ export default function App() {
       unlistenCrash = fn;
     });
 
+    let unlistenStarted: (() => void) | null = null;
+    let unlistenExited: (() => void) | null = null;
+    let unlistenLiveTel: (() => void) | null = null;
+    let unlistenIniChanged: (() => void) | null = null;
+
+    listen<ActiveSessionInfo>("jinx-game-started", (ev) => {
+      setSession(ev.payload);
+      setSessionElapsedSec(0);
+    }).then((fn) => {
+      unlistenStarted = fn;
+    });
+
+    listen<{ pid: number; exitCode: number }>("jinx-game-exited", () => {
+      setSession({ running: false, pid: null, startedUnix: 0, safeMode: false });
+      const current = cfgRef.current;
+      if (current) {
+        invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg: current })
+          .then(setBenchmarks)
+          .catch(() => {});
+        invoke<TelemetrySummary>("get_play_log_summary", { cfg: current })
+          .then(setTelemetry)
+          .catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenExited = fn;
+    });
+
+    listen<LiveTelemetryDelta>("jinx-live-telemetry", (ev) => {
+      const d = ev.payload;
+      setTelemetry((prev) => {
+        const base: TelemetrySummary = prev ?? {
+          found: true,
+          logPath: "",
+          fpsEstimate: null,
+          gapMs: null,
+          submitSpanMs: null,
+          maxSubmitMs: null,
+          vramText: null,
+          samples: [],
+          tailLines: [],
+        };
+        const mergedSamples = [...base.samples, ...d.newSamples].slice(-60);
+        const mergedLines = [...base.tailLines, ...d.newLines].slice(-60);
+        return {
+          ...base,
+          found: true,
+          fpsEstimate: d.fpsEstimate ?? base.fpsEstimate,
+          gapMs: d.gapMs ?? base.gapMs,
+          submitSpanMs: d.submitSpanMs ?? base.submitSpanMs,
+          maxSubmitMs: d.maxSubmitMs ?? base.maxSubmitMs,
+          vramText: d.vramText ?? base.vramText,
+          samples: mergedSamples,
+          tailLines: mergedLines,
+        };
+      });
+    }).then((fn) => {
+      unlistenLiveTel = fn;
+    });
+
+    listen("jinx-settings-ini-changed", () => {
+      const current = cfgRef.current;
+      if (current && dirtyRef.current === 0) {
+        syncFromIni(current, true);
+      }
+    }).then((fn) => {
+      unlistenIniChanged = fn;
+    });
+
     return () => {
       if (unlistenRelaunch) unlistenRelaunch();
       if (unlistenCrash) unlistenCrash();
+      if (unlistenStarted) unlistenStarted();
+      if (unlistenExited) unlistenExited();
+      if (unlistenLiveTel) unlistenLiveTel();
+      if (unlistenIniChanged) unlistenIniChanged();
     };
   }, [notify, syncFromIni]);
+
+  // Dynamic app version + initial session status + Ctrl+K global shortcut
+  useEffect(() => {
+    getVersion().then(setAppVersion).catch(() => {});
+    invoke<ActiveSessionInfo>("get_active_session").then(setSession).catch(() => {});
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Session elapsed timer while game is running
+  useEffect(() => {
+    if (!session.running || !session.startedUnix) {
+      setSessionElapsedSec(0);
+      return;
+    }
+    const tick = () => {
+      const now = Math.floor(Date.now() / 1000);
+      setSessionElapsedSec(Math.max(0, now - session.startedUnix));
+    };
+    tick();
+    const id = setInterval(tick, 1000);
+    return () => clearInterval(id);
+  }, [session.running, session.startedUnix]);
 
   const rescanSaves = useCallback(
     async (silent = true) => {
@@ -681,8 +687,10 @@ export default function App() {
           resetExtraKeys,
         });
         notify(toastMsg);
+        return nextCfg;
       } catch (e) {
         notify(String(e), "err");
+        return null;
       }
     },
     [cfg, draftSettings, draftGs, savedGs, dirtyDiff, notify]
@@ -934,19 +942,76 @@ export default function App() {
 
   const handleLaunch = async () => {
     if (!cfg) return;
+    let launchCfg: JinxConfig | null = cfg;
     if (dirtyDiff.total > 0) {
-      notify("You have unsaved changes in Configure — Apply or Discard them first.", "err");
-      setTab("configure");
-      return;
+      launchCfg = (await applyStagedChanges("fork-or-rig")) ?? null;
+      if (!launchCfg) return;
     }
     setBusy("launch");
     try {
-      const msg = await invoke<string>("launch_game", { cfg });
+      const msg = await invoke<string>("launch_game", { cfg: launchCfg });
       notify(msg, "ok");
     } catch (e) {
       notify(String(e), "err");
     } finally {
       setBusy(null);
+    }
+  };
+
+  const handleLaunchSafeMode = async () => {
+    if (!cfg) return;
+    setBusy("launch");
+    try {
+      const msg = await invoke<string>("launch_game_safe_mode", { cfg });
+      notify(msg, "ok");
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleFocusGame = async () => {
+    try {
+      const msg = await invoke<string>("focus_game_window");
+      notify(msg, "ok");
+    } catch (e) {
+      notify(String(e), "err");
+    }
+  };
+
+  const handleStopGame = async () => {
+    setBusy("stop");
+    try {
+      const msg = await invoke<string>("stop_game_process");
+      notify(msg, "ok");
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAutoTuneGpu = async () => {
+    if (!cfg) return;
+    try {
+      const rec = await invoke<GpuRecommendation>("recommend_gpu_settings");
+      const nextSettings: RuntimeSettings = {
+        ...draftSettings,
+        ...(rec.settingsPatch as Partial<RuntimeSettings>),
+      };
+      const nextCfg: JinxConfig = {
+        ...cfg,
+        activeProfile: rec.profileId,
+        customBaseProfile: null,
+        settings: nextSettings,
+      };
+      setCfg(nextCfg);
+      setDraftSettings(nextSettings);
+      await invoke("save_config", { cfg: nextCfg });
+      notify(`Auto-tuned for ${rec.gpuName} (${rec.tierLabel})`);
+    } catch (e) {
+      notify(String(e), "err");
     }
   };
 
@@ -1192,6 +1257,158 @@ export default function App() {
     ["memory", "Perf & Env", ShieldCheck],
   ];
 
+  const settingConflicts = useMemo(
+    () => computeSettingConflicts(draftSettings),
+    [draftSettings]
+  );
+
+  const formatDuration = (sec: number) => {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  };
+
+  const commandItems = useMemo<CommandItem[]>(() => {
+    const list: CommandItem[] = [];
+    if (session.running) {
+      list.push({
+        id: "focus-game",
+        label: "Focus Running Game Window",
+        subtitle: `PID ${session.pid} · ${formatDuration(sessionElapsedSec)}`,
+        category: "Action",
+        keywords: "play game window bring front",
+        run: () => handleFocusGame(),
+      });
+      list.push({
+        id: "stop-game",
+        label: "Stop Running Game Process",
+        subtitle: "Sends clean WM_CLOSE before terminating",
+        category: "Action",
+        keywords: "kill close quit exit",
+        run: () => handleStopGame(),
+      });
+    } else if (ready) {
+      list.push({
+        id: "launch-game",
+        label: dirtyDiff.total > 0 ? "Apply Changes & Launch Jinx" : "Launch Jinx",
+        subtitle: `${activeTitle} · ${cfg?.settings.consoleTarget.toUpperCase()}`,
+        category: "Action",
+        keywords: "play start run",
+        run: () => handleLaunch(),
+      });
+      list.push({
+        id: "launch-safe-mode",
+        label: "Launch in Safe Mode (Single-Boot)",
+        subtitle: "Disables RT Ultra / FG / VISE, trims VRAM by 512 MB, enables DRED",
+        category: "Action",
+        keywords: "crash troubleshoot recovery",
+        run: () => handleLaunchSafeMode(),
+      });
+    }
+    list.push({
+      id: "recommend-gpu",
+      label: "Recommend Settings for My GPU (Auto-Tune)",
+      subtitle: status?.gpuName || "Detect via DXGI and calibrate tier",
+      category: "Action",
+      keywords: "optimize vram preset hardware dxgi",
+      run: () => handleAutoTuneGpu(),
+    });
+    for (const p of allPresets) {
+      list.push({
+        id: `preset-${p.id}`,
+        label: `Switch Preset: ${p.name}`,
+        subtitle: `${p.vram} · ${p.visuals.consoleTarget.toUpperCase()}`,
+        category: "Preset",
+        keywords: `${p.tag} ${p.summary}`,
+        run: () => activatePreset(p.id),
+      });
+    }
+    const secLinks: [ConfigSection, string, string][] = [
+      ["visuals", "Console & RT Settings", "series x s rt ultra probes view distance weather"],
+      ["ingame", "In-Game Quality (settings.ini)", "shadows reflections gi texture detail motion blur taa"],
+      ["display", "Display, Window & HDR", "resolution monitor borderless vsync hdr paper white nits"],
+      ["upscaling", "Upscaling, DLSS & Frame Generation", "dlss fsr xess fg xefg streamline frame warp reflex"],
+      ["startup", "Startup, Movies & DLC", "skip intro bink vise overlay dlc first person fov"],
+      ["input", "Input, DualSense & Audio", "mouse gamepad triggers haptics prompts reverb"],
+      ["keybinds", "Keybinds & Controls", "bindings rdr2 sensitivity rebind"],
+      ["memory", "Performance, VRAM Budgets & Env", "stream card budget vram limit cvv dred extra env"],
+    ];
+    for (const [sec, title, kw] of secLinks) {
+      list.push({
+        id: `cfg-${sec}`,
+        label: title,
+        subtitle: "Configure",
+        category: "Setting",
+        keywords: kw,
+        run: () => {
+          setTab("configure");
+          setCfgSec(sec);
+        },
+      });
+    }
+    list.push(
+      {
+        id: "nav-telemetry-charts",
+        label: "Open Live Telemetry Charts",
+        category: "Navigate",
+        keywords: "fps frametime graph play.log",
+        run: () => {
+          setTab("telemetry");
+          setTelView("charts");
+        },
+      },
+      {
+        id: "nav-telemetry-bench",
+        label: "Open F12 Benchmark Comparator (Run A vs B)",
+        category: "Navigate",
+        keywords: "compare benchmark csv json lows hitches",
+        run: () => {
+          setTab("telemetry");
+          setTelView("bench");
+        },
+      },
+      {
+        id: "nav-saves",
+        label: "Open Saves & Smart Save Finder",
+        category: "Navigate",
+        keywords: "backup import restore",
+        run: () => {
+          setTab("library");
+          setLibSec("saves");
+        },
+      },
+      {
+        id: "nav-settings-health",
+        label: "Open System Health & DLLs",
+        category: "Navigate",
+        keywords: "defender pagefile nvidia heap dlls updates",
+        run: () => {
+          setTab("settings");
+          setSetSec("health");
+        },
+      }
+    );
+    if (cfg) {
+      for (const [kind, label] of [
+        ["logs", "Open Logs Folder"],
+        ["runtime", "Open Runtime Folder"],
+        ["game", "Open Game Folder"],
+        ["screenshots", "Open Screenshots Folder"],
+      ] as const) {
+        list.push({
+          id: `folder-${kind}`,
+          label,
+          category: "Action",
+          keywords: "explorer directory path",
+          run: () => {
+            invoke("open_folder", { cfg, kind }).catch(() => {});
+          },
+        });
+      }
+    }
+    return list;
+  }, [session, sessionElapsedSec, ready, dirtyDiff.total, activeTitle, cfg, status, allPresets, activatePreset]);
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col border border-[#F5E8D0]/10">
       {/* Full-bleed Hero Artwork or Warm Noir Architectural Backdrop */}
@@ -1219,8 +1436,20 @@ export default function App() {
           <div className="w-2.5 h-2.5 rounded-full bg-gradient-to-br from-[#F3D59B] to-[#B9822E] shadow-[0_0_12px_rgba(228,184,106,0.65)]" />
           <span className="text-[14px] font-semibold tracking-[0.26em] text-[#F5F1EB]">JINX</span>
           <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#F5E8D0]/[0.06] border border-[#F5E8D0]/10 text-[#A39A8E]">
-            v0.4.0
+            v{appVersion}
           </span>
+          {session.running && (
+            <button
+              type="button"
+              onClick={() => setTab("telemetry")}
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-mono bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 cursor-pointer"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              <span>{session.safeMode ? "SAFE" : "LIVE"} {formatDuration(sessionElapsedSec)}</span>
+              {telemetry?.fpsEstimate ? <span>· {telemetry.fpsEstimate.toFixed(0)} FPS</span> : null}
+              {telemetry?.vramText ? <span>· {telemetry.vramText}</span> : null}
+            </button>
+          )}
         </div>
 
         <nav className="flex items-center gap-1">
@@ -1260,6 +1489,15 @@ export default function App() {
         </nav>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            title="Command Palette (Ctrl+K)"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono text-[#A39A8E] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.08] border border-[#F5E8D0]/[0.08] cursor-pointer transition-colors"
+          >
+            <CommandIcon className="w-3 h-3 text-[#E4B86A]" />
+            <span>Ctrl+K</span>
+          </button>
           {latestUpdate?.updateAvailable && (
             <button
               type="button"
@@ -1414,14 +1652,38 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-col items-end gap-3 shrink-0">
-                  <button
-                    disabled={!ready || busy === "launch"}
-                    onClick={handleLaunch}
-                    className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-10 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <Play className="w-4 h-4 fill-[#0B0A09]" />
-                    {busy === "launch" ? "LAUNCHING..." : "PLAY"}
-                  </button>
+                  {session.running ? (
+                    <div className="flex items-center gap-2.5">
+                      <button
+                        onClick={handleFocusGame}
+                        className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
+                      >
+                        <ExternalLink className="w-4 h-4" />
+                        FOCUS ({formatDuration(sessionElapsedSec)})
+                      </button>
+                      <button
+                        disabled={busy === "stop"}
+                        onClick={handleStopGame}
+                        className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Square className="w-3.5 h-3.5 fill-current" />
+                        {busy === "stop" ? "STOPPING..." : "STOP"}
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      disabled={!ready || busy === "launch"}
+                      onClick={handleLaunch}
+                      className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
+                    >
+                      <Play className="w-4 h-4 fill-[#0B0A09]" />
+                      {busy === "launch"
+                        ? "LAUNCHING..."
+                        : dirtyDiff.total > 0
+                          ? `APPLY & LAUNCH (${dirtyDiff.total})`
+                          : "PLAY"}
+                    </button>
+                  )}
                   <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
                     <input
                       type="checkbox"
@@ -1455,13 +1717,23 @@ export default function App() {
                   <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#8E8579]">
                     Visual &amp; Console Presets · Your PC/DLSS/Monitor settings stay untouched
                   </span>
-                  <button
-                    type="button"
-                    onClick={handleStartImportIni}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#F3D59B] bg-[#191510]/85 border border-[#E4B86A]/30 hover:bg-[#241E16] cursor-pointer transition-colors"
-                  >
-                    <Plus className="w-3 h-3" /> Import .ini Preset
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleAutoTuneGpu}
+                      title="Detect GPU via DXGI and apply calibrated console target, upscaler, and VRAM settings"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/30 hover:bg-emerald-500/20 cursor-pointer transition-colors"
+                    >
+                      <Wand2 className="w-3 h-3" /> Recommend for My GPU
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStartImportIni}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#F3D59B] bg-[#191510]/85 border border-[#E4B86A]/30 hover:bg-[#241E16] cursor-pointer transition-colors"
+                    >
+                      <Plus className="w-3 h-3" /> Import Preset
+                    </button>
+                  </div>
                 </div>
 
                 <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1">
@@ -1798,7 +2070,8 @@ export default function App() {
               </div>
 
               <div className="flex-1 overflow-y-auto px-6 py-5 pb-24">
-                <div className="max-w-[820px] mx-auto">
+                <div className="max-w-[820px] mx-auto space-y-4">
+                  <ConflictBanner conflicts={settingConflicts} section={cfgSec} />
                   {cfgSec === "visuals" && (
                     <ConsoleRtPanel
                       settings={draftSettings}
@@ -1996,758 +2269,93 @@ export default function App() {
             </div>
           </div>
         ) : tab === "telemetry" ? (
-          /* TELEMETRY COCKPIT: STICKY LEFT SIDEBAR + FULL-HEIGHT CHARTS/LOG STAGE */
-          <div className="h-full flex overflow-hidden">
-            <aside className="w-[260px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between overflow-y-auto">
-              <div className="space-y-4">
-                <div className="grid grid-cols-2 gap-2">
-                  {[
-                    {
-                      label: "Last FPS",
-                      val: telemetry?.fpsEstimate ? telemetry.fpsEstimate.toFixed(1) : "—",
-                      accent: "text-[#F3D59B]",
-                    },
-                    {
-                      label: "Gap (ms)",
-                      val: telemetry?.gapMs ? telemetry.gapMs.toFixed(1) : "—",
-                      accent: "text-[#F5F1EB]",
-                    },
-                    {
-                      label: "Submit",
-                      val: telemetry?.submitSpanMs ? `${telemetry.submitSpanMs.toFixed(1)}ms` : "—",
-                      accent: "text-emerald-300",
-                    },
-                    {
-                      label: "VRAM",
-                      val: telemetry?.vramText ?? "—",
-                      accent: "text-[#D7CFC4]",
-                    },
-                  ].map((kpi) => (
-                    <div
-                      key={kpi.label}
-                      className="rounded-xl px-3 py-2.5 bg-[#181511] border border-[#F5E8D0]/[0.08]"
-                    >
-                      <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">
-                        {kpi.label}
-                      </div>
-                      <div className={`text-[15px] font-semibold font-mono mt-0.5 truncate ${kpi.accent}`}>
-                        {kpi.val}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                <div className="space-y-1">
-                  <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-                    View
-                  </div>
-                  <button
-                    onClick={() => setTelView("charts")}
-                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
-                      telView === "charts"
-                        ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                        : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                    }`}
-                  >
-                    <Activity className="w-3.5 h-3.5" /> Performance Charts
-                  </button>
-                  <button
-                    onClick={() => setTelView("log")}
-                    className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
-                      telView === "log"
-                        ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                        : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                    }`}
-                  >
-                    <Terminal className="w-3.5 h-3.5" /> play.log Tail
-                  </button>
-                </div>
-
-                <div className="space-y-1.5">
-                  <div className="px-2 pb-0.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#A39A8E]">
-                    Maintenance Tools
-                  </div>
-                  <button
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runTool("NVIDIA Heap 2048 MB", () => invoke("run_nv_profile", { cfg, mb: 2048 }))
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center justify-between cursor-pointer"
-                  >
-                    <span className="text-[12px] text-[#EFEAE2] flex items-center gap-2">
-                      <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" /> NV Heap 2048 MB
-                    </span>
-                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
-                      UAC
-                    </span>
-                  </button>
-                  <button
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runTool("NVIDIA Heap 1024 MB", () => invoke("run_nv_profile", { cfg, mb: 1024 }))
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center justify-between cursor-pointer"
-                  >
-                    <span className="text-[12px] text-[#EFEAE2] flex items-center gap-2">
-                      <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" /> NV Heap 1024 MB
-                    </span>
-                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A]">
-                      UAC
-                    </span>
-                  </button>
-                  <button
-                    disabled={busy !== null}
-                    onClick={() => runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }))}
-                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-left flex items-center gap-2 text-[12px] text-[#EFEAE2] cursor-pointer"
-                  >
-                    <FileArchive className="w-3.5 h-3.5 text-emerald-400" /> Zip Anonymized Logs
-                  </button>
-                  <button
-                    disabled={busy !== null}
-                    onClick={() =>
-                      runTool("Clear Cache", () => invoke("clear_shader_cache", { cfg }), true)
-                    }
-                    className="w-full px-3 py-2 rounded-lg bg-[#161411] hover:bg-rose-950/35 border border-[#F5E8D0]/10 hover:border-rose-400/35 text-left flex items-center justify-between text-[12px] text-[#EFEAE2] cursor-pointer"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Trash2 className="w-3.5 h-3.5 text-rose-400" /> Clear Cache
-                    </span>
-                    <span className="text-[10.5px] font-mono text-[#8E8579]">
-                      {status?.cacheSizeMb.toFixed(0) ?? 0} MB
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] flex gap-1.5">
-                <button
-                  onClick={() => refreshData(cfg)}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#E7DFD3] flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3 text-[#E4B86A]" /> Refresh
-                </button>
-                <button
-                  onClick={() => invoke("open_folder", { cfg, kind: "logs" })}
-                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#E7DFD3] flex items-center justify-center gap-1 cursor-pointer"
-                >
-                  <FolderOpen className="w-3 h-3 text-[#E4B86A]" /> Logs Dir
-                </button>
-              </div>
-            </aside>
-
-            <div className="flex-1 flex flex-col overflow-hidden p-5 gap-3.5">
-              <CrashCard
-                diagnosis={crashDiag}
-                copying={copyingDiag}
-                onCopyDiagnostics={handleCopyDiagnostics}
-                onRefresh={() => {
-                  invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag);
-                  invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg }).then(setLatestCrashBundle);
-                }}
-              />
-              {latestCrashBundle && (
-                <div className="rounded-xl bg-[#191412] border border-[#E4B86A]/25 px-4 py-2.5 flex items-center justify-between gap-3 shrink-0">
-                  <div className="text-[12px] min-w-0">
-                    <span className="text-[#E4B86A] font-semibold">Latest Crash Bundle:</span>{" "}
-                    <span className="font-mono text-[#F5F1EB]">{latestCrashBundle.exceptionCode}</span>{" "}
-                    <span className="text-[#9C9388] truncate">· {latestCrashBundle.faultSite}</span>
-                  </div>
-                  <button
-                    onClick={() => setActiveCrashBundle(latestCrashBundle)}
-                    className="gold-cta px-3 py-1.5 rounded-lg text-[11.5px] font-semibold shrink-0 cursor-pointer"
-                  >
-                    Open Crash Reporter
-                  </button>
-                </div>
-              )}
-              {consoleOut && (
-                <div className="relative rounded-xl bg-[#0A0908] border border-[#E4B86A]/30 px-3.5 py-2.5 text-[11.5px] font-mono text-[#E4B86A] flex items-start justify-between gap-3 shrink-0">
-                  <pre className="whitespace-pre-wrap max-h-20 overflow-y-auto flex-1">{consoleOut}</pre>
-                  <button
-                    onClick={() => setConsoleOut("")}
-                    className="text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer shrink-0"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {telView === "charts" ? (
-                <div className="flex-1 grid grid-cols-2 grid-rows-2 gap-3.5 min-h-0">
-                  <SparklineChart
-                    title="Framerate"
-                    unit="FPS"
-                    samples={telemetry?.samples ?? []}
-                    accessor={(s) => s.fps}
-                    color="#E4B86A"
-                    higherIsBetter
-                  />
-                  <SparklineChart
-                    title="Frametime (gap)"
-                    unit="ms"
-                    samples={telemetry?.samples ?? []}
-                    accessor={(s) => s.gapMs}
-                    color="#D97757"
-                  />
-                  <SparklineChart
-                    title="CPU Recording (submit_span)"
-                    unit="ms"
-                    samples={telemetry?.samples ?? []}
-                    accessor={(s) => s.submitSpanMs}
-                    color="#A6C48A"
-                  />
-                  <SparklineChart
-                    title="Submit-Thread Peak (max_submit)"
-                    unit="ms"
-                    samples={telemetry?.samples ?? []}
-                    accessor={(s) => s.maxSubmitMs}
-                    color="#E5A93C"
-                  />
-                </div>
-              ) : (
-                <div className="noir-panel rounded-xl overflow-hidden flex flex-col flex-1 min-h-0">
-                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
-                    <span className="text-[13.5px] font-semibold text-[#FBF7F0]">
-                      play.log Tail
-                    </span>
-                    <span className="text-[11px] font-mono text-[#8E8579] truncate max-w-md">
-                      {telemetry?.logPath || "No play.log yet"}
-                    </span>
-                  </div>
-                  <pre className="p-4 flex-1 overflow-y-auto bg-[#0A0908]/75 text-[11.5px] font-mono text-[#C8BFB3] whitespace-pre-wrap leading-relaxed">
-                    {telemetry?.found ? telemetry.tailLines.join("\n") : "No play.log found yet."}
-                  </pre>
-                </div>
-              )}
-            </div>
-          </div>
+          <TelemetryStage
+            cfg={cfg}
+            status={status}
+            session={session}
+            telemetry={telemetry}
+            benchmarks={benchmarks}
+            telView={telView}
+            setTelView={setTelView}
+            crashDiag={crashDiag}
+            latestCrashBundle={latestCrashBundle}
+            copyingDiag={copyingDiag}
+            consoleOut={consoleOut}
+            setConsoleOut={setConsoleOut}
+            busy={busy}
+            runTool={runTool}
+            onCopyDiagnostics={handleCopyDiagnostics}
+            onOpenCrashModal={setActiveCrashBundle}
+            onRefreshAll={() => refreshData(cfg)}
+            onRefreshBenchmarks={() => {
+              invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg })
+                .then(setBenchmarks)
+                .catch(() => {});
+            }}
+            onDeleteBenchmark={async (id) => {
+              try {
+                const next = await invoke<BenchmarkRun[]>("delete_benchmark_run", { cfg, id });
+                setBenchmarks(next);
+                notify("Deleted benchmark run");
+              } catch (e) {
+                notify(String(e), "err");
+              }
+            }}
+            onRefreshCrash={() => {
+              invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag);
+              invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg }).then(
+                setLatestCrashBundle
+              );
+            }}
+          />
         ) : tab === "library" ? (
-          /* LIBRARY: LEFT SIDEBAR + FULL-HEIGHT SAVES / MODS / SCREENSHOTS STAGE */
-          <div className="h-full flex overflow-hidden">
-            <aside className="w-[225px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between">
-              <div className="space-y-1">
-                <div className="px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-                  Library
-                </div>
-                {(
-                  [
-                    ["saves", "Saves & Finder", FileArchive, saveScan ? saveScan.sources.filter((s) => s.category !== "backup").length : backups.length],
-                    ["mods", "Mods Manager", Package, mods.length],
-                    ["screenshots", "Screenshots", Camera, null],
-                  ] as const
-                ).map(([id, label, Icon, count]) => {
-                  const active = libSec === id;
-                  return (
-                    <button
-                      key={id}
-                      onClick={() => setLibSec(id)}
-                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                          : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Icon className="w-3.5 h-3.5" />
-                        <span>{label}</span>
-                      </span>
-                      {count !== null && (
-                        <span
-                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                            active
-                              ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                              : "bg-[#F5E8D0]/[0.08] text-[#A39A8E]"
-                          }`}
-                        >
-                          {count}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1.5">
-                <button
-                  onClick={() => invoke("open_folder", { cfg, kind: "backups" })}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Backups
-                </button>
-                <button
-                  onClick={() => invoke("open_folder", { cfg, kind: "screenshots" })}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Captures
-                </button>
-              </div>
-            </aside>
-
-            <div className="flex-1 overflow-hidden p-5">
-              {libSec === "saves" ? (
-                <SavesPanel
-                  cfg={cfg}
-                  saveScan={saveScan}
-                  scanning={scanningSaves}
-                  backups={backups}
-                  onRescan={(silent) => rescanSaves(silent ?? false)}
-                  onImportComplete={(res) => {
-                    setSaveScan(res.scan);
-                    setActiveSave(res.scan.active);
-                    setBackups(res.backups);
-                  }}
-                  onBackupsChange={setBackups}
-                  onNotify={notify}
-                />
-              ) : libSec === "mods" ? (
-                <div className="h-full overflow-y-auto space-y-4">
-                <div className="noir-panel rounded-xl overflow-hidden flex flex-col">
-                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between shrink-0">
-                    <div>
-                      <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
-                        Mods Manager ({mods.length})
-                      </h2>
-                      <p className="text-[11.5px] text-[#9E9589]">
-                        Toggle DLL/ASI plugins inside bin\mods\ without deleting files.
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
-                      className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#E4B86A] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" /> Open Runtime Folder
-                    </button>
-                  </div>
-                  <div className="p-4 flex-1 overflow-y-auto">
-                    {mods.length === 0 ? (
-                      <div className="h-full flex items-center justify-center text-[12.5px] text-[#8E8579]">
-                        No mods detected in bin\mods\.
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {mods.map((m) => (
-                          <div
-                            key={m.name}
-                            className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
-                          >
-                            <div className="truncate pr-2">
-                              <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate">
-                                {m.name}
-                              </div>
-                              <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
-                            </div>
-                            <button
-                              onClick={async () => {
-                                try {
-                                  const next = await invoke<ModEntry[]>("toggle_mod", {
-                                    cfg,
-                                    name: m.name,
-                                  });
-                                  setMods(next);
-                                } catch (e) {
-                                  notify(String(e), "err");
-                                }
-                              }}
-                              className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                                m.enabled
-                                  ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                                  : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
-                              }`}
-                            >
-                              {m.enabled ? "Enabled" : "Disabled"}
-                            </button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-                {viseItems.length > 0 && (
-                  <div className="noir-panel rounded-xl overflow-hidden">
-                    <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
-                      <span className="text-[13px] font-semibold text-[#F5F1EB]">
-                        VISE Plugins &amp; Scripts ({viseItems.length})
-                      </span>
-                      <span className="text-[10.5px] font-mono text-[#8E8579]">bin\vise\</span>
-                    </div>
-                    <div className="divide-y divide-[#F5E8D0]/[0.05]">
-                      {viseItems.map((v) => (
-                        <div
-                          key={`${v.kind}-${v.name}`}
-                          className="flex items-center justify-between px-5 py-2"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[12px] font-mono text-[#F5F1EB] truncate">
-                              {v.name}
-                            </div>
-                            <div className="text-[10.5px] text-[#8E8579]">
-                              {v.kind} · {v.sizeKb} KB
-                            </div>
-                          </div>
-                          <button
-                            onClick={async () => {
-                              try {
-                                const next = await invoke<ViseItem[]>("toggle_vise_item", {
-                                  cfg,
-                                  kind: v.kind,
-                                  name: v.name,
-                                });
-                                setViseItems(next);
-                              } catch (e) {
-                                notify(String(e), "err");
-                              }
-                            }}
-                            className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
-                              v.enabled
-                                ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                                : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
-                            }`}
-                          >
-                            {v.enabled ? "Enabled" : "Disabled"}
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                </div>
-              ) : (
-                <ScreenshotsPanel cfg={cfg} notify={notify} />
-              )}
-            </div>
-          </div>
+          <LibraryStage
+            cfg={cfg}
+            libSec={libSec}
+            setLibSec={setLibSec}
+            saveScan={saveScan}
+            scanningSaves={scanningSaves}
+            backups={backups}
+            mods={mods}
+            setMods={setMods}
+            viseItems={viseItems}
+            setViseItems={setViseItems}
+            onRescanSaves={(silent) => rescanSaves(silent ?? false)}
+            onImportComplete={(res) => {
+              setSaveScan(res.scan);
+              setActiveSave(res.scan.active);
+              setBackups(res.backups);
+            }}
+            onBackupsChange={setBackups}
+            notify={notify}
+          />
         ) : (
-          /* SETTINGS: LEFT SIDEBAR + FULL-HEIGHT HEALTH / DLLS / PATHS STAGE */
-          <div className="h-full flex overflow-hidden">
-            <aside className="w-[225px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between">
-              <div className="space-y-1">
-                <div className="px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-                  System &amp; Setup
-                </div>
-                {(
-                  [
-                    ["health", "System Health", ShieldCheck, 0],
-                    ["dlls", "Runtime DLLs", Download, missingRequiredDlls.length],
-                    ["updates", "Updates", CloudDownload, latestUpdate?.updateAvailable ? 1 : 0],
-                    ["paths", "Paths & Build", HardDrive, 0],
-                  ] as const
-                ).map(([id, label, Icon, badgeCount]) => {
-                  const active = setSec === id;
-                  return (
-                    <button
-                      key={id}
-                      onClick={() => setSetSec(id)}
-                      className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                        active
-                          ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                          : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Icon className="w-3.5 h-3.5" />
-                        <span>{label}</span>
-                      </span>
-                      {badgeCount > 0 && (
-                        <span className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-amber-500/25 text-amber-200 border border-amber-400/40">
-                          {badgeCount}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1 text-[11px] font-mono text-[#8E8579] px-1">
-                <div className="truncate text-[#C8BFB3]">{status?.runtimeExeName ?? "jinx.exe"}</div>
-                <div>SHA #{status?.runtimeSha256Short ?? "—"}</div>
-              </div>
-            </aside>
-
-            <div className="flex-1 overflow-y-auto p-5">
-              <div className="max-w-[840px] mx-auto">
-                {setSec === "health" ? (
-                  <SystemHealthCard
-                    cfg={cfg}
-                    onFixNvHeap={async (mb) => {
-                      try {
-                        const res = await invoke<string>("run_nv_profile", { cfg, mb });
-                        notify(res);
-                      } catch (e) {
-                        notify(String(e), "err");
-                      }
-                    }}
-                    onAddDefenderExclusion={async () => {
-                      try {
-                        const res = await invoke<string>("add_defender_exclusion", { cfg });
-                        notify(res);
-                      } catch (e) {
-                        notify(String(e), "err");
-                      }
-                    }}
-                    onFixPagefile={async () => {
-                      try {
-                        const res = await invoke<string>("fix_pagefile");
-                        notify(res);
-                      } catch (e) {
-                        notify(String(e), "err");
-                      }
-                    }}
-                    onGrantLargePages={async () => {
-                      try {
-                        const res = await invoke<string>("grant_large_pages");
-                        notify(res);
-                      } catch (e) {
-                        notify(String(e), "err");
-                      }
-                    }}
-                  />
-                ) : setSec === "dlls" ? (
-                  <div className="noir-panel rounded-xl overflow-hidden">
-                    <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between gap-4">
-                      <div>
-                        <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
-                          Third-Party Runtime DLLs
-                        </h2>
-                        <p className="text-[11.5px] text-[#9E9589]">
-                          SHA-256 verified installers for D3D12 Agility 1.620.2, SDL3, DLSS 310.9.16, Reflex 2 Latewarp 310.7, Streamline 2.14.16, MFG-Unlocker 1.7.3, FSR 2.4, and Intel XeSS 3.0.2.
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {pendingRecommendedDlls.length > 0 && (
-                          <button
-                            disabled={downloadingId !== null}
-                            onClick={handleInstallRecommended}
-                            className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold disabled:opacity-45 cursor-pointer"
-                          >
-                            {downloadingId === "recommended"
-                              ? "Installing..."
-                              : `Install Recommended (${pendingRecommendedDlls.length})`}
-                          </button>
-                        )}
-                        <button
-                          disabled={downloadingId !== null}
-                          onClick={() =>
-                            invoke<RuntimeComponent[]>("get_runtime_components", { cfg })
-                              .then((next) => {
-                                setComponents(next);
-                                notify("Verified local runtime SHA-256 digests");
-                              })
-                              .catch((e) => notify(String(e), "err"))
-                          }
-                          className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
-                        >
-                          Verify All
-                        </button>
-                        <button
-                          disabled={downloadingId !== null}
-                          onClick={handleImportLocalDlls}
-                          className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
-                        >
-                          Import Local bin/
-                        </button>
-                      </div>
-                    </div>
-                    {rtProgress && (
-                      <div className="px-5 py-2.5 bg-[#0E0D0B] border-b border-[#E4B86A]/25 space-y-1.5">
-                        <div className="flex items-center justify-between text-[11px] font-mono text-[#F3D59B]">
-                          <span>{rtProgress.message}</span>
-                          <span>
-                            {rtProgress.total && rtProgress.total > 0
-                              ? `${Math.min(100, Math.round((rtProgress.bytes / rtProgress.total) * 100))}%`
-                              : `${(rtProgress.bytes / (1024 * 1024)).toFixed(1)} MB`}
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-[#1C1814] overflow-hidden">
-                          <div
-                            className="h-full bg-[#E4B86A] transition-all duration-150"
-                            style={{
-                              width:
-                                rtProgress.total && rtProgress.total > 0
-                                  ? `${Math.min(100, Math.round((rtProgress.bytes / rtProgress.total) * 100))}%`
-                                  : "45%",
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="divide-y divide-[#F5E8D0]/[0.05]">
-                      {components.map((comp) => {
-                        const isBusy = downloadingId === comp.id;
-                        return (
-                          <div
-                            key={comp.id}
-                            className="flex items-center justify-between gap-4 px-5 py-2.5 hover:bg-[#F5E8D0]/[0.02]"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="text-[13px] font-medium text-[#EFEAE2]">
-                                  {comp.name}
-                                </span>
-                                <span
-                                  className={`text-[9.5px] font-mono px-1.5 py-0.2 rounded ${
-                                    comp.required
-                                      ? "bg-[#E4B86A]/18 text-[#E4B86A]"
-                                      : "bg-[#F5E8D0]/[0.06] text-[#8E8579]"
-                                  }`}
-                                >
-                                  {comp.required ? "REQUIRED" : "OPTIONAL"}
-                                </span>
-                              </div>
-                              <div className="text-[11px] font-mono text-[#8E8579] mt-0.5">
-                                {comp.detail} · {comp.sourceLabel}
-                              </div>
-                              {comp.mismatchedFiles.length > 0 && (
-                                <div className="text-[10.5px] font-mono text-amber-300/90 mt-0.5">
-                                  SHA-256 differs: {comp.mismatchedFiles.join(", ")}
-                                </div>
-                              )}
-                              {comp.missingFiles.length > 0 && (
-                                <div className="text-[10.5px] font-mono text-[#8E8579] mt-0.5">
-                                  Missing: {comp.missingFiles.join(", ")}
-                                </div>
-                              )}
-                            </div>
-                            <div className="flex items-center gap-2.5 shrink-0">
-                              <span
-                                className={`text-[11px] font-mono ${
-                                  comp.status === "verified"
-                                    ? "text-emerald-400"
-                                    : comp.status === "installed"
-                                      ? "text-amber-300"
-                                      : "text-[#8E8579]"
-                                }`}
-                              >
-                                {comp.status === "verified"
-                                  ? "SHA-256 OK"
-                                  : comp.status === "installed"
-                                    ? "Needs Repair"
-                                    : "Missing"}
-                              </span>
-                              <button
-                                disabled={downloadingId !== null}
-                                onClick={() => handleDownloadComponent(comp.id, comp.name)}
-                                className="px-3 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
-                              >
-                                <Download className="w-3 h-3 text-[#E4B86A]" />
-                                {isBusy
-                                  ? "Downloading..."
-                                  : comp.status === "verified"
-                                    ? "Reinstall"
-                                    : comp.status === "installed"
-                                      ? "Repair"
-                                      : "Install"}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : setSec === "updates" ? (
-                  <UpdatesPanel
-                    latest={latestUpdate}
-                    releases={releaseHistory}
-                    checking={checkingUpdates}
-                    installingTag={installingTag}
-                    progress={updateProgress}
-                    onCheck={handleCheckUpdates}
-                    onInstall={handleInstallUpdate}
-                  />
-                ) : (
-                  <div className="noir-panel rounded-xl overflow-hidden">
-                    <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F]">
-                      <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
-                        Directories &amp; Build Identity
-                      </h2>
-                      <p className="text-[11.5px] text-[#9E9589]">
-                        Game and runtime folder bindings, hardware identity, and quick folder access.
-                      </p>
-                    </div>
-
-                    <div className="p-5 space-y-3">
-                      {[
-                        { label: "Game Directory", key: "gameDir" as const, val: cfg.gameDir },
-                        { label: "Runtime Directory", key: "runtimeDir" as const, val: cfg.runtimeDir },
-                      ].map((row) => (
-                        <div
-                          key={row.key}
-                          className="flex items-center justify-between gap-4 px-4 py-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
-                        >
-                          <div className="min-w-0">
-                            <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
-                              {row.label}
-                            </div>
-                            <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate mt-0.5">
-                              {row.val || "Not configured"}
-                            </div>
-                          </div>
-                          <button
-                            onClick={() => handlePickFolder(row.key)}
-                            className="px-3.5 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[11.5px] font-medium shrink-0 cursor-pointer"
-                          >
-                            Browse...
-                          </button>
-                        </div>
-                      ))}
-
-                      <div className="grid grid-cols-2 gap-3 text-[12px] px-4 py-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                        <div className="truncate">
-                          <span className="text-[#8E8579]">CPU: </span>
-                          <span>{status?.cpuName}</span>
-                        </div>
-                        <div>
-                          <span className="text-[#8E8579]">Runtime SHA-256: </span>
-                          <span className="font-mono text-[#E4B86A]">
-                            #{status?.runtimeSha256Short}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {[
-                          { label: "Open Runtime", kind: "runtime" },
-                          { label: "Open Game", kind: "game" },
-                          { label: "Open Logs", kind: "logs" },
-                          { label: "Open Config (jinx.json)", kind: "config" },
-                        ].map((b) => (
-                          <button
-                            key={b.kind}
-                            onClick={() => invoke("open_folder", { cfg, kind: b.kind })}
-                            className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
-                            {b.label}
-                          </button>
-                        ))}
-                        <button
-                          onClick={async () => {
-                            try {
-                              const msg = await invoke<string>("create_desktop_shortcut");
-                              notify(msg);
-                            } catch (e) {
-                              notify(String(e), "err");
-                            }
-                          }}
-                          className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <Laptop className="w-3.5 h-3.5 text-[#E4B86A]" /> Create Desktop Shortcut
-                        </button>
-                        {heroUrl && (
-                          <button
-                            onClick={() => updateCfg((p) => ({ ...p, heroImagePath: "" }), true)}
-                            className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-rose-950/50 border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] cursor-pointer"
-                          >
-                            Reset Hero Backdrop
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
+          <SettingsStage
+            cfg={cfg}
+            status={status}
+            setSec={setSec}
+            setSetSec={setSetSec}
+            components={components}
+            setComponents={setComponents}
+            missingRequiredDlls={missingRequiredDlls}
+            pendingRecommendedDlls={pendingRecommendedDlls}
+            downloadingId={downloadingId}
+            rtProgress={rtProgress}
+            latestUpdate={latestUpdate}
+            releaseHistory={releaseHistory}
+            checkingUpdates={checkingUpdates}
+            installingTag={installingTag}
+            updateProgress={updateProgress}
+            heroUrl={heroUrl}
+            onDownloadComponent={handleDownloadComponent}
+            onInstallRecommended={handleInstallRecommended}
+            onImportLocalDlls={handleImportLocalDlls}
+            onCheckUpdates={handleCheckUpdates}
+            onInstallUpdate={handleInstallUpdate}
+            onPickFolder={handlePickFolder}
+            onResetHero={() => updateCfg((p) => ({ ...p, heroImagePath: "" }), true)}
+            notify={notify}
+          />
         )}
       </main>
 
@@ -2769,9 +2377,16 @@ export default function App() {
         />
       )}
 
+      <CommandPalette
+        open={paletteOpen}
+        items={commandItems}
+        onClose={() => setPaletteOpen(false)}
+      />
+
       <CrashReporterModal
         bundle={activeCrashBundle}
         onClose={() => setActiveCrashBundle(null)}
+        onSafeModeRelaunch={handleLaunchSafeMode}
         onOpenFolder={(path) => {
           invoke("open_crash_folder", { path }).catch((e) => notify(String(e), "err"));
         }}

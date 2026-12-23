@@ -31,7 +31,7 @@ export function PresetImportModal({ parsed, onClose, onConfirm }: Props) {
         <div className="px-6 py-4 border-b border-[#F5E8D0]/10 flex items-center justify-between bg-[#191510]">
           <div className="flex items-center gap-2.5">
             <FileUp className="w-4 h-4 text-[#E4B86A]" />
-            <h3 className="text-[15px] font-semibold text-[#F5F1EB]">Import Preset (.ini)</h3>
+            <h3 className="text-[15px] font-semibold text-[#F5F1EB]">Import Preset (.ini / .toml / .txt)</h3>
           </div>
           <button
             type="button"
@@ -84,6 +84,17 @@ export function PresetImportModal({ parsed, onClose, onConfirm }: Props) {
               visual cvars + RT &amp; shader overrides. Your PC/DLSS/Monitor settings stay protected.
             </div>
           </div>
+
+          {parsed.unsupportedKeys && parsed.unsupportedKeys.length > 0 && (
+            <div className="rounded-xl bg-amber-950/25 border border-amber-400/25 p-3 space-y-1">
+              <div className="text-[11.5px] font-medium text-amber-200">
+                Skipped {parsed.unsupportedKeys.length} unsupported / external-launcher keys
+              </div>
+              <div className="text-[10.5px] font-mono text-amber-200/75 max-h-20 overflow-y-auto break-words">
+                {parsed.unsupportedKeys.join(", ")}
+              </div>
+            </div>
+          )}
 
           <div className="space-y-2">
             {parsed.rigSettingCount > 0 && (

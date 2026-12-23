@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Keyboard, RotateCcw, Save, X } from "lucide-react";
-import { ControlsConfig, JinxConfig } from "../types";
+import { ChevronDown, ChevronRight, Keyboard, RotateCcw, Save, Sparkles, X } from "lucide-react";
+import { BindingsConfigDto, ControlsConfig, JinxConfig } from "../types";
 
 interface Props {
   cfg: JinxConfig;
@@ -39,6 +39,29 @@ const ACTION_LABELS: [string, string][] = [
   ["dpad_down", "D-Pad Down"],
   ["dpad_left", "D-Pad Left"],
   ["dpad_right", "D-Pad Right"],
+];
+
+const NATIVE_BUTTON_LABELS: [string, string][] = [
+  ["MoveUp", "Move Up (W)"],
+  ["MoveDown", "Move Down (S)"],
+  ["MoveLeft", "Move Left (A)"],
+  ["MoveRight", "Move Right (D)"],
+  ["RT", "Shoot / Gas (RT)"],
+  ["LT", "Aim / Brake (LT)"],
+  ["RB", "Cover / RB"],
+  ["LB", "Weapon Wheel / LB"],
+  ["A", "Jump / Accept (A)"],
+  ["B", "Crouch / Back (B)"],
+  ["X", "Melee / Reload (X)"],
+  ["Y", "Interact / Enter (Y)"],
+  ["LS", "Sprint (LS)"],
+  ["RS", "Look Behind / Focus (RS)"],
+  ["View", "Map / View"],
+  ["Menu", "Pause / Menu"],
+  ["DpadUp", "D-Pad Up"],
+  ["DpadDown", "D-Pad Down"],
+  ["DpadLeft", "D-Pad Left"],
+  ["DpadRight", "D-Pad Right"],
 ];
 
 const MODERN_DEFAULTS: Record<string, string> = {
@@ -93,15 +116,44 @@ function mapKeyEventToIni(e: KeyboardEvent): string {
   return e.key.toUpperCase();
 }
 
+function splitPair(raw: string | undefined): [string, string] {
+  if (!raw) return ["", ""];
+  const parts = raw
+    .split(",")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0 && p.toLowerCase() !== "none" && p.toLowerCase() !== "unbound");
+  return [parts[0] ?? "", parts[1] ?? ""];
+}
+
+function joinPair(primary: string, secondary: string): string {
+  const a = primary.trim();
+  const b = secondary.trim();
+  if (a && b && a.toUpperCase() !== b.toUpperCase()) return `${a}, ${b}`;
+  return a || b;
+}
+
+type RecordTarget = {
+  scope: "controls" | "native";
+  key: string;
+  slot: 0 | 1;
+};
+
 export function ControlsPanel({ cfg, notify }: Props) {
   const [cc, setCc] = useState<ControlsConfig | null>(null);
-  const [recording, setRecording] = useState<string | null>(null);
+  const [nb, setNb] = useState<BindingsConfigDto | null>(null);
+  const [showRules, setShowRules] = useState(false);
+  const [recording, setRecording] = useState<RecordTarget | null>(null);
   const [saving, setSaving] = useState(false);
+  const [savingNative, setSavingNative] = useState(false);
 
   const load = async () => {
     try {
-      const data = await invoke<ControlsConfig>("load_controls_ini", { cfg });
-      setCc(data);
+      const [ctrlData, bindData] = await Promise.all([
+        invoke<ControlsConfig>("load_controls_ini", { cfg }),
+        invoke<BindingsConfigDto>("load_bindings_ini", { cfg }),
+      ]);
+      setCc(ctrlData);
+      setNb(bindData);
     } catch (e) {
       notify(String(e), "err");
     }
@@ -111,28 +163,49 @@ export function ControlsPanel({ cfg, notify }: Props) {
     load();
   }, [cfg.runtimeDir]);
 
+  const applyRecorded = (target: RecordTarget, token: string) => {
+    if (target.scope === "controls") {
+      setCc((prev) => {
+        if (!prev) return prev;
+        const pair = splitPair(prev.bindings[target.key]);
+        pair[target.slot] = token;
+        return {
+          ...prev,
+          profile: "custom",
+          bindings: { ...prev.bindings, [target.key]: joinPair(pair[0], pair[1]) },
+        };
+      });
+    } else {
+      setNb((prev) => {
+        if (!prev) return prev;
+        const pair = splitPair(prev.buttons[target.key]);
+        pair[target.slot] = token;
+        return {
+          ...prev,
+          scheme: "custom",
+          buttons: { ...prev.buttons, [target.key]: joinPair(pair[0], pair[1]) },
+        };
+      });
+    }
+    setRecording(null);
+  };
+
   useEffect(() => {
     if (!recording) return;
     const onKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      const mapped = mapKeyEventToIni(e);
-      setCc((prev) =>
-        prev
-          ? {
-              ...prev,
-              profile: "custom",
-              bindings: { ...prev.bindings, [recording]: mapped },
-            }
-          : prev
-      );
-      setRecording(null);
+      if (e.code === "Escape") {
+        setRecording(null);
+        return;
+      }
+      applyRecorded(recording, mapKeyEventToIni(e));
     };
     const onMouse = (e: MouseEvent) => {
-      // Allow binding Mouse3 (middle), Mouse4 (back), Mouse5 (forward)
-      if (e.button === 0) return;
-      e.preventDefault();
+      const allowPrimary = recording.scope === "native";
+      if (!allowPrimary && (e.button === 0 || e.button === 2)) return;
       const map: Record<number, string> = {
+        0: "Mouse1",
         1: "Mouse3",
         2: "Mouse2",
         3: "Mouse4",
@@ -140,16 +213,9 @@ export function ControlsPanel({ cfg, notify }: Props) {
       };
       const val = map[e.button];
       if (val) {
-        setCc((prev) =>
-          prev
-            ? {
-                ...prev,
-                profile: "custom",
-                bindings: { ...prev.bindings, [recording]: val },
-              }
-            : prev
-        );
-        setRecording(null);
+        e.preventDefault();
+        e.stopPropagation();
+        applyRecorded(recording, val);
       }
     };
     window.addEventListener("keydown", onKey, true);
@@ -174,16 +240,44 @@ export function ControlsPanel({ cfg, notify }: Props) {
     }
   };
 
+  const handleSaveNative = async () => {
+    if (!nb) return;
+    setSavingNative(true);
+    try {
+      const msg = await invoke<string>("save_bindings_ini", { cfg, bindings: nb });
+      notify(msg, "ok");
+      await load();
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setSavingNative(false);
+    }
+  };
+
+  const handleNativePreset = async (preset: "rdr2" | "default" | "classic") => {
+    setSavingNative(true);
+    try {
+      const next = await invoke<BindingsConfigDto>("apply_bindings_preset", { cfg, preset });
+      setNb(next);
+      notify(`Applied ${preset.toUpperCase()} preset to bindings.ini (${next.ruleCount} action rules).`, "ok");
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setSavingNative(false);
+    }
+  };
+
   const resetModern = () => {
     if (!cc) return;
     setCc({
       ...cc,
+      enabled: true,
       profile: "modern",
       sensitivity: 1.0,
       adsSensitivity: 1.0,
       invertY: false,
       wheelInvert: false,
-      vehicleAutoCenter: true,
+      vehicleAutoCenter: "auto",
       keyboardDriving: false,
       lmbMelee: false,
       flightMouse: false,
@@ -192,22 +286,224 @@ export function ControlsPanel({ cfg, notify }: Props) {
     notify("Reset keybinds to Modern PC defaults (click Save to write controls.ini).", "ok");
   };
 
-  if (!cc) {
+  if (!cc || !nb) {
     return (
       <div className="noir-panel rounded-2xl p-6 text-[13px] text-[#8E8579]">
-        Loading controls.ini...
+        Loading controls.ini &amp; bindings.ini...
       </div>
     );
   }
 
+  const cycleAutoCenter = () => {
+    const next = cc.vehicleAutoCenter === "auto" ? "0" : cc.vehicleAutoCenter === "0" ? "1" : "auto";
+    setCc({ ...cc, vehicleAutoCenter: next });
+  };
+  const autoCenterLabel =
+    cc.vehicleAutoCenter === "auto" ? "AUTO (1.5s)" : cc.vehicleAutoCenter === "0" ? "OFF" : "ON";
+
   return (
     <div className="space-y-4">
+      {/* Native Per-Action Bindings (bindings.ini) */}
+      <div className="noir-panel rounded-2xl p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h3 className="text-[14px] font-semibold flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-[#E4B86A]" />
+              Native Per-Action Bindings (bindings.ini)
+            </h3>
+            <p className="text-[12px] text-[#A39A8E] font-mono mt-0.5">
+              {nb.exists ? nb.filePath : `Not created yet — will save to ${nb.filePath}`} ·{" "}
+              <span className="text-[#F3D59B]">{nb.scheme.toUpperCase()}</span> · {nb.ruleCount} INPUT_* rules
+            </p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            {(
+              [
+                ["rdr2", "RDR2 PC"],
+                ["default", "Default PC"],
+                ["classic", "Classic PC"],
+              ] as const
+            ).map(([id, label]) => {
+              const active = nb.scheme === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={savingNative}
+                  onClick={() => handleNativePreset(id)}
+                  className={`px-3 py-1.5 rounded-xl border text-[12px] transition-colors cursor-pointer disabled:opacity-45 ${
+                    active
+                      ? "bg-[#E4B86A]/20 border-[#E4B86A]/55 text-[#F3D59B] font-semibold"
+                      : "bg-[#1A1714] hover:bg-[#24201B] border-[#F5E8D0]/12 text-[#D7CFC4]"
+                  }`}
+                >
+                  {label}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              disabled={savingNative}
+              onClick={handleSaveNative}
+              className="px-4 py-1.5 rounded-xl bg-[#E4B86A] text-[#0B0A09] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingNative ? "Saving..." : "Save bindings.ini"}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-5">
+          <label className="space-y-1.5">
+            <span className="text-[12px] text-[#A39A8E]">
+              Look Sensitivity ({nb.sensitivity.toFixed(2)})
+            </span>
+            <input
+              type="range"
+              min={0.1}
+              max={3.0}
+              step={0.05}
+              value={nb.sensitivity}
+              onChange={(e) => setNb({ ...nb, sensitivity: Number(e.target.value) })}
+              className="w-full accent-[#E4B86A]"
+            />
+          </label>
+          <label className="space-y-1.5">
+            <span className="text-[12px] text-[#A39A8E]">
+              Aim Sensitivity ({nb.aimSensitivity.toFixed(2)}×)
+            </span>
+            <input
+              type="range"
+              min={0.1}
+              max={2.0}
+              step={0.05}
+              value={nb.aimSensitivity}
+              onChange={(e) => setNb({ ...nb, aimSensitivity: Number(e.target.value) })}
+              className="w-full accent-[#E4B86A]"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5">
+          {(
+            [
+              ["nativeAim", "Native Direct Aim"],
+              ["menuMouse", "Menu Mouse"],
+              ["invertY", "Invert Y-Axis"],
+            ] as const
+          ).map(([key, label]) => {
+            const active = nb[key];
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setNb({ ...nb, [key]: !active })}
+                className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
+                  active
+                    ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
+                    : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+                }`}
+              >
+                {label}: <span className="font-mono">{active ? "ON" : "OFF"}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
+          <div className="text-[11.5px] text-[#A39A8E] mb-2.5">
+            Primary &amp; secondary bindings — click any slot and press a key or Mouse1–Mouse5 (Esc cancels).
+          </div>
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 max-h-[280px] overflow-y-auto pr-1">
+            {NATIVE_BUTTON_LABELS.map(([key, label]) => {
+              const pair = splitPair(nb.buttons[key]);
+              return (
+                <div
+                  key={key}
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                >
+                  <span className="text-[12px] text-[#E7DFD3] truncate">{label}</span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {([0, 1] as const).map((slot) => {
+                      const isRec =
+                        recording?.scope === "native" &&
+                        recording.key === key &&
+                        recording.slot === slot;
+                      const slotVal = pair[slot];
+                      return (
+                        <div key={slot} className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRecording(isRec ? null : { scope: "native", key, slot })
+                            }
+                            className={`min-w-[74px] px-2 py-1 rounded-lg font-mono text-[11px] border transition-colors cursor-pointer ${
+                              isRec
+                                ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] animate-pulse"
+                                : "bg-[#191613] hover:bg-[#231F1B] border-[#F5E8D0]/15 text-[#F3D59B]"
+                            }`}
+                          >
+                            {isRec ? "Press..." : slotVal || (slot === 0 ? "Unbound" : "+ Alt")}
+                          </button>
+                          {slotVal && (
+                            <button
+                              type="button"
+                              title={slot === 0 ? "Clear primary binding" : "Clear secondary binding"}
+                              onClick={() => applyRecorded({ scope: "native", key, slot }, "")}
+                              className="p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
+          <button
+            type="button"
+            onClick={() => setShowRules((v) => !v)}
+            className="flex items-center gap-1.5 text-[12px] text-[#D7CFC4] hover:text-[#F3D59B] cursor-pointer"
+          >
+            {showRules ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            Advanced Action Rules (`INPUT_*` / `Axis` / `Alias`) — {nb.ruleCount} rules
+          </button>
+          {showRules && (
+            <textarea
+              value={nb.actionRules}
+              onChange={(e) => {
+                const text = e.target.value;
+                const count = text
+                  .split(/\r?\n/)
+                  .map((l) => l.trim())
+                  .filter(
+                    (l) =>
+                      (l.toUpperCase().startsWith("INPUT_") && l.includes("=")) ||
+                      l.toLowerCase().startsWith("axis ")
+                  ).length;
+                setNb({ ...nb, scheme: "custom", actionRules: text, ruleCount: count });
+              }}
+              spellCheck={false}
+              rows={12}
+              className="mt-2.5 w-full p-3 rounded-xl bg-[#0B0A09] border border-[#F5E8D0]/12 text-[#E7DFD3] font-mono text-[11.5px] leading-relaxed focus:outline-none focus:border-[#E4B86A]/55"
+            />
+          )}
+        </div>
+      </div>
+
+      {/* Legacy Pad-Emulation Controls (controls.ini) */}
       <div className="noir-panel rounded-2xl p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <div>
             <h3 className="text-[14px] font-semibold flex items-center gap-2">
               <Keyboard className="w-4 h-4 text-[#E4B86A]" />
-              Mouse & Keyboard Keybinds (controls.ini)
+              Mouse &amp; Keyboard Settings (controls.ini)
             </h3>
             <p className="text-[12px] text-[#A39A8E] font-mono mt-0.5">
               {cc.exists ? cc.filePath : `Not created yet — will save to ${cc.filePath}`}
@@ -263,11 +559,32 @@ export function ControlsPanel({ cfg, notify }: Props) {
         </div>
 
         <div className="grid grid-cols-3 gap-2.5">
+          <button
+            type="button"
+            onClick={() => setCc({ ...cc, enabled: !cc.enabled })}
+            className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
+              cc.enabled
+                ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
+                : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+            }`}
+          >
+            MnK Enabled: <span className="font-mono">{cc.enabled ? "ON" : "OFF"}</span>
+          </button>
+          <button
+            type="button"
+            onClick={cycleAutoCenter}
+            className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
+              cc.vehicleAutoCenter !== "0"
+                ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
+                : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+            }`}
+          >
+            Auto-Center: <span className="font-mono">{autoCenterLabel}</span>
+          </button>
           {(
             [
               ["invertY", "Invert Y-Axis"],
               ["wheelInvert", "Invert Scroll Wheel"],
-              ["vehicleAutoCenter", "Vehicle Camera Auto-Center"],
               ["keyboardDriving", "WASD Keyboard Driving"],
               ["lmbMelee", "LMB Unarmed Melee"],
               ["flightMouse", "Mouse Flight Pitch/Roll"],
@@ -293,12 +610,11 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
         <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
           <div className="text-[11.5px] text-[#A39A8E] mb-3">
-            Click any binding button and press a key (or Mouse3/Mouse4/Mouse5) to rebind.
+            Primary &amp; secondary bindings — click any slot and press a key or Mouse3/Mouse4/Mouse5 (Esc cancels).
           </div>
-          <div className="grid grid-cols-2 gap-2 max-h-[340px] overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 max-h-[340px] overflow-y-auto pr-1">
             {ACTION_LABELS.map(([action, label]) => {
-              const isRec = recording === action;
-              const val = cc.bindings[action] ?? "";
+              const pair = splitPair(cc.bindings[action]);
               return (
                 <div
                   key={action}
@@ -306,33 +622,40 @@ export function ControlsPanel({ cfg, notify }: Props) {
                 >
                   <span className="text-[12.5px] text-[#E7DFD3] truncate">{label}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setRecording(isRec ? null : action)}
-                      className={`min-w-[88px] px-2.5 py-1 rounded-lg font-mono text-[11.5px] border transition-colors cursor-pointer ${
-                        isRec
-                          ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] animate-pulse"
-                          : "bg-[#191613] hover:bg-[#231F1B] border-[#F5E8D0]/15 text-[#F3D59B]"
-                      }`}
-                    >
-                      {isRec ? "Press key..." : val || "Unbound"}
-                    </button>
-                    {val && (
-                      <button
-                        type="button"
-                        title="Clear binding"
-                        onClick={() =>
-                          setCc({
-                            ...cc,
-                            profile: "custom",
-                            bindings: { ...cc.bindings, [action]: "" },
-                          })
-                        }
-                        className="p-1 rounded-lg text-[#8E8579] hover:text-rose-300 cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
+                    {([0, 1] as const).map((slot) => {
+                      const isRec =
+                        recording?.scope === "controls" &&
+                        recording.key === action &&
+                        recording.slot === slot;
+                      const slotVal = pair[slot];
+                      return (
+                        <div key={slot} className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRecording(isRec ? null : { scope: "controls", key: action, slot })
+                            }
+                            className={`min-w-[74px] px-2 py-1 rounded-lg font-mono text-[11px] border transition-colors cursor-pointer ${
+                              isRec
+                                ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] animate-pulse"
+                                : "bg-[#191613] hover:bg-[#231F1B] border-[#F5E8D0]/15 text-[#F3D59B]"
+                            }`}
+                          >
+                            {isRec ? "Press..." : slotVal || (slot === 0 ? "Unbound" : "+ Alt")}
+                          </button>
+                          {slotVal && (
+                            <button
+                              type="button"
+                              title={slot === 0 ? "Clear primary binding" : "Clear secondary binding"}
+                              onClick={() => applyRecorded({ scope: "controls", key: action, slot }, "")}
+                              className="p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               );

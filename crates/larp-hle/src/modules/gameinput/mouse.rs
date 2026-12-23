@@ -150,9 +150,19 @@ static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static USER_RELEASED: AtomicBool = AtomicBool::new(false);
-/// True while the player holds `right_stick_mouse` (default Alt) under
-/// `LARP_MOUSE_CAMERA=direct` to steer the 360-degree Right Stick with the mouse.
+/// True while the player holds `right_stick_mouse` (default Alt), toggles
+/// `F4` minigame stick-lock, or enters an auto-detected `INPUT_LOCKPICK_*` minigame
+/// under `LARP_MOUSE_CAMERA=direct` to steer a persistent radial stick with the mouse.
 static RIGHT_STICK_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Persistent virtual stick toggle (`F4`, guarded against `Alt+F4`):
+/// `0 = Off`, `1 = Right Stick`, `2 = Left Stick`.
+static STICK_LOCK_MODE: AtomicU8 = AtomicU8::new(0);
+/// Raw input diagnostics (logged on first packet / capture transitions).
+static RAW_PKTS_SEEN: AtomicU64 = AtomicU64::new(0);
+static RAW_DROPPED_UNCAPTURED: AtomicU64 = AtomicU64::new(0);
+static RAW_DROPPED_ABS: AtomicU64 = AtomicU64::new(0);
+static RAW_ERR_COUNT: AtomicU64 = AtomicU64::new(0);
+static LOGGED_FIRST_RAW_PKT: AtomicBool = AtomicBool::new(false);
 /// Cached map-open flag updated every 8 ms poll so high-rate `WM_INPUT` packets
 /// avoid calling `mapmouse::is_map_active()` during live captured gameplay (with
 /// a 50 ms staleness guard for hybrid `HOST_PAD_USED` sessions).
@@ -162,6 +172,14 @@ const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn stick_lock_mode_label() -> &'static str {
+    match STICK_LOCK_MODE.load(Ordering::Relaxed) {
+        1 => "right_stick",
+        2 => "left_stick",
+        _ => "off",
+    }
 }
 
 pub(crate) const MIN_SENS: f32 = 0.05;
@@ -554,7 +572,7 @@ struct Bindings {
     flight: FlightBinds,
 }
 
-fn parse_vk(name: &str) -> Option<u8> {
+pub(crate) fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
     if s.len() == 1 {
         let b = s.as_bytes()[0];
@@ -823,8 +841,40 @@ pub(super) fn seat_now() -> SeatContext {
     seat_context(&load_config())
 }
 
+fn effective_bindings() -> Arc<Bindings> {
+    let base = load_config();
+    let Some(ov) = crate::native_keys::active_pad_overlay() else {
+        return base;
+    };
+    let rev = CONFIG_REV.load(Ordering::Acquire);
+    let nrev = crate::native_keys::config_rev();
+    thread_local! {
+        static MERGED: std::cell::RefCell<Option<(u64, u64, Arc<Bindings>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    MERGED.with(|cell| {
+        if let Some((r, nr, ref b)) = *cell.borrow()
+            && r == rev
+            && nr == nrev
+        {
+            return Arc::clone(b);
+        }
+        let mut merged = (*base).clone();
+        merged.buttons = ov.buttons.clone();
+        if let Some(v) = ov.move_up { merged.move_up = v; }
+        if let Some(v) = ov.move_down { merged.move_down = v; }
+        if let Some(v) = ov.move_left { merged.move_left = v; }
+        if let Some(v) = ov.move_right { merged.move_right = v; }
+        if let Some(v) = ov.left_trigger { merged.left_trigger_vk = v; }
+        if let Some(v) = ov.right_trigger { merged.right_trigger_vk = v; }
+        let arc = Arc::new(merged);
+        *cell.borrow_mut() = Some((rev, nrev, Arc::clone(&arc)));
+        arc
+    })
+}
+
 pub(super) fn strip_pad_keys(keys: &mut Vec<KeyState>, seat: SeatContext) {
-    load_config().strip_pad_keys(keys, seat);
+    effective_bindings().strip_pad_keys(keys, seat);
 }
 
 struct LiveStore {
@@ -2115,6 +2165,7 @@ pub(super) fn discard_motion() {
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
     crate::mousehook::clear_motion();
+    crate::native_keys::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
     f.vy = 0.0;
@@ -2235,6 +2286,7 @@ fn process_raw_input_lparam(lparam: isize) {
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
     if !CAPTURED.load(Ordering::Acquire) {
+        RAW_DROPPED_UNCAPTURED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
@@ -2253,13 +2305,30 @@ fn process_raw_input_lparam(lparam: isize) {
         if raw.header.dwType == RIM_TYPEMOUSE as u32 {
             let m = unsafe { raw.data.mouse };
             if (m.usFlags & 1) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
+                RAW_PKTS_SEEN.fetch_add(1, Ordering::Relaxed);
+                if !LOGGED_FIRST_RAW_PKT.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        dx = m.lLastX,
+                        dy = m.lLastY,
+                        rawinput_thread = RAWINPUT_THREAD_ACTIVE.load(Ordering::Relaxed),
+                        "mouse: first captured relative WM_INPUT packet received"
+                    );
+                }
                 RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                 RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                 crate::vehicle::note_mouse_motion();
+                crate::native_keys::add_mouse_delta(m.lLastX, m.lLastY);
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                     crate::mousehook::add_motion(m.lLastX, m.lLastY);
                 }
+            } else if (m.usFlags & 1) != 0 {
+                RAW_DROPPED_ABS.fetch_add(1, Ordering::Relaxed);
             }
+        }
+    } else {
+        let errs = RAW_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
+        if errs == 0 {
+            tracing::warn!("mouse: GetRawInputData returned ERROR");
         }
     }
 }
@@ -2438,14 +2507,28 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
         if capture {
             clip_cursor_to_client_center(hwnd);
             while ShowCursor(0) >= 0 {}
-            tracing::debug!("mouse: captured for camera look (centre-locked)");
+            tracing::info!(
+                rawinput_thread = RAWINPUT_THREAD_ACTIVE.load(Ordering::Relaxed),
+                direct_camera = crate::mousehook::active(),
+                "mouse: captured for camera look (centre-locked)"
+            );
         } else {
             ClipCursor(std::ptr::null());
             while ShowCursor(1) < 0 {}
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            if let Ok(mut d) = DRAG.lock() {
+                d.left = None;
+                d.right = None;
+            }
             discard_motion();
-            tracing::debug!("mouse: released");
+            tracing::info!(
+                raw_pkts = RAW_PKTS_SEEN.load(Ordering::Relaxed),
+                raw_uncaptured = RAW_DROPPED_UNCAPTURED.load(Ordering::Relaxed),
+                raw_abs = RAW_DROPPED_ABS.load(Ordering::Relaxed),
+                raw_err = RAW_ERR_COUNT.load(Ordering::Relaxed),
+                "mouse: released"
+            );
         }
     }
 }
@@ -2571,6 +2654,33 @@ struct F6Press {
     capture: bool,
     user_released: bool,
     map_released: bool,
+}
+
+fn should_auto_capture(
+    foreground: bool,
+    settings_open: bool,
+    on_map: bool,
+    user_released: bool,
+    captured: bool,
+    maps_keys: bool,
+) -> bool {
+    foreground && !settings_open && !on_map && !user_released && !captured && maps_keys
+}
+
+#[cfg(windows)]
+fn maybe_auto_capture(hwnd: windows_sys::Win32::Foundation::HWND, on_map: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let foreground = unsafe { wm::GetForegroundWindow() == hwnd };
+    if should_auto_capture(
+        foreground,
+        crate::settings::is_open() || REBIND_CAPTURING.load(Ordering::Relaxed),
+        on_map || MAP_RELEASED.load(Ordering::Relaxed),
+        USER_RELEASED.load(Ordering::Relaxed),
+        CAPTURED.load(Ordering::Relaxed),
+        super::maps_keys(),
+    ) {
+        set_capture(hwnd, true);
+    }
 }
 
 #[cfg(windows)]
@@ -2754,6 +2864,14 @@ pub fn handle_window_message(
             set_capture(hwnd, false);
             false
         }
+        wm::WM_MOUSEMOVE => {
+            maybe_auto_capture(hwnd, on_map);
+            false
+        }
+        wm::WM_SETFOCUS => {
+            maybe_auto_capture(hwnd, on_map);
+            false
+        }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
@@ -2761,6 +2879,8 @@ pub fn handle_window_message(
                 set_capture(hwnd, false);
             } else if CAPTURED.load(Ordering::Relaxed) {
                 clip_cursor_to_client_center(hwnd);
+            } else {
+                maybe_auto_capture(hwnd, on_map);
             }
             false
         }
@@ -2781,6 +2901,7 @@ pub fn handle_window_message(
             false
         }
         wm::WM_RBUTTONDOWN => {
+            maybe_auto_capture(hwnd, on_map);
             super::note_kbm_activity();
             MOUSE_BUTTONS.fetch_or(MB_RIGHT, Ordering::Relaxed);
             false
@@ -2792,6 +2913,19 @@ pub fn handle_window_message(
         wm::WM_MBUTTONDOWN => {
             if REBIND_CAPTURING.load(Ordering::Relaxed) {
                 REBIND_MOUSE_VK.store(0x04, Ordering::Relaxed);
+                return true;
+            }
+            // During persistent virtual-stick mode (F4 or auto lockpick/hotwire),
+            // middle-click recenters the virtual stick cleanly.
+            if STICK_LOCK_MODE.load(Ordering::Relaxed) != 0
+                || crate::native_keys::active_stick_minigame()
+                    != crate::native_keys::StickMinigame::None
+            {
+                if let Ok(mut d) = DRAG.lock() {
+                    d.left = None;
+                    d.right = None;
+                }
+                tracing::info!("mouse: virtual minigame stick recentered");
                 return true;
             }
             MOUSE_BUTTONS.fetch_or(MB_MIDDLE, Ordering::Relaxed);
@@ -2837,6 +2971,7 @@ pub fn handle_window_message(
                     i32::from(delta)
                 };
                 WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                crate::native_keys::add_wheel_delta(signed);
             }
             false
         }
@@ -2851,7 +2986,28 @@ pub fn handle_window_message(
                 && !crate::settings::is_open()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x73 /* VK_F4 */ {
+                    // Never hijack Alt+F4 window close.
+                    let alt_down = unsafe {
+                        (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12)
+                            as u16
+                            & 0x8000)
+                            != 0
+                    };
+                    if !alt_down {
+                        let next = (STICK_LOCK_MODE.load(Ordering::Relaxed) + 1) % 3;
+                        STICK_LOCK_MODE.store(next, Ordering::Relaxed);
+                        if let Ok(mut d) = DRAG.lock() {
+                            d.left = None;
+                            d.right = None;
+                        }
+                        tracing::info!(
+                            mode = stick_lock_mode_label(),
+                            "mouse: persistent virtual stick mode cycled (F4; MMB recenters)"
+                        );
+                        return true;
+                    }
+                } else if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -2936,26 +3092,19 @@ fn smooth_mouse_stick(dx: f32, dy: f32, sens: f32, invert_y: bool) -> (f32, f32)
             .map(|t| now.duration_since(t).as_secs_f32())
             .unwrap_or(0.004)
             .clamp(0.001, 0.05);
-        if dx != 0.0 || dy != 0.0 {
-            f.last_motion = Some(now);
-        }
-        if f.last_motion
-            .is_none_or(|t| now.duration_since(t).as_millis() >= 40)
-        {
+        if dx == 0.0 && dy == 0.0 {
             f.vx = 0.0;
             f.vy = 0.0;
+            f.last_motion = None;
             return (0.0, 0.0);
         }
-        // Exponential smoothing (~20 ms tau, matching Darner's mnk.rs)
-        let weight = 1.0 - (-dt / 0.020).exp();
-        // Scale so `sensitivity = 1.0` maps ~800 counts/sec to full stick deflection
-        // (responsive PC-like feel; scales linearly with `sensitivity` in controls.ini).
+        f.last_motion = Some(now);
+        // Zero-acceleration 1:1 stick velocity mapping for the fallback path:
+        // scale maps ~800 counts/s to full deflection, stopping immediately when raw delta is 0.
         let scale = sens * 0.00125 / dt;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
-        let target_x = dx * scale;
-        let target_y = dy * y_sign * scale;
-        f.vx += weight * (target_x - f.vx);
-        f.vy += weight * (target_y - f.vy);
+        f.vx = dx * scale;
+        f.vy = dy * y_sign * scale;
         (f.vx, f.vy)
     };
 
@@ -3133,6 +3282,15 @@ struct DragSticks {
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
 
+/// Returns the current persistent virtual stick output `(left, right)` in stick
+/// coordinates (`y+` = stick up) for `native_keys` lockpick / hotwire axes.
+pub(crate) fn virtual_stick_state() -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    let Ok(d) = DRAG.try_lock() else {
+        return (None, None);
+    };
+    (d.left.map(drag_output), d.right.map(drag_output))
+}
+
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
 /// the unit circle, so circling the mouse turns the stick round its rim.
@@ -3262,7 +3420,7 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
-    let cfg = load_config();
+    let cfg = effective_bindings();
     let on = |vk: u8| -> f32 {
         if key_held(keys, vk) {
             1.0
@@ -3287,25 +3445,38 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
     let SeatContext { driving, cinematic, flying } = seat;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
-    // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
-    // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
-    // steers the 360-degree analog right stick directly with the mouse.
+    // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / hotwiring / fishing:
+    // uses the persistent radial virtual stick so holding a wire at an angle or circling
+    // around the rim works cleanly without snapping back to center when the mouse stops.
     let rs_mouse_held = direct_active
         && captured
+        && !map_open
         && cfg.right_stick_mouse_vk != 0
         && bound_vk_held(keys, mb, cfg.right_stick_mouse_vk)
         && !key_held(keys, 0x0D) // don't collide with Alt+Enter
-        && !key_held(keys, 0x09); // don't collide with Alt+Tab
-    // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
-    // mouse places that stick, and it stays where the mouse leaves it.
+        && !key_held(keys, 0x09) // don't collide with Alt+Tab
+        && !key_held(keys, 0x73); // don't collide with Alt+F4
+    let minigame = crate::native_keys::active_stick_minigame();
+    let stick_lock = STICK_LOCK_MODE.load(Ordering::Relaxed);
     let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let left_drag_held = drag_ok
+        && (any_bound_vk_held(keys, mb, &cfg.left_drag_vks)
+            || stick_lock == 2
+            || minigame == crate::native_keys::StickMinigame::Left);
+    let right_drag_held = drag_ok
+        && (any_bound_vk_held(keys, mb, &cfg.right_drag_vks)
+            || rs_mouse_held
+            || stick_lock == 1
+            || matches!(
+                minigame,
+                crate::native_keys::StickMinigame::Right | crate::native_keys::StickMinigame::Dual
+            ));
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
     if mouse_on_pad && !was_on_pad {
         crate::mousehook::clear_motion();
+        crate::native_keys::clear_motion();
     }
 
     let mut buttons = if flying {
@@ -3446,7 +3617,9 @@ pub(super) fn mnk_pad(keys: &[KeyState], seat: SeatContext) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
-    if let Some(l) = left_drag {
+    if let Some(l) = left_drag
+        && (l.0 != 0.0 || l.1 != 0.0)
+    {
         (left_x, left_y) = l;
     }
 
@@ -3807,6 +3980,18 @@ mod tests {
         assert_eq!(map_close_capture(wm::WM_SETCURSOR, client, false, false, false), None);
         assert_eq!(map_close_capture(wm::WM_SETCURSOR, client, true, true, false), None);
         assert_eq!(map_close_capture(wm::WM_SETCURSOR, client, true, false, true), Some(false));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn auto_capture_respects_focus_overlay_map_and_f6_release() {
+        assert!(should_auto_capture(true, false, false, false, false, true));
+        assert!(!should_auto_capture(false, false, false, false, false, true));
+        assert!(!should_auto_capture(true, true, false, false, false, true));
+        assert!(!should_auto_capture(true, false, true, false, false, true));
+        assert!(!should_auto_capture(true, false, false, true, false, true));
+        assert!(!should_auto_capture(true, false, false, false, true, true));
+        assert!(!should_auto_capture(true, false, false, false, false, false));
     }
 
     #[test]

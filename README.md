@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/jinx-hero.svg" alt="JINX v0.5.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
+<img src="docs/assets/jinx-hero.svg" alt="JINX v0.6.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
 
 *Low-overhead CPU submission · Lossless 4–6 GB VRAM residency · Zero multi-second freezes · Warm Noir overlay & desktop launcher*
 
@@ -78,12 +78,12 @@ Measured on the same **RTX 4050 Laptop 6 GB** (`5,152 MB` DXGI local ceiling, `L
 - **Raw Ray-Traced Reflections & Sun-Shadow Coordination:** Opt-in raw reflection ray + surface/glass/water guide pipeline feeding DLSS Ray Reconstruction directly, paired with sun-shadow denoising coordination, continuous firefly/NaN HDR sanitization, and AMD FidelityFX CAS sharpening.
 - **`VSH4` Shader Cache & `VICCERT2` Incremental Migration:** Content-addressed BLAKE3 migration (`jinx.exe shader-cert`) keeps unchanged translated shaders warm across updates, backed by native GFX10 → DXIL optimizations (foliage flicker fix, distant `TextureCubeArray` lamps, 5K/ultrawide tiles, `D16_S8` depth-bias fix, water disturber ordering).
 - **Dynamic Varied Weather & QoL:** Built-in varied weather system (`off | fix | varied` + configurable variance), free-roam rain fix, native pause **Exit Game**, borderless cutscene mode (`LARP_NO_LETTERBOX`), runtime aim-vignette toggle, and 60–120° first-person FOV.
-- **Live Mixed-Input Prompts & DualSense Support:** 400 ms debounced live button-prompt switching across Xbox, PlayStation, Steam, and KB+M, Sony VID-gated PS5 DualSense haptics/triggers, and touchpad map pan + two-finger pinch zoom.
+- **Live Mixed-Input Prompts & DualSense Support:** 400 ms debounced live button-prompt switching across Xbox, PlayStation, Steam, and KB+M, Sony VID-gated PS5 DualSense haptics/triggers, touchpad map pan + two-finger pinch zoom, **native per-action `bindings.ini` mapping** (`LARP_NATIVE_KEYS`, RDR2-adapted preset), mouse auto-capture (`F6` toggle), and persistent virtual-stick minigame controls (`INPUT_LOCKPICK_*` auto, hold `Alt`, `F4` cycle, `MMB` recenter).
 
 ### 4. Jinx Launcher & Warm Noir In-Game Overlay
-- **Native Desktop Launcher (`launcher/`):** Built in Tauri v2, React 19, TypeScript, and Tailwind CSS v4 with a 5-tab dark workspace (`Play`, `Configure`, `Telemetry`, `Library`, `Settings`), Series S / Series X / PS5 Pro presets, **Smart Save Finder**, dual-source autoupdater, and SHA-256 verified runtime DLL installs.
+- **Native Desktop Launcher (`launcher/`):** Built in Tauri v2, React 19, TypeScript, and Tailwind CSS v4 with dedicated `LibraryStage`, `SettingsStage`, and `TelemetryStage` views, `CommandPalette`, `ConflictBanner`, `BenchmarkCompare`, live DXGI GPU detection, incremental `play.log` streaming, Focus/Stop session lifecycle, F10 preset export, 1-click GPU auto-tuner, Series S / Series X / PS5 Pro presets, **Smart Save Finder**, and SHA-256 verified runtime DLL installs.
 - **Pre-Flight System Health Suite:** Live checks for VRAM headroom, Windows Pagefile/Commit limit, HAGS, VBS/HVCI Memory Integrity, Power Plan, 2 MiB Large Pages, and GPU-tiered NVIDIA DRS shader heap sizing, with one-click elevated setup helpers.
-- **Warm Noir `F10` Drawer & `F9` Telemetry Deck:** Docked in-game `F10` settings drawer with live bidirectional `settings.ini` sync, live DLSS preset switching, native **XeSS FG 2x/3x/4x** & **DLSS/FSR FG**, `F9` compact FPS pill + 120-frame rolling sparkline & stacked VRAM gauge, and a zero-allocation `flight.mmap` crash bundler.
+- **Warm Noir `F10` Drawer & `F9` Telemetry Deck:** Docked in-game `F10` settings drawer with live bidirectional `settings.ini` sync, live DLSS preset switching, native **XeSS FG 2x/3x/4x** & **DLSS/FSR FG**, `F9` compact FPS pill + 120-frame rolling sparkline & stacked VRAM gauge, `F12` timed benchmark capture (JSON + CSV with Champagne Gold summary toast), `F10` **Emergency VRAM Trim**, and a zero-allocation `flight.mmap` crash bundler.
 
 ---
 
@@ -126,7 +126,7 @@ npm install
 npm run tauri build
 
 # Package release zip + SHA256SUMS.txt
-.\scripts\package-release.ps1 -Version "v0.5.0"
+.\scripts\package-release.ps1 -Version "v0.6.0"
 ```
 
 ---
@@ -135,7 +135,7 @@ npm run tauri build
 
 | Guide | Contents |
 | --- | --- |
-| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.5.0` down to `v0.1.0`) and verified telemetry |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.6.0` down to `v0.1.0`) and verified telemetry |
 | [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
 | [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
 | [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) | PS5 Pro 6 GB VRAM residency audit, alias-pool/compaction/UI-half fixes, 5-run telemetry, and saved next steps |

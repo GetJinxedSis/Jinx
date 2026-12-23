@@ -67,6 +67,7 @@ const SENS_STEPS: &[f32] = &[
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
+    NativeBindings,
     Profile,
     Enabled,
     Sensitivity,
@@ -80,6 +81,7 @@ enum ControlRow {
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
+        ControlRow::NativeBindings,
         ControlRow::Profile,
         ControlRow::Enabled,
         ControlRow::Sensitivity,
@@ -423,6 +425,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             super::set_menu_open(true);
             s.menu.swallow = false;
+            s.menu.look.on_open(&s.opts);
             show(s);
         }
         return true;
@@ -460,6 +463,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    s.menu.look.on_close();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -551,6 +555,7 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::InvertY
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving => 2,
+        ControlRow::NativeBindings => crate::native_keys::NativePreset::ALL.len(),
         ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
@@ -559,6 +564,10 @@ fn control_choice_count(row: ControlRow) -> usize {
 
 fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
+        ControlRow::NativeBindings => crate::native_keys::NativePreset::ALL
+            .iter()
+            .position(|&p| p == crate::native_keys::current_preset())
+            .unwrap_or(0),
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -580,6 +589,10 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::NativeBindings => {
+            let all = crate::native_keys::NativePreset::ALL;
+            all[idx.min(all.len() - 1)].label().to_owned()
+        }
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -615,6 +628,20 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        ControlRow::NativeBindings => {
+            let all = crate::native_keys::NativePreset::ALL;
+            let p = all[idx.min(all.len() - 1)];
+            if p == crate::native_keys::current_preset() {
+                return;
+            }
+            crate::native_keys::set_preset(p).map(|path| {
+                format!(
+                    "Native bindings -> {} ({}, live; restart for keycap prompts)",
+                    crate::native_keys::status_summary(),
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                )
+            })
+        }
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -725,6 +752,25 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             ));
         }
     }
+}
+
+/// Starts live key/mouse rebind capture for `mouse::CONTROLS[control_idx]` from the F10 drawer.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    if control_idx >= mouse::CONTROLS.len() {
+        return;
+    }
+    s.menu.rebind = Some(Rebind {
+        control_idx,
+        wait_release: true,
+    });
+    mouse::set_capturing_rebind(true);
+    let label = mouse::CONTROLS[control_idx].label;
+    s.menu.note = Some(format!("Press new key / Mouse3-5 for {label} (Esc cancels, Del clears)"));
+}
+
+/// Returns the active rebinding control index if the menu is currently capturing a key.
+pub(super) fn rebind_control_idx(s: &State) -> Option<usize> {
+    s.menu.rebind.map(|r| r.control_idx)
 }
 
 /// Changes keyboard driving from either menu style. The hook reads this
@@ -950,6 +996,16 @@ fn title_row(page: usize) -> Row {
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::NativeBindings => (
+            "Native bindings",
+            crate::native_keys::status_summary(),
+            if crate::native_keys::hook_installed() {
+                "now"
+            } else {
+                "1.0.2.1"
+            },
+            "Per-action INPUT_* engine hook from bindings.ini (RDR2 PC / Default PC / Classic PC / Off). Switches live; restart to refresh PC keycap prompts.",
+        ),
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),

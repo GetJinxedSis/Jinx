@@ -196,7 +196,9 @@ pub fn run(
         };
         larp_game::prompts::hook::set_mode(mode);
         let looks = Looks::Live(Box::new(prompt_switch::follow_inputs(auto_prompt_style())));
-        if larp_hle::modules::gameinput::mouse::mnk_enabled() {
+        if let Some(keys) = larp_hle::native_keys::configured_button_keys() {
+            larp_game::prompts::use_bound_keys(keys);
+        } else if larp_hle::modules::gameinput::mouse::mnk_enabled() {
             larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
         }
         if let Some(b) = build {
@@ -362,6 +364,15 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Native per-action bindings.ini mapper (build 1.0.2.1; auto-enables when bindings.ini has INPUT_* rules).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe {
+        larp_hle::native_keys::install(
+            &hash,
+            image.base(),
+            image.info().size_of_image as usize,
+        );
+    }
     // Null-vtable child entity guard (0xC0000005 read 0x28; LARP_CHILD_GUARD=0 disables).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::crashguard::install(&hash, image.base()) };
@@ -851,7 +862,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 42] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 46] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -933,9 +944,31 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("rt_ultra", "LARP_RT_ULTRA", |v| match v {
-            "off" => Some("off"),
-            "on" => Some("on"),
-            "high" => Some("high"),
+            "off" | "stock" | "keep" => Some("off"),
+            "auto" => Some("auto"),
+            "crisp" | "on" => Some("crisp"),
+            "max" | "high" => Some("max"),
+            "raw" | "rr" => Some("raw"),
+            _ => None,
+        }),
+        ("rt_gi_ultra", "LARP_RT_GI_ULTRA", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("sun_shadows_above_medium", "LARP_SUN_SHADOWS_ABOVE_MEDIUM", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("water_disturber_order", "LARP_WATER_DISTURBER_ORDER", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("ui_half", "LARP_UI_HALF", |v| match v {
+            "0" | "off" => Some("0"),
+            "1" | "on" => Some("1"),
             _ => None,
         }),
         ("rt_experimental", "LARP_RT_EXPERIMENTAL", |v| match v {

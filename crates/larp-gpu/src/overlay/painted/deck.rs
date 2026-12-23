@@ -1,7 +1,7 @@
-//! Warm Noir & Champagne Gold F9 Telemetry Deck (replaces legacy ASCII medium panel).
+//! Warm Noir & Champagne Gold F9 Telemetry Deck.
 //! Displays FPS + Screen FG FPS, active Upscaler/FG badges, 120-frame rolling frametime
-//! sparkline, 1%/0.1%/Max lows, GPU busy + copy bandwidth, VRAM budget gauge + pool breakdown,
-//! and pipeline status.
+//! sparkline, 1%/0.1%/Max lows + 60s hitch counter, GPU busy + copy bandwidth + NVML thermals/power/clocks,
+//! VRAM budget gauge + pressure status dot + pool breakdown, pipeline status, and F12 benchmark status.
 
 use super::super::panels;
 use super::canvas::{Align, Canvas, noir};
@@ -14,18 +14,21 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
     let opacity = (0.48 + 0.46 * panels::opacity()).clamp(0.35, 0.96);
 
     let pad = 14.0 * k;
-    let w = (336.0 * k).round() as u32;
+    let w = (344.0 * k).round() as u32;
     let pool_rows = s.pools.len().min(5);
     let extra_fw = if s.framewarp_status.is_some() { 18.0 } else { 0.0 };
+    let extra_hw = if s.gpu_temp_c.is_some() || s.gpu_power_w.is_some() || s.gpu_clock_mhz.is_some() { 18.0 } else { 0.0 };
     let extra_shared = if s.shared_vram.is_some() { 18.0 } else { 0.0 };
     let extra_compile = if s.pipelines_compiling.0 + s.pipelines_compiling.1 > 0 { 18.0 } else { 0.0 };
-    let base_h = 266.0 + extra_fw + extra_shared + extra_compile + (pool_rows as f32) * 18.0;
+    let extra_bench = if s.bench_status.is_some() { 22.0 } else { 0.0 };
+    let base_h = 286.0 + extra_fw + extra_hw + extra_shared + extra_compile + extra_bench + (pool_rows as f32) * 18.0;
     let h = (base_h * k).ceil() as u32;
 
     let mut c = Canvas::new(w, h);
     c.k = k;
 
     let radius = 12.0 * k;
+    let border_col = if s.bench_status.is_some() { noir::CORAL } else { noir::GOLD };
     c.rounded_card(
         0.5,
         0.5,
@@ -35,8 +38,8 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
         noir::BG_TOP,
         noir::BG_BOT,
         opacity,
-        Some(noir::GOLD),
-        0.34,
+        Some(border_col),
+        0.38,
         (1.0 * k).max(1.0),
     );
     // Champagne gold left accent bar inside header
@@ -55,6 +58,25 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
     y += 26.0 * k;
     c.rect(pad, y, right - pad, (1.0 * k).max(1.0), noir::GOLD, 0.18);
     y += 8.0 * k;
+
+    if let Some((el, tgt)) = s.bench_status {
+        c.rounded_card(
+            pad,
+            y - 2.0 * k,
+            right - pad,
+            19.0 * k,
+            5.0 * k,
+            [52, 20, 22],
+            [36, 14, 16],
+            0.92,
+            Some(noir::CORAL),
+            0.65,
+            1.0,
+        );
+        c.text_clean(pad + 8.0 * k, y, 11.5 * k, 700, noir::CORAL, 1.0, Align::Left, "● BENCHMARK RECORDING");
+        c.text_clean(right - 8.0 * k, y, 11.5 * k, 600, noir::IVORY, 1.0, Align::Right, &format!("{el}s / {tgt}s (F12)"));
+        y += 22.0 * k;
+    }
 
     // Hero FPS row
     let fps_str = if s.fps > 0.5 { format!("{:.0}", s.fps) } else { "--".into() };
@@ -97,7 +119,6 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
         sorted.sort_by(f32::total_cmp);
         let median = sorted[sorted.len() / 2].max(1.0);
         let max_ms = sorted.last().copied().unwrap_or(33.3).max(33.3);
-        // 16.6ms (60fps) subtle guide line
         let y60 = y + graph_h - (16.667 / max_ms).clamp(0.0, 1.0) * (graph_h - 6.0 * k) - 3.0 * k;
         c.rect(pad + 2.0 * k, y60, graph_w - 4.0 * k, 1.0, noir::GOLD, 0.16);
 
@@ -117,7 +138,6 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
             } else {
                 noir::GOLD
             };
-            // Subtle vertical underfill
             c.rect(px, py, step_x.max(1.0), (base_y - py).max(0.0), col, if hitch { 0.22 } else { 0.10 });
             if let Some(p) = prev {
                 c.line(p, (px, py), (1.6 * k).max(1.2), col, 0.95);
@@ -127,7 +147,7 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
     }
     y += graph_h + 10.0 * k;
 
-    // Lows row (compact 3-column strip)
+    // Lows + 60s hitch counter
     let fmt_low = |opt: Option<f32>| match opt {
         Some(ms) => format!("{:.0} fps ({:.1}ms)", 1000.0 / ms.max(0.1), ms),
         None => "--".into(),
@@ -142,16 +162,44 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
     draw_kv(&mut c, y, "0.1% Low", &fmt_low(s.low01_ms), noir::IVORY);
     y += 18.0 * k;
     draw_kv(&mut c, y, "Max Frame", &fmt_low(s.longest_ms), noir::MUTED);
+    y += 18.0 * k;
+    let hitch_col = if s.hitch_count >= 12 {
+        noir::CORAL
+    } else if s.hitch_count >= 4 {
+        noir::AMBER
+    } else {
+        noir::MINT
+    };
+    draw_kv(&mut c, y, "Hitches (60s)", &format!("{}", s.hitch_count), hitch_col);
     y += 22.0 * k;
 
-    // GPU & Commit
+    // GPU Load + NVML Thermals/Power/Clocks + Commit
     if let (Some(busy), Some(copied)) = (s.gpu_busy_pct, s.copied_mb_per_frame) {
         let gpu_txt = if busy.is_nan() {
             format!("{copied:.0} MB/f")
         } else {
             format!("{busy:.0}% · {copied:.0} MB/f")
         };
-        draw_kv(&mut c, y, "GPU", &gpu_txt, noir::GOLD_BRIGHT);
+        draw_kv(&mut c, y, "GPU Load", &gpu_txt, noir::GOLD_BRIGHT);
+        y += 18.0 * k;
+    }
+    if s.gpu_temp_c.is_some() || s.gpu_power_w.is_some() || s.gpu_clock_mhz.is_some() {
+        let mut parts = Vec::new();
+        if let Some(t) = s.gpu_temp_c {
+            parts.push(format!("{t}°C"));
+        }
+        if let Some(w_val) = s.gpu_power_w {
+            parts.push(format!("{w_val:.0}W"));
+        }
+        if let Some(clk) = s.gpu_clock_mhz {
+            parts.push(format!("{clk} MHz"));
+        }
+        let temp_col = match s.gpu_temp_c {
+            Some(t) if t >= 86 => noir::CORAL,
+            Some(t) if t >= 78 => noir::AMBER,
+            _ => noir::IVORY,
+        };
+        draw_kv(&mut c, y, "GPU Sensors", &parts.join(" · "), temp_col);
         y += 18.0 * k;
     }
     draw_kv(
@@ -163,7 +211,7 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
     );
     y += 22.0 * k;
 
-    // VRAM Gauge against active target & DXGI budget
+    // VRAM Gauge against active target & DXGI budget + pressure dot
     if let Some((used, target, budget)) = s.vram {
         let used_mb = used >> 20;
         let target_mb = target >> 20;
@@ -176,19 +224,25 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
         } else {
             noir::MINT
         };
-        draw_kv(
-            &mut c,
+        // VRAM pressure status dot
+        let dot_sz = (6.0 * k).max(4.0);
+        c.rounded_card(pad, y + 4.0 * k, dot_sz, dot_sz, dot_sz * 0.5, vram_col, vram_col, 1.0, None, 0.0, 0.0);
+        c.text_clean(pad + dot_sz + 6.0 * k, y, row_sz, 400, noir::MUTED, 1.0, Align::Left, "VRAM");
+        c.text_clean(
+            right,
             y,
-            "VRAM (Used / Target / Budget)",
-            &format!("{used_mb} / {target_mb} / {budget_mb} MB"),
+            row_sz,
+            600,
             vram_col,
+            1.0,
+            Align::Right,
+            &format!("{used_mb} / {target_mb} / {budget_mb} MB"),
         );
         y += 18.0 * k;
 
         let bar_h = (6.0 * k).max(4.0);
         c.rounded_card(pad, y, graph_w, bar_h, bar_h * 0.5, noir::TRACK, noir::TRACK, 0.9, None, 0.0, 0.0);
         let scale_b = budget.max(used).max(1) as f32;
-        // Stacked pools inside VRAM gauge
         let mut bx = pad;
         for (_, bytes, col) in &s.pools {
             let seg_w = (*bytes as f32 / scale_b) * graph_w;
@@ -197,12 +251,10 @@ pub fn paint_deck(s: &DeckSnapshot, output_h: u32) -> (u32, u32, Vec<[u8; 4]>) {
                 bx += seg_w;
             }
         }
-        // Remaining used fill if unnamed VRAM exists
         let used_end = pad + (ratio.clamp(0.0, 1.0) * graph_w);
         if used_end > bx + 1.0 {
             c.rect(bx, y, used_end - bx, bar_h, [104, 100, 114], 0.85);
         }
-        // Target & Budget tick markers
         let target_x = pad + ((target as f32 / scale_b).clamp(0.0, 1.0) * graph_w);
         c.rect(target_x, y - 2.0 * k, (1.5 * k).max(1.0), bar_h + 4.0 * k, noir::GOLD_BRIGHT, 0.9);
         y += bar_h + 8.0 * k;

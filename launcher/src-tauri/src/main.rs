@@ -17,6 +17,7 @@ use tauri::{Emitter, Manager};
 mod crash_bundle;
 mod diagnostics;
 mod features;
+mod live;
 mod presets_io;
 mod runtimes;
 mod saves;
@@ -99,12 +100,17 @@ static SHA_CACHE: OnceLock<Mutex<Option<(PathBuf, u64, String)>>> = OnceLock::ne
 
 pub(crate) fn cached_hardware_names() -> &'static (String, String) {
     HW_CACHE.get_or_init(|| {
-        // Fast path: reuse CPU/GPU names from jinx-cache.json beside the launcher exe.
-        let disk = load_disk_cache();
-        if !disk.cpu_name.is_empty() && !disk.gpu_name.is_empty() {
-            return (disk.cpu_name, disk.gpu_name);
+        let native_cpu = live::detect_cpu_name_registry();
+        let native_gpu = live::detect_dxgi_gpu().map(|g| g.name.clone());
+        if let (Some(c), Some(g)) = (native_cpu.clone(), native_gpu.clone()) {
+            return (c, g);
         }
-        // Fallback: single hidden PowerShell call, persisted to jinx-cache.json for next launch.
+        let disk = load_disk_cache();
+        let cpu = native_cpu.or_else(|| (!disk.cpu_name.is_empty()).then_some(disk.cpu_name));
+        let gpu = native_gpu.or_else(|| (!disk.gpu_name.is_empty()).then_some(disk.gpu_name));
+        if let (Some(c), Some(g)) = (cpu.clone(), gpu.clone()) {
+            return (c, g);
+        }
         let out = hidden_cmd("powershell")
             .args([
                 "-NoProfile",
@@ -116,19 +122,13 @@ pub(crate) fn cached_hardware_names() -> &'static (String, String) {
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
             .unwrap_or_default();
         let mut parts = out.splitn(2, '|');
-        let cpu = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Windows x64 CPU")
-            .to_owned();
-        let gpu = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Direct3D 12 GPU")
-            .to_owned();
-        (cpu, gpu)
+        let cpu_final = cpu.unwrap_or_else(|| {
+            parts.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Windows x64 CPU").to_owned()
+        });
+        let gpu_final = gpu.unwrap_or_else(|| {
+            parts.next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Direct3D 12 GPU").to_owned()
+        });
+        (cpu_final, gpu_final)
     })
 }
 
@@ -269,10 +269,14 @@ pub struct RuntimeSettings {
     pub rt_ultra: String,
     #[serde(deserialize_with = "de_rt_experimental")]
     pub rt_experimental: String,
+    pub rt_gi_ultra: bool,
+    pub sun_shadows_above_medium: bool,
     pub rt_probes: u32,
     pub view_distance: f32,
     pub aniso_16: bool,
     pub hair_shadows: bool,
+    pub water_disturber_order: bool,
+    pub ui_half: String,
     pub weather_fix: bool,
     pub weather_mode: String,
     pub weather_variance: String,
@@ -366,10 +370,14 @@ impl Default for RuntimeSettings {
             hdr_brightness: 1.0,
             rt_ultra: "off".into(),
             rt_experimental: "off".into(),
+            rt_gi_ultra: false,
+            sun_shadows_above_medium: false,
             rt_probes: 32,
             view_distance: 1.0,
             aniso_16: true,
             hair_shadows: true,
+            water_disturber_order: true,
+            ui_half: "default".into(),
             weather_fix: true,
             weather_mode: "fix".into(),
             weather_variance: "high".into(),
@@ -412,10 +420,13 @@ pub struct PresetVisualPayload {
     pub console_target: String,
     pub rt_ultra: String,
     pub rt_experimental: String,
+    pub rt_gi_ultra: bool,
+    pub sun_shadows_above_medium: bool,
     pub rt_probes: u32,
     pub view_distance: f32,
     pub aniso_16: bool,
     pub hair_shadows: bool,
+    pub water_disturber_order: bool,
     pub weather_fix: bool,
     pub depth_of_field: bool,
     pub dark_edges: bool,
@@ -429,10 +440,13 @@ impl Default for PresetVisualPayload {
             console_target: "series-x".into(),
             rt_ultra: "off".into(),
             rt_experimental: "off".into(),
+            rt_gi_ultra: false,
+            sun_shadows_above_medium: false,
             rt_probes: 32,
             view_distance: 1.0,
             aniso_16: true,
             hair_shadows: true,
+            water_disturber_order: true,
             weather_fix: true,
             depth_of_field: true,
             dark_edges: true,
@@ -787,9 +801,24 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     f10_ini.push(("jinx", "hdr_max_nits", s.hdr_max_nits.clone()));
     f10_ini.push(("jinx", "rt_ultra", s.rt_ultra.clone()));
     f10_ini.push(("jinx", "rt_experimental", s.rt_experimental.clone()));
+    f10_ini.push(("jinx", "rt_gi_ultra", if s.rt_gi_ultra { "1".into() } else { "0".into() }));
+    f10_ini.push((
+        "jinx",
+        "sun_shadows_above_medium",
+        if s.sun_shadows_above_medium { "1".into() } else { "0".into() },
+    ));
     f10_ini.push(("jinx", "rt_probes", s.rt_probes.to_string()));
     f10_ini.push(("jinx", "aniso_16", if s.aniso_16 { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "hair_shadows", if s.hair_shadows { "1".into() } else { "0".into() }));
+    f10_ini.push((
+        "jinx",
+        "water_disturber_order",
+        if s.water_disturber_order { "1".into() } else { "0".into() },
+    ));
+    if matches!(s.ui_half.as_str(), "on" | "off" | "1" | "0") {
+        let on = matches!(s.ui_half.as_str(), "on" | "1");
+        f10_ini.push(("jinx", "ui_half", if on { "1".into() } else { "0".into() }));
+    }
     f10_ini.push(("jinx", "weather_fix", if s.weather_fix { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "weather_mode", s.weather_mode.clone()));
     f10_ini.push(("jinx", "weather_variance", s.weather_variance.clone()));
@@ -818,6 +847,7 @@ fn save_config(cfg: JinxConfig) -> Result<(), String> {
     if !cfg.runtime_dir.trim().is_empty() {
         let updates = collect_f10_ini_updates(&cfg);
         features::sync_launch_settings_to_ini(&cfg.runtime_dir, &updates);
+        live::sync_user_presets_to_data(&cfg);
     }
     Ok(())
 }
@@ -1005,6 +1035,29 @@ fn read_hero_data_url(path: String) -> Option<String> {
 
 #[tauri::command]
 fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String> {
+    launch_game_inner(app, cfg, false)
+}
+
+#[tauri::command]
+fn launch_game_safe_mode(app: tauri::AppHandle, mut cfg: JinxConfig) -> Result<String, String> {
+    cfg.settings.rt_ultra = "off".into();
+    cfg.settings.rt_experimental = "off".into();
+    cfg.settings.rt_gi_ultra = false;
+    cfg.settings.frame_gen = "off".into();
+    cfg.settings.frame_warp = false;
+    cfg.settings.vise = false;
+    cfg.settings.gpu_debug = true;
+    let base_mb = cfg.settings.card_budget_mb.unwrap_or_else(|| {
+        live::detect_dxgi_gpu()
+            .map(|g| (g.dedicated_vram_mb as u32).saturating_mul(84) / 100)
+            .filter(|&v| v > 1536)
+            .unwrap_or(5120)
+    });
+    cfg.settings.card_budget_mb = Some(base_mb.saturating_sub(512).max(2048));
+    launch_game_inner(app, cfg, true)
+}
+
+fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) -> Result<String, String> {
     if features::is_game_running() {
         return Err("Jinx / Larp is already running. Close the existing game window first.".into());
     }
@@ -1263,10 +1316,28 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     // RT & Visuals
     cmd.env("LARP_RT_ULTRA", &s.rt_ultra);
     cmd.env("LARP_RT_EXPERIMENTAL", &s.rt_experimental);
+    if s.rt_gi_ultra {
+        cmd.env("LARP_RT_GI_ULTRA", "1");
+    }
+    if s.sun_shadows_above_medium {
+        cmd.env("LARP_SUN_SHADOWS_ABOVE_MEDIUM", "1");
+    }
     cmd.env("LARP_RT_Q3_PROBES", s.rt_probes.to_string());
     cmd.env("LARP_LOD_SCALE_DEFAULT", format!("{:.2}", s.view_distance));
     cmd.env("LARP_ANISO_16", if s.aniso_16 { "1" } else { "0" });
     cmd.env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1" } else { "0" });
+    if !s.water_disturber_order {
+        cmd.env("LARP_WATER_DISTURBER_ORDER", "0");
+    }
+    match s.ui_half.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" => {
+            cmd.env("LARP_UI_HALF", "1");
+        }
+        "off" | "0" => {
+            cmd.env("LARP_UI_HALF", "0");
+        }
+        _ => {}
+    }
     match s.weather_mode.trim().to_ascii_lowercase().as_str() {
         "varied" => {
             cmd.env("LARP_WEATHER", "varied");
@@ -1374,6 +1445,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
     // Write F10-live settings into data\*\settings.ini before launch so they apply
     // immediately while staying editable live via the in-game F10 menu.
     features::sync_launch_settings_to_ini(&cfg.runtime_dir, &f10_ini);
+    live::sync_user_presets_to_data(&cfg);
 
     // Custom LARP_* overrides always win last
     for (k, v) in &s.extra_env {
@@ -1402,6 +1474,7 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         .spawn()
         .map_err(|e| format!("Failed to spawn runtime: {e}"))?;
     let pid = child.id();
+    live::mark_session_started(&app, pid, safe_mode);
 
     if cfg.auto_exit_on_launch {
         let app_clone = app.clone();
@@ -1410,14 +1483,19 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
             app_clone.exit(0);
         });
     } else {
+        live::spawn_session_monitors(app.clone(), cfg.runtime_dir.clone(), pid);
         let app_watch = app.clone();
         let rt_dir = cfg.runtime_dir.clone();
         std::thread::spawn(move || {
             let status = match child.wait() {
                 Ok(s) => s,
-                Err(_) => return,
+                Err(_) => {
+                    live::mark_session_exited(&app_watch, pid, -1);
+                    return;
+                }
             };
             let code = status.code().unwrap_or(-1);
+            live::mark_session_exited(&app_watch, pid, code);
             if code == crash_bundle::EXIT_RELAUNCH {
                 let _ = app_watch.emit("jinx-relaunch-requested", ());
             } else if code != 0 {
@@ -1428,7 +1506,11 @@ fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String>
         });
     }
 
-    Ok(format!("Launched runtime (PID {pid})"))
+    Ok(if safe_mode {
+        format!("Launched Safe Mode (PID {pid})")
+    } else {
+        format!("Launched runtime (PID {pid})")
+    })
 }
 
 #[tauri::command]
@@ -1519,7 +1601,7 @@ async fn clear_shader_cache(cfg: JinxConfig) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn extract_metric(line: &str, key: &str) -> Option<f64> {
+pub(crate) fn extract_metric(line: &str, key: &str) -> Option<f64> {
     let idx = line.find(key)?;
     let rest = &line[idx + key.len()..];
     let num: String = rest
@@ -1784,6 +1866,13 @@ fn main() {
             pick_hero_image,
             read_hero_data_url,
             launch_game,
+            launch_game_safe_mode,
+            live::recommend_gpu_settings,
+            live::get_active_session,
+            live::focus_game_window,
+            live::stop_game_process,
+            live::list_benchmark_runs,
+            live::delete_benchmark_run,
             run_nv_profile,
             run_zip_logs,
             clear_shader_cache,
@@ -1812,6 +1901,9 @@ fn main() {
             presets_io::export_preset_ini,
             features::load_controls_ini,
             features::save_controls_ini,
+            features::load_bindings_ini,
+            features::save_bindings_ini,
+            features::apply_bindings_preset,
             open_folder,
             runtimes::get_runtime_components,
             runtimes::download_component,

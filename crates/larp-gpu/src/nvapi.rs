@@ -99,6 +99,104 @@ pub fn status() -> String {
     }
 }
 
+/// Lightweight live GPU sensor readings (polled via `System32\nvml.dll` at <= 1 Hz).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuTelemetry {
+    pub temp_c: Option<u32>,
+    pub power_w: Option<f32>,
+    pub core_clock_mhz: Option<u32>,
+    pub mem_clock_mhz: Option<u32>,
+}
+
+struct NvmlApi {
+    device: *mut c_void,
+    get_temp: unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32,
+    get_power_mw: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
+    get_clock: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32>,
+}
+
+// SAFETY: NVML device handles and function pointers are process-wide and thread-safe for read queries.
+unsafe impl Send for NvmlApi {}
+// SAFETY: as above.
+unsafe impl Sync for NvmlApi {}
+
+fn nvml() -> Option<&'static NvmlApi> {
+    static NVML: OnceLock<Option<NvmlApi>> = OnceLock::new();
+    NVML.get_or_init(|| unsafe {
+        let dll = LoadLibraryExW(w!("nvml.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+        type InitFn = unsafe extern "C" fn() -> i32;
+        type HandleFn = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+        type TempFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+        type PowerFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> i32;
+        type ClockFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+
+        let init_raw = GetProcAddress(dll, PCSTR::from_raw(c"nvmlInit_v2".as_ptr().cast()))
+            .or_else(|| GetProcAddress(dll, PCSTR::from_raw(c"nvmlInit".as_ptr().cast())))?;
+        let init = std::mem::transmute::<unsafe extern "system" fn() -> isize, InitFn>(init_raw);
+        if init() != 0 {
+            return None;
+        }
+        let handle_raw = GetProcAddress(dll, PCSTR::from_raw(c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast()))
+            .or_else(|| GetProcAddress(dll, PCSTR::from_raw(c"nvmlDeviceGetHandleByIndex".as_ptr().cast())))?;
+        let get_handle = std::mem::transmute::<unsafe extern "system" fn() -> isize, HandleFn>(handle_raw);
+        let mut device: *mut c_void = null_mut();
+        if get_handle(0, &mut device) != 0 || device.is_null() {
+            return None;
+        }
+        let temp_raw = GetProcAddress(dll, PCSTR::from_raw(c"nvmlDeviceGetTemperature".as_ptr().cast()))?;
+        let get_temp = std::mem::transmute::<unsafe extern "system" fn() -> isize, TempFn>(temp_raw);
+        let get_power_mw = GetProcAddress(dll, PCSTR::from_raw(c"nvmlDeviceGetPowerUsage".as_ptr().cast()))
+            .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerFn>(p));
+        let get_clock = GetProcAddress(dll, PCSTR::from_raw(c"nvmlDeviceGetClockInfo".as_ptr().cast()))
+            .map(|p| std::mem::transmute::<unsafe extern "system" fn() -> isize, ClockFn>(p));
+        Some(NvmlApi { device, get_temp, get_power_mw, get_clock })
+    })
+    .as_ref()
+}
+
+/// Polls NVIDIA GPU temperature (C), power draw (W), and core/memory clocks (MHz),
+/// throttled to at most once per second. Returns `None` on non-NVIDIA systems or if unavailable.
+pub fn gpu_telemetry() -> Option<GpuTelemetry> {
+    static CACHE: Mutex<Option<(std::time::Instant, GpuTelemetry)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, snap)) = *guard
+            && now.duration_since(at) < std::time::Duration::from_secs(1)
+        {
+            return Some(snap);
+        }
+    }
+    let api = nvml()?;
+    let mut snap = GpuTelemetry::default();
+    // SAFETY: NVML device handle initialized above; pointers refer to initialized stack scalars.
+    unsafe {
+        let mut temp = 0u32;
+        if (api.get_temp)(api.device, 0, &mut temp) == 0 {
+            snap.temp_c = Some(temp);
+        }
+        if let Some(f) = api.get_power_mw {
+            let mut mw = 0u32;
+            if f(api.device, &mut mw) == 0 && mw > 0 {
+                snap.power_w = Some(mw as f32 / 1000.0);
+            }
+        }
+        if let Some(f) = api.get_clock {
+            let mut gfx = 0u32;
+            if f(api.device, 0, &mut gfx) == 0 && gfx > 0 {
+                snap.core_clock_mhz = Some(gfx);
+            }
+            let mut mem = 0u32;
+            if f(api.device, 2, &mut mem) == 0 && mem > 0 {
+                snap.mem_clock_mhz = Some(mem);
+            }
+        }
+    }
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, snap));
+    Some(snap)
+}
+
+
 /// `NV_HEAP_PARAMS_V1` from `nvapi.h`.
 #[repr(C)]
 struct NvHeapParams {
