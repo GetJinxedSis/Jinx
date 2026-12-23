@@ -3266,6 +3266,7 @@ pub(crate) fn twin_audit() -> String {
     let (mut total, mut made_n, mut made_b) = (0u64, 0u64, 0u64);
     let (mut pooled_n, mut pooled_b) = (0u64, 0u64);
     let (mut touched_n, mut touched_b, mut untouched_n, mut untouched_b) = (0u64, 0u64, 0u64, 0u64);
+    let (mut uav_drawn_n, mut uav_drawn_b, mut uav_nodraw_n, mut uav_nodraw_b) = (0u64, 0u64, 0u64, 0u64);
     let (mut init_uav, mut init_undef, mut init_other) = (0u64, 0u64, 0u64);
     let mut first_t = [0u64; 7]; // 0=none, 1=to, 2=disc, 3=from, 4=acc, 5=draw, 6=leg
     let mut first_m = [0u64; 9]; // 0=oth, 1=com, 2=wrt, 3=bot, 4=dsv, 5=clr, 6=srv, 7=uav, 8=cpy
@@ -3285,6 +3286,7 @@ pub(crate) fn twin_audit() -> String {
         }
         let any_touched = t.touched[0].load(Relaxed) || t.touched[1].load(Relaxed);
         let fev = (t.first_uav.load(Relaxed) as usize).min(6);
+        let draw_seen = (t.uav_seen.load(Relaxed) & 4) != 0;
         if any_touched {
             first_t[fev] += 1;
         }
@@ -3297,6 +3299,13 @@ pub(crate) fn twin_audit() -> String {
             if pooled {
                 pooled_n += 1;
                 pooled_b += b;
+            }
+            if draw_seen {
+                uav_drawn_n += 1;
+                uav_drawn_b += b;
+            } else {
+                uav_nodraw_n += 1;
+                uav_nodraw_b += b;
             }
             if touched {
                 touched_n += 1;
@@ -3337,11 +3346,13 @@ pub(crate) fn twin_audit() -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "total={total} made={made_n}({}MB) pooled={pooled_n}({}MB) touched={touched_n}({}MB) untouched={untouched_n}({}MB) init(uav={init_uav}/undef={init_undef}/oth={init_other}) mk(com={}/wrt={}/bot={}/dsv={}/clr={}/srv={}/uav={}/cpy={}/oth={}) first_t(to={}/disc={}/from={}/acc={}/draw={}/leg={}/none={}) [{top_s}]",
+        "total={total} made={made_n}({}MB) pooled={pooled_n}({}MB) touched={touched_n}({}MB) untouched={untouched_n}({}MB) uav(drawn={uav_drawn_n}:{}MB/nodraw={uav_nodraw_n}:{}MB) init(uav={init_uav}/undef={init_undef}/oth={init_other}) mk(com={}/wrt={}/bot={}/dsv={}/clr={}/srv={}/uav={}/cpy={}/oth={}) first_t(to={}/disc={}/from={}/acc={}/draw={}/leg={}/none={}) [{top_s}]",
         made_b >> 20,
         pooled_b >> 20,
         touched_b >> 20,
         untouched_b >> 20,
+        uav_drawn_b >> 20,
+        uav_nodraw_b >> 20,
         first_m[1], first_m[2], first_m[3], first_m[4], first_m[5], first_m[6], first_m[7], first_m[8], first_m[0],
         first_t[1], first_t[2], first_t[3], first_t[4], first_t[5], first_t[6], first_t[0]
     )

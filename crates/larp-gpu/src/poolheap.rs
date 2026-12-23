@@ -143,6 +143,10 @@ struct Layout {
     /// Which placement of the pool it is of
     /// (`crate::regions::pool_placements`).
     placement: u64,
+    /// Snapshot of DLSS-RR guide exemption state when this layout was built so
+    /// `place()` and `lay_out()` always agree across context recreates.
+    rr_exempt: bool,
+    rr_render: Option<[u32; 2]>,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
     /// Depth-stencil member address -> local index into `twin_shares`.
@@ -459,6 +463,8 @@ mod replaced_tests {
         let layout = |&(range, placement): &_| Layout {
             range,
             placement,
+            rr_exempt: false,
+            rr_render: None,
             heaps: Vec::new(),
             places: HashMap::new(),
             twin_index: HashMap::new(),
@@ -571,10 +577,22 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 /// Whether `desc` matches one of the title's opaque deferred G-buffer guide targets
-/// (single-mip, single-slice, non-MSAA full-render-size RGBA8 render targets).
-fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
+/// (single-mip, single-slice, non-MSAA render-size RGBA8 render targets).
+/// When `render` (`dlss::raw_render()`) is known, narrows the match to `[rw..=rw+16, rh..=rh+16]`
+/// so non-G-buffer RGBA8 alias-pool render targets (e.g. `1280x5120`, `2048x2048`, `1920x1080`,
+/// `512x512`) remain tile-aliased instead of leaking ~100-200 MB into committed `Pool::Textures`.
+fn is_rr_guide_target_for(desc: &D3D12_RESOURCE_DESC, render: Option<[u32; 2]>) -> bool {
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+    };
+    let size_ok = match render {
+        Some([rw, rh]) if rw >= 512 && rh >= 288 => {
+            desc.Width >= u64::from(rw)
+                && desc.Width <= u64::from(rw.saturating_add(16))
+                && desc.Height >= rh
+                && desc.Height <= rh.saturating_add(16)
+        }
+        _ => desc.Width >= 512 && desc.Height >= 288,
     };
     desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
@@ -582,8 +600,7 @@ fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
         && desc.MipLevels <= 1
         && desc.DepthOrArraySize == 1
         && desc.SampleDesc.Count <= 1
-        && desc.Width >= 512
-        && desc.Height >= 288
+        && size_ok
         && matches!(
             desc.Format,
             DXGI_FORMAT_R8G8B8A8_TYPELESS
@@ -594,14 +611,11 @@ fn is_rr_guide_target(desc: &D3D12_RESOURCE_DESC) -> bool {
 
 /// Exempts G-buffer guide targets from shared alias-pool heaps when DLSS-RR guide exemption is
 /// active so their host backing stays unpooled (`HostTexture::pooled() == false`) and RR never flaps.
-fn exempt_from_pool(desc: &D3D12_RESOURCE_DESC, rr_enabled: bool) -> bool {
-    rr_enabled && is_rr_guide_target(desc)
+fn exempt_from_pool(desc: &D3D12_RESOURCE_DESC, rr_enabled: bool, rr_render: Option<[u32; 2]>) -> bool {
+    rr_enabled && is_rr_guide_target_for(desc, rr_render)
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
-    if exempt_from_pool(desc, crate::dlss::rr_guide_exempt()) {
-        return None;
-    }
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() && !crate::cardmem::may_share_by_need() {
         return None;
@@ -636,6 +650,9 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<Where> {
         }
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+    if exempt_from_pool(desc, layout.rr_exempt, layout.rr_render) {
+        return None;
+    }
     let Some(place) = layout.places.get(&address) else {
         COUNT[LATE].fetch_add(1, Relaxed);
         return None;
@@ -1058,9 +1075,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     let rr_enabled = crate::dlss::rr_guide_exempt();
+    let rr_render = rr_enabled.then(crate::dlss::raw_render).flatten();
+    let mut rr_exempt_n = 0u64;
+    let mut rr_exempt_bytes = 0u64;
     let mut pages_of: Vec<Vec<[usize; 2]>> = Vec::new();
     for (&address, m) in members.range(range.0..range.1) {
-        if exempt_from_pool(&m.desc, rr_enabled) {
+        if exempt_from_pool(&m.desc, rr_enabled, rr_render) {
+            rr_exempt_n += 1;
+            rr_exempt_bytes = rr_exempt_bytes.saturating_add((m.end.saturating_sub(address)) as u64);
             continue;
         }
         // One the title gave no pages has no memory of the pool's.
@@ -1270,20 +1292,74 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             .map(|(_, o)| o.size)
             .sum::<u64>()
             >> 20;
+        let wholes_top_mb: u64 = ones
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| tile_maps[i].is_none())
+            .map(|(i, o)| offsets[i].saturating_add(o.size))
+            .max()
+            .unwrap_or(0)
+            >> 20;
         let overflow_tiles: u64 = ones
             .iter()
             .enumerate()
             .filter(|&(i, _)| tile_maps[i].is_some())
             .map(|(i, o)| (o.size.div_ceil(PAGE as u64)).saturating_sub(pages_of[i].len() as u64))
             .sum();
+        let top_tiles = (held / PAGE as u64) as usize;
+        let mut used_tile = vec![false; top_tiles];
+        for (i, o) in ones.iter().enumerate() {
+            if let Some(ref tm) = tile_maps[i] {
+                for &t in tm.tiles.iter() {
+                    if (t as usize) < top_tiles {
+                        used_tile[t as usize] = true;
+                    }
+                }
+            } else {
+                let s = (offsets[i] / PAGE as u64) as usize;
+                let e = (offsets[i].saturating_add(o.size).div_ceil(PAGE as u64) as usize).min(top_tiles);
+                for slot in &mut used_tile[s.min(e)..e] {
+                    *slot = true;
+                }
+            }
+        }
+        let tile_holes = used_tile.iter().filter(|&&u| !u).count() as u64;
+        let whole_idx: Vec<usize> = (0..ones.len()).filter(|&i| tile_maps[i].is_none()).collect();
+        let wholes_overlap_top_mb = if whole_idx.is_empty() {
+            0
+        } else {
+            let w_items: Vec<(u64, u64, usize, usize)> = whole_idx
+                .iter()
+                .map(|&i| (ones[i].size, ones[i].alignment, 0usize, ones[i].address))
+                .collect();
+            let w_shares: Vec<Vec<bool>> = whole_idx
+                .iter()
+                .map(|&i| whole_idx.iter().map(|&j| shares[i][j]).collect())
+                .collect();
+            let w_ov: Option<Vec<Vec<u64>>> = max_overlap.as_ref().map(|lim| {
+                whole_idx
+                    .iter()
+                    .map(|&i| whole_idx.iter().map(|&j| lim[i][j]).collect())
+                    .collect()
+            });
+            let (_, _, w_held) = pack_alias_heaps(&w_items, &w_shares, w_ov.as_deref(), 1);
+            w_held >> 20
+        };
         tracing::info!(
             held_mb = held >> 20,
             wholes_mb,
+            wholes_top_mb,
+            wholes_overlap_top_mb,
             wholes_buf_mb,
             wholes_ds_mb,
+            tile_holes,
+            tile_holes_mb = (tile_holes * PAGE as u64) >> 20,
             overflow_tiles,
             overflow_mb = (overflow_tiles * PAGE as u64) >> 20,
             isolated,
+            rr_exempt_n,
+            rr_exempt_mb = rr_exempt_bytes >> 20,
+            rr_render = ?rr_render,
             pairwise_hdr = alias_hdr_pairwise(),
             tiled_buffers = alias_tiled_buffers(),
             "vram_audit: alias pool tiled layout breakdown"
@@ -1314,7 +1390,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         .enumerate()
         .map(|(i, (o, tiles))| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tiles }))
         .collect();
-    Ok(Layout { range, placement, heaps, places, twin_index, twin_shares, twin_heaps: Vec::new() })
+    Ok(Layout {
+        range,
+        placement,
+        rr_exempt: rr_enabled,
+        rr_render,
+        heaps,
+        places,
+        twin_index,
+        twin_shares,
+        twin_heaps: Vec::new(),
+    })
 }
 
 /// Finds the lowest aligned offset in a twin heap where `[offset, offset + size)`
@@ -2554,5 +2640,36 @@ mod tiled_hardware_tests {
         assert_eq!(find_twin_offset(&placed, 16 * mb, 0, 8 * mb, align, &shares), None);
         assert_eq!(find_twin_offset(&placed, 16 * mb, 2, 8 * mb, align, &shares), None);
         assert_eq!(find_twin_offset(&placed, 24 * mb, 0, 8 * mb, align, &shares), Some(16 * mb));
+    }
+
+    #[test]
+    fn rr_guide_exemption_narrows_to_active_render_size_when_known() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        };
+        let rt = |w: u64, h: u32, fmt| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: w,
+            Height: h,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: fmt,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let render = Some([1120, 624]);
+        // Exact render-size G-buffer targets (and +16 grid cushion) stay exempted.
+        assert!(exempt_from_pool(&rt(1120, 624, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB), true, render));
+        assert!(exempt_from_pool(&rt(1120, 624, DXGI_FORMAT_R8G8B8A8_UNORM), true, render));
+        assert!(exempt_from_pool(&rt(1136, 640, DXGI_FORMAT_R8G8B8A8_TYPELESS), true, render));
+        // Non-G-buffer RGBA8 targets (1080p, 2048^2, 1280x5120, 512^2) stay in the alias pool.
+        assert!(!exempt_from_pool(&rt(1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM), true, render));
+        assert!(!exempt_from_pool(&rt(2048, 2048, DXGI_FORMAT_R8G8B8A8_UNORM), true, render));
+        assert!(!exempt_from_pool(&rt(1280, 5120, DXGI_FORMAT_R8G8B8A8_UNORM), true, render));
+        assert!(!exempt_from_pool(&rt(512, 512, DXGI_FORMAT_R8G8B8A8_UNORM), true, render));
+        // When render size is not yet known, preserve legacy >= 512x288 fallback.
+        assert!(exempt_from_pool(&rt(1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM), true, None));
+        assert!(!exempt_from_pool(&rt(1120, 624, DXGI_FORMAT_R8G8B8A8_UNORM), false, render));
     }
 }

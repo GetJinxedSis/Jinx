@@ -2668,8 +2668,13 @@ const COMPACT_EVERY_URGENT: u64 = 24;
 /// that temporarily boosts background compaction cadence until fragmentation drops.
 const COMPACT_URGENT_FRAG_BYTES: u64 = 96 << 20;
 const COMPACT_URGENT_FRAG_BYTES_ULTRA_TIGHT: u64 = 80 << 20;
+/// Proactive urgent compaction thresholds on `< 7 GiB` cards so dead `texheap`
+/// holes are drained *before* high-action streaming crosses DXGI local budget
+/// and collapses `kept_mips` down to 3 MB.
+const COMPACT_URGENT_FRAG_BYTES_PROACTIVE: u64 = 64 << 20;
+const COMPACT_URGENT_FRAG_BYTES_ANYWHERE: u64 = 160 << 20;
 const COMPACT_MOST_REFUSED: u32 = 4;
-const COMPACT_HEAP_COOLDOWN: u64 = 120;
+const COMPACT_HEAP_COOLDOWN: u64 = 30;
 
 static COMPACT_URGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
@@ -2687,6 +2692,22 @@ fn compact_urgent_threshold(dedicated: u64) -> u64 {
 #[inline]
 fn compact_urgent_for_threshold(over_budget: bool, occupied: u64, taken: u64, threshold: u64) -> bool {
     over_budget && occupied.saturating_sub(taken) >= threshold
+}
+
+#[inline]
+fn compact_urgent_for_card(
+    over_budget: bool,
+    over_target: bool,
+    tiny_card: bool,
+    occupied: u64,
+    taken: u64,
+    threshold: u64,
+) -> bool {
+    let frag = occupied.saturating_sub(taken);
+    compact_urgent_for_threshold(over_budget, occupied, taken, threshold)
+        || (tiny_card
+            && ((over_target && frag >= COMPACT_URGENT_FRAG_BYTES_PROACTIVE)
+                || frag >= COMPACT_URGENT_FRAG_BYTES_ANYWHERE))
 }
 
 #[cfg(test)]
@@ -2712,8 +2733,10 @@ fn refresh_compact_urgent() {
         (Some(f), Some([_, pooled, all, _]), Some([_, taken_all])) => {
             let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
             let occupied = occupied_bytes(pooled, taken, crate::texheap::empty_bytes());
-            let threshold = compact_urgent_threshold(crate::heaps::dedicated());
-            compact_urgent_for_threshold(f.used >= f.budget, occupied, taken, threshold)
+            let dedicated = crate::heaps::dedicated();
+            let threshold = compact_urgent_threshold(dedicated);
+            let tiny = dedicated != 0 && dedicated < TINY_CARD;
+            compact_urgent_for_card(f.used >= f.budget, f.used > f.target(), tiny, occupied, taken, threshold)
         }
         _ => false,
     };
@@ -2925,8 +2948,13 @@ fn sparse_heaps() -> Option<Vec<u64>> {
     let over_target = figures.is_some_and(|f| f.used > f.target());
     let over_budget = figures.is_some_and(|f| f.used >= f.budget);
     let occupied = occupied_bytes(pooled, taken, crate::texheap::empty_bytes());
-    let threshold = compact_urgent_threshold(crate::heaps::dedicated());
-    COMPACT_URGENT.store(compact_urgent_for_threshold(over_budget, occupied, taken, threshold), Relaxed);
+    let dedicated = crate::heaps::dedicated();
+    let threshold = compact_urgent_threshold(dedicated);
+    let tiny = dedicated != 0 && dedicated < TINY_CARD;
+    COMPACT_URGENT.store(
+        compact_urgent_for_card(over_budget, over_target, tiny, occupied, taken, threshold),
+        Relaxed,
+    );
     if !crate::texheap::compaction_hysteresis(occupied, taken, crate::texheap::block(), over_target) {
         return None;
     }
@@ -3318,6 +3346,12 @@ mod compaction_tests {
         assert!(compact_urgent_for(true, 1000 << 20, 904 << 20));
         assert_eq!(compact_limits(false), (64, 16 << 20, 24));
         assert_eq!(compact_limits(true), (24, 32 << 20, 48));
+        // Proactive urgent compaction on `< 7 GiB` cards catches frag before OVER_BUDGET.
+        assert!(!compact_urgent_for_card(false, false, true, 1000 << 20, 850 << 20, 96 << 20));
+        assert!(compact_urgent_for_card(false, false, true, 1000 << 20, 840 << 20, 96 << 20));
+        assert!(!compact_urgent_for_card(false, true, true, 1000 << 20, 937 << 20, 96 << 20));
+        assert!(compact_urgent_for_card(false, true, true, 1000 << 20, 936 << 20, 96 << 20));
+        assert!(!compact_urgent_for_card(false, true, false, 1000 << 20, 700 << 20, 96 << 20));
     }
 }
 

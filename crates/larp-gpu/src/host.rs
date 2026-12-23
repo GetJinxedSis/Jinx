@@ -755,11 +755,11 @@ fn inline_pieces_line(frames: f64) {
 
 fn precise_copy_line() {
     let [checked, skipped, partial, transitive] =
-        PRECISE_COPY_STATS.each_ref().map(|c| c.load(Ordering::Relaxed));
+        PRECISE_COPY_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if checked == 0 && transitive == 0 {
         return;
     }
-    tracing::info!(
+    tracing::debug!(
         precise_copy_checked = checked,
         precise_copy_skipped = skipped,
         precise_copy_partial = partial,

@@ -78,9 +78,21 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
-/// Faster idle unmap dwell while over DXGI local VRAM budget (0.5 s vs 2 s) so
-/// freed geometry / RT sparse chunks return their 256 KiB tile heaps promptly.
+/// Faster idle unmap dwell while over DXGI local VRAM budget (or over target
+/// on `< 7 GiB` cards): 0.5 s vs 2 s so freed geometry / RT sparse chunks return
+/// their 256 KiB tile heaps promptly before high-action spikes hit budget.
 const IDLE_US_OVER_BUDGET: u64 = 500_000;
+const TINY_CARD_BYTES: u64 = 7 << 30;
+
+#[inline]
+fn idle_us_for(used: u64, target: u64, budget: u64, dedicated: u64) -> u64 {
+    let tiny = dedicated != 0 && dedicated < TINY_CARD_BYTES;
+    if used >= budget || (tiny && target > 0 && used >= target) {
+        IDLE_US_OVER_BUDGET
+    } else {
+        IDLE_US
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -540,10 +552,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        let idle_us = if crate::cardmem::figures().is_some_and(|f| f.used >= f.budget) {
-            IDLE_US_OVER_BUDGET
-        } else {
-            IDLE_US
+        let idle_us = match crate::cardmem::figures() {
+            Some(f) => idle_us_for(f.used, f.target(), f.budget, crate::heaps::dedicated()),
+            None => IDLE_US,
         };
         while let Some(&(at, id, c)) = idle.front() {
             if at + idle_us > now {
@@ -837,4 +848,14 @@ fn tile_runs_preserve_every_virtual_and_physical_mapping() {
     assert_eq!(Class::Positions.tile_kind(), crate::heaps::Kind::CardRtTiles);
     assert_eq!(Class::Structures.tile_kind(), crate::heaps::Kind::CardRtStructTiles);
     assert_eq!(Class::Geometry.tile_kind(), crate::heaps::Kind::CardTiles);
+}
+
+#[test]
+fn idle_unmap_accelerates_at_target_on_tiny_cards() {
+    let target = 4830 << 20;
+    let budget = 5152 << 20;
+    assert_eq!(idle_us_for(4700 << 20, target, budget, 6 << 30), IDLE_US);
+    assert_eq!(idle_us_for(4830 << 20, target, budget, 6 << 30), IDLE_US_OVER_BUDGET);
+    assert_eq!(idle_us_for(4900 << 20, target, budget, 8 << 30), IDLE_US);
+    assert_eq!(idle_us_for(5152 << 20, target, budget, 8 << 30), IDLE_US_OVER_BUDGET);
 }

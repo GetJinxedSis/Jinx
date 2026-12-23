@@ -2608,10 +2608,13 @@ fn clear_rtv_now(this: This, record: Option<crate::descriptor::RtvRecord>, color
     let Some(color) = (unsafe { color.as_ref() }) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
+    let raw_rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
+    let halved_rects: Option<Vec<windows::Win32::Foundation::RECT>> =
+        raw_rects.filter(|_| crate::ui_half::is_halved(texture)).map(|rs| rs.iter().map(crate::ui_half::scissor).collect());
+    let rects = halved_rects.as_deref().or(raw_rects);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.
@@ -2677,10 +2680,13 @@ fn clear_dsv_now(
     ) else {
         return;
     };
-    let rects = (count > 0 && !rects.is_null()).then(|| {
+    let raw_rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
-        unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        unsafe { std::slice::from_raw_parts(rects.cast::<windows::Win32::Foundation::RECT>(), count as usize) }
     });
+    let halved_rects: Option<Vec<windows::Win32::Foundation::RECT>> =
+        raw_rects.filter(|_| crate::ui_half::is_halved(texture)).map(|rs| rs.iter().map(crate::ui_half::scissor).collect());
+    let rects = halved_rects.as_deref().or(raw_rects);
     #[cfg(feature = "diagnostics")]
     crate::capture::op(std::ptr::from_ref(list) as usize, || {
         // SAFETY: a live resource.

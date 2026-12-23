@@ -22,7 +22,10 @@ use windows::core::{Interface, s};
 const GROUP: u32 = 8;
 /// Adapter VRAM threshold (MiB) at or below which mask/color rings stay at 2 slots (`<= 16 GiB`).
 const TIGHT_VRAM_MIB: u64 = 17_408;
-/// Render dimension threshold at or above which mask/color rings stay at 2 slots (`4K`).
+/// Adapter VRAM threshold (MiB) at or below which mask/color rings keep a single barrier-ordered
+/// slot (`<= 12 GiB`, matching `rrdecode::LOW_VRAM_MIB`).
+const LOW_VRAM_MIB: u64 = 13_312;
+/// Render dimension threshold at or above which mask/color rings step down for 4K/DLAA VRAM headroom.
 const FOUR_K_DIM: u32 = 3840;
 /// Cooldown (in `acquire` calls) before retrying lazy slot growth after a transient allocation failure.
 const GROWTH_RETRY_COOLDOWN: u32 = 60;
@@ -203,12 +206,20 @@ unsafe impl Sync for Pass {}
 static MADE: OnceLock<Option<Pass>> = OnceLock::new();
 
 /// VRAM- and resolution-gated ring depth for `MASK_POOL` and `COLOR_POOL`:
-/// - `<= 16 GiB` or `4K` (`width.max(height) >= 3840`): `2` slots (GPU barriers order reuse on the same queue).
+/// - `<= 12 GiB`, or `4K` (`width.max(height) >= 3840`) on `<= 16 GiB`: `1` slot (GPU barriers order reuse on the same queue).
+/// - `<= 16 GiB` at `< 4K`, or `> 16 GiB` at `>= 4K`: `2` slots.
 /// - `> 16 GiB` (or unknown VRAM `0`) at `< 4K`: `3` slots.
 pub(super) fn ring_depth_for(dedicated_mib: u64, size: [u32; 2]) -> usize {
     let is_4k = size[0].max(size[1]) >= FOUR_K_DIM;
+    let low_vram = dedicated_mib > 0 && dedicated_mib <= LOW_VRAM_MIB;
     let tight_vram = dedicated_mib > 0 && dedicated_mib <= TIGHT_VRAM_MIB;
-    if tight_vram || is_4k { 2 } else { 3 }
+    if low_vram || (tight_vram && is_4k) {
+        1
+    } else if tight_vram || is_4k {
+        2
+    } else {
+        3
+    }
 }
 
 fn current_ring_depth(size: [u32; 2]) -> usize {
@@ -1516,8 +1527,11 @@ mod tests {
 
     #[test]
     fn ring_pool_vram_gate_lazy_growth_and_oom_reuse() {
-        // <= 16 GiB or 4K render: cap at 2 slots.
-        assert_eq!(ring_depth_for(12_282, [2560, 1440]), 2);
+        // <= 12 GiB or 4K on <= 16 GiB: cap at 1 barrier-ordered slot (matching rrdecode).
+        assert_eq!(ring_depth_for(5_920, [1120, 624]), 1);
+        assert_eq!(ring_depth_for(12_282, [2560, 1440]), 1);
+        assert_eq!(ring_depth_for(16_303, [3840, 2160]), 1);
+        // <= 16 GiB below 4K, or > 16 GiB at 4K: cap at 2 slots.
         assert_eq!(ring_depth_for(16_303, [2560, 1440]), 2);
         assert_eq!(ring_depth_for(17_408, [2560, 1440]), 2);
         assert_eq!(ring_depth_for(32_607, [3840, 2160]), 2);

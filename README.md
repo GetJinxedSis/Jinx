@@ -4,7 +4,7 @@
 
 *Low-overhead CPU submission · Lossless 4–6 GB VRAM residency · Zero multi-second freezes · Warm Noir overlay & desktop launcher*
 
-[Quick Start](docs/setup-and-quickstart.md) · [Performance Findings](docs/frametime-and-cpu-optimization-findings.md) · [VRAM Architecture](docs/vram-and-streaming-findings.md) · [Changelog](docs/CHANGELOG.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
+[Quick Start](docs/setup-and-quickstart.md) · [Performance Findings](docs/frametime-and-cpu-optimization-findings.md) · [VRAM Architecture](docs/vram-and-streaming-findings.md) · [PS5 Pro 6 GB VRAM](docs/ps5-pro-6gb-vram-optimization.md) · [Changelog](docs/CHANGELOG.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
 
 </div>
 
@@ -22,6 +22,21 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` DXGI local ceiling) + 
 | **Steady-State Series X VRAM (6 GB GPU)** | `5,267 MB` (`100%` over budget) | **`4,580 med / 4,659 peak MB`** | **`-608 MB` · `0%` over budget (`493 MB` headroom)** |
 | **Multi-Second Mission Freezes (`> 1,000 ms`)** | `13.6% – 15.8%` (`2.4–5.8 s` worst) | **`0.0%` (`0` freezes across 24 min)** | **Eliminated · `0` softlocks** |
 | **Native Flat Descriptor Table Adoption** | `0.0%` (`0 / 18.87M` stages) | **`99.52%` (`20.95M / 21.05M`)** | **`rec.stand` `-91%` (`9.59 → 0.88 ms`)** |
+
+### PS5 Pro Preset on 6 GB VRAM (`1080p`, DLSS-RR Balanced + Skodar 2x FG, Zero Downgrades)
+
+Measured on the same **RTX 4050 Laptop 6 GB** (`5,152 MB` DXGI local ceiling, `LARP_UI_HALF=1`, `Cache: NONE`):
+
+| Metric | Baseline (Run 1) | **Optimized (`main`)** | Improvement |
+| --- | ---: | ---: | --- |
+| **Median `dxgi_local` VRAM** | `5,161 MB` | **`4,749 MB`** (`4,806` census med) | **`-412 MB`** (under `4,830 MB` target) |
+| **`OVER_BUDGET` Census (`> 5,152 MB`)** | `51.9%` (`14/27`) | **`5.9%` (`2/34`, `0/28` above `4.5k` draws)** | **`~9×` reduction** |
+| **GPU Utilization** | `88%` | **`98%`** (`96–98%` across all buckets) | **`+10 pp`** (pinned at 75 W ceiling) |
+| **Gameplay Frame Time (`draws >= 2,500`)** | `17.2 FPS` (`p50 55.1 / p95 68.8 ms`)* | **`21.3 FPS` (`p50 45.5 / p95 53.3 ms`)** | **`+4.1 FPS` · `-9.6 ms` p50 · `-15.5 ms` p95** |
+| **`geometry pieces` Peak / `texheap` Peak Frag** | `757 MB` / `281 MB` | **`493 MB` / `178 MB`** (`62 MB` at peak) | **`-264 MB` peak geom · `~2.6×` less churn** |
+| **Streaming Pager Storms & Blurry Mips** | `677k–1.17M` refusals/min | **`0` refusal storms · crisp textures** | **Eliminated** |
+
+*Matched `draws >= 2,500` baseline from first optimized capture (`play-2.log`); see [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) for all five hardware runs and audit breakdowns.*
 
 ---
 
@@ -57,6 +72,7 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` DXGI local ceiling) + 
 - **Fine Sparse Packing & Off-Thread WDDM Heap Reaper:** Packs `128 KiB` geometry/RT sparse chunks into `512 KiB` heaps on `< 7 GiB` GPUs with `<= 16 KiB` small-piece isolation, VRAM-tiered ReBAR-safe upload pools (`< 5 GiB` and `< 7 GiB` tiers), and asynchronous `larp-heap-reaper` + bounded COM completion reaping to eliminate submit-thread release stalls.
 - **Tuned Streaming Pager & Dynamic Kept-Mip Policy:** Preserves console-invariant streaming categories (`80 / 100 / 8 / 1 MiB`) on a `2,720 MiB` 6 GB unified floor with non-blocking yields, dynamic `192 / 128 / 48 MiB` kept-mip pressure stepping, and `O(N)` eviction that protects the hot working set.
 - **Smart Frame Generation & RT Memory Savings:** NVAPI op98 native RT vertex fetch with positions-pool elision (**`-42%` RT pool VRAM**), immediate cutscene `DLSSG_OFF` switching (`~0.1 ms`), direct HUDLess buffer reuse (`-72 MB`), idle XeFG allocation gating (`-120–180 MiB`), and undispatched compute PSO skip on `< 10 GiB` cards.
+- **PS5 Pro 6 GB Alias-Pool, Proactive Compaction & 1080p UI Sizing:** Narrows and disables Beer RR (`rrraw`) guide exemptions while `cardmem::share_pool()` is active (`rt_ds` `637 → 512 MB`, `639` members / `2,032 MB` packed into `603 MB`), caps `dlss/mask_combine` rings to 1 barrier-ordered slot on `<= 12 GiB` (`-6 MB`), fixes `LARP_UI_HALF=1` 4K UI DSV halving + viewport/clear-rect scaling (`-46 MB` gameplay), triggers proactive `< 7 GiB` `texheap` compaction (`used > target && frag >= 64 MiB` or `frag >= 160 MiB`, `30 s` cooldown), and accelerates sparse geometry/RT chunk idle unmap (`2.0 s → 0.5 s`) once `used >= target()`.
 
 ### 3. Visual Fidelity, Weather & Input
 - **Raw Ray-Traced Reflections & Sun-Shadow Coordination:** Opt-in raw reflection ray + surface/glass/water guide pipeline feeding DLSS Ray Reconstruction directly, paired with sun-shadow denoising coordination, continuous firefly/NaN HDR sanitization, and AMD FidelityFX CAS sharpening.
@@ -122,6 +138,7 @@ npm run tauri build
 | [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.5.0` down to `v0.1.0`) and verified telemetry |
 | [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
 | [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
+| [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) | PS5 Pro 6 GB VRAM residency audit, alias-pool/compaction/UI-half fixes, 5-run telemetry, and saved next steps |
 | [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md) | First-run setup, Jinx Launcher guide, 6 GB VRAM tuning, and save migration |
 | [`docs/environment-variables.md`](docs/environment-variables.md) | Complete CLI subcommands and `LARP_*` runtime switches |
 | [`docs/controls-and-input.md`](docs/controls-and-input.md) | Keyboard, mouse, Xbox, and PlayStation controller setup |

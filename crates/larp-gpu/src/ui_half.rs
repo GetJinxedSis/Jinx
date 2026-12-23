@@ -7,8 +7,9 @@ use windows::core::GUID;
 
 pub(crate) const FULL: (u64, u32) = (3840, 2160);
 pub(crate) const HALF: (u64, u32) = (1920, 1080);
-const FORMAT: u32 = 28;
+const COLOR_FORMAT: u32 = 28;
 const TARGET_UNORDERED: u32 = 5;
+const DEPTH_STENCIL_FLAG: u32 = 2;
 const MARK: GUID = GUID::from_u128(0x5d2c_8a71_3e46_4b09_a1f7_c03b_96e4_2d58);
 
 static ANY: AtomicBool = AtomicBool::new(false);
@@ -26,6 +27,14 @@ fn enabled() -> bool {
     })
 }
 
+fn is_ui_surface(format: u32, flags: u32) -> bool {
+    let f = flags & 7;
+    // 4K UI color swapchain/overlay targets (RGBA8 + RT + UAV) and their committed
+    // 4K D32_S8X24 depth/stencil companion (R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT + DS).
+    (format == COLOR_FORMAT && f == TARGET_UNORDERED)
+        || (matches!(format, 19 | 20) && f == DEPTH_STENCIL_FLAG)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn wanted(
     width: u64,
@@ -40,8 +49,7 @@ pub(crate) fn wanted(
 ) -> bool {
     at == 0
         && (width, height) == FULL
-        && format == FORMAT
-        && flags & 7 == TARGET_UNORDERED
+        && is_ui_surface(format, flags)
         && mips == 1
         && shares
         && fits
@@ -89,20 +97,57 @@ pub(crate) fn is_halved(texture: &ID3D12Resource) -> bool {
     asked.is_ok() && size == 1 && mark == 1
 }
 
-pub(crate) fn rescales([plain, halved]: [usize; 2]) -> bool {
-    if halved > 0 && plain > 0 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DepthAttachment {
+    None,
+    Halved,
+    Plain { width: u64, height: u32, format: i32, flags: i32 },
+}
+
+pub(crate) fn rescales_targets(rtv: [usize; 2], depth: DepthAttachment) -> bool {
+    let [plain_rtv, halved_rtv] = rtv;
+    if halved_rtv > 0 && plain_rtv > 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
-                halved,
-                plain,
-                "interface targets: a half-size copy bound beside a full-size attachment; its draws keep their scale \
+                halved_rtv,
+                plain_rtv,
+                "interface targets: a half-size color target bound beside a full-size color target; its draws keep their scale \
                  (said once)"
             )
         });
         return false;
     }
-    halved > 0
+    if halved_rtv > 0 {
+        match depth {
+            DepthAttachment::None | DepthAttachment::Halved => return true,
+            DepthAttachment::Plain { width, height, format, flags } => {
+                // D3D12 permits a 1920x1080 viewport over a halved 1920x1080 UI RTV paired with
+                // any depth/stencil buffer covering >= 1920x1080 (e.g. native 1080p DSV or an
+                // unhalved 4K alias-pool DSV); leaving the 4K viewport unscaled zooms the UI 2x.
+                let fits_half = width >= HALF.0 && height >= HALF.1;
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        halved_rtv,
+                        depth_width = width,
+                        depth_height = height,
+                        depth_format = format,
+                        depth_flags = format_args!("{flags:#x}"),
+                        rescaled = fits_half,
+                        "interface targets: halved UI color target bound with non-halved depth attachment (said once)"
+                    )
+                });
+                return fits_half;
+            }
+        }
+    }
+    plain_rtv == 0 && matches!(depth, DepthAttachment::Halved)
+}
+
+#[cfg(test)]
+pub(crate) fn rescales([plain, halved]: [usize; 2]) -> bool {
+    rescales_targets([plain, halved], DepthAttachment::None)
 }
 
 pub(crate) fn viewport(v: &D3D12_VIEWPORT) -> D3D12_VIEWPORT {
@@ -138,7 +183,10 @@ mod tests {
         assert!(!ui(0, true, false, false));
         assert!(!ui(0, true, true, true));
         assert!(!ui(0x1518000000, true, true, false));
-        assert!(!wanted(3840, 2160, 19, 2, 1, 0, true, true, false));
+        // Committed 4K D32_S8X24 UI depth/stencil companion is halved alongside the 4K UI color RTs.
+        assert!(wanted(3840, 2160, 19, 2, 1, 0, true, true, false));
+        assert!(wanted(3840, 2160, 20, 2, 1, 0, true, true, false));
+        assert!(!wanted(3840, 2160, 19, 2, 1, 0x1518000000, true, true, false));
         assert!(!wanted(3840, 2160, 29, 1, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 1, 1, 0, true, true, false));
         assert!(!wanted(3840, 2160, 28, 5, 2, 0, true, true, false));
@@ -182,8 +230,28 @@ mod tests {
         assert!(rescales([0, 1]));
         assert!(rescales([0, 3]));
         assert!(!rescales([2, 0]));
-        assert!(!rescales([1, 1]), "a full-size depth beside a halved target");
+        assert!(!rescales([1, 1]), "a plain color target beside a halved color target");
         assert!(!rescales([1, 2]));
+        // Halved UI depth-only (stencil mask) pass rescales.
+        assert!(rescales_targets([0, 0], DepthAttachment::Halved));
+        // Halved UI RTV + halved UI DSV rescales.
+        assert!(rescales_targets([0, 1], DepthAttachment::Halved));
+        // Halved UI RTV + plain DSV covering >= 1920x1080 rescales instead of 2x zooming.
+        assert!(rescales_targets(
+            [0, 1],
+            DepthAttachment::Plain { width: 1920, height: 1080, format: 19, flags: 2 },
+        ));
+        assert!(rescales_targets(
+            [0, 1],
+            DepthAttachment::Plain { width: 3840, height: 2160, format: 19, flags: 2 },
+        ));
+        // Smaller plain DSV cannot cover 1920x1080.
+        assert!(!rescales_targets(
+            [0, 1],
+            DepthAttachment::Plain { width: 1120, height: 624, format: 19, flags: 2 },
+        ));
+        // Plain color target + halved DSV does not rescale.
+        assert!(!rescales_targets([1, 0], DepthAttachment::Halved));
     }
 
     const CHILD: &str = "LARP_TEST_UI_HALF_CHILD";

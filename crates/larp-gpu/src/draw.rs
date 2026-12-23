@@ -4579,7 +4579,8 @@ impl State {
         self.half_target = false;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let mut halves: [usize; 2] = [0, 0];
+        let mut rtv_halves: [usize; 2] = [0, 0];
+        let mut depth_att = crate::ui_half::DepthAttachment::None;
         let watch_gbuffer = crate::gbuffer::watching();
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
@@ -4598,7 +4599,7 @@ impl State {
                 }
                 continue;
             };
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
+            rtv_halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -4620,7 +4621,18 @@ impl State {
             let texture = crate::resource::host_resource(record.resource)?;
             let depth_desc = record.depth_desc();
             let handle = host.dsv(texture, depth_desc.as_ref())?;
-            halves[usize::from(crate::ui_half::is_halved(texture))] += 1;
+            depth_att = if crate::ui_half::is_halved(texture) {
+                crate::ui_half::DepthAttachment::Halved
+            } else {
+                // SAFETY: live DSV host texture.
+                let d = unsafe { texture.GetDesc() };
+                crate::ui_half::DepthAttachment::Plain {
+                    width: d.Width,
+                    height: d.Height,
+                    format: d.Format.0,
+                    flags: d.Flags.0,
+                }
+            };
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, depth_desc.as_ref());
             #[cfg(feature = "diagnostics")]
@@ -4631,7 +4643,7 @@ impl State {
             gbuffer.0[8] = u32::from(self.depth != 0);
             crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
         }
-        self.half_target = crate::ui_half::rescales(halves);
+        self.half_target = crate::ui_half::rescales_targets(rtv_halves, depth_att);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -11597,6 +11609,7 @@ impl State {
             Some(Ok(gate)) => (Some(gate.buffer()), 0),
             _ => (counter.as_ref().map(|(s, _)| &s.buffer), counter.as_ref().map_or(0, |(s, at)| s.offset(*at))),
         };
+        let half = kind != DISPATCH && self.half_ui(list);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -11624,6 +11637,10 @@ impl State {
                 });
             }
         };
+        if half {
+            scissors(list, &self.scissors);
+            viewports(list, &self.viewports);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

@@ -353,11 +353,24 @@ pub(crate) fn rr_capable() -> bool {
     rr_requested() || NGX.get().is_some_and(|ngx| ngx.rr)
 }
 
+fn rr_guide_exempt_for(rr_requested: bool, rr_capable: bool, low_end: bool, share_pool: bool) -> bool {
+    // `rrtitle.rs` unconditionally disables `rrraw` (Beer RR, the only consumer of
+    // `HostTexture::pooled() == false` in the RR stack) whenever `share_pool()` is
+    // true. Exempting `1120x624` RGBA8 RTs while the alias pool is shared leaks
+    // ~59 MB into committed `Pool::Textures` with zero benefit.
+    !share_pool && (rr_requested || (rr_capable && !low_end))
+}
+
 /// Whether `poolheap` should exempt full-res RGBA8 G-buffer guide targets from shared alias-pool
-/// heaps so DLSS-RR never flaps to SR. Always active when RR is requested/active; on `< 10 GiB`
-/// GPUs running non-RR upscalers, preserves full alias-pool VRAM packing.
+/// heaps for Beer RR (`rrraw`). Disabled automatically when `cardmem::share_pool()` is true
+/// (where `rrraw` is already off with `reason=alias_pool_shared`).
 pub(crate) fn rr_guide_exempt() -> bool {
-    rr_requested() || (rr_capable() && !crate::heaps::low_end(crate::heaps::dedicated()))
+    rr_guide_exempt_for(
+        rr_requested(),
+        rr_capable(),
+        crate::heaps::low_end(crate::heaps::dedicated()),
+        crate::cardmem::share_pool(),
+    )
 }
 
 fn startup_rr_shader_gate_for(wanted: bool, not_used: bool, rr_ready: bool, asked: u32) -> bool {
@@ -3280,5 +3293,14 @@ mod rr_tests {
             assert!(hints.iter().all(|&(_, v)| v == explicit));
             assert_eq!(hints.len(), 6);
         }
+    }
+
+    #[test]
+    fn rr_guide_exempt_disabled_when_pool_shared() {
+        assert!(!rr_guide_exempt_for(true, true, true, true));
+        assert!(!rr_guide_exempt_for(true, true, false, true));
+        assert!(rr_guide_exempt_for(true, true, true, false));
+        assert!(rr_guide_exempt_for(false, true, false, false));
+        assert!(!rr_guide_exempt_for(false, true, true, false));
     }
 }
