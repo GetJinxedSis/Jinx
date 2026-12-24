@@ -8,6 +8,8 @@ import {
   Square,
   ExternalLink,
   Minus,
+  Maximize2,
+  Minimize2,
   X,
   Image as ImageIcon,
   ShieldCheck,
@@ -126,7 +128,8 @@ export default function App() {
   const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
-  const [setSec, setSetSec] = useState<"health" | "dlls" | "updates" | "paths">("health");
+  const [setSec, setSetSec] = useState<"health" | "dlls" | "updates">("health");
+  const [isMaximized, setIsMaximized] = useState(false);
   const [cfg, setCfg] = useState<JinxConfig | null>(null);
   const [draftSettings, setDraftSettings] = useState<RuntimeSettings>(DEFAULT_RUNTIME_SETTINGS);
   const [savedGs, setSavedGs] = useState<GameSettingsIni>(DEFAULT_GAME_SETTINGS);
@@ -421,6 +424,33 @@ export default function App() {
       if (unlistenIniChanged) unlistenIniChanged();
     };
   }, [notify, syncFromIni]);
+
+  // Track native window maximized state for titlebar toggle & flush border
+  useEffect(() => {
+    const currentWin = getCurrentWindow();
+    let disposed = false;
+    let unlistenResize: (() => void) | null = null;
+    const syncMax = () => {
+      currentWin
+        .isMaximized()
+        .then((val) => {
+          if (!disposed) setIsMaximized(val);
+        })
+        .catch(() => {});
+    };
+    syncMax();
+    currentWin
+      .onResized(syncMax)
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenResize = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      if (unlistenResize) unlistenResize();
+    };
+  }, []);
 
   // Dynamic app version + initial session status + Ctrl+K global shortcut
   useEffect(() => {
@@ -1410,7 +1440,7 @@ export default function App() {
   }, [session, sessionElapsedSec, ready, dirtyDiff.total, activeTitle, cfg, status, allPresets, activatePreset]);
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col border border-[#F5E8D0]/10">
+    <div className={`relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col ${isMaximized ? "border-0" : "border border-[#F5E8D0]/10"}`}>
       {/* Full-bleed Hero Artwork or Warm Noir Architectural Backdrop */}
       <div className="pointer-events-none fixed inset-0">
         {heroUrl ? (
@@ -1493,7 +1523,7 @@ export default function App() {
             type="button"
             onClick={() => setPaletteOpen(true)}
             title="Command Palette (Ctrl+K)"
-            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono text-[#A39A8E] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.08] border border-[#F5E8D0]/[0.08] cursor-pointer transition-colors"
+            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono text-[#A39A8E] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.08] border border-[#F5E8D0]/[0.08] cursor-pointer transition-colors"
           >
             <CommandIcon className="w-3 h-3 text-[#E4B86A]" />
             <span>Ctrl+K</span>
@@ -1511,19 +1541,28 @@ export default function App() {
             </button>
           )}
           {status && (
-            <div className="hidden md:flex items-center gap-2 text-[11px] text-[#A39A8E] px-3 py-1 rounded-full bg-[#F5E8D0]/[0.04] border border-[#F5E8D0]/[0.08]">
+            <div className="hidden xl:flex items-center gap-2 text-[11px] text-[#A39A8E] px-3 py-1 rounded-full bg-[#F5E8D0]/[0.04] border border-[#F5E8D0]/[0.08]">
               <Cpu className="w-3.5 h-3.5 text-[#E4B86A]" />
               <span className="truncate max-w-[210px]">{status.gpuName}</span>
             </div>
           )}
           <button
             onClick={() => win.minimize()}
+            title="Minimize"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/10 transition-colors cursor-pointer"
           >
             <Minus className="w-4 h-4" />
           </button>
           <button
+            onClick={() => win.toggleMaximize().catch(() => {})}
+            title={isMaximized ? "Restore" : "Maximize"}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/10 transition-colors cursor-pointer"
+          >
+            {isMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+          </button>
+          <button
             onClick={() => win.close()}
+            title="Close"
             className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-white hover:bg-rose-600/80 transition-colors cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -1539,9 +1578,10 @@ export default function App() {
           </div>
         ) : tab === "play" ? (
           /* ART-FORWARD CINEMATIC HERO HUB */
-          <div className="h-full flex flex-col justify-between px-9 py-7">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
+          <div className="h-full overflow-y-auto px-6 sm:px-8 py-5">
+            <div className="max-w-[1280px] mx-auto min-h-full flex flex-col justify-between gap-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span
                   className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium border backdrop-blur-md ${
                     ready
@@ -1558,7 +1598,10 @@ export default function App() {
                 </span>
                 {missingRequiredDlls.length > 0 && (
                   <button
-                    onClick={() => setTab("settings")}
+                    onClick={() => {
+                      setTab("settings");
+                      setSetSec("dlls");
+                    }}
                     className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium bg-amber-500/15 border border-amber-400/35 text-amber-200 hover:bg-amber-500/25 backdrop-blur-md transition-colors cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -1636,69 +1679,301 @@ export default function App() {
               </button>
             </div>
 
-            <div className="space-y-5">
-              <div className="flex items-end justify-between gap-8">
-                <div className="space-y-2 max-w-[640px]">
-                  <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
-                    {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
-                    {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
-                    {cfg.settings.upscaler.toUpperCase()} ·{" "}
-                    {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+            {!heroUrl ? (
+              <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_350px] gap-6 items-end my-auto py-2">
+                <div className="space-y-4 min-w-0">
+                  <div className="space-y-2 max-w-[680px]">
+                    <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
+                      {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
+                      {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
+                      {cfg.settings.upscaler.toUpperCase()} ·{" "}
+                      {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+                    </div>
+                    <h1 className="text-[40px] sm:text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
+                      {activeTitle}
+                    </h1>
+                    <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
                   </div>
-                  <h1 className="text-[44px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
-                    {activeTitle}
-                  </h1>
-                  <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
+
+                  <div className="flex flex-wrap items-center gap-4 pt-1">
+                    {session.running ? (
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          onClick={handleFocusGame}
+                          className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          FOCUS ({formatDuration(sessionElapsedSec)})
+                        </button>
+                        <button
+                          disabled={busy === "stop"}
+                          onClick={handleStopGame}
+                          className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                          {busy === "stop" ? "STOPPING..." : "STOP"}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        disabled={!ready || busy === "launch"}
+                        onClick={handleLaunch}
+                        className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Play className="w-4 h-4 fill-[#0B0A09]" />
+                        {busy === "launch"
+                          ? "LAUNCHING..."
+                          : dirtyDiff.total > 0
+                            ? `APPLY & LAUNCH (${dirtyDiff.total})`
+                            : "PLAY"}
+                      </button>
+                    )}
+                    <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfg.autoExitOnLaunch}
+                        onChange={(e) =>
+                          updateCfg((p) => ({ ...p, autoExitOnLaunch: e.target.checked }))
+                        }
+                        className="accent-[#E4B86A]"
+                      />
+                      Auto-exit on launch (0 MB in-game)
+                    </label>
+                  </div>
                 </div>
 
-                <div className="flex flex-col items-end gap-3 shrink-0">
-                  {session.running ? (
-                    <div className="flex items-center gap-2.5">
+                {/* Right Column: Compact Rig & Session Snapshot */}
+                <aside className="noir-panel rounded-2xl p-4 space-y-3 min-w-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#E4B86A]">
+                      Rig &amp; Session
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setTab("configure")}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#C8BFB3] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.09] border border-[#F5E8D0]/10 transition-colors cursor-pointer"
+                    >
+                      <SlidersHorizontal className="w-3 h-3 text-[#E4B86A]" />
+                      Configure
+                    </button>
+                  </div>
+
+                  {/* Hardware / Readiness */}
+                  <div className="rounded-xl bg-[#0C0B09]/70 border border-[#F5E8D0]/[0.08] p-3 space-y-1.5">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Cpu className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
+                      <span className="text-[12.5px] font-medium text-[#F5F1EB] truncate">
+                        {status?.gpuName || "Detecting GPU..."}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[#8E8579]">
+                      <span className="truncate">
+                        {status?.runtimeExeName || "Runtime not detected"}
+                      </span>
+                      {status?.runtimeSha256Short && (
+                        <span className="shrink-0 text-[#A39A8E]">
+                          #{status.runtimeSha256Short}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Active Save Mini-Block */}
+                  {activeSave?.hasSaves ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("library");
+                        setLibSec("saves");
+                      }}
+                      className="w-full text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-3 space-y-2 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#E7DFD3] min-w-0">
+                          <Save className="w-3 h-3 text-[#E4B86A] shrink-0" />
+                          <span className="truncate">{activeSave.bestMission}</span>
+                        </span>
+                        <span className="text-[11px] font-mono text-[#E4B86A] shrink-0">
+                          {activeSave.maxCompletionPct}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[#1C1814] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-gradient-to-r from-[#B9822E] to-[#F3D59B]"
+                          style={{
+                            width: `${Math.max(2, Math.min(100, activeSave.maxCompletionPct))}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8579]">
+                        <span>
+                          {activeSave.slotCount} slot{activeSave.slotCount === 1 ? "" : "s"}
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-[#A39A8E]">
+                          Saves <ArrowUpRight className="w-2.5 h-2.5" />
+                        </span>
+                      </div>
+                    </button>
+                  ) : recommendedExternalSave ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("library");
+                        setLibSec("saves");
+                      }}
+                      className="w-full text-left rounded-xl bg-[#241C12]/70 hover:bg-[#2E2316]/85 border border-[#E4B86A]/35 p-3 space-y-1 transition-colors cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#F3D59B] min-w-0">
+                          <Sparkles className="w-3 h-3 text-[#E4B86A] shrink-0" />
+                          <span className="truncate">External save found</span>
+                        </span>
+                        <span className="text-[10.5px] font-mono text-[#E4B86A] shrink-0">
+                          {recommendedExternalSave.maxCompletionPct}%
+                        </span>
+                      </div>
+                      <div className="text-[10.5px] text-[#C8BFB3] truncate">
+                        {recommendedExternalSave.bestSlot?.displayMission ??
+                          recommendedExternalSave.sourceLabel}
+                      </div>
+                    </button>
+                  ) : (
+                    <div className="rounded-xl bg-[#0C0B09]/70 border border-[#F5E8D0]/[0.08] p-3 flex items-center justify-between gap-2 text-[11px] text-[#8E8579]">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Save className="w-3 h-3 text-[#6E675D]" />
+                        No active saves yet
+                      </span>
                       <button
-                        onClick={handleFocusGame}
-                        className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
+                        type="button"
+                        onClick={() => {
+                          setTab("library");
+                          setLibSec("saves");
+                        }}
+                        className="text-[10.5px] font-mono text-[#A39A8E] hover:text-[#F3D59B] cursor-pointer"
                       >
-                        <ExternalLink className="w-4 h-4" />
-                        FOCUS ({formatDuration(sessionElapsedSec)})
-                      </button>
-                      <button
-                        disabled={busy === "stop"}
-                        onClick={handleStopGame}
-                        className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                      >
-                        <Square className="w-3.5 h-3.5 fill-current" />
-                        {busy === "stop" ? "STOPPING..." : "STOP"}
+                        Manage
                       </button>
                     </div>
-                  ) : (
-                    <button
-                      disabled={!ready || busy === "launch"}
-                      onClick={handleLaunch}
-                      className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
-                    >
-                      <Play className="w-4 h-4 fill-[#0B0A09]" />
-                      {busy === "launch"
-                        ? "LAUNCHING..."
-                        : dirtyDiff.total > 0
-                          ? `APPLY & LAUNCH (${dirtyDiff.total})`
-                          : "PLAY"}
-                    </button>
                   )}
-                  <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={cfg.autoExitOnLaunch}
-                      onChange={(e) =>
-                        updateCfg((p) => ({ ...p, autoExitOnLaunch: e.target.checked }))
-                      }
-                      className="accent-[#E4B86A]"
-                    />
-                    Auto-exit on launch (0 MB in-game)
-                  </label>
-                </div>
+
+                  {/* Last Telemetry / Mods Mini-Grid */}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setTab("telemetry")}
+                      className="text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-2.5 space-y-0.5 transition-colors cursor-pointer min-w-0"
+                    >
+                      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
+                        Last Telemetry
+                      </div>
+                      {telemetry?.fpsEstimate ? (
+                        <>
+                          <div className="text-[13px] font-mono font-semibold text-[#F5F1EB] truncate">
+                            {telemetry.fpsEstimate.toFixed(1)} FPS
+                          </div>
+                          <div className="text-[10px] font-mono text-[#E4B86A] truncate">
+                            {telemetry.gapMs != null ? `${telemetry.gapMs.toFixed(1)} ms gap` : "View chart"}
+                          </div>
+                        </>
+                      ) : (
+                        <>
+                          <div className="text-[12px] font-medium text-[#C8BFB3]">No run yet</div>
+                          <div className="text-[10px] font-mono text-[#8E8579]">Open logs</div>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab("library");
+                        setLibSec("mods");
+                      }}
+                      className="text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-2.5 space-y-0.5 transition-colors cursor-pointer min-w-0"
+                    >
+                      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
+                        Mods &amp; VISE
+                      </div>
+                      <div className="text-[12px] font-mono font-semibold text-[#F5F1EB] truncate">
+                        {mods.filter((m) => m.enabled).length} loaders
+                      </div>
+                      <div className="text-[10px] font-mono text-[#A39A8E] truncate">
+                        {viseItems.filter((v) => v.enabled).length} VISE enabled
+                      </div>
+                    </button>
+                  </div>
+                </aside>
               </div>
+            ) : (
+              <div className="flex-1 min-h-[120px]" />
+            )}
+
+            <div className="space-y-4">
+              {heroUrl && (
+                <div className="flex flex-wrap items-end justify-between gap-6">
+                  <div className="space-y-2 max-w-[640px] min-w-0">
+                    <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
+                      {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
+                      {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
+                      {cfg.settings.upscaler.toUpperCase()} ·{" "}
+                      {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
+                    </div>
+                    <h1 className="text-[40px] sm:text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
+                      {activeTitle}
+                    </h1>
+                    <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
+                  </div>
+
+                  <div className="flex flex-col items-end gap-3 shrink-0">
+                    {session.running ? (
+                      <div className="flex items-center gap-2.5">
+                        <button
+                          onClick={handleFocusGame}
+                          className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
+                        >
+                          <ExternalLink className="w-4 h-4" />
+                          FOCUS ({formatDuration(sessionElapsedSec)})
+                        </button>
+                        <button
+                          disabled={busy === "stop"}
+                          onClick={handleStopGame}
+                          className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                          {busy === "stop" ? "STOPPING..." : "STOP"}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        disabled={!ready || busy === "launch"}
+                        onClick={handleLaunch}
+                        className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
+                      >
+                        <Play className="w-4 h-4 fill-[#0B0A09]" />
+                        {busy === "launch"
+                          ? "LAUNCHING..."
+                          : dirtyDiff.total > 0
+                            ? `APPLY & LAUNCH (${dirtyDiff.total})`
+                            : "PLAY"}
+                      </button>
+                    )}
+                    <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={cfg.autoExitOnLaunch}
+                        onChange={(e) =>
+                          updateCfg((p) => ({ ...p, autoExitOnLaunch: e.target.checked }))
+                        }
+                        className="accent-[#E4B86A]"
+                      />
+                      Auto-exit on launch (0 MB in-game)
+                    </label>
+                  </div>
+                </div>
+              )}
 
               <VramFitBar
+                compact
                 estimate={vramFit}
                 onApplyTrim={handleApplyTrim}
                 canUndoTrim={trimUndoSettings !== null}
@@ -1736,7 +2011,7 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="flex items-stretch gap-2.5 overflow-x-auto pb-1">
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
                   {allPresets.map((prof) => {
                     const selected = cfg.activeProfile === prof.id;
                     const isDragTarget = dragOverId === prof.id && dragPresetId && dragPresetId !== prof.id;
@@ -1769,7 +2044,7 @@ export default function App() {
                         onClick={() => {
                           if (!isRenaming) activatePreset(prof.id);
                         }}
-                        className={`group relative min-w-[152px] max-w-[192px] flex-1 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl ${
+                        className={`group relative min-w-0 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl ${
                           isDragTarget
                             ? "ring-2 ring-[#E4B86A] scale-[1.02] bg-[#262018]"
                             : selected
@@ -1877,7 +2152,7 @@ export default function App() {
                   })}
 
                   {cfg.activeProfile === "custom" && (
-                    <div className="min-w-[148px] max-w-[185px] flex-1 rounded-xl p-3 bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]">
+                    <div className="min-w-0 rounded-xl p-3 bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]">
                       <div className="flex items-center justify-between gap-1">
                         <span className="text-[13px] font-semibold text-[#F3D59B] truncate">
                           Custom
@@ -1892,12 +2167,13 @@ export default function App() {
                 </div>
               </div>
             </div>
+            </div>
           </div>
         ) : tab === "configure" ? (
           /* COMPACT 2-COLUMN RUNTIME CONFIGURATOR WITH STICKY SIDEBAR & DIRTY BAR */
           <div className="h-full flex overflow-hidden">
             {/* Left Sidebar Navigation */}
-            <aside className="w-[230px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 flex flex-col justify-between p-3.5 overflow-y-auto">
+            <aside className="w-[200px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 flex flex-col justify-between p-3 overflow-y-auto">
               <div className="space-y-5">
                 {/* Active Preset Mini Card */}
                 <div className="rounded-xl p-3 bg-[#181511] border border-[#E4B86A]/25 space-y-2">
@@ -2024,7 +2300,8 @@ export default function App() {
 
             {/* Right Pane: Sticky Filter Bar + Scrollable Settings + Floating Dirty Bar */}
             <div className="relative flex-1 flex flex-col overflow-hidden">
-              <div className="px-6 py-3 border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/80 backdrop-blur-md flex items-center justify-between gap-3 shrink-0">
+              <div className="px-6 py-3 border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/80 backdrop-blur-md shrink-0">
+                <div className="max-w-[1280px] mx-auto w-full flex items-center justify-between gap-3">
                 <div className="relative flex-1 max-w-sm">
                   <Search className="w-3.5 h-3.5 text-[#8E8579] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -2067,10 +2344,11 @@ export default function App() {
                     <RefreshCw className="w-3 h-3 text-emerald-300" /> Sync F10
                   </button>
                 </div>
+                </div>
               </div>
 
               <div className="flex-1 overflow-y-auto px-6 py-5 pb-24">
-                <div className="max-w-[820px] mx-auto space-y-4">
+                <div className="@container max-w-[1280px] mx-auto w-full space-y-4">
                   <ConflictBanner conflicts={settingConflicts} section={cfgSec} />
                   {cfgSec === "visuals" && (
                     <ConsoleRtPanel
@@ -2163,7 +2441,7 @@ export default function App() {
               {/* Floating Staged Dirty Bar */}
               {dirtyDiff.total > 0 && (
                 <div className="absolute bottom-4 left-6 right-6 z-30">
-                  <div className="max-w-[820px] mx-auto rounded-xl px-4 py-3 bg-[#1B1611]/95 backdrop-blur-xl border border-[#E4B86A]/55 shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
+                  <div className="max-w-[1280px] mx-auto rounded-xl px-4 py-3 bg-[#1B1611]/95 backdrop-blur-xl border border-[#E4B86A]/55 shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-center gap-2.5 text-[12.5px]">
                       <span className="w-2 h-2 rounded-full bg-[#E4B86A] animate-pulse" />
                       <span className="font-medium text-[#F5F1EB]">
@@ -2334,7 +2612,7 @@ export default function App() {
             cfg={cfg}
             status={status}
             setSec={setSec}
-            setSetSec={setSetSec}
+            setSetSec={(v) => setSetSec(v === "paths" ? "health" : v)}
             components={components}
             setComponents={setComponents}
             missingRequiredDlls={missingRequiredDlls}

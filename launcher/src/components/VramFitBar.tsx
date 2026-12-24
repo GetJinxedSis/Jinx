@@ -6,9 +6,16 @@ interface Props {
   onApplyTrim: (action: TrimAction) => void;
   canUndoTrim?: boolean;
   onUndoTrim?: () => void;
+  compact?: boolean;
 }
 
-export function VramFitBar({ estimate, onApplyTrim, canUndoTrim, onUndoTrim }: Props) {
+export function VramFitBar({
+  estimate,
+  onApplyTrim,
+  canUndoTrim,
+  onUndoTrim,
+  compact = false,
+}: Props) {
   if (!estimate) return null;
 
   const totalCap = Math.max(estimate.budgetGb * 1.15, estimate.estimatedGb, 1);
@@ -38,16 +45,18 @@ export function VramFitBar({ estimate, onApplyTrim, canUndoTrim, onUndoTrim }: P
   };
 
   return (
-    <div className="noir-panel rounded-xl p-4 space-y-3">
+    <div className={`noir-panel rounded-xl ${compact ? "p-3 space-y-2" : "p-4 space-y-3"}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Cpu className="w-4 h-4 text-[#E4B86A]" />
-          <span className="text-[13px] font-semibold text-[#F5F1EB]">VRAM Budget Fit</span>
-          <span className="text-[11px] font-mono text-[#8E8579]">
+        <div className="flex items-center gap-2 min-w-0">
+          <Cpu className={`${compact ? "w-3.5 h-3.5" : "w-4 h-4"} text-[#E4B86A] shrink-0`} />
+          <span className={`${compact ? "text-[12.5px]" : "text-[13px]"} font-semibold text-[#F5F1EB] shrink-0`}>
+            VRAM Budget Fit
+          </span>
+          <span className={`${compact ? "text-[10.5px]" : "text-[11px]"} font-mono text-[#8E8579] truncate`}>
             {estimate.gpuVendor.toUpperCase()} {estimate.gpuArch !== "unknown" ? `· ${estimate.gpuArch.toUpperCase()}` : ""} · {estimate.totalVramGb.toFixed(1)} GB Card
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           {canUndoTrim && onUndoTrim && (
             <button
               type="button"
@@ -67,8 +76,10 @@ export function VramFitBar({ estimate, onApplyTrim, canUndoTrim, onUndoTrim }: P
       </div>
 
       {/* Stacked Segment Bar */}
-      <div className="space-y-1.5">
-        <div className="h-3 w-full rounded-full bg-[#0A0908] border border-[#F5E8D0]/10 overflow-hidden flex">
+      <div className={compact ? "space-y-1" : "space-y-1.5"}>
+        <div
+          className={`${compact ? "h-2" : "h-3"} w-full rounded-full bg-[#0A0908] border border-[#F5E8D0]/10 overflow-hidden flex`}
+        >
           {estimate.segments.map((seg) => {
             const pct = Math.max(1.5, Math.min(100, (seg.gb / totalCap) * 100));
             return (
@@ -81,18 +92,30 @@ export function VramFitBar({ estimate, onApplyTrim, canUndoTrim, onUndoTrim }: P
             );
           })}
         </div>
-        <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10.5px] font-mono text-[#A39A8E]">
+        <div
+          className={`flex flex-wrap font-mono text-[#A39A8E] ${
+            compact ? "gap-x-3 gap-y-0.5 text-[10px]" : "gap-x-4 gap-y-1 text-[10.5px]"
+          }`}
+        >
           {estimate.segments.map((seg) => (
-            <span key={seg.id} className="inline-flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full ${segColor(seg.kind)}`} />
-              {seg.label}: {seg.gb.toFixed(2)}G
+            <span
+              key={seg.id}
+              title={`${seg.label}: ${seg.gb.toFixed(2)}G`}
+              className={`inline-flex items-center ${compact ? "gap-1 max-w-[180px]" : "gap-1.5"}`}
+            >
+              <span
+                className={`${compact ? "w-1.5 h-1.5" : "w-2 h-2"} rounded-full shrink-0 ${segColor(seg.kind)}`}
+              />
+              <span className={compact ? "truncate" : undefined}>
+                {seg.label}: {seg.gb.toFixed(2)}G
+              </span>
             </span>
           ))}
         </div>
       </div>
 
       {estimate.reasons.map((r, i) => (
-        <p key={i} className="text-[11.5px] text-[#C8BFB3]">
+        <p key={i} className={`${compact ? "text-[11px]" : "text-[11.5px]"} text-[#C8BFB3]`}>
           {r}
         </p>
       ))}
