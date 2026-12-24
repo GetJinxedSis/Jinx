@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Activity, AlertTriangle, CheckCircle2, Cpu, RefreshCw, RotateCcw, Shield, ShieldCheck } from "lucide-react";
 import { JinxConfig, SystemHealth } from "../types";
 
-export type WddmVramPreset = "default" | "balanced" | "aggressive";
+export type WddmVramPreset = "default" | "balanced" | "aggressive" | "ultra";
 
 interface Props {
   cfg: JinxConfig;
@@ -26,6 +26,7 @@ export function SystemHealthCard({
   const [loading, setLoading] = useState(false);
   const [wddmBusy, setWddmBusy] = useState(false);
   const [wddmChangedInSession, setWddmChangedInSession] = useState(false);
+  const [showUltraModal, setShowUltraModal] = useState(false);
 
   const refresh = async () => {
     setLoading(true);
@@ -261,6 +262,20 @@ export function SystemHealthCard({
                     >
                       {health.wddmVramMode === "aggressive" ? "Aggressive 2/1 (Active)" : "Aggressive 2/1 (Admin)"}
                     </button>
+                    <button
+                      type="button"
+                      disabled={wddmBusy}
+                      onClick={() => setShowUltraModal(true)}
+                      title="Experimental 1% / 0% preset (max 64 / 0 MiB). Not recommended as default; opens confirmation warning."
+                      className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 flex items-center gap-1.5 ${
+                        health.wddmVramMode === "ultra"
+                          ? "bg-amber-500/20 border border-red-400/55 text-amber-200"
+                          : "bg-red-500/10 hover:bg-red-500/20 border border-dashed border-red-400/45 text-red-200"
+                      }`}
+                    >
+                      <AlertTriangle className="w-3 h-3 text-amber-300" />
+                      {health.wddmVramMode === "ultra" ? "Ultra 1/0 (Active · Exp.)" : "Ultra (Experimental)"}
+                    </button>
                     {health.wddmVramMode !== "default" && (
                       <button
                         type="button"
@@ -281,7 +296,7 @@ export function SystemHealthCard({
                     HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager
                   </span>{" "}
                   (reboot required). <span className="text-[#D7CFC4]">Balanced (4%/2%)</span> is recommended for most PCs;{" "}
-                  <span className="text-[#D7CFC4]">Aggressive (2%/1%)</span> leaves a smaller DWM cushion and is best for Optimus/dual-GPU laptops or minimal overlays.
+                  <span className="text-[#D7CFC4]">Aggressive (2%/1%)</span> leaves a smaller DWM cushion and is best for Optimus/dual-GPU laptops or minimal overlays. <span className="text-red-300/90">Ultra (1%/0%)</span> is experimental and not recommended as a default.
                 </p>
               </div>
             )}
@@ -360,6 +375,75 @@ export function SystemHealthCard({
           <div className="text-[12.5px] text-[#8E8579]">Checking hardware &amp; driver state...</div>
         )}
       </div>
+      {showUltraModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="ultra-wddm-title"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-red-400/35 bg-[#14110E] shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-[#F5E8D0]/10 bg-gradient-to-r from-[#2A1714] via-[#1C1411] to-[#14110E] flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+              <div>
+                <h3 id="ultra-wddm-title" className="text-[14px] font-semibold text-[#FBF7F0]">
+                  Ultra WDDM Preset (Experimental)
+                </h3>
+                <p className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-red-300">
+                  Not recommended as default · 1% / 0% (max 64 / 0 MiB)
+                </p>
+              </div>
+            </div>
+            <div className="p-5 space-y-3 text-[12px] text-[#D7CFC4] leading-relaxed">
+              <ul className="space-y-2 list-disc pl-4">
+                <li>
+                  {health.vramDedicatedMb > 0 ? (() => {
+                    const vram = health.vramDedicatedMb;
+                    const aggRes = Math.min(vram * 0.02, 128) + Math.min(vram * 0.01, 64);
+                    const ultraRes = Math.min(vram * 0.01, 64);
+                    const gainMb = Math.max(0, Math.round(aggRes - ultraRes));
+                    return (
+                      <>
+                        Reclaims only <span className="text-[#FBF7F0] font-semibold">~{gainMb} MiB more</span> than Aggressive (2%/1%) on your {vram.toLocaleString()} MiB GPU.
+                      </>
+                    );
+                  })() : (
+                    <>
+                      Reclaims only <span className="text-[#FBF7F0] font-semibold">~79 MiB more</span> than Aggressive (2%/1%) on a 4 GB card.
+                    </>
+                  )}
+                </li>
+                <li>
+                  Meant for tight <span className="text-[#FBF7F0]">4 GB / dual-GPU (Optimus) laptops</span> where the iGPU drives desktop DWM; it may destabilize compositing on single-GPU setups.
+                </li>
+                <li>
+                  Some Windows <span className="font-mono text-[#E4B86A]">dxgmms2.sys</span> builds ignore <span className="font-mono">0</span> values—verify the live budget after reboot and revert to Balanced, Aggressive, or Default if anything acts up.
+                </li>
+              </ul>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowUltraModal(false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={wddmBusy}
+                  onClick={async () => {
+                    setShowUltraModal(false);
+                    await applyWddmPreset("ultra");
+                  }}
+                  className="px-3.5 py-1.5 rounded-lg bg-red-500/80 hover:bg-red-500 text-white font-semibold text-[11.5px] cursor-pointer disabled:opacity-45"
+                >
+                  Apply Ultra (Admin)
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

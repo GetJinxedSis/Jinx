@@ -165,7 +165,7 @@ export interface SystemHealth {
   nvShaderHeapMb: number | null;
   nvShaderHeapTargetMb: number;
   nvShaderHeapStatus: string;
-  wddmVramMode: "default" | "balanced" | "aggressive" | "custom" | string;
+  wddmVramMode: "default" | "balanced" | "aggressive" | "ultra" | "custom" | string;
   wddmVramStatus: string;
   wddmVramRebootPending: boolean;
   wddmVramEligible: boolean;

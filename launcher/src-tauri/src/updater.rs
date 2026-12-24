@@ -166,7 +166,7 @@ pub fn is_newer(current: &str, latest: &str) -> bool {
     }
 }
 
-fn allowed_host(url: &Url) -> bool {
+pub(crate) fn allowed_host(url: &Url) -> bool {
     if url.scheme() != "https"
         || url.port().is_some()
         || !url.username().is_empty()
@@ -188,7 +188,7 @@ fn allowed_host(url: &Url) -> bool {
     )
 }
 
-fn http_client(timeout: Duration) -> Result<Client, String> {
+pub(crate) fn http_client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .https_only(true)
         .referer(false)
@@ -313,7 +313,7 @@ fn fetch_releases_dual() -> Result<(Source, Vec<ReleaseDto>), String> {
     }
 }
 
-fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
+pub(crate) fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     for line in contents.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -336,7 +336,7 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn sanitize_zip_rel(raw: &str) -> Option<PathBuf> {
+pub(crate) fn sanitize_zip_rel(raw: &str) -> Option<PathBuf> {
     let norm = raw.replace('\\', "/");
     let p = Path::new(&norm);
     let mut out = PathBuf::new();

@@ -574,6 +574,12 @@ fn classify_wddm_vram_state(
         && matches!(max_cap_mb, None | Some(64))
     {
         "aggressive"
+    } else if frag_pct == Some(1)
+        && cap_pct == Some(0)
+        && matches!(max_frag_mb, None | Some(64))
+        && matches!(max_cap_mb, None | Some(0))
+    {
+        "ultra"
     } else {
         "custom"
     };
@@ -582,6 +588,7 @@ fn classify_wddm_vram_state(
         "default" => "Windows Default (10% / 5%)".to_owned(),
         "balanced" => "Balanced (4% / 2%)".to_owned(),
         "aggressive" => "Aggressive (2% / 1%)".to_owned(),
+        "ultra" => "Ultra Experimental (1% / 0%)".to_owned(),
         _ => format!(
             "Custom ({}% / {}%)",
             frag_pct.unwrap_or(10),
@@ -1046,6 +1053,17 @@ pub async fn set_wddm_vram_budget(mode: String) -> Result<String, String> {
             "'WDDM VRAM budget set to Aggressive (2% / 1%, max 128 / 64 MiB) \u{2014} reboot Windows once to apply.'",
         ]
         .join("\n"),
+        "ultra" => [
+            "$ErrorActionPreference='Stop'",
+            "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager'",
+            "New-Item -Path $key -Force | Out-Null",
+            "Set-ItemProperty -Path $key -Name 'VideoMemoryFragmentationBuffer' -Type DWord -Value 1",
+            "Set-ItemProperty -Path $key -Name 'ProcessBudgetCapBuffer' -Type DWord -Value 0",
+            "Set-ItemProperty -Path $key -Name 'MaxVideoMemoryFragmentationBuffer' -Type DWord -Value 64",
+            "Set-ItemProperty -Path $key -Name 'MaxProcessBudgetCapBuffer' -Type DWord -Value 0",
+            "'WDDM VRAM budget set to Ultra Experimental (1% / 0%, max 64 / 0 MiB) \u{2014} reboot Windows once to apply and verify live budget.'",
+        ]
+        .join("\n"),
         "default" | "revert" => [
             "$ErrorActionPreference='Stop'",
             "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager'",
@@ -1055,7 +1073,7 @@ pub async fn set_wddm_vram_budget(mode: String) -> Result<String, String> {
         .join("\n"),
         other => {
             return Err(format!(
-                "Unsupported WDDM VRAM budget preset '{other}' (expected 'balanced', 'aggressive', or 'default')."
+                "Unsupported WDDM VRAM budget preset '{other}' (expected 'balanced', 'aggressive', 'ultra', or 'default')."
             ));
         }
     };

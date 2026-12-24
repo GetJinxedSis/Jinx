@@ -18,9 +18,11 @@ mod crash_bundle;
 mod diagnostics;
 mod features;
 mod live;
+mod mods;
 mod presets_io;
 mod runtimes;
 mod saves;
+mod telemetry;
 mod updater;
 mod vram_budget;
 
@@ -1731,6 +1733,9 @@ fn list_mods(cfg: JinxConfig) -> Vec<ModEntry> {
 
 #[tauri::command]
 fn toggle_mod(cfg: JinxConfig, name: String) -> Result<Vec<ModEntry>, String> {
+    if name.contains("..") || name.contains('\\') || name.contains('/') {
+        return Err("Invalid mod filename.".into());
+    }
     let dir = Path::new(&cfg.runtime_dir).join("bin").join("mods");
     let from = dir.join(&name);
     let to_name = if let Some(stripped) = name.strip_suffix(".disabled") {
@@ -1927,6 +1932,18 @@ fn main() {
             features::create_desktop_shortcut,
             features::list_vise_items,
             features::toggle_vise_item,
+            mods::inspect_vise,
+            mods::check_vise_update,
+            mods::update_vise,
+            mods::rollback_vise,
+            mods::pick_mod_zip,
+            mods::preview_mod_zip,
+            mods::install_mod_zip,
+            mods::list_installed_mods,
+            mods::toggle_installed_mod,
+            mods::uninstall_mod,
+            telemetry::get_telemetry_runs,
+            telemetry::get_telemetry_log_tail,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jinx Launcher");
