@@ -47,6 +47,8 @@ struct LauncherCache {
     cache_size_mb: f64,
     window_width: Option<u32>,
     window_height: Option<u32>,
+    window_x: Option<i32>,
+    window_y: Option<i32>,
     window_maximized: bool,
 }
 
@@ -95,6 +97,106 @@ fn save_disk_cache(cache: &LauncherCache) {
         let _ = fs::create_dir_all(&dir);
         let _ = fs::write(dir.join("jinx-cache.json"), json);
     }
+}
+
+static CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn update_disk_cache<F: FnOnce(&mut LauncherCache)>(f: F) {
+    let lock = CACHE_LOCK.get_or_init(|| Mutex::new(()));
+    let _guard = lock.lock().ok();
+    let mut cache = load_disk_cache();
+    f(&mut cache);
+    save_disk_cache(&cache);
+}
+
+#[derive(Debug, Default)]
+struct WindowGeomTracker {
+    normal_width: Option<u32>,
+    normal_height: Option<u32>,
+    normal_x: Option<i32>,
+    normal_y: Option<i32>,
+    maximized: bool,
+    dirty: bool,
+    last_flush: Option<std::time::Instant>,
+}
+
+static WIN_GEOM: OnceLock<Mutex<WindowGeomTracker>> = OnceLock::new();
+static WIN_RESTORING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn flush_window_geom_to_disk(force: bool) {
+    let tracker_lock = WIN_GEOM.get_or_init(|| Mutex::new(WindowGeomTracker::default()));
+    let snapshot = {
+        let Ok(mut t) = tracker_lock.lock() else {
+            return;
+        };
+        if !force {
+            if !t.dirty {
+                return;
+            }
+            if let Some(last) = t.last_flush {
+                if last.elapsed() < std::time::Duration::from_millis(600) {
+                    return;
+                }
+            }
+        }
+        t.dirty = false;
+        t.last_flush = Some(std::time::Instant::now());
+        (t.normal_width, t.normal_height, t.normal_x, t.normal_y, t.maximized)
+    };
+    let (w, h, x, y, maximized) = snapshot;
+    update_disk_cache(|c| {
+        c.window_width = w;
+        c.window_height = h;
+        c.window_x = x;
+        c.window_y = y;
+        c.window_maximized = maximized;
+    });
+}
+
+fn capture_window_geom(win: &tauri::WebviewWindow) {
+    if WIN_RESTORING.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let is_max = win.is_maximized().unwrap_or(false);
+    let mut valid_size: Option<(u32, u32)> = None;
+    let mut valid_pos: Option<(i32, i32)> = None;
+    if !is_max {
+        let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
+        if let Ok(sz) = win.inner_size() {
+            let w = (sz.width as f64 / sf).round() as u32;
+            let h = (sz.height as f64 / sf).round() as u32;
+            if (960..=7680).contains(&w) && (620..=4320).contains(&h) {
+                valid_size = Some((w, h));
+            }
+        }
+        if let Ok(pos) = win.outer_position() {
+            if pos.x > -16000 && pos.y > -16000 {
+                valid_pos = Some((pos.x, pos.y));
+            }
+        }
+    }
+    let tracker_lock = WIN_GEOM.get_or_init(|| Mutex::new(WindowGeomTracker::default()));
+    {
+        let Ok(mut t) = tracker_lock.lock() else {
+            return;
+        };
+        if !is_max {
+            if let Some((w, h)) = valid_size {
+                t.normal_width = Some(w);
+                t.normal_height = Some(h);
+            }
+            if let Some((x, y)) = valid_pos {
+                t.normal_x = Some(x);
+                t.normal_y = Some(y);
+            }
+        }
+        t.maximized = is_max;
+        t.dirty = true;
+    }
+    flush_window_geom_to_disk(false);
 }
 
 static HW_CACHE: OnceLock<(String, String)> = OnceLock::new();
@@ -934,20 +1036,16 @@ async fn get_status(cfg: JinxConfig) -> SystemStatus {
         let (cpu_name, gpu_name) = cached_hardware_names().clone();
 
         // Persist fast-startup cache beside jinx-launcher.exe (preserving window geometry)
-        let prev = load_disk_cache();
-        save_disk_cache(&LauncherCache {
-            cpu_name: cpu_name.clone(),
-            gpu_name: gpu_name.clone(),
-            runtime_exe_path: runtime_exe
+        update_disk_cache(|c| {
+            c.cpu_name = cpu_name.clone();
+            c.gpu_name = gpu_name.clone();
+            c.runtime_exe_path = runtime_exe
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            runtime_size_bytes,
-            runtime_sha256_short: runtime_sha256_short.clone(),
-            cache_size_mb,
-            window_width: prev.window_width,
-            window_height: prev.window_height,
-            window_maximized: prev.window_maximized,
+                .unwrap_or_default();
+            c.runtime_size_bytes = runtime_size_bytes;
+            c.runtime_sha256_short = runtime_sha256_short.clone();
+            c.cache_size_mb = cache_size_mb;
         });
 
         SystemStatus {
@@ -1482,6 +1580,7 @@ fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) ->
         let app_clone = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(450));
+            flush_window_geom_to_disk(true);
             app_clone.exit(0);
         });
     } else {
@@ -1853,12 +1952,112 @@ fn apply_win11_corners(hwnd: isize) {
 fn main() {
     updater::cleanup_old_launcher();
     tauri::Builder::default()
+        .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        capture_window_geom(&win);
+                    }
+                }
+                tauri::WindowEvent::CloseRequested { .. } => {
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        capture_window_geom(&win);
+                    }
+                    flush_window_geom_to_disk(true);
+                }
+                tauri::WindowEvent::Destroyed => {
+                    flush_window_geom_to_disk(true);
+                }
+                _ => {}
+            }
+        })
         .setup(|app| {
-            #[cfg(windows)]
             if let Some(win) = app.get_webview_window("main") {
+                WIN_RESTORING.store(true, std::sync::atomic::Ordering::SeqCst);
+                let cache = load_disk_cache();
+                {
+                    let tracker_lock =
+                        WIN_GEOM.get_or_init(|| Mutex::new(WindowGeomTracker::default()));
+                    if let Ok(mut t) = tracker_lock.lock() {
+                        t.normal_width = cache.window_width;
+                        t.normal_height = cache.window_height;
+                        t.normal_x = cache.window_x;
+                        t.normal_y = cache.window_y;
+                        t.maximized = cache.window_maximized;
+                        t.dirty = false;
+                    }
+                }
+
+                let mut w = cache.window_width.unwrap_or(1200).clamp(960, 3840);
+                let mut h = cache.window_height.unwrap_or(740).clamp(620, 2160);
+                let monitors = win.available_monitors().unwrap_or_default();
+                let target_monitor = if let (Some(x), Some(y)) = (cache.window_x, cache.window_y) {
+                    monitors
+                        .iter()
+                        .find(|m| {
+                            let mp = m.position();
+                            let ms = m.size();
+                            mp.x <= x
+                                && x < mp.x.saturating_add(ms.width as i32)
+                                && mp.y <= y
+                                && y < mp.y.saturating_add(ms.height as i32)
+                        })
+                        .cloned()
+                } else {
+                    None
+                }
+                .or_else(|| win.current_monitor().ok().flatten())
+                .or_else(|| win.primary_monitor().ok().flatten());
+
+                if let Some(m) = target_monitor {
+                    let sf = m.scale_factor().max(0.5);
+                    let mw = (m.size().width as f64 / sf).round() as u32;
+                    let mh = (m.size().height as f64 / sf).round() as u32;
+                    w = w.min(mw.max(960));
+                    h = h.min(mh.max(620));
+                }
+
+                let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                    w as f64, h as f64,
+                )));
+
+                if let (Some(x), Some(y)) = (cache.window_x, cache.window_y) {
+                    let px = x.saturating_add(120);
+                    let py = y.saturating_add(24);
+                    let on_screen = monitors.iter().any(|m| {
+                        let mp = m.position();
+                        let ms = m.size();
+                        mp.x <= px
+                            && px < mp.x.saturating_add(ms.width as i32)
+                            && mp.y <= py
+                            && py < mp.y.saturating_add(ms.height as i32)
+                    });
+                    if on_screen {
+                        let _ = win.set_position(tauri::Position::Physical(
+                            tauri::PhysicalPosition::new(x, y),
+                        ));
+                    } else {
+                        let _ = win.center();
+                    }
+                } else {
+                    let _ = win.center();
+                }
+
+                #[cfg(windows)]
                 if let Ok(hwnd) = win.hwnd() {
                     apply_win11_corners(hwnd.0 as isize);
                 }
+
+                if cache.window_maximized {
+                    let _ = win.maximize();
+                }
+
+                let _ = win.show();
+                let _ = win.set_focus();
+                WIN_RESTORING.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             Ok(())
         })

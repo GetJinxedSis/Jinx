@@ -9,3 +9,4 @@
 *.log
 *token*.txt
 .env
+/.tasks

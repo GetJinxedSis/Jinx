@@ -1,5 +1,7 @@
-import { ReactNode, useState } from "react";
+import { ReactNode, createContext, useContext, useState } from "react";
 import { ChevronDown, ChevronRight, RotateCcw } from "lucide-react";
+
+const SectionLayoutContext = createContext<"stack" | "grid">("stack");
 
 export interface ChoiceOption {
   value: string;
@@ -24,6 +26,7 @@ export function SectionCard({
   description,
   badge,
   scope,
+  layout = "stack",
   collapsible,
   defaultCollapsed = false,
   dimmed,
@@ -33,6 +36,7 @@ export function SectionCard({
   description?: string;
   badge?: string;
   scope?: "preset" | "rig";
+  layout?: "stack" | "grid";
   collapsible?: boolean;
   defaultCollapsed?: boolean;
   dimmed?: boolean;
@@ -49,8 +53,8 @@ export function SectionCard({
   return (
     <section
       className={`noir-panel rounded-xl overflow-hidden transition-opacity ${
-        dimmed ? "opacity-65 hover:opacity-100" : ""
-      }`}
+        layout === "grid" ? "@container " : ""
+      }${dimmed ? "opacity-65 hover:opacity-100" : ""}`}
     >
       <div
         onClick={collapsible ? () => setCollapsed((v) => !v) : undefined}
@@ -92,7 +96,17 @@ export function SectionCard({
           </span>
         )}
       </div>
-      {!collapsed && <div className="divide-y divide-[#F5E8D0]/[0.05]">{children}</div>}
+      {!collapsed && (
+        <SectionLayoutContext.Provider value={layout}>
+          {layout === "grid" ? (
+            <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-px bg-[#F5E8D0]/[0.06]">
+              {children}
+            </div>
+          ) : (
+            <div className="divide-y divide-[#F5E8D0]/[0.05]">{children}</div>
+          )}
+        </SectionLayoutContext.Provider>
+      )}
     </section>
   );
 }
@@ -107,6 +121,7 @@ export function SettingRow({
   defaultLabel,
   dimmed,
   stacked,
+  fullWidth,
   children,
 }: {
   label: string;
@@ -118,20 +133,33 @@ export function SettingRow({
   defaultLabel?: string;
   dimmed?: boolean;
   stacked?: boolean;
+  fullWidth?: boolean;
   children: ReactNode;
 }) {
+  const layout = useContext(SectionLayoutContext);
+  const isGridSection = layout === "grid";
+  const inGrid = isGridSection && !fullWidth;
+
+  const surfaceClass = isGridSection
+    ? isModified
+      ? "border-l-[#E4B86A] bg-[#1B1711] hover:bg-[#211C15]"
+      : "border-l-transparent bg-[#141210] hover:bg-[#191613]"
+    : isModified
+      ? "border-l-[#E4B86A] bg-[#E4B86A]/[0.045]"
+      : "border-l-transparent hover:bg-[#F5E8D0]/[0.02]";
+
   return (
     <div
       title={tooltip}
-      className={`px-5 py-2.5 transition-colors border-l-2 ${
+      className={`${inGrid ? "px-4 py-2.5" : "px-5 py-2.5"} transition-colors border-l-2 ${
+        isGridSection && fullWidth ? "@3xl:col-span-full " : ""
+      }${
         stacked
           ? "flex flex-col gap-2"
-          : "flex items-center justify-between gap-5"
-      } ${
-        isModified
-          ? "border-l-[#E4B86A] bg-[#E4B86A]/[0.045]"
-          : "border-l-transparent hover:bg-[#F5E8D0]/[0.02]"
-      } ${dimmed ? "opacity-50 hover:opacity-95" : ""}`}
+          : inGrid
+            ? "flex items-center justify-between gap-3"
+            : "flex items-center justify-between gap-5"
+      } ${surfaceClass} ${dimmed ? "opacity-50 hover:opacity-95" : ""}`}
     >
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5 flex-wrap">
@@ -194,11 +222,15 @@ export function ChoicePills({
   disabled?: boolean;
   forceSelect?: boolean;
 }) {
+  const layout = useContext(SectionLayoutContext);
+  const isGrid = layout === "grid";
   const cur = value.toLowerCase();
   const def = defaultValue?.toLowerCase();
   const selectedOpt = options.find((o) => o.value.toLowerCase() === cur);
   const totalChars = options.reduce((acc, o) => acc + o.label.length, 0);
-  const useSegmented = !forceSelect && options.length <= 4 && totalChars <= 36;
+  const useSegmented = isGrid
+    ? !forceSelect && options.length <= 3 && totalChars <= 24
+    : !forceSelect && options.length <= 4 && totalChars <= 36;
 
   if (useSegmented) {
     return (
@@ -237,7 +269,9 @@ export function ChoicePills({
         value={selectedOpt ? selectedOpt.value : value}
         disabled={disabled}
         onChange={(e) => onChange(e.target.value)}
-        className="appearance-none min-w-[185px] max-w-[240px] pl-3 pr-8 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 hover:border-[#E4B86A]/45 focus:border-[#E4B86A] focus:outline-none text-[12px] font-medium text-[#F5F1EB] cursor-pointer disabled:opacity-40 transition-colors"
+        className={`appearance-none ${
+          isGrid ? "min-w-[144px] max-w-[188px]" : "min-w-[185px] max-w-[240px]"
+        } pl-3 pr-8 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 hover:border-[#E4B86A]/45 focus:border-[#E4B86A] focus:outline-none text-[12px] font-medium text-[#F5F1EB] cursor-pointer disabled:opacity-40 transition-colors`}
       >
         {!selectedOpt && value && (
           <option value={value} className="bg-[#14120F] text-[#F5F1EB]">
@@ -272,6 +306,7 @@ export function ToggleSettingRow({
   defaultValue,
   onChange,
   dimmed,
+  fullWidth,
 }: {
   label: string;
   description: string;
@@ -281,6 +316,7 @@ export function ToggleSettingRow({
   defaultValue: boolean;
   onChange: (v: boolean) => void;
   dimmed?: boolean;
+  fullWidth?: boolean;
 }) {
   const isModified = checked !== defaultValue;
   return (
@@ -293,6 +329,7 @@ export function ToggleSettingRow({
       defaultLabel={defaultValue ? "On" : "Off"}
       onReset={() => onChange(defaultValue)}
       dimmed={dimmed}
+      fullWidth={fullWidth}
     >
       <div className="inline-flex items-center rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
         <button
@@ -333,6 +370,7 @@ export function SliderSettingRow({
   formatValue,
   onChange,
   dimmed,
+  fullWidth = true,
 }: {
   label: string;
   description: string;
@@ -344,6 +382,7 @@ export function SliderSettingRow({
   formatValue: (v: number) => string;
   onChange: (v: number) => void;
   dimmed?: boolean;
+  fullWidth?: boolean;
 }) {
   const isModified = Math.abs(value - defaultValue) > step * 0.25;
   return (
@@ -354,6 +393,7 @@ export function SliderSettingRow({
       defaultLabel={formatValue(defaultValue)}
       onReset={() => onChange(defaultValue)}
       dimmed={dimmed}
+      fullWidth={fullWidth}
     >
       <div className="flex items-center gap-3 w-[235px]">
         <input
