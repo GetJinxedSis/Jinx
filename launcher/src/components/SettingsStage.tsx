@@ -147,6 +147,16 @@ export function SettingsStage({
                   notify(String(e), "err");
                 }
               }}
+              onSetWddmVramBudget={async (mode) => {
+                try {
+                  const res = await invoke<string>("set_wddm_vram_budget", { mode });
+                  notify(res);
+                  return true;
+                } catch (e) {
+                  notify(String(e), "err");
+                  return false;
+                }
+              }}
             />
           ) : setSec === "dlls" ? (
             <div className="noir-panel rounded-xl overflow-hidden">

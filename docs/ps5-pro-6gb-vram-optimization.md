@@ -217,3 +217,37 @@ Current milestone is wrapped up, committed, and pushed (`dxgi_local` med `4,749 
 3. **`rt_sparse` Burst (`203 MB` during Run 5 single 4 s `5,180 MB` spike):** Inspect whether transient TLAS/BLAS spikes or `CardRtStructTiles` churn can be smoothed.
 4. **Track 2 CPU / `p95` Polish (`docs/frametime-and-cpu-optimization-findings.md`):** Target `ExecuteCommandLists` CPU stalls on `7.5k–12k` draw scenes, `rt.rs` IB decode caching (`41k–106k` decoded IBs), and in-world Bink video wait/upload contention (`bink_wait_us` / `bink_upload_us`).
 5. **Consider default-enabling `LARP_UI_HALF=1` on `< 7 GiB` + `<= 1080p` output** once broader UI/menu edge cases are confirmed clean across presets.
+
+---
+
+## 10. WDDM VRAM Reservation (`dxgmms2.sys`), Budget-Scaled 6 GB Pager & Runs 6–9 (`Cache: NONE`)
+
+### 10.1 Binary-Verified `dxgmms2.sys` Budget Formula (Windows `26H2`, Build `26300.9974`)
+
+Disassembly of `C:\Windows\System32\drivers\dxgmms2.sys` (`RVA 0x10f2d0..0x10f984`, `0x1152c0..0x115388`) verified four `REG_DWORD` overrides under `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager` (read once at driver boot):
+
+- `VideoMemoryFragmentationBuffer` (default `10%`, clamped `0..=50`) & `MaxVideoMemoryFragmentationBuffer` (default `512 MiB`, floor `32 MiB`)
+- `ProcessBudgetCapBuffer` (default `5%`, clamped `0..=50`) & `MaxProcessBudgetCapBuffer` (default `256 MiB`, floor `32 MiB`)
+- Exact formula: `LocalBudget = VRAM - min(floor(VRAM * frag% / 100), MaxFrag) - min(floor(VRAM * cap% / 100), MaxCap)`
+- Explains the stock 6 GB RTX 4050 (`5,920 - 512 - 256 = 5,152 MiB`) and 4 GB RTX 3050 (`3,962 - 396 - 198 = 3,368 MiB`) DXGI local budgets. Lowering both percentage and `Max*` DWORDs ensures 12–16 GB+ cards also reclaim budget.
+
+### 10.2 Code Changes Deployed & Verified
+
+| Change | Files | Details |
+| --- | --- | --- |
+| **Budget-scaled 6 GB pager auto floor** | `crates/larp-gpu/src/pager.rs` (`tiny_6g_auto_floor`) | Keeps stock `<= 5,152 MiB` 6 GB cards at `2,720 MiB` (`AUTO_FLOOR_TINY_6G`); passes `40%` of extra DXGI budget above `5,152 MiB` into the unified floor, capped at `AUTO_FLOOR` (`2,880 MiB`). Unit-tested across `5,152 / 5,352 / 5,564 / 5,741 MiB`; deployed runtime SHA-256 `E6663A7B70074ADC`. |
+| **Live DXGI local budget in Launcher estimator** | `launcher/src-tauri/src/{live.rs, vram_budget.rs}` | Queries `IDXGIAdapter3::QueryVideoMemoryInfo` (`MemorySegmentGroup = 0`) for live `local_budget_mb` and uses it in `compute_vram_estimate()` (preserving explicit `--card-budget` caps and ratio fallback). |
+| **Opt-in WDDM VRAM Reservation controls** | `launcher/src-tauri/src/{features.rs, main.rs}`, `launcher/src/{types.ts, components/SettingsStage.tsx, components/SystemHealthCard.tsx}` | Adds Pre-Flight System Health controls for **Balanced (`4% / 2%`, max `256 / 128 MiB`)**, **Aggressive (`2% / 1%`, max `128 / 64 MiB`)**, and **Revert Default** (deletes all 4 DWORDs) via UAC elevation, with live budget readout, `< 2 GiB` iGPU guard, and automatic `Reboot required` detection. |
+
+### 10.3 Runs 6–9 Hardware Telemetry (RTX 4050 Laptop 6 GB, PS5 Pro Preset, `LARP_VRAM_AUDIT` Unset)
+
+| Run | WDDM Preset / DXGI Budget | Pager Floor | FG / Notes | Active Windows (`>=2.5k` / `>=7.5k`) | `dxgi_local` Census (`min / med / max`) | `OVER_BUDGET` (Census / 5s) | `dxgi_shared` | `compaction refused` | `>=200 ms` Spikes (Post-Warmup) |
+| --- | --- | ---: | --- | ---: | --- | ---: | --- | ---: | --- |
+| **Run 6** (`07:10Z`, 12m; 2.5m active) | Balanced `4/2` (`5,564 MB`) | `2,720 MiB` | Skodar 2x (`8E64E99B`) | `29` / `2` | `4,991 / 5,060 / 5,207 MB` | **`0/45` / `0/29` (`0%`)** | `628–635 MB` | `5` | 1 (`500 ms` Streamline fence burst at load) |
+| **Run 7** (`07:35Z`, 9m continuous) | Balanced `4/2` (`5,564 MB`) | `2,720 MiB` | XeSS 2x (`8E64E99B`), `Ohman.exe` ON | `69` / `7` | `4,528 / 4,824 / 5,170 MB` | **`0/27` / `0/89` (`0%`)** | `592–634 MB` | `17` | `11` (periodic `[45–46 s]`, Ohman BIOS mailbox) |
+| **Run 8** (`08:12Z`, 20m stress) | Balanced `4/2` (`5,564 MB`) | **`2,880 MiB`** | XeSS 2x (`E6663A7B`), `Ohman.exe` **OFF** | `195` / `47` (to `11,331` draws) | `4,867 / 5,178 / 5,427 MB` (5s max `5,455`) | **`0/73` / `0/217` (`0%`)** | `627–633 MB` | **`6`** | **`1` in 20 min** (`0` periodic; `98–99%` busy `<6k`) |
+| **Run 9** (`08:35Z`, 12m post-reboot) | **Aggressive `2/1` (`5,742 MB`)** | **`2,880 MiB`** | XeSS 2x (`E6663A7B`), `Ohman.exe` ON | `115` / `44` (to `10,139` draws) | `4,765 / 5,085 / 5,261 MB` (5s max `5,338`) | **`0/41` / `0/124` (`0%`)** (`0/41` over `5,384` target) | **`595–616 MB`** | `23` | `14` (periodic `[45–46 s]`, Ohman autostarted) |
+
+- **Zero errors, zero WDDM spills, zero `tex_not_made`/`tex_lacking`, and `0% OVER_BUDGET` across all four runs (`~53` minutes total).**
+- **Host stutter root cause confirmed:** Exiting `Ohman.exe` (`HeartbeatSec=45`, HP Victus `8DCD` BIOS WMI mailbox fan route) before Run 8 eliminated all periodic `350–450 ms` 45-second spikes across 20 full minutes and restored `98–99%` GPU utilization; rebooting into autostarted `Ohman.exe` in Run 9 immediately brought back `14` clockwork `45–46 s` spikes.
+

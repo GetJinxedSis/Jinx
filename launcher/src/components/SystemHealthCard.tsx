@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Activity, AlertTriangle, CheckCircle2, RefreshCw, Shield, ShieldCheck } from "lucide-react";
+import { Activity, AlertTriangle, CheckCircle2, Cpu, RefreshCw, RotateCcw, Shield, ShieldCheck } from "lucide-react";
 import { JinxConfig, SystemHealth } from "../types";
+
+export type WddmVramPreset = "default" | "balanced" | "aggressive";
 
 interface Props {
   cfg: JinxConfig;
@@ -9,6 +11,7 @@ interface Props {
   onAddDefenderExclusion?: () => void;
   onFixPagefile?: () => Promise<void> | void;
   onGrantLargePages?: () => Promise<void> | void;
+  onSetWddmVramBudget?: (mode: WddmVramPreset) => Promise<boolean> | void;
 }
 
 export function SystemHealthCard({
@@ -17,9 +20,12 @@ export function SystemHealthCard({
   onAddDefenderExclusion,
   onFixPagefile,
   onGrantLargePages,
+  onSetWddmVramBudget,
 }: Props) {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [loading, setLoading] = useState(false);
+  const [wddmBusy, setWddmBusy] = useState(false);
+  const [wddmChangedInSession, setWddmChangedInSession] = useState(false);
 
   const refresh = async () => {
     setLoading(true);
@@ -35,11 +41,26 @@ export function SystemHealthCard({
     refresh();
   }, [cfg.runtimeDir]);
 
+  const applyWddmPreset = async (mode: WddmVramPreset) => {
+    if (!onSetWddmVramBudget || wddmBusy) return;
+    setWddmBusy(true);
+    try {
+      const ok = await onSetWddmVramBudget(mode);
+      if (ok !== false) {
+        setWddmChangedInSession(true);
+      }
+      await refresh();
+    } finally {
+      setWddmBusy(false);
+    }
+  };
+
   const heapTarget = health?.nvShaderHeapTargetMb || 1024;
   const heapNeedsFix =
     health?.nvShaderHeapMb !== null &&
     health?.nvShaderHeapMb !== undefined &&
     health.nvShaderHeapMb < heapTarget;
+  const wddmRebootPending = Boolean(health?.wddmVramRebootPending || wddmChangedInSession);
 
   return (
     <div className="noir-panel rounded-xl overflow-hidden">
@@ -72,8 +93,19 @@ export function SystemHealthCard({
                 <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">
                   {health.vramGb > 0 ? `${health.vramGb.toFixed(1)} GB` : "Auto"}
                 </div>
-                <div className="text-[10px] font-mono text-[#8E8579] truncate">
-                  {health.driverVersion !== "Unknown" ? `Drv ${health.driverVersion}` : health.gpuVendor}
+                <div
+                  className="text-[10px] font-mono text-[#8E8579] truncate"
+                  title={
+                    health.vramBudgetMb
+                      ? `Live DXGI local budget: ${health.vramBudgetMb} MiB (${health.driverVersion !== "Unknown" ? `Drv ${health.driverVersion}` : health.gpuVendor})`
+                      : undefined
+                  }
+                >
+                  {health.vramBudgetMb
+                    ? `Budget ${(health.vramBudgetMb / 1024).toFixed(2)} GB`
+                    : health.driverVersion !== "Unknown"
+                      ? `Drv ${health.driverVersion}`
+                      : health.gpuVendor}
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
@@ -174,6 +206,85 @@ export function SystemHealthCard({
                 </button>
               </div>
             </div>
+
+            {onSetWddmVramBudget && health.wddmVramEligible && (
+              <div className="p-3.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Cpu className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
+                      <span className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                        Windows WDDM VRAM Reservation (dxgmms2)
+                      </span>
+                      {wddmRebootPending && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-amber-500/15 text-amber-300 border border-amber-400/35">
+                          Reboot required
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className={`text-[13px] font-mono mt-0.5 ${
+                        wddmRebootPending
+                          ? "text-amber-300"
+                          : health.wddmVramMode === "default"
+                            ? "text-[#D7CFC4]"
+                            : "text-emerald-400"
+                      }`}
+                    >
+                      {health.wddmVramStatus}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={wddmBusy}
+                      onClick={() => applyWddmPreset("balanced")}
+                      title="Sets 4% fragmentation / 2% cap (max 256 / 128 MiB). Safe default for single-GPU desktops and laptops (+350-415 MiB typical)."
+                      className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 ${
+                        health.wddmVramMode === "balanced"
+                          ? "bg-emerald-500/20 border border-emerald-400/45 text-emerald-200"
+                          : "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                      }`}
+                    >
+                      {health.wddmVramMode === "balanced" ? "Balanced 4/2 (Active)" : "Balanced 4/2 (Admin)"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={wddmBusy}
+                      onClick={() => applyWddmPreset("aggressive")}
+                      title="Sets 2% fragmentation / 1% cap (max 128 / 64 MiB). Best for dual-GPU/Optimus laptops or minimal overlays; single-GPU desktops with heavy browser/Discord overlays should prefer Balanced."
+                      className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 ${
+                        health.wddmVramMode === "aggressive"
+                          ? "bg-emerald-500/20 border border-emerald-400/45 text-emerald-200"
+                          : "bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/40 text-[#F3D59B]"
+                      }`}
+                    >
+                      {health.wddmVramMode === "aggressive" ? "Aggressive 2/1 (Active)" : "Aggressive 2/1 (Admin)"}
+                    </button>
+                    {health.wddmVramMode !== "default" && (
+                      <button
+                        type="button"
+                        disabled={wddmBusy}
+                        onClick={() => applyWddmPreset("default")}
+                        title="Deletes the four MemoryManager DWORDs to restore stock Windows 10% / 5% reservation."
+                        className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                      >
+                        <RotateCcw className="w-3 h-3 text-[#E4B86A]" />
+                        Revert Default
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <p className="text-[11px] text-[#9E9589] leading-relaxed">
+                  Reclaims OS-reserved VRAM under{" "}
+                  <span className="font-mono text-[#C8BFB3]">
+                    HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager
+                  </span>{" "}
+                  (reboot required). <span className="text-[#D7CFC4]">Balanced (4%/2%)</span> is recommended for most PCs;{" "}
+                  <span className="text-[#D7CFC4]">Aggressive (2%/1%)</span> leaves a smaller DWM cushion and is best for Optimus/dual-GPU laptops or minimal overlays.
+                </p>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {onFixPagefile && (

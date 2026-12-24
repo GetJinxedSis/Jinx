@@ -247,9 +247,21 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 const AUTO_FLOOR: u64 = 2880 << 20;
 /// 6 GB (`5..7 GiB`) unified auto stream floor when `LARP_PAGER_CPU_OFF_BUDGET=0`:
-/// 2,720 MiB avoids the 1M/min refusal knee seen at 2,624 MiB unified when
-/// `Kind::Cpu` climbs to ~900 MiB.
+/// - At or below the stock 6 GB DXGI budget (`5,152 MiB`), holds `2,720 MiB`
+///   (avoids the 1M/min refusal knee seen at `2,624 MiB` when `Kind::Cpu` climbs
+///   to `~900 MiB`, while keeping stock 6 GB runs under `5,152 MiB`).
+/// - When the host exposes extra DXGI budget above `5,152 MiB` (e.g. reduced
+///   WDDM reservation), passes 40% of that surplus into the stream floor, capped
+///   at `AUTO_FLOOR` (`2,880 MiB`) so 6 GB never exceeds 8 GB and most of the
+///   gain stays as VRAM headroom.
 const AUTO_FLOOR_TINY_6G: u64 = 2720 << 20;
+const AUTO_FLOOR_TINY_6G_REF: u64 = 5152 << 20;
+
+#[inline]
+fn tiny_6g_auto_floor(process_budget: u64) -> u64 {
+    let surplus = process_budget.saturating_sub(AUTO_FLOOR_TINY_6G_REF);
+    AUTO_FLOOR_TINY_6G.saturating_add(surplus * 2 / 5).min(AUTO_FLOOR)
+}
 /// `< 7 GiB` GPU-only stream pool bounds when `CPU_OFF_BUDGET` decouples
 /// `Kind::Cpu` virtual chunks (pure PC system RAM) from `g_mem_stream_pool_used`:
 /// - `< 5 GiB` (4 GB): `process_budget * 7 / 16` clamped `1,280..1,536 MiB` (`1,473 MiB` @ 3,367 MB)
@@ -328,7 +340,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
         return 0;
     }
     let cap_floor = if crate::heaps::tiny_card(physical) && !crate::heaps::ultra_tight_card(physical) {
-        AUTO_FLOOR_TINY_6G
+        tiny_6g_auto_floor(process_budget)
     } else {
         AUTO_FLOOR
     };
@@ -2318,8 +2330,13 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 0);
         assert_eq!(auto_stream_budget(0, 9 << 30, 9 << 30), 3 << 30);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-        // Unified fallback: 6 GB uses 2,720 MiB floor; 4 GB keeps 60% (~2,020 MiB).
+        // Unified fallback: 6 GB uses 2,720 MiB at stock 5,152 MiB budget, scales
+        // smoothly (+40% of extra DXGI budget, capped at AUTO_FLOOR = 2,880 MiB)
+        // when the host exposes more local budget; 4 GB keeps 60% (~2,020+ MiB).
         assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G);
+        assert_eq!(auto_stream_budget(0, 5352 * MIB, 5920 * MIB), 2800 * MIB);
+        assert_eq!(auto_stream_budget(0, 5564 * MIB, 5920 * MIB), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5741 * MIB, 5920 * MIB), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, 3367 * MIB, 4 << 30), ((3367 * MIB) * 3 / 5) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 7100 * MIB, 8 << 30), AUTO_FLOOR);
 

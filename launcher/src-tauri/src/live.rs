@@ -23,6 +23,7 @@ pub struct DxgiGpuInfo {
     pub vendor_id: u32,
     pub vendor_name: String,
     pub dedicated_vram_mb: u64,
+    pub local_budget_mb: Option<u64>,
 }
 
 static DXGI_GPU_CACHE: OnceLock<Option<DxgiGpuInfo>> = OnceLock::new();
@@ -91,7 +92,7 @@ unsafe fn enumerate_best_dxgi_adapter() -> Option<DxgiGpuInfo> {
 
     #[repr(C)]
     struct Adapter1Vtbl {
-        _qi: *const c_void,
+        qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32,
         _add_ref: *const c_void,
         release: unsafe extern "system" fn(*mut c_void) -> u32,
         _set_priv: *const c_void,
@@ -104,6 +105,34 @@ unsafe fn enumerate_best_dxgi_adapter() -> Option<DxgiGpuInfo> {
         get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32,
     }
 
+    #[repr(C)]
+    struct DxgiQueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    #[repr(C)]
+    struct Adapter3Vtbl {
+        _qi: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        _set_priv: *const c_void,
+        _set_priv_iface: *const c_void,
+        _get_priv: *const c_void,
+        _get_parent: *const c_void,
+        _enum_outputs: *const c_void,
+        _get_desc: *const c_void,
+        _check_iface: *const c_void,
+        _get_desc1: *const c_void,
+        _get_desc2: *const c_void,
+        _reg_hcpt: *const c_void,
+        _unreg_hcpt: *const c_void,
+        query_video_memory_info:
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32,
+    }
+
     type CreateFactory1Fn = unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32;
 
     // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
@@ -112,6 +141,14 @@ unsafe fn enumerate_best_dxgi_adapter() -> Option<DxgiGpuInfo> {
         data2: 0xf26f,
         data3: 0x4dba,
         data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    // IID_IDXGIAdapter3 = {645967A4-1392-4310-A798-8053CE3E93FD}
+    const IID_IDXGIADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4,
+        data2: 0x1392,
+        data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
     };
 
     let dll = LoadLibraryA(b"dxgi.dll\0".as_ptr());
@@ -169,11 +206,26 @@ unsafe fn enumerate_best_dxgi_adapter() -> Option<DxgiGpuInfo> {
                     Some(cur) => score(desc.vendor_id, vram_mb) > score(cur.vendor_id, cur.dedicated_vram_mb),
                 };
                 if replace && !name.is_empty() {
+                    let mut local_budget_mb = None;
+                    let mut adapter3: *mut c_void = std::ptr::null_mut();
+                    if (a_vtbl.qi)(adapter, &IID_IDXGIADAPTER3, &mut adapter3) >= 0
+                        && !adapter3.is_null()
+                    {
+                        let a3_vtbl = &*(*(adapter3 as *const *const Adapter3Vtbl));
+                        let mut mem_info: DxgiQueryVideoMemoryInfo = std::mem::zeroed();
+                        if (a3_vtbl.query_video_memory_info)(adapter3, 0, 0, &mut mem_info) >= 0
+                            && mem_info.budget > 0
+                        {
+                            local_budget_mb = Some(mem_info.budget >> 20);
+                        }
+                        (a3_vtbl.release)(adapter3);
+                    }
                     best = Some(DxgiGpuInfo {
                         name,
                         vendor_id: desc.vendor_id,
                         vendor_name,
                         dedicated_vram_mb: vram_mb,
+                        local_budget_mb,
                     });
                 }
             }

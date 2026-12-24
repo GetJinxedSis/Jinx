@@ -73,6 +73,7 @@ pub fn compute_vram_estimate(
     cfg: &JinxConfig,
     gs: &GameSettingsIni,
     total_vram_gb: f64,
+    live_budget_mb: Option<u64>,
     gpu_vendor: &str,
     gpu_arch: &str,
 ) -> VramEstimate {
@@ -82,7 +83,9 @@ pub fn compute_vram_estimate(
     } else {
         6144.0
     };
-    // Match real Windows DXGI budget (~84% on 6 GB laptops -> 5,152 MB, ~88% on 12+ GB)
+    // Prefer the real live DXGI local budget (IDXGIAdapter3::QueryVideoMemoryInfo)
+    // so WDDM MemoryManager overrides or OS reservations are reflected accurately;
+    // fall back to calibrated reserve ratios (~84% on 6 GB -> 5,152 MB, ~88% on 12+ GB).
     let reserve_ratio = if total_mb <= 7168.0 {
         0.161
     } else if total_mb <= 10240.0 {
@@ -90,10 +93,14 @@ pub fn compute_vram_estimate(
     } else {
         0.12
     };
+    let system_budget_mb = live_budget_mb
+        .filter(|&b| b >= 1024)
+        .map(|b| b as f64)
+        .unwrap_or_else(|| (total_mb * (1.0 - reserve_ratio)).round());
     let budget_mb = s
         .card_budget_mb
-        .map(f64::from)
-        .unwrap_or_else(|| (total_mb * (1.0 - reserve_ratio)).round());
+        .map(|cap| f64::from(cap).min(system_budget_mb))
+        .unwrap_or(system_budget_mb);
 
     let is_x = s.console_target != "series-s";
     let low_vram_card = total_mb <= 7168.0;
@@ -293,5 +300,39 @@ pub fn compute_vram_estimate(
 #[tauri::command]
 pub fn estimate_vram_fit(cfg: JinxConfig, game_settings: GameSettingsIni) -> VramEstimate {
     let hw = crate::features::cached_gpu_details();
-    compute_vram_estimate(&cfg, &game_settings, hw.vram_gb, &hw.vendor, &hw.arch)
+    let live_budget_mb = crate::live::detect_dxgi_gpu().and_then(|g| g.local_budget_mb);
+    compute_vram_estimate(
+        &cfg,
+        &game_settings,
+        hw.vram_gb,
+        live_budget_mb,
+        &hw.vendor,
+        &hw.arch,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_vram_estimate;
+    use crate::features::GameSettingsIni;
+    use crate::JinxConfig;
+
+    #[test]
+    fn prefers_live_dxgi_budget_and_honors_card_budget_cap() {
+        let mut cfg = JinxConfig::default();
+        let gs = GameSettingsIni::default();
+        // Live DXGI budget (e.g. 5,564 MiB after WDDM MemoryManager tweak) replaces ~84% fallback.
+        let est = compute_vram_estimate(&cfg, &gs, 5920.0 / 1024.0, Some(5564), "nvidia", "ada");
+        assert_eq!(est.budget_gb, 5.43);
+
+        // Explicit --card-budget still caps below the live system budget.
+        cfg.settings.card_budget_mb = Some(4800);
+        let capped = compute_vram_estimate(&cfg, &gs, 5920.0 / 1024.0, Some(5564), "nvidia", "ada");
+        assert_eq!(capped.budget_gb, 4.69);
+
+        // Fallback ratio applies when live DXGI budget is unavailable.
+        cfg.settings.card_budget_mb = None;
+        let fallback = compute_vram_estimate(&cfg, &gs, 6.0, None, "nvidia", "ada");
+        assert_eq!(fallback.budget_gb, 5.03);
+    }
 }

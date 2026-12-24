@@ -156,6 +156,8 @@ export interface SystemHealth {
   commitLimitGb: number;
   cacheFreeGb: number;
   vramGb: number;
+  vramDedicatedMb: number;
+  vramBudgetMb: number | null;
   driverVersion: string;
   gpuVendor: string;
   gpuArch: string;
@@ -163,6 +165,10 @@ export interface SystemHealth {
   nvShaderHeapMb: number | null;
   nvShaderHeapTargetMb: number;
   nvShaderHeapStatus: string;
+  wddmVramMode: "default" | "balanced" | "aggressive" | "custom" | string;
+  wddmVramStatus: string;
+  wddmVramRebootPending: boolean;
+  wddmVramEligible: boolean;
   vbsEnabled: boolean;
   hvciEnabled: boolean;
   powerPlanName: string;

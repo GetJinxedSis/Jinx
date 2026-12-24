@@ -140,6 +140,8 @@ pub struct SystemHealth {
     pub commit_limit_gb: f64,
     pub cache_free_gb: f64,
     pub vram_gb: f64,
+    pub vram_dedicated_mb: u64,
+    pub vram_budget_mb: Option<u64>,
     pub driver_version: String,
     pub gpu_vendor: String,
     pub gpu_arch: String,
@@ -147,6 +149,10 @@ pub struct SystemHealth {
     pub nv_shader_heap_mb: Option<u32>,
     pub nv_shader_heap_target_mb: u32,
     pub nv_shader_heap_status: String,
+    pub wddm_vram_mode: String,
+    pub wddm_vram_status: String,
+    pub wddm_vram_reboot_pending: bool,
+    pub wddm_vram_eligible: bool,
     pub vbs_enabled: bool,
     pub hvci_enabled: bool,
     pub power_plan_name: String,
@@ -508,6 +514,114 @@ pub fn open_file(path: String) -> Result<(), String> {
 // Pack 2: System Health Check (RAM, Pagefile/Commit, Cache Disk, Live NV Heap)
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WddmVramState {
+    mode: String,
+    status: String,
+    reboot_pending: bool,
+    eligible: bool,
+}
+
+/// Exact Windows `dxgmms2.sys` local VRAM budget formula:
+/// `frag = min(dedicated * frag_pct / 100, max_frag_mb)`
+/// `cap  = min(dedicated * cap_pct  / 100, max_cap_mb)`
+/// `budget = dedicated - frag - cap`
+/// Defaults in `dxgmms2.sys`: 10% / 5% capped at 512 / 256 MiB (32 MiB floor).
+fn expected_wddm_local_budget_mb(
+    dedicated_mb: u64,
+    frag_pct: Option<u32>,
+    cap_pct: Option<u32>,
+    max_frag_mb: Option<u32>,
+    max_cap_mb: Option<u32>,
+) -> u64 {
+    let fp = u64::from(frag_pct.unwrap_or(10).min(50));
+    let cp = u64::from(cap_pct.unwrap_or(5).min(50));
+    let mf = u64::from(max_frag_mb.unwrap_or(512).max(32));
+    let mc = u64::from(max_cap_mb.unwrap_or(256).max(32));
+    let frag = (dedicated_mb.saturating_mul(fp) / 100).min(mf);
+    let cap = (dedicated_mb.saturating_mul(cp) / 100).min(mc);
+    dedicated_mb.saturating_sub(frag).saturating_sub(cap)
+}
+
+fn classify_wddm_vram_state(
+    dedicated_mb: u64,
+    live_budget_mb: Option<u64>,
+    frag_pct: Option<u32>,
+    cap_pct: Option<u32>,
+    max_frag_mb: Option<u32>,
+    max_cap_mb: Option<u32>,
+) -> WddmVramState {
+    let eligible = dedicated_mb >= 2048;
+    let mode = if (frag_pct.is_none()
+        && cap_pct.is_none()
+        && max_frag_mb.is_none()
+        && max_cap_mb.is_none())
+        || (frag_pct == Some(10)
+            && cap_pct == Some(5)
+            && matches!(max_frag_mb, None | Some(512))
+            && matches!(max_cap_mb, None | Some(256)))
+    {
+        "default"
+    } else if frag_pct == Some(4)
+        && cap_pct == Some(2)
+        && matches!(max_frag_mb, None | Some(256))
+        && matches!(max_cap_mb, None | Some(128))
+    {
+        "balanced"
+    } else if frag_pct == Some(2)
+        && cap_pct == Some(1)
+        && matches!(max_frag_mb, None | Some(128))
+        && matches!(max_cap_mb, None | Some(64))
+    {
+        "aggressive"
+    } else {
+        "custom"
+    };
+
+    let label = match mode {
+        "default" => "Windows Default (10% / 5%)".to_owned(),
+        "balanced" => "Balanced (4% / 2%)".to_owned(),
+        "aggressive" => "Aggressive (2% / 1%)".to_owned(),
+        _ => format!(
+            "Custom ({}% / {}%)",
+            frag_pct.unwrap_or(10),
+            cap_pct.unwrap_or(5)
+        ),
+    };
+
+    let status = if !eligible {
+        "N/A (Requires >= 2 GB dedicated GPU)".to_owned()
+    } else if let Some(live) = live_budget_mb {
+        format!("{label} \u{00B7} {live} / {dedicated_mb} MiB live")
+    } else {
+        label
+    };
+
+    let reboot_pending = if let (true, Some(live)) = (eligible, live_budget_mb) {
+        let default_exp = expected_wddm_local_budget_mb(dedicated_mb, None, None, None, None);
+        let cfg_exp = expected_wddm_local_budget_mb(
+            dedicated_mb,
+            frag_pct,
+            cap_pct,
+            max_frag_mb,
+            max_cap_mb,
+        );
+        // Registry raises budget above stock, yet live DXGI is still at/below stock default;
+        // OR registry lowers/reverts budget below the currently booted live DXGI budget.
+        (cfg_exp > default_exp.saturating_add(48) && live <= default_exp.saturating_add(24))
+            || (cfg_exp.saturating_add(48) < live)
+    } else {
+        false
+    };
+
+    WddmVramState {
+        mode: mode.to_owned(),
+        status,
+        reboot_pending,
+        eligible,
+    }
+}
+
 pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     let mut ram_total_gb = 0.0_f64;
     let mut commit_limit_gb = 0.0_f64;
@@ -525,6 +639,10 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     let mut power_saver_active = false;
     let mut large_pages_granted = false;
     let mut large_pages_status = "Not checked".to_owned();
+    let mut wddm_frag_pct: Option<u32> = None;
+    let mut wddm_cap_pct: Option<u32> = None;
+    let mut wddm_max_frag_mb: Option<u32> = None;
+    let mut wddm_max_cap_mb: Option<u32> = None;
 
     let ps_mem = format!(
         "$os = Get-CimInstance Win32_OperatingSystem; \
@@ -540,8 +658,13 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
          $lp = 0; $lpStat = 'Not granted'; \
          if ($privOut -match 'SeLockMemoryPrivilege') {{ $lp = 1; if ($privOut -match 'SeLockMemoryPrivilege.*Enabled') {{ $lpStat = 'Active' }} else {{ $lpStat = 'Granted (enabled when elevated)' }} }} \
          else {{ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator); if (-not $isAdmin) {{ $lpStat = 'Not visible (standard token)' }} }}; \
+         $mm = $null; try {{ $mm = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager' -ErrorAction Stop }} catch {{}}; \
+         $mmF  = if ($mm -and $null -ne $mm.PSObject.Properties['VideoMemoryFragmentationBuffer']) {{ $mm.VideoMemoryFragmentationBuffer }} else {{ '' }}; \
+         $mmC  = if ($mm -and $null -ne $mm.PSObject.Properties['ProcessBudgetCapBuffer']) {{ $mm.ProcessBudgetCapBuffer }} else {{ '' }}; \
+         $mmMF = if ($mm -and $null -ne $mm.PSObject.Properties['MaxVideoMemoryFragmentationBuffer']) {{ $mm.MaxVideoMemoryFragmentationBuffer }} else {{ '' }}; \
+         $mmMC = if ($mm -and $null -ne $mm.PSObject.Properties['MaxProcessBudgetCapBuffer']) {{ $mm.MaxProcessBudgetCapBuffer }} else {{ '' }}; \
          $pNameClean = $pName -replace '\\|','/'; \
-         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB), $vbs, $hvci, $pNameClean, $pSaver, $lp, $lpStat)"
+         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}|{{9}}|{{10}}|{{11}}|{{12}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB), $vbs, $hvci, $pNameClean, $pSaver, $lp, $lpStat, $mmF, $mmC, $mmMF, $mmMC)"
     );
     if let Ok(out) = hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", &ps_mem])
@@ -559,6 +682,12 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
             power_saver_active = parts[6] == "1";
             large_pages_granted = parts[7] == "1";
             large_pages_status = parts[8].to_owned();
+            if parts.len() >= 13 {
+                wddm_frag_pct = parts[9].trim().parse().ok();
+                wddm_cap_pct = parts[10].trim().parse().ok();
+                wddm_max_frag_mb = parts[11].trim().parse().ok();
+                wddm_max_cap_mb = parts[12].trim().parse().ok();
+            }
         }
     }
 
@@ -645,11 +774,28 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
         ));
     }
 
+    let dxgi = crate::live::detect_dxgi_gpu();
+    let vram_dedicated_mb = dxgi
+        .map(|g| g.dedicated_vram_mb)
+        .filter(|&m| m > 0)
+        .unwrap_or_else(|| (gpu.vram_gb * 1024.0).round() as u64);
+    let vram_budget_mb = dxgi.and_then(|g| g.local_budget_mb);
+    let wddm_vram = classify_wddm_vram_state(
+        vram_dedicated_mb,
+        vram_budget_mb,
+        wddm_frag_pct,
+        wddm_cap_pct,
+        wddm_max_frag_mb,
+        wddm_max_cap_mb,
+    );
+
     SystemHealth {
         ram_total_gb,
         commit_limit_gb,
         cache_free_gb,
         vram_gb: gpu.vram_gb,
+        vram_dedicated_mb,
+        vram_budget_mb,
         driver_version: gpu.driver_version.clone(),
         gpu_vendor: gpu.vendor.clone(),
         gpu_arch: gpu.arch.clone(),
@@ -657,6 +803,10 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
         nv_shader_heap_mb,
         nv_shader_heap_target_mb,
         nv_shader_heap_status,
+        wddm_vram_mode: wddm_vram.mode,
+        wddm_vram_status: wddm_vram.status,
+        wddm_vram_reboot_pending: wddm_vram.reboot_pending,
+        wddm_vram_eligible: wddm_vram.eligible,
         vbs_enabled,
         hvci_enabled,
         power_plan_name,
@@ -677,6 +827,8 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
             commit_limit_gb: 0.0,
             cache_free_gb: 0.0,
             vram_gb: 0.0,
+            vram_dedicated_mb: 0,
+            vram_budget_mb: None,
             driver_version: "Unknown".into(),
             gpu_vendor: "unknown".into(),
             gpu_arch: "unknown".into(),
@@ -684,6 +836,10 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
             nv_shader_heap_mb: None,
             nv_shader_heap_target_mb: 2048,
             nv_shader_heap_status: "Unavailable".into(),
+            wddm_vram_mode: "default".into(),
+            wddm_vram_status: "Unavailable".into(),
+            wddm_vram_reboot_pending: false,
+            wddm_vram_eligible: false,
             vbs_enabled: false,
             hvci_enabled: false,
             power_plan_name: "Unknown".into(),
@@ -859,6 +1015,90 @@ pub async fn grant_large_pages() -> Result<String, String> {
             return Err(if err.is_empty() { "Large Pages grant failed or was cancelled.".into() } else { err });
         }
         Ok(if msg.is_empty() { "Granted SeLockMemoryPrivilege — sign out/in or reboot once to activate.".into() } else { msg })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_wddm_vram_budget(mode: String) -> Result<String, String> {
+    let normalized = mode.trim().to_ascii_lowercase();
+    let inner = match normalized.as_str() {
+        "balanced" => [
+            "$ErrorActionPreference='Stop'",
+            "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager'",
+            "New-Item -Path $key -Force | Out-Null",
+            "Set-ItemProperty -Path $key -Name 'VideoMemoryFragmentationBuffer' -Type DWord -Value 4",
+            "Set-ItemProperty -Path $key -Name 'ProcessBudgetCapBuffer' -Type DWord -Value 2",
+            "Set-ItemProperty -Path $key -Name 'MaxVideoMemoryFragmentationBuffer' -Type DWord -Value 256",
+            "Set-ItemProperty -Path $key -Name 'MaxProcessBudgetCapBuffer' -Type DWord -Value 128",
+            "'WDDM VRAM budget set to Balanced (4% / 2%, max 256 / 128 MiB) \u{2014} reboot Windows once to apply.'",
+        ]
+        .join("\n"),
+        "aggressive" => [
+            "$ErrorActionPreference='Stop'",
+            "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager'",
+            "New-Item -Path $key -Force | Out-Null",
+            "Set-ItemProperty -Path $key -Name 'VideoMemoryFragmentationBuffer' -Type DWord -Value 2",
+            "Set-ItemProperty -Path $key -Name 'ProcessBudgetCapBuffer' -Type DWord -Value 1",
+            "Set-ItemProperty -Path $key -Name 'MaxVideoMemoryFragmentationBuffer' -Type DWord -Value 128",
+            "Set-ItemProperty -Path $key -Name 'MaxProcessBudgetCapBuffer' -Type DWord -Value 64",
+            "'WDDM VRAM budget set to Aggressive (2% / 1%, max 128 / 64 MiB) \u{2014} reboot Windows once to apply.'",
+        ]
+        .join("\n"),
+        "default" | "revert" => [
+            "$ErrorActionPreference='Stop'",
+            "$key = 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers\\MemoryManager'",
+            "if (Test-Path $key) { foreach ($n in @('VideoMemoryFragmentationBuffer','ProcessBudgetCapBuffer','MaxVideoMemoryFragmentationBuffer','MaxProcessBudgetCapBuffer')) { Remove-ItemProperty -Path $key -Name $n -ErrorAction SilentlyContinue } }",
+            "'WDDM VRAM reservation reverted to Windows Default (10% / 5%) \u{2014} reboot Windows once to restore.'",
+        ]
+        .join("\n"),
+        other => {
+            return Err(format!(
+                "Unsupported WDDM VRAM budget preset '{other}' (expected 'balanced', 'aggressive', or 'default')."
+            ));
+        }
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let tmp = std::env::temp_dir().join(format!(
+            "jinx-wddm-{}.txt",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let tmp_str = tmp.to_string_lossy().replace('\'', "''");
+        let wrapped = format!(
+            "try {{ $m = & {{ {inner} }}; Set-Content -Path '{tmp_str}' -Value $m -Encoding UTF8 }} catch {{ Set-Content -Path '{tmp_str}' -Value ('ERR:' + $_.Exception.Message) -Encoding UTF8; exit 1 }}"
+        );
+        let utf16: Vec<u8> = wrapped.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        let enc = encode_base64(&utf16);
+        let launch = format!(
+            "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-EncodedCommand','{enc}') -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
+        );
+        let out = hidden_cmd("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &launch])
+            .output()
+            .map_err(|e| format!("Failed to request elevation: {e}"))?;
+        let msg = fs::read_to_string(&tmp).unwrap_or_default().trim().to_owned();
+        let _ = fs::remove_file(&tmp);
+        if !out.status.success() || msg.starts_with("ERR:") {
+            let clean = msg.strip_prefix("ERR:").unwrap_or(&msg).trim().to_owned();
+            if !clean.is_empty() {
+                return Err(clean);
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Err(if err.is_empty() {
+                "WDDM VRAM budget update failed or was cancelled.".into()
+            } else {
+                err
+            });
+        }
+        Ok(if msg.is_empty() {
+            "WDDM VRAM budget updated \u{2014} reboot Windows once to apply.".into()
+        } else {
+            msg
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1417,4 +1657,53 @@ pub fn apply_bindings_preset(cfg: JinxConfig, preset: String) -> Result<Bindings
     let path = root.join("bindings.ini");
     fs::write(&path, text).map_err(|e| format!("write bindings.ini: {e}"))?;
     Ok(parse_bindings_dto(&path, text, true))
+}
+
+#[cfg(test)]
+mod wddm_vram_tests {
+    use super::{classify_wddm_vram_state, expected_wddm_local_budget_mb};
+
+    #[test]
+    fn matches_dxgmms2_formula_across_gpu_tiers() {
+        // 6 GB RTX 4050 (5,920 MiB dedicated)
+        assert_eq!(expected_wddm_local_budget_mb(5920, None, None, None, None), 5152);
+        assert_eq!(expected_wddm_local_budget_mb(5920, Some(4), Some(2), Some(256), Some(128)), 5566);
+        assert_eq!(expected_wddm_local_budget_mb(5920, Some(2), Some(1), Some(128), Some(64)), 5743);
+        // 4 GB RTX 3050 (3,962 MiB dedicated)
+        assert_eq!(expected_wddm_local_budget_mb(3962, None, None, None, None), 3368);
+        assert_eq!(expected_wddm_local_budget_mb(3962, Some(4), Some(2), Some(256), Some(128)), 3725);
+        // 16 GB card (16,048 MiB dedicated): Max* caps actually bite on 12-16+ GB cards
+        assert_eq!(expected_wddm_local_budget_mb(16048, None, None, None, None), 15280);
+        assert_eq!(expected_wddm_local_budget_mb(16048, Some(4), Some(2), Some(256), Some(128)), 15664);
+        assert_eq!(expected_wddm_local_budget_mb(16048, Some(2), Some(1), Some(128), Some(64)), 15856);
+    }
+
+    #[test]
+    fn classifies_presets_eligibility_and_reboot_pending() {
+        // Active Aggressive (with or without explicit Max* caps) on RTX 4050
+        let active_agg = classify_wddm_vram_state(5920, Some(5742), Some(2), Some(1), None, None);
+        assert_eq!(active_agg.mode, "aggressive");
+        assert!(active_agg.eligible);
+        assert!(!active_agg.reboot_pending);
+
+        // User just applied Balanced on a stock-booted PC -> reboot pending
+        let pending_bal = classify_wddm_vram_state(5920, Some(5152), Some(4), Some(2), Some(256), Some(128));
+        assert_eq!(pending_bal.mode, "balanced");
+        assert!(pending_bal.reboot_pending);
+
+        // User reverted to Default while still booted on Aggressive -> reboot pending
+        let pending_rev = classify_wddm_vram_state(5920, Some(5742), None, None, None, None);
+        assert_eq!(pending_rev.mode, "default");
+        assert!(pending_rev.reboot_pending);
+
+        // Single-GPU desktop on Balanced with browser eating 250 MiB -> NOT falsely reboot-pending
+        let single_gpu_bal = classify_wddm_vram_state(5920, Some(5310), Some(4), Some(2), Some(256), Some(128));
+        assert_eq!(single_gpu_bal.mode, "balanced");
+        assert!(!single_gpu_bal.reboot_pending);
+
+        // Integrated GPU (< 2 GiB dedicated) is ineligible
+        let igpu = classify_wddm_vram_state(128, Some(7350), None, None, None, None);
+        assert!(!igpu.eligible);
+        assert!(!igpu.reboot_pending);
+    }
 }

@@ -1923,6 +1923,7 @@ fn main() {
             features::add_defender_exclusion,
             features::fix_pagefile,
             features::grant_large_pages,
+            features::set_wddm_vram_budget,
             features::create_desktop_shortcut,
             features::list_vise_items,
             features::toggle_vise_item,
