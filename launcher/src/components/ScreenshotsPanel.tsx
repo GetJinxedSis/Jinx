@@ -60,11 +60,11 @@ export function ScreenshotsPanel({ cfg, notify }: Props) {
 
       <div className="p-4 flex-1 overflow-y-auto">
         {shots.length === 0 ? (
-          <div className="h-full flex items-center justify-center text-[12.5px] text-[#8E8579]">
+          <div className="h-full flex items-center justify-center text-center px-4 py-6 text-[12.5px] text-[#8E8579]">
             No screenshots yet — press <span className="font-mono text-[#D7CFC4] mx-1">F11</span> in-game to capture SDR/HDR shots.
           </div>
         ) : (
-          <div className="grid grid-cols-3 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-3">
             {shots.map((s) => (
               <button
                 key={s.path}

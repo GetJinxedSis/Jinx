@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   ArrowRightLeft,
   Check,
+  ChevronDown,
   Copy,
   FileArchive,
   FolderOpen,
@@ -26,6 +27,7 @@ import {
 import { CrashCard } from "./CrashCard";
 import { type CrashBundleInfo } from "./CrashReporterModal";
 import { BenchmarkCompare } from "./BenchmarkCompare";
+import { SubNavBar } from "./SubNavBar";
 
 interface VramCensus {
   dxgiLocalMb: number;
@@ -477,6 +479,28 @@ export function TelemetryStage({
   const [logResp, setLogResp] = useState<TelemetryLogResponse | null>(null);
   const [logFilter, setLogFilter] = useState<LogFilter>("all");
   const [logSearch, setLogSearch] = useState("");
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const toolsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (toolsRef.current && !toolsRef.current.contains(e.target as Node)) {
+        setToolsOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setToolsOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [toolsOpen]);
 
   const fetchRuns = async () => {
     try {
@@ -612,178 +636,115 @@ export function TelemetryStage({
   ] : [];
 
   return (
-    <div className="h-full flex overflow-hidden">
-      <aside className="w-[260px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between overflow-y-auto">
-        <div className="space-y-4">
-          {session.running && (
-            <div className="rounded-xl px-3 py-2 bg-emerald-500/12 border border-emerald-400/35 flex items-center justify-between text-[11px] font-mono text-emerald-300">
-              <span className="flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-                LIVE STREAMING
-              </span>
-              <span>PID {session.pid}</span>
-            </div>
-          )}
-
-          <div className="grid grid-cols-2 gap-2">
-            {[
-              {
-                label: "Last FPS",
-                val: telemetry?.fpsEstimate ? telemetry.fpsEstimate.toFixed(1) : "—",
-                accent: "text-[#F3D59B]",
-              },
-              {
-                label: "Gap (ms)",
-                val: telemetry?.gapMs ? telemetry.gapMs.toFixed(1) : "—",
-                accent: "text-[#F5F1EB]",
-              },
-              {
-                label: "DXGI Peak",
-                val: latestRun?.dxgiLocalPeakMb ? `${latestRun.dxgiLocalPeakMb}M` : "—",
-                accent: "text-emerald-300",
-              },
-              {
-                label: "Budget",
-                val: latestRun?.dxgiBudgetMb ? `${latestRun.dxgiBudgetMb}M` : telemetry?.vramText ?? "—",
-                accent: "text-[#D7CFC4]",
-              },
-            ].map((kpi) => (
-              <div
-                key={kpi.label}
-                className="rounded-xl px-3 py-2.5 bg-[#181511] border border-[#F5E8D0]/[0.08]"
-              >
-                <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">
-                  {kpi.label}
-                </div>
-                <div className={`text-[15px] font-semibold font-mono mt-0.5 truncate ${kpi.accent}`}>
-                  {kpi.val}
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="space-y-1">
-            <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-              View
-            </div>
-            <button
-              onClick={() => setTelView("charts")}
-              className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
-                telView === "charts"
-                  ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                  : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-              }`}
-            >
-              <Activity className="w-3.5 h-3.5" /> Performance &amp; VRAM
-            </button>
-            <button
-              onClick={() => setTelView("bench")}
-              className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
-                telView === "bench"
-                  ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                  : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-              }`}
-            >
-              <span className="flex items-center gap-2">
-                <ArrowRightLeft className="w-3.5 h-3.5" /> Bench &amp; Diff
-              </span>
-              {benchmarks.length + runs.length > 0 && (
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                    telView === "bench"
-                      ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                      : "bg-[#F5E8D0]/[0.08] text-[#A39A8E]"
-                  }`}
-                >
-                  {runs.length}
+    <div className="h-full flex flex-col overflow-hidden">
+      <div className="relative z-20 shrink-0">
+        <SubNavBar
+          items={[
+            { id: "charts", label: "Performance & VRAM", icon: Activity },
+            {
+              id: "bench",
+              label: "Bench & Diff",
+              icon: ArrowRightLeft,
+              badge: runs.length > 0 ? runs.length : null,
+            },
+            { id: "log", label: "Log Explorer", icon: Terminal },
+          ]}
+          activeId={telView}
+          onChange={setTelView}
+          rightSlot={
+            <>
+              {session.running && (
+                <span className="px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-400/35 flex items-center gap-1.5 text-[11px] font-mono text-emerald-300">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  LIVE · PID {session.pid}
                 </span>
               )}
-            </button>
-            <button
-              onClick={() => setTelView("log")}
-              className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-[12.5px] font-medium cursor-pointer ${
-                telView === "log"
-                  ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                  : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-              }`}
-            >
-              <Terminal className="w-3.5 h-3.5" /> Log Explorer
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  onRefreshAll();
+                  fetchRuns();
+                  if (telView === "log") fetchLog(logSource);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-[#E4B86A]" />
+                Refresh
+              </button>
+              <button
+                type="button"
+                onClick={() => invoke("open_folder", { cfg, kind: "logs" })}
+                className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+              >
+                <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+                Open Logs
+              </button>
+              <div className="relative" ref={toolsRef}>
+                <button
+                  type="button"
+                  aria-expanded={toolsOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setToolsOpen((v) => !v)}
+                  className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#E7DFD3] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" />
+                  Tools
+                  <ChevronDown
+                    className={`w-3 h-3 text-[#9E9589] transition-transform ${
+                      toolsOpen ? "rotate-180" : ""
+                    }`}
+                  />
+                </button>
+                {toolsOpen && (
+                  <div
+                    role="menu"
+                    className="absolute right-0 top-full mt-1.5 w-56 rounded-xl bg-[#161310] border border-[#F5E8D0]/15 shadow-2xl p-1.5 z-40 space-y-1"
+                  >
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setToolsOpen(false);
+                        runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }));
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#211C16] text-[11.5px] text-[#E7DFD3] flex items-center gap-2 cursor-pointer disabled:opacity-45"
+                    >
+                      <FileArchive className="w-3.5 h-3.5 text-[#E4B86A]" />
+                      <span>Bundle Logs (.zip)</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        setToolsOpen(false);
+                        runTool("Clear Cache", () => invoke("clear_shader_cache", { cfg }), true);
+                      }}
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#211C16] text-[11.5px] text-rose-200 flex items-center justify-between cursor-pointer disabled:opacity-45"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Clear Cache</span>
+                      </span>
+                      <span className="text-[10px] font-mono text-rose-300/75">
+                        {status ? `${status.cacheSizeMb}M` : ""}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
+          }
+        />
+      </div>
 
-          <div className="space-y-1.5 pt-2 border-t border-[#F5E8D0]/[0.07]">
-            <div className="px-2 pb-1 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-              Quick Tools
-            </div>
-            <button
-              disabled={busy !== null}
-              onClick={() =>
-                runTool("NVIDIA Heap 2048 MB", () => invoke("run_nv_profile", { cfg, mb: 2048 }))
-              }
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#E7DFD3] flex items-center justify-between cursor-pointer disabled:opacity-45"
-            >
-              <span className="flex items-center gap-1.5">
-                <Wrench className="w-3 h-3 text-[#E4B86A]" /> NV Heap 2048M
-              </span>
-              <span className="text-[10px] font-mono text-[#8E8579]">10GB+</span>
-            </button>
-            <button
-              disabled={busy !== null}
-              onClick={() =>
-                runTool("NVIDIA Heap 1024 MB", () => invoke("run_nv_profile", { cfg, mb: 1024 }))
-              }
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#E7DFD3] flex items-center justify-between cursor-pointer disabled:opacity-45"
-            >
-              <span className="flex items-center gap-1.5">
-                <Wrench className="w-3 h-3 text-[#E4B86A]" /> NV Heap 1024M
-              </span>
-              <span className="text-[10px] font-mono text-[#8E8579]">&lt;9.5GB</span>
-            </button>
-            <button
-              disabled={busy !== null}
-              onClick={() => runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }))}
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#E7DFD3] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
-            >
-              <FileArchive className="w-3 h-3 text-[#E4B86A]" /> Bundle Logs (.zip)
-            </button>
-            <button
-              disabled={busy !== null}
-              onClick={() =>
-                runTool("Clear Cache", () => invoke("clear_shader_cache", { cfg }), true)
-              }
-              className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-rose-400/20 text-[11.5px] text-rose-200 flex items-center justify-between cursor-pointer disabled:opacity-45"
-            >
-              <span className="flex items-center gap-1.5">
-                <Trash2 className="w-3 h-3" /> Clear Cache
-              </span>
-              <span className="text-[10px] font-mono text-rose-300/70">
-                {status ? `${status.cacheSizeMb}M` : ""}
-              </span>
-            </button>
-          </div>
-        </div>
-
-        <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1.5">
-          <button
-            onClick={() => {
-              onRefreshAll();
-              fetchRuns();
-              if (telView === "log") fetchLog(logSource);
-            }}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5 text-[#E4B86A]" /> Refresh Telemetry
-          </button>
-          <button
-            onClick={() => invoke("open_folder", { cfg, kind: "logs" })}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Logs Folder
-          </button>
-        </div>
-      </aside>
-
-      <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-3.5">
+      <div className="flex-1 overflow-y-auto px-5 sm:px-6 py-4">
+        <div
+          className={`max-w-[1280px] mx-auto w-full flex flex-col gap-3.5 ${
+            telView === "log" ? "h-full" : ""
+          }`}
+        >
         <CrashCard
           diagnosis={crashDiag}
           copying={copyingDiag}
@@ -821,6 +782,44 @@ export function TelemetryStage({
 
         {telView === "charts" ? (
           <div className="space-y-3.5">
+            {/* Top 4-Column KPI Strip */}
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+              {[
+                {
+                  label: "Last FPS",
+                  val: telemetry?.fpsEstimate ? telemetry.fpsEstimate.toFixed(1) : "—",
+                  accent: "text-[#F3D59B]",
+                },
+                {
+                  label: "Gap (ms)",
+                  val: telemetry?.gapMs ? telemetry.gapMs.toFixed(1) : "—",
+                  accent: "text-[#F5F1EB]",
+                },
+                {
+                  label: "DXGI Peak",
+                  val: latestRun?.dxgiLocalPeakMb ? `${latestRun.dxgiLocalPeakMb}M` : "—",
+                  accent: "text-emerald-300",
+                },
+                {
+                  label: "Budget",
+                  val: latestRun?.dxgiBudgetMb ? `${latestRun.dxgiBudgetMb}M` : telemetry?.vramText ?? "—",
+                  accent: "text-[#D7CFC4]",
+                },
+              ].map((kpi) => (
+                <div
+                  key={kpi.label}
+                  className="rounded-xl px-3.5 py-2.5 bg-[#181511] border border-[#F5E8D0]/[0.08]"
+                >
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                    {kpi.label}
+                  </div>
+                  <div className={`text-[16px] font-semibold font-mono mt-0.5 truncate ${kpi.accent}`}>
+                    {kpi.val}
+                  </div>
+                </div>
+              ))}
+            </div>
+
             {/* Last-Run Summary Card */}
             {latestRun && (
               <div className="noir-panel rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[#E4B86A]">
@@ -890,7 +889,7 @@ export function TelemetryStage({
 
             <VramTimelineChart series={displayedVramSeries} showIntroShade={!activeGameplayOnly && hasGameplaySlice} />
 
-            <div className="grid grid-cols-2 gap-3.5">
+            <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-4 gap-3.5">
               <SparklineChart
                 title="Framerate"
                 unit="FPS"
@@ -1083,6 +1082,7 @@ export function TelemetryStage({
             </pre>
           </div>
         )}
+        </div>
       </div>
     </div>
   );

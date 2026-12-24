@@ -498,8 +498,10 @@ export function ModsPanel({
         </div>
       )}
 
-      {/* Installed Mod Packages (.jinx-mods manifests) */}
-      <div className="noir-panel rounded-xl overflow-hidden">
+      {/* 2-Column Responsive Layout: Installed Mods | Native Loaders + VISE Items */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+        {/* Installed Mod Packages (.jinx-mods manifests) */}
+        <div className="noir-panel rounded-xl overflow-hidden min-w-0">
         <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
           <div>
             <span className="text-[13px] font-semibold text-[#F5F1EB]">
@@ -658,8 +660,10 @@ export function ModsPanel({
         )}
       </div>
 
-      {/* bin\mods\ Native Loaders */}
-      <div className="noir-panel rounded-xl overflow-hidden flex flex-col">
+        {/* Right Column: Native Loaders + VISE Plugins & Scripts */}
+        <div className="space-y-4 min-w-0">
+          {/* bin\mods\ Native Loaders */}
+          <div className="noir-panel rounded-xl overflow-hidden flex flex-col">
         <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between shrink-0">
           <div>
             <h3 className="text-[13.5px] font-semibold text-[#FBF7F0]">
@@ -790,6 +794,8 @@ export function ModsPanel({
           </div>
         </div>
       )}
+        </div>
+      </div>
     </div>
   );
 }

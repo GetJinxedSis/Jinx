@@ -88,7 +88,7 @@ export function SystemHealthCard({
       <div className="p-5 space-y-3.5">
         {health ? (
           <>
-            <div className="grid grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">GPU VRAM</div>
                 <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">
@@ -137,7 +137,7 @@ export function SystemHealthCard({
               </div>
             </div>
 
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">VBS / HVCI</div>
                 <div

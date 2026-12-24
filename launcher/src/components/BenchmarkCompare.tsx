@@ -64,18 +64,26 @@ export function BenchmarkCompare({ runs, onRefresh, onDelete }: Props) {
 
   if (runs.length === 0) {
     return (
-      <div className="noir-panel rounded-2xl p-8 flex flex-col items-center justify-center text-center flex-1 space-y-3">
-        <ArrowRightLeft className="w-8 h-8 text-[#E4B86A]/70" />
-        <div className="text-[15px] font-semibold text-[#F5F1EB]">No Saved F12 Benchmarks Yet</div>
-        <p className="text-[12.5px] text-[#9E9589] max-w-md leading-relaxed">
-          Press <kbd className="px-1.5 py-0.5 rounded bg-[#1D1915] border border-[#E4B86A]/35 text-[#F3D59B] font-mono">F12</kbd>{" "}
-          in-game (or click <strong>Timed Benchmark</strong> inside the F10 drawer) to record a 30-second frametime &amp; VRAM run into{" "}
-          <code className="text-[#E4B86A]">logs/benchmarks/</code>.
-        </p>
+      <div className="noir-panel rounded-xl px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="flex items-center gap-3.5 min-w-0">
+          <div className="w-9 h-9 rounded-lg bg-[#E4B86A]/10 border border-[#E4B86A]/25 flex items-center justify-center shrink-0">
+            <ArrowRightLeft className="w-4 h-4 text-[#E4B86A]" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-[13.5px] font-semibold text-[#F5F1EB]">
+              No Saved F12 Benchmarks Yet
+            </div>
+            <p className="text-[12px] text-[#9E9589] leading-relaxed mt-0.5">
+              Press <kbd className="px-1.5 py-0.5 rounded bg-[#1D1915] border border-[#E4B86A]/35 text-[#F3D59B] font-mono text-[11px]">F12</kbd>{" "}
+              in-game (or click <strong>Timed Benchmark</strong> inside the F10 drawer) to record a 30-second frametime &amp; VRAM run into{" "}
+              <code className="text-[#E4B86A]">logs/benchmarks/</code>.
+            </p>
+          </div>
+        </div>
         <button
           type="button"
           onClick={onRefresh}
-          className="px-3.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[12px] text-[#F5F1EB] flex items-center gap-1.5 cursor-pointer"
+          className="px-3.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[12px] text-[#F5F1EB] flex items-center gap-1.5 shrink-0 cursor-pointer"
         >
           <RefreshCw className="w-3.5 h-3.5 text-[#E4B86A]" /> Check Again
         </button>

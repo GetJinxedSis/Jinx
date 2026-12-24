@@ -222,7 +222,7 @@ export function SavesPanel({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-1.5 max-h-[240px] overflow-y-auto pr-1">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-1.5 max-h-[240px] overflow-y-auto pr-1">
           {src.slots.map((slot) => {
             const isChecked = picked.includes(slot.containerPath);
             return (
@@ -288,10 +288,10 @@ export function SavesPanel({
         className={`rounded-xl p-4 transition-colors ${
           featured
             ? "bg-gradient-to-br from-[#241E16]/95 via-[#171410] to-[#110F0D] border border-[#E4B86A]/45 shadow-[0_8px_28px_-12px_rgba(228,184,106,0.35)]"
-            : "bg-[#0E0D0B] border border-[#F5E8D0]/[0.09] hover:border-[#F5E8D0]/18"
+            : `bg-[#0E0D0B] border border-[#F5E8D0]/[0.09] hover:border-[#F5E8D0]/18 ${isExpanded ? "lg:col-span-2" : ""}`
         }`}
       >
-        <div className="flex items-start justify-between gap-4">
+        <div className={`flex items-start justify-between gap-3 ${featured ? "gap-4" : "flex-wrap"}`}>
           <div className="min-w-0 flex-1 space-y-1.5">
             <div className="flex items-center flex-wrap gap-1.5">
               {featured && (
@@ -354,7 +354,7 @@ export function SavesPanel({
             </div>
           </div>
 
-          <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               title="Open save folder in Explorer"
@@ -370,7 +370,7 @@ export function SavesPanel({
             <button
               type="button"
               onClick={() => toggleExpanded(src.id)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1 whitespace-nowrap cursor-pointer"
             >
               {isExpanded ? (
                 <ChevronDown className="w-3.5 h-3.5 text-[#E4B86A]" />
@@ -383,7 +383,7 @@ export function SavesPanel({
               type="button"
               disabled={isImporting}
               onClick={() => handleImportFull(src)}
-              className={`px-3 py-1.5 rounded-lg text-[11.5px] font-semibold cursor-pointer disabled:opacity-45 ${
+              className={`px-3 py-1.5 rounded-lg text-[11.5px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-45 ${
                 featured && !src.matchesActive
                   ? "bg-[#E4B86A] hover:bg-[#ECC57C] text-[#0B0A09]"
                   : "bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/35 text-[#F3D59B]"
@@ -517,7 +517,7 @@ export function SavesPanel({
           )}
 
           {active?.hasSaves && activeSlotsOpen && (
-            <div className="mt-3 pt-3 border-t border-[#F5E8D0]/[0.07] grid grid-cols-1 xl:grid-cols-2 gap-1.5 max-h-[210px] overflow-y-auto pr-1">
+            <div className="mt-3 pt-3 border-t border-[#F5E8D0]/[0.07] grid grid-cols-1 lg:grid-cols-2 gap-1.5 max-h-[210px] overflow-y-auto pr-1">
               {active.slots.map((slot) => (
                 <div
                   key={slot.containerPath}
@@ -586,7 +586,11 @@ export function SavesPanel({
           ) : (
             <div className="space-y-2.5">
               {recommended && renderSourceCard(recommended, true)}
-              {otherSources.map((src) => renderSourceCard(src, false))}
+              {otherSources.length > 0 && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                  {otherSources.map((src) => renderSourceCard(src, false))}
+                </div>
+              )}
             </div>
           )}
         </section>

@@ -12,6 +12,7 @@ import {
 import { ModsPanel } from "./ModsPanel";
 import { SavesPanel } from "./SavesPanel";
 import { ScreenshotsPanel } from "./ScreenshotsPanel";
+import { SubNavBar } from "./SubNavBar";
 
 interface LibraryStageProps {
   cfg: JinxConfig;
@@ -47,100 +48,81 @@ export function LibraryStage({
   onBackupsChange,
   notify,
 }: LibraryStageProps) {
+  const savesBadge = saveScan
+    ? saveScan.sources.filter((s) => s.category !== "backup").length
+    : backups.length;
+
+  const folderAction =
+    libSec === "saves"
+      ? { label: "Open Backups", kind: "backups" }
+      : libSec === "mods"
+        ? { label: "Open Runtime", kind: "runtime" }
+        : { label: "Open Captures", kind: "screenshots" };
+
   return (
-    <div className="h-full flex overflow-hidden">
-      <aside className="w-[225px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 p-3.5 flex flex-col justify-between">
-        <div className="space-y-1">
-          <div className="px-2.5 pb-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-            Library
-          </div>
-          {(
-            [
-              [
-                "saves",
-                "Saves & Finder",
-                FileArchive,
-                saveScan
-                  ? saveScan.sources.filter((s) => s.category !== "backup").length
-                  : backups.length,
-              ],
-              ["mods", "Mods Manager", Package, mods.length],
-              ["screenshots", "Screenshots", Camera, null],
-            ] as const
-          ).map(([id, label, Icon, count]) => {
-            const active = libSec === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setLibSec(id)}
-                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                  active
-                    ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                    : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                }`}
-              >
-                <span className="flex items-center gap-2">
-                  <Icon className="w-3.5 h-3.5" />
-                  <span>{label}</span>
-                </span>
-                {count !== null && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                      active
-                        ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                        : "bg-[#F5E8D0]/[0.08] text-[#A39A8E]"
-                    }`}
-                  >
-                    {count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="pt-3 border-t border-[#F5E8D0]/[0.07] space-y-1.5">
+    <div className="h-full flex flex-col overflow-hidden">
+      <SubNavBar
+        items={[
+          {
+            id: "saves",
+            label: "Saves & Finder",
+            icon: FileArchive,
+            badge: savesBadge,
+          },
+          {
+            id: "mods",
+            label: "Mods Manager",
+            icon: Package,
+            badge: mods.length,
+          },
+          {
+            id: "screenshots",
+            label: "Screenshots",
+            icon: Camera,
+          },
+        ]}
+        activeId={libSec}
+        onChange={setLibSec}
+        rightSlot={
           <button
-            onClick={() => invoke("open_folder", { cfg, kind: "backups" })}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
+            type="button"
+            onClick={() => invoke("open_folder", { cfg, kind: folderAction.kind })}
+            className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Backups
+            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+            {folderAction.label}
           </button>
-          <button
-            onClick={() => invoke("open_folder", { cfg, kind: "screenshots" })}
-            className="w-full px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-2 cursor-pointer"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" /> Open Captures
-          </button>
-        </div>
-      </aside>
+        }
+      />
 
-      <div className="flex-1 overflow-hidden p-5">
-        {libSec === "saves" ? (
-          <SavesPanel
-            cfg={cfg}
-            saveScan={saveScan}
-            scanning={scanningSaves}
-            backups={backups}
-            onRescan={async (silent) => {
-              await onRescanSaves(silent ?? false);
-            }}
-            onImportComplete={onImportComplete}
-            onBackupsChange={onBackupsChange}
-            onNotify={notify}
-          />
-        ) : libSec === "mods" ? (
-          <ModsPanel
-            cfg={cfg}
-            mods={mods}
-            setMods={setMods}
-            viseItems={viseItems}
-            setViseItems={setViseItems}
-            notify={notify}
-          />
-        ) : (
-          <ScreenshotsPanel cfg={cfg} notify={notify} />
-        )}
+      <div className="flex-1 overflow-hidden px-5 sm:px-6 py-4">
+        <div className="max-w-[1280px] mx-auto w-full h-full">
+          {libSec === "saves" ? (
+            <SavesPanel
+              cfg={cfg}
+              saveScan={saveScan}
+              scanning={scanningSaves}
+              backups={backups}
+              onRescan={async (silent) => {
+                await onRescanSaves(silent ?? false);
+              }}
+              onImportComplete={onImportComplete}
+              onBackupsChange={onBackupsChange}
+              onNotify={notify}
+            />
+          ) : libSec === "mods" ? (
+            <ModsPanel
+              cfg={cfg}
+              mods={mods}
+              setMods={setMods}
+              viseItems={viseItems}
+              setViseItems={setViseItems}
+              notify={notify}
+            />
+          ) : (
+            <ScreenshotsPanel cfg={cfg} notify={notify} />
+          )}
+        </div>
       </div>
     </div>
   );
