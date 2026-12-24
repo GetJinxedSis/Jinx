@@ -2612,7 +2612,7 @@ export default function App() {
             cfg={cfg}
             status={status}
             setSec={setSec}
-            setSetSec={(v) => setSetSec(v === "paths" ? "health" : v)}
+            setSetSec={setSetSec}
             components={components}
             setComponents={setComponents}
             missingRequiredDlls={missingRequiredDlls}

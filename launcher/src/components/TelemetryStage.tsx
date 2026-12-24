@@ -748,7 +748,7 @@ export function TelemetryStage({
         <CrashCard
           diagnosis={crashDiag}
           copying={copyingDiag}
-          onCopy={onCopyDiagnostics}
+          onCopyDiagnostics={onCopyDiagnostics}
           onRefresh={onRefreshCrash}
         />
         {latestCrashBundle && (

@@ -397,7 +397,7 @@ export function SystemHealthCard({
             <div className="p-5 space-y-3 text-[12px] text-[#D7CFC4] leading-relaxed">
               <ul className="space-y-2 list-disc pl-4">
                 <li>
-                  {health.vramDedicatedMb > 0 ? (() => {
+                  {health && health.vramDedicatedMb > 0 ? (() => {
                     const vram = health.vramDedicatedMb;
                     const aggRes = Math.min(vram * 0.02, 128) + Math.min(vram * 0.01, 64);
                     const ultraRes = Math.min(vram * 0.01, 64);
