@@ -91,6 +91,7 @@ export function GameSettingsPanel({
         description="Lighting, GI, reflections, shadows, and particles — saved inside presets and synced live with F10."
         scope="preset"
         badge="F10 Live"
+        layout="grid"
       >
         {row("lightingQuality", "Lighting Quality", "Overall scene lighting complexity.", QUALITY_OPTS)}
         {row("globalIlluminationQuality", "Global Illumination", "Bounce lighting quality and probe density.", QUALITY_OPTS)}
@@ -107,6 +108,7 @@ export function GameSettingsPanel({
         description="Motion blur, TAA, and texture mip detail — saved inside presets."
         scope="preset"
         badge="F10 Live"
+        layout="grid"
       >
         {row("textureDetail", "Texture Detail (VRAM Saver)", "Drops streamed textures by 1–2 mip levels (~75% VRAM cut per step).", [
           { value: "default", label: "Default (Full)" },
@@ -177,7 +179,7 @@ export function GameSettingsPanel({
             </button>
           </div>
           {extraEntries.length > 0 && (
-            <div className="grid grid-cols-2 gap-1.5 max-h-[240px] overflow-y-auto pr-1">
+            <div className="grid grid-cols-1 @2xl:grid-cols-2 @4xl:grid-cols-3 gap-1.5 max-h-[240px] overflow-y-auto pr-1">
               {extraEntries.map(([k, v]) => (
                 <div
                   key={k}
@@ -212,6 +214,7 @@ export function GameSettingsPanel({
         description="Personal UI and brightness preferences — never overwritten when switching presets."
         scope="rig"
         badge="F10 Live"
+        layout="grid"
         collapsible
       >
         {row("hudPlacement", "Ultrawide HUD Placement", "Radar and HUD anchor positioning on 21:9 / 32:9 monitors.", [

@@ -117,6 +117,7 @@ export function DisplaySyncPanel({
         description="Your monitor, output resolution, FPS cap, and swap-chain preferences — never overwritten by presets."
         scope="rig"
         badge="Window & Sync"
+        layout="grid"
       >
         {show("resolution", "Output Resolution", "1080p 1440p 4k monitor native") && (
           <SettingRow
@@ -260,6 +261,7 @@ export function DisplaySyncPanel({
         badge={s.hdr ? "HDR Active" : "SDR"}
         collapsible
         defaultCollapsed={!s.hdr}
+        layout="grid"
       >
         {show("hdr", "Enable Native HDR", "hdr10 scrgb") && (
           <ToggleSettingRow
@@ -337,13 +339,13 @@ export function DisplaySyncPanel({
         {show("hdrBrightness", "HDR Midtone Brightness", "hdr400 lift exposure") && (
           <SliderSettingRow
             label="HDR Midtone Brightness"
-            description="Non-peak HDR brightness multiplier (1.00? neutral, live in F10) to lift midtones on HDR400 displays."
+            description="Non-peak HDR brightness multiplier (1.00× neutral, live in F10) to lift midtones on HDR400 displays."
             value={s.hdrBrightness}
             defaultValue={base.hdrBrightness}
             min={0.5}
             max={2.0}
             step={0.05}
-            formatValue={(v) => `${v.toFixed(2)}?`}
+            formatValue={(v) => `${v.toFixed(2)}×`}
             onChange={(v) => updateSettings({ hdrBrightness: v })}
             dimmed={!s.hdr}
           />
@@ -392,12 +394,12 @@ const SHARPEN_OPTS: ChoiceOption[] = [
 ];
 
 const SHARPEN_MODE_OPTS: ChoiceOption[] = [
-  { value: "cas", label: "FidelityFX CAS (Default)", tooltip: "AMD FidelityFX Contrast Adaptive Sharpening ? crisp without ringing" },
+  { value: "cas", label: "FidelityFX CAS (Default)", tooltip: "AMD FidelityFX Contrast Adaptive Sharpening — crisp without ringing" },
   { value: "nis", label: "NVIDIA NIS", tooltip: "NVIDIA Image Scaling compute sharpen pass" },
 ];
 
 const TEX_BIAS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (NVIDIA Curve)", tooltip: "NVIDIA DLSS guide curve (runtime default) ? sharp textures without moir?" },
+  { value: "auto", label: "Auto (NVIDIA Curve)", tooltip: "NVIDIA DLSS guide curve (runtime default) — sharp textures without moiré" },
   { value: "nyquist", label: "Nyquist (Soft)", tooltip: "Softer Nyquist anti-shimmer auto curve (LARP_TEXTURE_BIAS=nyquist)" },
   { value: "0", label: "0 (Raw)" },
   { value: "0.25", label: "0.25" },
@@ -539,6 +541,22 @@ export function UpscalingPanel({
   const diff = <K extends keyof RuntimeSettings>(k: K) => isSettingDifferent(s, base, k);
   const show = <K extends keyof RuntimeSettings>(k: K, ...text: string[]) =>
     matchesSettingFilter(search, modifiedOnly, diff(k), ...text);
+  const hasQuery = search.trim().length > 0;
+  const showWhen = <K extends keyof RuntimeSettings>(
+    active: boolean,
+    k: K,
+    ...text: string[]
+  ) => {
+    if (!matchesSettingFilter(search, modifiedOnly, diff(k), ...text)) return false;
+    return active || hasQuery || (modifiedOnly && diff(k));
+  };
+  const showFgGenBanner = isSkodarFg || isXessFg || isHostPacedNonDlss;
+  const showStreamlineBanner = s.frameWarp;
+  const showMfgBanner = s.mfgUnlocker && !mfgDllInstalled;
+  const showFrameWarpBanner =
+    s.frameWarp && s.frameWarpBackend !== "native" && !latewarpDllInstalled;
+  const showFgHint = !fgActive && !hasQuery && !modifiedOnly;
+  const frameWarpFull = showFrameWarpBanner || showFgHint;
 
   return (
     <div className="space-y-5">
@@ -547,6 +565,7 @@ export function UpscalingPanel({
         description="Your preferred upscaler, render scale, DLSS transformer preset, and Ray Reconstruction."
         scope="rig"
         badge={s.upscaler.toUpperCase()}
+        layout="grid"
       >
         {show("upscaler", "Upscaler", "dlss fsr xess native ray reconstruction") && (
           <SettingRow
@@ -566,7 +585,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("upscalerMode", "Upscaler Quality Mode", "dlaa quality balanced performance") && (
+        {showWhen(upscalerLc !== "off", "upscalerMode", "Upscaler Quality Mode", "dlaa quality balanced performance") && (
           <SettingRow
             label="Quality Mode"
             description="Internal render resolution scale."
@@ -585,7 +604,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("dlssPreset", "DLSS Transformer Preset", "preset j k l m") && (
+        {showWhen(isDlss, "dlssPreset", "DLSS Transformer Preset", "preset j k l m") && (
           <SettingRow
             label="DLSS Preset"
             description="Transformer model selection for NVIDIA DLSS."
@@ -603,7 +622,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("upscalerSharpening", "Upscaler Sharpening", "cas nis sharpness") && (
+        {showWhen(upscalerLc !== "off", "upscalerSharpening", "Upscaler Sharpening", "cas nis sharpness") && (
           <SettingRow
             label="Post-Upscale Sharpening"
             description="Sharpening strength after upscaling (uses FidelityFX CAS or NIS under DLSS)."
@@ -621,7 +640,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isDlss && show("sharpenMode", "Sharpening Algorithm", "cas nis fidelityfx") && (
+        {showWhen(isDlss, "sharpenMode", "Sharpening Algorithm", "cas nis fidelityfx") && (
           <SettingRow
             label="DLSS Sharpening Mode"
             description="Selects FidelityFX CAS (default) or NVIDIA Image Scaling for post-DLSS sharpening."
@@ -639,7 +658,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("textureBias", "Texture Mip Bias", "lod sharpness") && (
+        {showWhen(upscalerLc !== "off", "textureBias", "Texture Mip Bias", "lod sharpness") && (
           <SettingRow
             label="Texture Mip Bias"
             description="Adjusts texture mip sharpness for the active render scale."
@@ -657,7 +676,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isRr && show("rrMode", "Ray Reconstruction Scale", "rr quality balanced") && (
+        {showWhen(isRr, "rrMode", "Ray Reconstruction Scale", "rr quality balanced") && (
           <SettingRow
             label="RR Render Scale"
             description="Independent render scale for DLSS Ray Reconstruction."
@@ -675,7 +694,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isRr && show("rrPreset", "Ray Reconstruction Preset", "rr model d e f") && (
+        {showWhen(isRr, "rrPreset", "Ray Reconstruction Preset", "rr model d e f") && (
           <SettingRow
             label="RR Model Preset"
             description="Transformer denoiser model for Ray Reconstruction."
@@ -693,10 +712,10 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isRr && show("dlssRrMask", "RR Reactive & Firefly Mask", "bias responsivity ghosting") && (
+        {showWhen(isRr, "dlssRrMask", "RR Reactive & Firefly Mask", "bias responsivity ghosting") && (
           <SettingRow
             label="RR Reactive / Firefly Mask"
-            description="Continuous mask combining title reactive/transparency masks with a 3?3 firefly contrast guard."
+            description="Continuous mask combining title reactive/transparency masks with a 3×3 firefly contrast guard."
             isModified={diff("dlssRrMask")}
             defaultLabel={base.dlssRrMask}
             onReset={() => updateSettings({ dlssRrMask: base.dlssRrMask })}
@@ -710,7 +729,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isRr && show("rrSanitizeColor", "RR Firefly / NaN Guard", "sanitize hdr color blobs") && (
+        {showWhen(isRr, "rrSanitizeColor", "RR Firefly / NaN Guard", "sanitize hdr color blobs") && (
           <ToggleSettingRow
             label="RR HDR Color NaN / Firefly Guard"
             description="Sanitizes NaN/Inf/negative HDR pixels before DLSS-RR evaluation to prevent black/pink temporal blobs."
@@ -720,7 +739,7 @@ export function UpscalingPanel({
           />
         )}
 
-        {isRr && show("beerRr", "Beer RR Raw Reflections", "raw reflections rr_raw denoiser bypass") && (
+        {showWhen(isRr, "beerRr", "Beer RR Raw Reflections", "raw reflections rr_raw denoiser bypass") && (
           <SettingRow
             label="Beer RR Raw Reflections (LARP_RR_RAW)"
             description="Feeds raw reflection rays + surface guides directly to DLSS Ray Reconstruction (holds Reflection Quality at Ultra when armed)."
@@ -737,7 +756,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isRr && show("sunRr", "RR Sun Shadows", "sun shadows rr_sun") && (
+        {showWhen(isRr, "sunRr", "RR Sun Shadows", "sun shadows rr_sun") && (
           <ToggleSettingRow
             label="RR Sun Shadow Latch (LARP_SUN_RR)"
             description="Coordinates per-frame sun-shadow denoising with DLSS Ray Reconstruction (default ON)."
@@ -753,6 +772,7 @@ export function UpscalingPanel({
         description="DLSS / FSR / MVFG frame generation, Reflex low-latency pacing, and dynamic targets."
         scope="rig"
         badge={fgActive ? `FG ${s.frameGen.toUpperCase()}` : "FG Off"}
+        layout="grid"
       >
         {show("frameGen", "Frame Generation", "2x 3x 4x mfg mvfg") && (
           <SettingRow
@@ -772,8 +792,8 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("frameGenerator", "Frame Generator Backend", "dlss fsr mvfg skodar xess") && (
-          <div>
+        {showWhen(fgActive, "frameGenerator", "Frame Generator Backend", "dlss fsr mvfg skodar xess") && (
+          <div className={showFgGenBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
             <SettingRow
               label="Generator Backend"
               description="Which frame interpolation backend to use."
@@ -782,6 +802,7 @@ export function UpscalingPanel({
               defaultLabel="dlss/fsr"
               onReset={() => updateSettings({ frameGenerator: base.frameGenerator })}
               dimmed={!fgActive}
+              fullWidth={showFgGenBanner}
             >
               <ChoicePills
                 value={s.frameGenerator}
@@ -832,8 +853,8 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {isDlssOrAutoFg && show("streamline", "DLSS Delivery Mode Streamline Native NGX", "sl interposer") && (
-          <div>
+        {showWhen(fgActive && isDlssOrAutoFg, "streamline", "DLSS Delivery Mode Streamline Native NGX", "sl interposer") && (
+          <div className={showStreamlineBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
             <SettingRow
               label="DLSS Delivery Mode"
               description={
@@ -845,6 +866,7 @@ export function UpscalingPanel({
               defaultLabel="streamline"
               onReset={() => updateSettings({ streamline: base.streamline })}
               dimmed={!fgActive || s.frameWarp}
+              fullWidth={showStreamlineBanner}
             >
               <ChoicePills
                 value={s.frameWarp ? "native" : s.streamline ? "streamline" : "native"}
@@ -864,7 +886,7 @@ export function UpscalingPanel({
           </div>
         )}
 
-        {show("fgCamera", "FG Camera Mode", "projection real streamline camera") && (
+        {showWhen(fgActive, "fgCamera", "FG Camera Mode", "projection real streamline camera") && (
           <SettingRow
             label="FG Camera Mode"
             description="Projection-only (default) relies cleanly on title motion vectors; Real CPU passes per-frame camera matrices."
@@ -882,7 +904,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("fgHudless", "HUD-less Frame Masking", "sharp minimap ui") && (
+        {showWhen(fgActive, "fgHudless", "HUD-less Frame Masking", "sharp minimap ui") && (
           <SettingRow
             label="HUD-less Masking"
             description="Keeps reticles and minimap crisp during frame generation."
@@ -900,7 +922,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("fgTarget", "Dynamic FG Target FPS", "adaptive frame gen") && (
+        {showWhen(fgActive, "fgTarget", "Dynamic FG Target FPS", "adaptive frame gen") && (
           <SettingRow
             label="Dynamic FG Target"
             description="Auto-scales multiplier to hold a target refresh rate."
@@ -918,7 +940,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("fgMinFps", "Minimum Base FPS Guard", "input feel") && (
+        {showWhen(fgActive, "fgMinFps", "Minimum Base FPS Guard", "input feel") && (
           <SettingRow
             label="Min Base FPS Guard"
             description="Steps down FG multiplier if real FPS dips below threshold."
@@ -936,8 +958,8 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("mfgUnlocker", "Multi-Frame Gen Unlocker", "3x 4x rtx 40") && (
-          <div>
+        {showWhen(fgActive, "mfgUnlocker", "Multi-Frame Gen Unlocker", "3x 4x rtx 40") && (
+          <div className={showMfgBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
             <ToggleSettingRow
               label="Multi-Frame Gen Unlocker"
               description="Unlocks 3×–6× Multi-Frame Gen via dashdogy/MFG-Unlocker (bin\\version.dll)."
@@ -945,6 +967,7 @@ export function UpscalingPanel({
               defaultValue={base.mfgUnlocker}
               onChange={(v) => updateSettings({ mfgUnlocker: v })}
               dimmed={!fgActive}
+              fullWidth={showMfgBanner}
             />
             {s.mfgUnlocker && !mfgDllInstalled && (
               <div className="mx-5 mb-3 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 flex items-center justify-between gap-3">
@@ -971,13 +994,14 @@ export function UpscalingPanel({
         )}
 
         {show("frameWarp", "Reflex 2 Frame Warp", "experimental latency latewarp") && (
-          <div>
+          <div className={frameWarpFull ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
             <ToggleSettingRow
               label="Frame Warp (Reflex 2)"
               description="Experimental late-latched camera warp before display. Auto tries NVIDIA NGX Latewarp (nvngx_latewarp.dll) and falls back to native HLSL compute."
               checked={s.frameWarp}
               defaultValue={base.frameWarp}
               onChange={(v) => updateSettings({ frameWarp: v })}
+              fullWidth={frameWarpFull}
             />
             {s.frameWarp && s.frameWarpBackend !== "native" && !latewarpDllInstalled && (
               <div className="mx-5 mb-3 px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-400/35 flex items-center justify-between gap-3">
@@ -1003,7 +1027,7 @@ export function UpscalingPanel({
           </div>
         )}
 
-        {s.frameWarp && show("frameWarpBackend", "Frame Warp Backend", "ngx latewarp native") && (
+        {showWhen(s.frameWarp, "frameWarpBackend", "Frame Warp Backend", "ngx latewarp native") && (
           <SettingRow
             label="Frame Warp Backend"
             description="Select NVIDIA NGX Latewarp or native HLSL compute."
@@ -1020,7 +1044,7 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {s.frameWarp && show("frameWarpMaxDeg", "Frame Warp Reach", "degrees warp clamp") && (
+        {showWhen(s.frameWarp, "frameWarpMaxDeg", "Frame Warp Reach", "degrees warp clamp") && (
           <SliderSettingRow
             label="Frame Warp Reach (Max Degrees)"
             description="Caps camera reprojection per frame (1.9° stays inside NGX's clean single-pass kernel)."
@@ -1032,6 +1056,12 @@ export function UpscalingPanel({
             formatValue={(v) => `${v.toFixed(1)}°`}
             onChange={(v) => updateSettings({ frameWarpMaxDeg: v })}
           />
+        )}
+
+        {showFgHint && (
+          <div className="@3xl:col-span-full px-4 py-2 bg-[#110F0D] text-[11px] text-[#8E8579]">
+            Enable Frame Generation (2×–6×) to configure generator backend, Streamline/Native delivery, dynamic targets, and MFG Unlocker.
+          </div>
         )}
       </SectionCard>
     </div>

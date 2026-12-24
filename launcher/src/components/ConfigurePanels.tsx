@@ -178,6 +178,7 @@ export function ConsoleRtPanel({
         description="Core hardware profile passed to Jinx (--console) and ray-tracing shader overrides. Saved inside presets."
         scope="preset"
         badge="Console & RT"
+        layout="grid"
       >
         {show("consoleTarget", "Console Target", "series-x series-s xbox profile") && (
           <SettingRow
@@ -293,6 +294,7 @@ export function ConsoleRtPanel({
         description="Draw distance, texture filtering, shader accuracy fixes, and post-processing toggles."
         scope="preset"
         badge="Visuals"
+        layout="grid"
       >
         {show("viewDistance", "View Distance", "lod object detail scale") && (
           <SliderSettingRow
@@ -457,6 +459,7 @@ export function StartupPanel({
         description="Skip legal screens, control Bink playback, and toggle runtime integrations."
         scope="rig"
         badge="Launch Flow"
+        layout="grid"
       >
         {show("skipToIis", "Skip Boot Logos", "skipToIIS legal intro") && (
           <ToggleSettingRow
@@ -540,6 +543,7 @@ export function StartupPanel({
         description="Opt-in store entitlements — only activates content already in your game files."
         scope="rig"
         badge="Opt-In DLC"
+        layout="grid"
       >
         {show("dlcUltimateEdition", "Ultimate Edition", "dlc 9PN4LLBR8RCH") && (
           <ToggleSettingRow
@@ -568,6 +572,7 @@ export function StartupPanel({
             isModified={diff("ownedAddons")}
             defaultLabel="None"
             onReset={() => updateSettings({ ownedAddons: "" })}
+            fullWidth
           >
             <input
               type="text"
@@ -601,6 +606,7 @@ export function InputAudioPanel({
         description="On-screen glyphs and native mouse & keyboard handling."
         scope="rig"
         badge="Controls"
+        layout="grid"
       >
         {show("prompts", "Button Prompts", "xbox playstation keyboard icons") && (
           <SettingRow
@@ -655,6 +661,7 @@ export function InputAudioPanel({
         description="PS5 adaptive triggers, HD haptics gain, and lightbar color."
         scope="rig"
         badge="PS5"
+        layout="grid"
         collapsible
       >
         {show("dsTriggers", "DualSense Adaptive Triggers", "ps5 resistance") && (
@@ -778,6 +785,7 @@ export function InputAudioPanel({
         description="WASAPI buffer sizing, thread priority, and DSP reverb."
         scope="rig"
         badge="WASAPI"
+        layout="grid"
       >
         {show("audioBuffer", "WASAPI Audio Buffer", "crackle latency 40 80 120") && (
           <SettingRow
@@ -1051,6 +1059,7 @@ export function PerfEnvPanel({
         description="Pipeline worker concurrency, hybrid CPU core placement, and GPU crash telemetry."
         scope="rig"
         badge="Engine Tuning"
+        layout="grid"
       >
         {show("compileThreads", "Shader Compile Threads", "preload threads workers") && (
           <SettingRow
@@ -1231,7 +1240,7 @@ export function PerfEnvPanel({
                   <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
                   <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
                 </div>
-                <div className="space-y-1.5">
+                <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-1.5">
                   {group.flags.map((flag) => {
                     const current = (s.extraEnv ?? {})[flag.key];
                     const isOverridden = current !== undefined;

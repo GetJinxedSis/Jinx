@@ -139,6 +139,7 @@ type RecordTarget = {
 };
 
 export function ControlsPanel({ cfg, notify }: Props) {
+  const [mode, setMode] = useState<"native" | "legacy">("native");
   const [cc, setCc] = useState<ControlsConfig | null>(null);
   const [nb, setNb] = useState<BindingsConfigDto | null>(null);
   const [showRules, setShowRules] = useState(false);
@@ -303,7 +304,62 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
   return (
     <div className="space-y-4">
+      <div className="noir-panel rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl p-1 bg-[#0C0B09] border border-[#F5E8D0]/12">
+          <button
+            type="button"
+            onClick={() => {
+              setRecording(null);
+              setMode("native");
+            }}
+            className={`px-3 py-1.5 rounded-lg text-[12px] transition-colors flex items-center gap-2 cursor-pointer ${
+              mode === "native"
+                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
+                : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+            }`}
+          >
+            <span>Native Per-Action (bindings.ini)</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                mode === "native"
+                  ? "bg-[#0B0A09]/15 text-[#0B0A09]"
+                  : "bg-[#1A1714] border border-[#F5E8D0]/12 text-[#C8BFB3]"
+              }`}
+            >
+              {nb.scheme.toUpperCase()} · {nb.ruleCount} rules
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setRecording(null);
+              setMode("legacy");
+            }}
+            className={`px-3 py-1.5 rounded-lg text-[12px] transition-colors flex items-center gap-2 cursor-pointer ${
+              mode === "legacy"
+                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
+                : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+            }`}
+          >
+            <span>Legacy Pad Emulation (controls.ini)</span>
+            <span
+              className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                mode === "legacy"
+                  ? "bg-[#0B0A09]/15 text-[#0B0A09]"
+                  : "bg-[#1A1714] border border-[#F5E8D0]/12 text-[#C8BFB3]"
+              }`}
+            >
+              {cc.enabled ? "ON" : "OFF"}
+            </span>
+          </button>
+        </div>
+        <span className="px-3 py-1 rounded-full bg-[#0F0E0C] border border-[#F5E8D0]/10 text-[11px] text-[#9E9589]">
+          bindings.ini is recommended for direct mouse/keyboard
+        </span>
+      </div>
+
       {/* Native Per-Action Bindings (bindings.ini) */}
+      {mode === "native" && (
       <div className="noir-panel rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -414,7 +470,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
           <div className="text-[11.5px] text-[#A39A8E] mb-2.5">
             Primary &amp; secondary bindings — click any slot and press a key or Mouse1–Mouse5 (Esc cancels).
           </div>
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 max-h-[280px] overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 @2xl:grid-cols-2 gap-2">
             {NATIVE_BUTTON_LABELS.map(([key, label]) => {
               const pair = splitPair(nb.buttons[key]);
               return (
@@ -496,8 +552,10 @@ export function ControlsPanel({ cfg, notify }: Props) {
           )}
         </div>
       </div>
+      )}
 
       {/* Legacy Pad-Emulation Controls (controls.ini) */}
+      {mode === "legacy" && (
       <div className="noir-panel rounded-2xl p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <div>
@@ -612,7 +670,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
           <div className="text-[11.5px] text-[#A39A8E] mb-3">
             Primary &amp; secondary bindings — click any slot and press a key or Mouse3/Mouse4/Mouse5 (Esc cancels).
           </div>
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 max-h-[340px] overflow-y-auto pr-1">
+          <div className="grid grid-cols-1 @2xl:grid-cols-2 gap-2">
             {ACTION_LABELS.map(([action, label]) => {
               const pair = splitPair(cc.bindings[action]);
               return (
@@ -663,6 +721,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 }
