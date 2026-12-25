@@ -367,7 +367,7 @@ pub struct Applied {
     pub stream_gc_replaced: usize,
     /// `CPreScanGraph` software occlusion functions replaced (out of 4).
     pub occlusion_replaced: usize,
-    /// Audio mixer DSP biquad kernels replaced (out of 2).
+    /// Audio mixer DSP kernels replaced (out of 5).
     pub audio_dsp_replaced: usize,
 }
 
@@ -902,7 +902,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { audio_dsp::apply(base, size, &mut pool) };
         applied.audio_dsp_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [audio_dsp]: {replaced} of 2 AVX2+FMA audio biquad kernels replaced in Rust");
+            println!("surgical recomp [audio_dsp]: {replaced} of 5 AVX2+FMA audio DSP kernels replaced in Rust");
             tracing::info!(replaced, "surgical recomp [audio_dsp]: active (LARP_RECOMP_AUDIO=0 disables)");
         }
     }
@@ -1121,6 +1121,9 @@ mod tests {
             ("SCR_FlushDeferredGcHandles", stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_RVA, stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_PROLOGUE),
             ("AUDIO_Biquad4WideAvx2", audio_dsp::AUDIO_BIQUAD_4WIDE_RVA, audio_dsp::AUDIO_BIQUAD_4WIDE_PROLOGUE),
             ("AUDIO_BiquadCascade2Tdf2", audio_dsp::AUDIO_BIQUAD_CASCADE2_RVA, audio_dsp::AUDIO_BIQUAD_CASCADE2_PROLOGUE),
+            ("AUDIO_VbapFindTriplet", audio_dsp::AUDIO_VBAP_FIND_TRIPLET_RVA, audio_dsp::AUDIO_VBAP_FIND_TRIPLET_PROLOGUE),
+            ("AUDIO_VbapAccumulateGains", audio_dsp::AUDIO_VBAP_ACCUM_GAINS_RVA, audio_dsp::AUDIO_VBAP_ACCUM_GAINS_PROLOGUE),
+            ("AUDIO_EnvelopeFollower256", audio_dsp::AUDIO_ENV_FOLLOWER_256_RVA, audio_dsp::AUDIO_ENV_FOLLOWER_256_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

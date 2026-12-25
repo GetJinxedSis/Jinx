@@ -1481,33 +1481,57 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         if count > n as i32 {
             count = n as i32;
         }
+        let pool_idx = ((pool + 0x10) as *const u32).read() as usize;
+        let use_fast = job_futex_fast_enabled() && pool_idx < SYSDEP_PARKED.len() && n <= 64;
+        let mut idle_mask = 0u64;
         for i in 0..n {
             let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
-            count -= awake.load(Ordering::Acquire) as i32;
+            let v = awake.load(Ordering::Acquire);
+            if v != 0 {
+                count -= v as i32;
+            } else if i < 64 {
+                idle_mask |= 1u64 << i;
+            }
         }
         if count <= 0 {
             return;
         }
-        let pool_idx = ((pool + 0x10) as *const u32).read() as usize;
-        let use_fast = job_futex_fast_enabled() && pool_idx < SYSDEP_PARKED.len() && n <= 64;
-        for i in 0..n {
-            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
-            if awake.load(Ordering::Relaxed) == 0
-                && awake
-                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-            {
-                let needs_syscall = if use_fast {
-                    (SYSDEP_PARKED[pool_idx].0.load(Ordering::SeqCst) & (1u64 << i)) != 0
-                } else {
-                    true
-                };
-                if needs_syscall {
-                    WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+        if use_fast {
+            // Prefer waking spinning (unparked) idle workers first for zero-syscall ~20 ns
+            // pickup before ever waking a parked worker via `WakeByAddressSingle`.
+            let parked_snap = SYSDEP_PARKED[pool_idx].0.load(Ordering::Relaxed);
+            for mut mask in [idle_mask & !parked_snap, idle_mask & parked_snap] {
+                while mask != 0 && count > 0 {
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+                    if awake
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        if (SYSDEP_PARKED[pool_idx].0.load(Ordering::SeqCst) & (1u64 << i)) != 0 {
+                            WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                        }
+                        count -= 1;
+                    }
                 }
-                count -= 1;
                 if count <= 0 {
                     break;
+                }
+            }
+        } else {
+            for i in 0..n {
+                let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+                if awake.load(Ordering::Relaxed) == 0
+                    && awake
+                        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                    count -= 1;
+                    if count <= 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -4470,5 +4494,17 @@ mod range_allocator_tests {
         }
         assert!(completed.load(Ordering::Relaxed) >= ROUNDS);
         assert_eq!(SYSDEP_PARKED[3].0.load(Ordering::SeqCst), 0);
+
+        // Verify spinning-first wake priority: if worker 0 is parked and worker 2 is spinning
+        // (`awake == 0`, not parked), waking 1 worker must claim worker 2 first without waking 0.
+        for s in &slots {
+            s.awake.store(0, Ordering::SeqCst);
+        }
+        SYSDEP_PARKED[3].0.store(0b0011, Ordering::SeqCst); // workers 0 and 1 parked; 2 and 3 spinning
+        sysdep_wake_workers(pool_ptr, 1);
+        assert_eq!(slots[0].awake.load(Ordering::SeqCst), 0, "parked worker 0 should stay parked");
+        assert_eq!(slots[1].awake.load(Ordering::SeqCst), 0, "parked worker 1 should stay parked");
+        assert_eq!(slots[2].awake.load(Ordering::SeqCst), 1, "spinning worker 2 must be claimed first");
+        SYSDEP_PARKED[3].0.store(0, Ordering::SeqCst);
     }
 }

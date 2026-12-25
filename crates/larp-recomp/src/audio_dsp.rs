@@ -547,6 +547,575 @@ pub extern "win64" fn recomp_audio_biquad_cascade2(
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// 3. `AUDIO_VbapFindTriplet` (`+0x4da09d0`) & `AUDIO_VbapAccumulateGains` (`+0x4da0750`)
+//    — 2-triangles-at-once AVX2+FMA 3D VBAP triangulation + inlined speaker gain accumulator.
+
+/// Image RVA of `AUDIO_VbapFindTriplet` (`0x144da09d0 - 0x140000000`).
+pub const AUDIO_VBAP_FIND_TRIPLET_RVA: usize = 0x4da_09d0;
+/// Image RVA of `AUDIO_VbapAccumulateGains` (`0x144da0750 - 0x140000000`).
+pub const AUDIO_VBAP_ACCUM_GAINS_RVA: usize = 0x4da_0750;
+/// Image RVA of `AUDIO_EnvelopeFollower256` (`0x1455d6820 - 0x140000000`).
+pub const AUDIO_ENV_FOLLOWER_256_RVA: usize = 0x55d_6820;
+
+/// Verified 24-byte prologue of `AUDIO_VbapFindTriplet` (`+0x4da09d0`).
+#[cfg(any(windows, test))]
+pub(crate) const AUDIO_VBAP_FIND_TRIPLET_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50,
+    0xc5, 0x78, 0x29, 0x54, 0x24, 0x40, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30,
+];
+
+/// Verified 24-byte prologue of `AUDIO_VbapAccumulateGains` (`+0x4da0750`).
+#[cfg(any(windows, test))]
+pub(crate) const AUDIO_VBAP_ACCUM_GAINS_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0xc5, 0x78, 0x29, 0xa4, 0x24,
+];
+
+/// Verified 24-byte prologue of `AUDIO_EnvelopeFollower256` (`+0x55d6820`).
+#[cfg(any(windows, test))]
+pub(crate) const AUDIO_ENV_FOLLOWER_256_PROLOGUE: &[u8] = &[
+    0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00, 0xc5, 0x78, 0x29, 0x6c, 0x24,
+    0x70, 0xc5, 0x78, 0x29, 0x64, 0x24, 0x60, 0xc5, 0x78, 0x29, 0x5c, 0x24,
+];
+
+/// Exact 3-component vector normalization matching `0x144da0c00..0x144da0c58`
+/// and `0x144da08a0..0x144da08f0` (0-ULP bit-identical `rsqrtps` + NR + `rcpps` + NR,
+/// replacing the two slow `vhaddps` with fast `vshufps` + `vaddps`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn vbap_normalize_vec3_exact(v: __m128, zero_check_mode1: bool) -> __m128 {
+    let zero = _mm_setzero_ps();
+    let one = _mm_set1_ps(1.0f32);
+    let neg_half = _mm_set1_ps(-0.5f32);
+    let min_norm = _mm_set1_ps(f32::from_bits(0x0080_0000)); // 1.17549435e-38f
+
+    let sq = _mm_mul_ps(v, v);
+    let sq_x = _mm_shuffle_ps(sq, sq, 0x00);
+    let sq_y = _mm_shuffle_ps(sq, sq, 0x55);
+    let sq_z = _mm_shuffle_ps(sq, sq, 0xAA);
+    // Exact association matching two `vhaddps` with lane 3 blended to 0:
+    // `(sq.x + sq.y) + (sq.z + 0.0) == (sq.x + sq.y) + sq.z`.
+    let dot = _mm_add_ps(_mm_add_ps(sq_x, sq_y), sq_z);
+
+    let rsqrt = _mm_rsqrt_ps(dot);
+    let nr1 = _mm_fmsub_ps(_mm_mul_ps(_mm_mul_ps(rsqrt, rsqrt), dot), neg_half, neg_half);
+    let rsqrt_ref = _mm_fmadd_ps(nr1, rsqrt, rsqrt);
+    let len_raw = _mm_mul_ps(rsqrt_ref, dot);
+    let len = _mm_and_ps(len_raw, _mm_cmp_ps(min_norm, dot, _CMP_LE_OQ));
+
+    let rcp = _mm_rcp_ps(len);
+    let nr2 = _mm_fmsub_ps(rcp, len, one);
+    let inv_len = _mm_fnmadd_ps(nr2, rcp, rcp);
+    let scaled = _mm_mul_ps(inv_len, v);
+
+    let nonzero = if zero_check_mode1 {
+        let neg_zero = _mm_set1_ps(f32::from_bits(0x8000_0000));
+        _mm_cmp_ps(_mm_xor_ps(len, neg_zero), len, _CMP_NEQ_UQ)
+    } else {
+        _mm_cmp_ps(len, zero, _CMP_NEQ_UQ)
+    };
+    _mm_and_ps(scaled, nonzero)
+}
+
+/// Core AVX2+FMA 2-triangles-at-once VBAP triplet search matching `sub_144DA09D0`
+/// bit-for-bit across both Mode 0 (`(mode & ~2) == 0`) and Mode 1 (`(mode & ~2) == 1`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn vbap_find_triplet_avx2(mode: i32, dir: __m128, mesh: *const u8) -> (u32, __m128) {
+    unsafe {
+        let zero128 = _mm_setzero_ps();
+        let m = (mode as u32) & 0xFFFF_FFFD;
+        if m > 1 {
+            return (u32::MAX, zero128);
+        }
+        let count = *(mesh.add(4) as *const i32);
+        if count <= 0 {
+            return (u32::MAX, zero128);
+        }
+        let mats = *(mesh.add(8) as *const *const f32);
+        let n = count as usize;
+
+        let dx128 = _mm_shuffle_ps(dir, dir, 0x00);
+        let dy128 = _mm_shuffle_ps(dir, dir, 0x55);
+        let dz128 = _mm_shuffle_ps(dir, dir, 0xAA);
+        let vdx = _mm256_broadcastss_ps(dx128);
+        let vdy = _mm256_broadcastss_ps(dy128);
+        let vdz = _mm256_broadcastss_ps(dz128);
+        let vzero = _mm256_setzero_ps();
+
+        let mut best_idx = u32::MAX;
+        let mut best_w = zero128;
+
+        if m == 1 {
+            let v_eps = _mm_set1_ps(f32::from_bits(0x3586_37BD)); // 1e-6f
+            let mut i = 0usize;
+            while i + 1 < n {
+                let p0 = mats.add(i * 12);
+                let p1 = mats.add((i + 1) * 12);
+                let r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0)), _mm_loadu_ps(p1), 1);
+                let r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0.add(4))), _mm_loadu_ps(p1.add(4)), 1);
+                let r2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0.add(8))), _mm_loadu_ps(p1.add(8)), 1);
+
+                let t0 = _mm256_unpacklo_ps(r0, r2);
+                let t1 = _mm256_unpacklo_ps(r1, vzero);
+                let t2 = _mm256_unpackhi_ps(r0, r2);
+                let t3 = _mm256_unpackhi_ps(r1, vzero);
+                let col0 = _mm256_unpacklo_ps(t0, t1);
+                let col1 = _mm256_unpackhi_ps(t0, t1);
+                let col2 = _mm256_unpacklo_ps(t2, t3);
+
+                let g01 = _mm256_fmadd_ps(vdz, col2, _mm256_fmadd_ps(vdy, col1, _mm256_mul_ps(vdx, col0)));
+                // Exact necessary pre-filter: since `len >= 0`, `norm_g[k] > 1e-6` is impossible if `g[k] <= 0`.
+                let pos_mask = _mm256_movemask_ps(_mm256_cmp_ps(vzero, g01, _CMP_LT_OQ));
+                if (pos_mask & 0x07) == 0x07 {
+                    let norm0 = vbap_normalize_vec3_exact(_mm256_castps256_ps128(g01), true);
+                    if (_mm_movemask_ps(_mm_cmp_ps(v_eps, norm0, _CMP_LT_OQ)) & 7) == 7 {
+                        best_w = norm0;
+                        best_idx = (i as u32) * 3;
+                    }
+                }
+                if (pos_mask & 0x70) == 0x70 {
+                    let norm1 = vbap_normalize_vec3_exact(_mm256_extractf128_ps(g01, 1), true);
+                    if (_mm_movemask_ps(_mm_cmp_ps(v_eps, norm1, _CMP_LT_OQ)) & 7) == 7 {
+                        best_w = norm1;
+                        best_idx = ((i + 1) as u32) * 3;
+                    }
+                }
+                i += 2;
+            }
+            if i < n {
+                let p0 = mats.add(i * 12);
+                let r0 = _mm_loadu_ps(p0);
+                let r1 = _mm_loadu_ps(p0.add(4));
+                let r2 = _mm_loadu_ps(p0.add(8));
+                let t0 = _mm_unpacklo_ps(r0, r2);
+                let t1 = _mm_unpacklo_ps(r1, zero128);
+                let t2 = _mm_unpackhi_ps(r0, r2);
+                let t3 = _mm_unpackhi_ps(r1, zero128);
+                let col0 = _mm_unpacklo_ps(t0, t1);
+                let col1 = _mm_unpackhi_ps(t0, t1);
+                let col2 = _mm_unpacklo_ps(t2, t3);
+                let g0 = _mm_fmadd_ps(dz128, col2, _mm_fmadd_ps(dy128, col1, _mm_mul_ps(dx128, col0)));
+                if (_mm_movemask_ps(_mm_cmp_ps(zero128, g0, _CMP_LT_OQ)) & 7) == 7 {
+                    let norm0 = vbap_normalize_vec3_exact(g0, true);
+                    if (_mm_movemask_ps(_mm_cmp_ps(v_eps, norm0, _CMP_LT_OQ)) & 7) == 7 {
+                        best_w = norm0;
+                        best_idx = (i as u32) * 3;
+                    }
+                }
+            }
+        } else {
+            // Mode 0: maximize `min(g.x, g.y, g.z)` subject to `neg_count <= best_neg_count`.
+            let mut best_min = f32::from_bits(0xFF7F_FFFF); // -FLT_MAX
+            let mut best_neg = 3u32;
+            let mut v_best_min = _mm256_set1_ps(best_min);
+
+            let check_mode0 = |g: __m128, min_val: f32, idx3: u32, best_min: &mut f32, best_neg: &mut u32, best_w: &mut __m128, best_idx: &mut u32| -> bool {
+                if *best_min < min_val {
+                    // Exact match to `vcmpneqps(g, 0) & (g | 1.0)` sign-bit count (counts strictly negative lanes, excluding -0.0).
+                    let neq_zero = _mm_cmp_ps(g, zero128, _CMP_NEQ_UQ);
+                    let neg_mask = _mm_movemask_ps(_mm_and_ps(neq_zero, g)) & 7;
+                    let neg_cnt = neg_mask.count_ones();
+                    if neg_cnt <= *best_neg {
+                        *best_w = g;
+                        *best_idx = idx3;
+                        *best_min = min_val;
+                        *best_neg = neg_cnt;
+                        return true;
+                    }
+                }
+                false
+            };
+
+            let mut i = 0usize;
+            while i + 1 < n {
+                let p0 = mats.add(i * 12);
+                let p1 = mats.add((i + 1) * 12);
+                let r0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0)), _mm_loadu_ps(p1), 1);
+                let r1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0.add(4))), _mm_loadu_ps(p1.add(4)), 1);
+                let r2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(p0.add(8))), _mm_loadu_ps(p1.add(8)), 1);
+
+                let t0 = _mm256_unpacklo_ps(r0, r2);
+                let t1 = _mm256_unpacklo_ps(r1, vzero);
+                let t2 = _mm256_unpackhi_ps(r0, r2);
+                let t3 = _mm256_unpackhi_ps(r1, vzero);
+                let col0 = _mm256_unpacklo_ps(t0, t1);
+                let col1 = _mm256_unpackhi_ps(t0, t1);
+                let col2 = _mm256_unpacklo_ps(t2, t3);
+
+                let g01 = _mm256_fmadd_ps(vdz, col2, _mm256_fmadd_ps(vdy, col1, _mm256_mul_ps(vdx, col0)));
+                let gx = _mm256_shuffle_ps(g01, g01, 0x00);
+                let gy = _mm256_shuffle_ps(g01, g01, 0x55);
+                let gz = _mm256_shuffle_ps(g01, g01, 0xAA);
+                let min01 = _mm256_min_ps(_mm256_min_ps(gx, gy), gz);
+
+                let hit = _mm256_movemask_ps(_mm256_cmp_ps(v_best_min, min01, _CMP_LT_OQ));
+                if hit != 0 {
+                    if (hit & 1) != 0 {
+                        let g0 = _mm256_castps256_ps128(g01);
+                        let m0 = _mm_cvtss_f32(_mm256_castps256_ps128(min01));
+                        if check_mode0(g0, m0, (i as u32) * 3, &mut best_min, &mut best_neg, &mut best_w, &mut best_idx) {
+                            v_best_min = _mm256_set1_ps(best_min);
+                        }
+                    }
+                    if (hit & 16) != 0 {
+                        let g1 = _mm256_extractf128_ps(g01, 1);
+                        let m1 = _mm_cvtss_f32(_mm256_extractf128_ps(min01, 1));
+                        if check_mode0(g1, m1, ((i + 1) as u32) * 3, &mut best_min, &mut best_neg, &mut best_w, &mut best_idx) {
+                            v_best_min = _mm256_set1_ps(best_min);
+                        }
+                    }
+                }
+                i += 2;
+            }
+            if i < n {
+                let p0 = mats.add(i * 12);
+                let r0 = _mm_loadu_ps(p0);
+                let r1 = _mm_loadu_ps(p0.add(4));
+                let r2 = _mm_loadu_ps(p0.add(8));
+                let t0 = _mm_unpacklo_ps(r0, r2);
+                let t1 = _mm_unpacklo_ps(r1, zero128);
+                let t2 = _mm_unpackhi_ps(r0, r2);
+                let t3 = _mm_unpackhi_ps(r1, zero128);
+                let col0 = _mm_unpacklo_ps(t0, t1);
+                let col1 = _mm_unpackhi_ps(t0, t1);
+                let col2 = _mm_unpacklo_ps(t2, t3);
+                let g0 = _mm_fmadd_ps(dz128, col2, _mm_fmadd_ps(dy128, col1, _mm_mul_ps(dx128, col0)));
+                let min0 = _mm_min_ps(_mm_min_ps(_mm_shuffle_ps(g0, g0, 0x00), _mm_shuffle_ps(g0, g0, 0x55)), _mm_shuffle_ps(g0, g0, 0xAA));
+                let _ = check_mode0(g0, _mm_cvtss_f32(min0), (i as u32) * 3, &mut best_min, &mut best_neg, &mut best_w, &mut best_idx);
+            }
+        }
+        (best_idx, best_w)
+    }
+}
+
+/// Win64 ABI replacement for `AUDIO_VbapFindTriplet` (`sub_144DA09D0`, `+0x4da09d0`).
+#[cfg(target_arch = "x86_64")]
+pub extern "win64" fn recomp_audio_vbap_find_triplet(
+    mode: i32,
+    dir: *const f32,
+    mesh: *const u8,
+    out: *mut f32,
+) -> u64 {
+    // SAFETY: `dir` and `out` are 16-byte float4 vectors; `mesh` holds `{ _, count: i32, mats: *const f32 }`.
+    unsafe {
+        _mm_storeu_ps(out, _mm_setzero_ps());
+        let d = _mm_loadu_ps(dir);
+        let (idx, w) = vbap_find_triplet_avx2(mode, d, mesh);
+        if idx != u32::MAX {
+            _mm_storeu_ps(out, w);
+        }
+        u64::from(idx)
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub extern "win64" fn recomp_audio_vbap_find_triplet(
+    _mode: i32,
+    _dir: *const f32,
+    _mesh: *const u8,
+    out: *mut f32,
+) -> u64 {
+    unsafe { std::ptr::write_bytes(out, 0, 4) };
+    u64::from(u32::MAX)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn vbap_accum_gains_avx2_inner(
+    mode: i32,
+    dirs: *const f32,
+    weights: *const f32,
+    count: u32,
+    speaker_cfg: *const u8,
+    out_gains: *mut f32,
+    cached_indices: *const u32,
+    cached_weights: *const f32,
+) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    unsafe {
+        let zero = _mm_setzero_ps();
+        let one = _mm_set1_ps(1.0f32);
+        let neg_zero = _mm_set1_ps(f32::from_bits(0x8000_0000));
+        let count_f = _mm_set1_ps(count as f32);
+        let rcp_c = _mm_rcp_ps(count_f);
+        let neg_c = _mm_or_ps(count_f, neg_zero);
+        let inv_count = _mm_fmadd_ps(_mm_fmadd_ps(neg_c, rcp_c, one), rcp_c, rcp_c);
+        let count_nz = _mm_cmp_ps(count_f, zero, _CMP_NEQ_UQ);
+
+        let idx_tbl = *(speaker_cfg.add(8) as *const *const u16);
+        let mesh = speaker_cfg.add(0x20);
+        let use_cached = !cached_indices.is_null() && !cached_weights.is_null();
+        let mut last_result = 0u64;
+
+        for k in 0..(count as usize) {
+            let (idx, vec_w) = if use_cached {
+                (*cached_indices.add(k), _mm_loadu_ps(cached_weights.add(k * 4)))
+            } else {
+                let d = _mm_loadu_ps(dirs.add(k * 4));
+                vbap_find_triplet_avx2(mode, d, mesh)
+            };
+            if idx == u32::MAX {
+                last_result = u64::from(u32::MAX);
+                continue;
+            }
+            let w_scale = if !weights.is_null() {
+                _mm_set1_ps(*weights.add(k))
+            } else {
+                one
+            };
+            let s0 = usize::from(*idx_tbl.add(idx as usize));
+            let s1 = usize::from(*idx_tbl.add(idx as usize + 1));
+            let s2 = usize::from(*idx_tbl.add(idx as usize + 2));
+            last_result = s2 as u64;
+
+            let norm = vbap_normalize_vec3_exact(vec_w, false);
+            let scaled = _mm_mul_ps(_mm_and_ps(_mm_mul_ps(inv_count, norm), count_nz), w_scale);
+
+            let mut lanes = [0.0f32; 4];
+            _mm_storeu_ps(lanes.as_mut_ptr(), scaled);
+            *out_gains.add(s0) += lanes[0];
+            *out_gains.add(s1) += lanes[1];
+            *out_gains.add(s2) += lanes[2];
+        }
+        last_result
+    }
+}
+
+/// Win64 ABI replacement for `AUDIO_VbapAccumulateGains` (`sub_144DA0750`, `+0x4da0750`).
+#[cfg(target_arch = "x86_64")]
+pub extern "win64" fn recomp_audio_vbap_accum_gains(
+    mode: i32,
+    dirs: *const f32,
+    weights: *const f32,
+    count: u32,
+    speaker_cfg: *const u8,
+    out_gains: *mut f32,
+    cached_indices: *const u32,
+    cached_weights: *const f32,
+) -> u64 {
+    // SAFETY: contract verified against `sub_144DA0750` disassembly.
+    unsafe {
+        vbap_accum_gains_avx2_inner(
+            mode,
+            dirs,
+            weights,
+            count,
+            speaker_cfg,
+            out_gains,
+            cached_indices,
+            cached_weights,
+        )
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub extern "win64" fn recomp_audio_vbap_accum_gains(
+    _mode: i32,
+    _dirs: *const f32,
+    _weights: *const f32,
+    _count: u32,
+    _speaker_cfg: *const u8,
+    _out_gains: *mut f32,
+    _cached_indices: *const u32,
+    _cached_weights: *const f32,
+) -> u64 {
+    0
+}
+
+// ---------------------------------------------------------------------------
+// 4. `AUDIO_EnvelopeFollower256` (`+0x55d6820`) — speculative 8-wide AVX2+FMA
+//    parallel-prefix attack/release 1-pole envelope follower.
+
+/// Exact coefficient polynomial matching `0x1455d6856..0x1455d697b` bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn env_follower_coeffs(atk: f32, rel: f32) -> (f32, f32) {
+    unsafe {
+        let min_t = _mm_set1_ps(f32::from_bits(0x3727_C5AC)); // 1e-5f
+        let one = _mm_set1_ps(1.0f32);
+        let lo_clamp = _mm_set1_ps(f32::from_bits(0xC2FD_FFFF)); // -126.99999f
+        let hi_clamp = _mm_set1_ps(129.0f32);
+        let neg_half = _mm_set1_ps(-0.5f32);
+        let scale = _mm_set1_ps(f32::from_bits(0xB911_2323)); // -0.00013841367f
+        let c4 = _mm_set1_ps(f32::from_bits(0x3C5D_BE69));
+        let c3 = _mm_set1_ps(f32::from_bits(0x3D55_09F9));
+        let c2 = _mm_set1_ps(f32::from_bits(0x3E77_3CC5));
+        let c1 = _mm_set1_ps(f32::from_bits(0x3F31_68B3));
+        let c0 = _mm_set1_ps(f32::from_bits(0x3F80_0016));
+        let exp_bias = _mm_set1_epi32(0x3F80_0000);
+
+        // Compute both atk (lane 0) and rel (lane 1) in a single SSE pass.
+        let v = _mm_max_ps(min_t, _mm_setr_ps(atk, rel, atk, rel));
+        let rcp = _mm_rcp_ps(v);
+        let inv = _mm_fnmadd_ps(_mm_fmsub_ps(v, rcp, one), rcp, rcp);
+        let x = _mm_max_ps(_mm_min_ps(_mm_mul_ps(inv, scale), hi_clamp), lo_clamp);
+        let xi = _mm_cvtps_epi32(_mm_add_ps(x, neg_half));
+        let xf = _mm_sub_ps(x, _mm_cvtepi32_ps(xi));
+        let pow2i = _mm_castsi128_ps(_mm_add_epi32(_mm_slli_epi32(xi, 23), exp_bias));
+        let poly = _mm_fmadd_ps(
+            xf,
+            _mm_fmadd_ps(xf, _mm_fmadd_ps(xf, _mm_fmadd_ps(xf, c4, c3), c2), c1),
+            c0,
+        );
+        let res = _mm_mul_ps(poly, pow2i);
+        let mut out = [0.0f32; 4];
+        _mm_storeu_ps(out.as_mut_ptr(), res);
+        (out[0], out[1])
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+struct Prefix1Pole {
+    one_m_c: __m256,
+    m1: __m256,
+    m2: __m256,
+    m4: __m256,
+    pows: __m256,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn make_prefix_1pole(c: f32) -> Prefix1Pole {
+    let c2 = c * c;
+    let c3 = c2 * c;
+    let c4 = c2 * c2;
+    let c5 = c4 * c;
+    let c6 = c4 * c2;
+    let c7 = c4 * c3;
+    let c8 = c4 * c4;
+    Prefix1Pole {
+        one_m_c: _mm256_set1_ps(1.0f32 - c),
+        m1: _mm256_setr_ps(0.0, c, 0.0, c, 0.0, c, 0.0, c),
+        m2: _mm256_setr_ps(0.0, 0.0, c, c2, 0.0, 0.0, c, c2),
+        m4: _mm256_setr_ps(0.0, 0.0, 0.0, 0.0, c, c2, c3, c4),
+        pows: _mm256_setr_ps(c, c2, c3, c4, c5, c6, c7, c8),
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+unsafe fn eval_prefix_1pole_8(p: &Prefix1Pole, x: __m256, env0: f32) -> (__m256, __m256) {
+    let u = _mm256_mul_ps(x, p.one_m_c);
+    // Step 1: fold even lane into odd lane within each pair.
+    let s1 = _mm256_fmadd_ps(p.m1, _mm256_moveldup_ps(u), u);
+    // Step 2: fold lane 1 into lanes 2..3 (and lane 5 into lanes 6..7).
+    let s2 = _mm256_fmadd_ps(p.m2, _mm256_shuffle_ps(s1, s1, 0x55), s1);
+    // Step 3: fold lane 3 into lanes 4..7.
+    let lo_hi = _mm256_permute2f128_ps(s2, s2, 0x00);
+    let lane3_hi = _mm256_shuffle_ps(lo_hi, lo_hi, 0xFF);
+    let s3 = _mm256_fmadd_ps(p.m4, lane3_hi, s2);
+    // Step 4: add decaying initial state `env0 * [c..c^8]`.
+    let e = _mm256_fmadd_ps(p.pows, _mm256_set1_ps(env0), s3);
+
+    // Build `e_prev = [env0, e0, e1, e2, e3, e4, e5, e6]` to validate every lane's branch condition.
+    let seed = _mm256_setr_ps(0.0, 0.0, 0.0, env0, 0.0, 0.0, 0.0, 0.0);
+    let prev_lo_hi = _mm256_permute2f128_ps(seed, e, 0x20); // [0,0,0,env0 | e0,e1,e2,e3]
+    let e_prev = _mm256_castsi256_ps(_mm256_alignr_epi8(
+        _mm256_castps_si256(e),
+        _mm256_castps_si256(prev_lo_hi),
+        12,
+    ));
+    (e, e_prev)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn env_follower_256_avx2_inner(buf: *mut f32, atk: f32, rel: f32, state: *mut f32) -> u64 {
+    unsafe {
+        let (c_atk, c_rel) = env_follower_coeffs(atk, rel);
+        let tiny = f32::from_bits(0x2338_77AA); // 1e-17f
+        let v_tiny = _mm256_set1_ps(tiny);
+        let mut env = *state;
+
+        let spec_ok = c_atk.is_finite()
+            && c_rel.is_finite()
+            && (0.0..=1.0).contains(&c_atk)
+            && (0.0..=1.0).contains(&c_rel)
+            && env.is_finite();
+
+        if spec_ok {
+            let p_rel = make_prefix_1pole(c_rel);
+            let p_atk = make_prefix_1pole(c_atk);
+            let mut off = 0usize;
+            while off < 256 {
+                let x = _mm256_loadu_ps(buf.add(off));
+                let x0 = *buf.add(off);
+                let fast_e = if x0 <= env {
+                    let (e, e_prev) = eval_prefix_1pole_8(&p_rel, x, env);
+                    if _mm256_movemask_ps(_mm256_cmp_ps(x, e_prev, _CMP_LE_OQ)) == 0xFF {
+                        Some(e)
+                    } else {
+                        None
+                    }
+                } else {
+                    let (e, e_prev) = eval_prefix_1pole_8(&p_atk, x, env);
+                    if _mm256_movemask_ps(_mm256_cmp_ps(x, e_prev, _CMP_GT_OQ)) == 0xFF {
+                        Some(e)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(e) = fast_e {
+                    let flushed = _mm256_and_ps(_mm256_cmp_ps(v_tiny, e, _CMP_LE_OQ), e);
+                    _mm256_storeu_ps(buf.add(off), flushed);
+                    let hi = _mm256_extractf128_ps(e, 1);
+                    env = _mm_cvtss_f32(_mm_shuffle_ps(hi, hi, 0xFF));
+                } else {
+                    for k in 0..8 {
+                        let xk = *buf.add(off + k);
+                        let c = if xk <= env { c_rel } else { c_atk };
+                        env = c.mul_add(env - xk, xk);
+                        *buf.add(off + k) = if tiny <= env { env } else { 0.0 };
+                    }
+                }
+                off += 8;
+            }
+        } else {
+            for i in 0..256 {
+                let xi = *buf.add(i);
+                let c = if xi <= env { c_rel } else { c_atk };
+                env = c.mul_add(env - xi, xi);
+                *buf.add(i) = if tiny <= env { env } else { 0.0 };
+            }
+        }
+
+        _mm_storeu_ps(state, _mm_set1_ps(env));
+        0x400
+    }
+}
+
+/// Win64 ABI replacement for `AUDIO_EnvelopeFollower256` (`sub_1455D6820`, `+0x55d6820`).
+#[cfg(target_arch = "x86_64")]
+pub extern "win64" fn recomp_audio_env_follower_256(
+    buf: *mut f32,
+    atk: f32,
+    rel: f32,
+    state: *mut f32,
+) -> u64 {
+    // SAFETY: `buf` is 256 floats (1024 bytes), `state` is a 16-byte float4 vector.
+    unsafe { env_follower_256_avx2_inner(buf, atk, rel, state) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub extern "win64" fn recomp_audio_env_follower_256(
+    _buf: *mut f32,
+    _atk: f32,
+    _rel: f32,
+    _state: *mut f32,
+) -> u64 {
+    0x400
+}
+
 // ---------------------------------------------------------------------------
 // Installer.
 
@@ -570,6 +1139,24 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: AUDIO_BIQUAD_CASCADE2_RVA,
             prologue: AUDIO_BIQUAD_CASCADE2_PROLOGUE,
             replacement: recomp_audio_biquad_cascade2 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_VbapFindTriplet",
+            offset: AUDIO_VBAP_FIND_TRIPLET_RVA,
+            prologue: AUDIO_VBAP_FIND_TRIPLET_PROLOGUE,
+            replacement: recomp_audio_vbap_find_triplet as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_VbapAccumulateGains",
+            offset: AUDIO_VBAP_ACCUM_GAINS_RVA,
+            prologue: AUDIO_VBAP_ACCUM_GAINS_PROLOGUE,
+            replacement: recomp_audio_vbap_accum_gains as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_EnvelopeFollower256",
+            offset: AUDIO_ENV_FOLLOWER_256_RVA,
+            prologue: AUDIO_ENV_FOLLOWER_256_PROLOGUE,
+            replacement: recomp_audio_env_follower_256 as *const () as usize,
         },
     ];
 
@@ -842,6 +1429,248 @@ mod tests {
                 max_rel_err < scalar_tol,
                 "filter={fi} ({b0},{b1},{b2},{a1},{a2}) max_rel_err={max_rel_err}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn reference_vbap_find_triplet(mode: i32, dir: [f32; 4], mats: &[[f32; 12]]) -> (u32, [f32; 4]) {
+        unsafe {
+            let mut out = [0.0f32; 4];
+            let mut res = u32::MAX;
+            let m = (mode as u32) & 0xFFFF_FFFD;
+            let d = _mm_loadu_ps(dir.as_ptr());
+            let zero = _mm_setzero_ps();
+            if m == 1 {
+                let v_eps = _mm_set1_ps(f32::from_bits(0x3586_37BD));
+                for (i, mat) in mats.iter().enumerate() {
+                    let r0 = _mm_loadu_ps(mat.as_ptr());
+                    let r1 = _mm_loadu_ps(mat.as_ptr().add(4));
+                    let r2 = _mm_loadu_ps(mat.as_ptr().add(8));
+                    let t0 = _mm_unpacklo_ps(r0, r2);
+                    let t1 = _mm_unpacklo_ps(r1, zero);
+                    let t2 = _mm_unpackhi_ps(r0, r2);
+                    let t3 = _mm_unpackhi_ps(r1, zero);
+                    let col0 = _mm_unpacklo_ps(t0, t1);
+                    let col1 = _mm_unpackhi_ps(t0, t1);
+                    let col2 = _mm_unpacklo_ps(t2, t3);
+                    let g = _mm_fmadd_ps(
+                        _mm_shuffle_ps(d, d, 0xAA),
+                        col2,
+                        _mm_fmadd_ps(_mm_shuffle_ps(d, d, 0x55), col1, _mm_mul_ps(_mm_shuffle_ps(d, d, 0x00), col0)),
+                    );
+                    let norm = vbap_normalize_vec3_exact(g, true);
+                    if (_mm_movemask_ps(_mm_cmp_ps(v_eps, norm, _CMP_LT_OQ)) & 7) == 7 {
+                        _mm_storeu_ps(out.as_mut_ptr(), norm);
+                        res = (i as u32) * 3;
+                    }
+                }
+            } else if m == 0 {
+                let mut best_min = _mm_set1_ps(f32::from_bits(0xFF7F_FFFF));
+                let mut best_neg = _mm_set1_ps(3.0f32);
+                let one = _mm_set1_ps(1.0f32);
+                for (i, mat) in mats.iter().enumerate() {
+                    let r0 = _mm_loadu_ps(mat.as_ptr());
+                    let r1 = _mm_loadu_ps(mat.as_ptr().add(4));
+                    let r2 = _mm_loadu_ps(mat.as_ptr().add(8));
+                    let t0 = _mm_unpacklo_ps(r0, r2);
+                    let t1 = _mm_unpacklo_ps(r1, zero);
+                    let t2 = _mm_unpackhi_ps(r0, r2);
+                    let t3 = _mm_unpackhi_ps(r1, zero);
+                    let col0 = _mm_unpacklo_ps(t0, t1);
+                    let col1 = _mm_unpackhi_ps(t0, t1);
+                    let col2 = _mm_unpacklo_ps(t2, t3);
+                    let g = _mm_fmadd_ps(
+                        _mm_shuffle_ps(d, d, 0xAA),
+                        col2,
+                        _mm_fmadd_ps(_mm_shuffle_ps(d, d, 0x55), col1, _mm_mul_ps(_mm_shuffle_ps(d, d, 0x00), col0)),
+                    );
+                    let min_g = _mm_min_ps(_mm_min_ps(_mm_shuffle_ps(g, g, 0x00), _mm_shuffle_ps(g, g, 0x55)), _mm_shuffle_ps(g, g, 0xAA));
+                    if _mm_movemask_ps(_mm_cmp_ps(best_min, min_g, _CMP_LT_OQ)) != 0 {
+                        let mask = _mm_and_ps(_mm_cmp_ps(g, zero, _CMP_NEQ_UQ), _mm_or_ps(g, one));
+                        let neg = _mm_blendv_ps(zero, one, mask);
+                        let h1 = _mm_hadd_ps(neg, neg);
+                        let h2 = _mm_hadd_ps(h1, h1);
+                        if _mm_movemask_ps(_mm_cmp_ps(h2, best_neg, _CMP_LE_OQ)) != 0 {
+                            _mm_storeu_ps(out.as_mut_ptr(), g);
+                            res = (i as u32) * 3;
+                            best_min = min_g;
+                            best_neg = h2;
+                        }
+                    }
+                }
+            }
+            (res, out)
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn vbap_find_triplet_and_accum_match_reference_bit_for_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        // Build 11 synthetic speaker-triplet inverse matrices (odd count exercises AVX2 pair + scalar tail).
+        let mut mats = vec![[0.0f32; 12]; 11];
+        for (i, mat) in mats.iter_mut().enumerate() {
+            let ang = (i as f32) * 0.57;
+            let (s, c) = (ang.sin(), ang.cos());
+            *mat = [
+                c, -s, 0.25 * (i as f32 - 5.0), 0.0,
+                s, c, -0.15 * (i as f32 - 3.0), 0.0,
+                -0.2 * c, 0.3 * s, 0.8 + 0.05 * (i as f32), 0.0,
+            ];
+        }
+        #[repr(C)]
+        struct MockMesh {
+            _pad: u32,
+            count: i32,
+            mats: *const f32,
+        }
+        let mesh = MockMesh {
+            _pad: 0,
+            count: mats.len() as i32,
+            mats: mats.as_ptr().cast(),
+        };
+        let dirs: [[f32; 4]; 6] = [
+            [0.6, 0.7, 0.35, 0.0],
+            [-0.4, 0.8, 0.45, 0.0],
+            [0.1, -0.9, 0.4, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.95, 0.05, 0.3, 0.0],
+            [-0.0, -0.0, 0.0, 0.0],
+        ];
+        for mode in [0i32, 1, 2, 3, 4] {
+            for &dir in &dirs {
+                let (ref_idx, ref_w) = unsafe { reference_vbap_find_triplet(mode, dir, &mats) };
+                let mut opt_w = [99.0f32; 4];
+                let opt_idx = recomp_audio_vbap_find_triplet(
+                    mode,
+                    dir.as_ptr(),
+                    (&mesh as *const MockMesh).cast(),
+                    opt_w.as_mut_ptr(),
+                ) as u32;
+                assert_eq!(opt_idx, ref_idx, "mode={mode} dir={dir:?}");
+                for k in 0..4 {
+                    assert_eq!(
+                        opt_w[k].to_bits(),
+                        ref_w[k].to_bits(),
+                        "mode={mode} dir={dir:?} lane={k}: opt={} ref={}",
+                        opt_w[k],
+                        ref_w[k]
+                    );
+                }
+            }
+        }
+
+        // Verify AUDIO_VbapAccumulateGains against cached vs uncached paths.
+        #[repr(C)]
+        struct MockSpeakerCfg {
+            _pad0: u64,
+            idx_tbl: *const u16,
+            _pad1: [u8; 16],
+            mesh: MockMesh,
+        }
+        let idx_tbl: Vec<u16> = (0..(mats.len() * 3)).map(|k| (k % 8) as u16).collect();
+        let cfg = MockSpeakerCfg {
+            _pad0: 0,
+            idx_tbl: idx_tbl.as_ptr(),
+            _pad1: [0; 16],
+            mesh: MockMesh {
+                _pad: 0,
+                count: mats.len() as i32,
+                mats: mats.as_ptr().cast(),
+            },
+        };
+        let weights = [1.0f32, 0.5, 0.75, 0.25, 1.25, 0.8];
+        let mut cached_idx = [0u32; 6];
+        let mut cached_w = [[0.0f32; 4]; 6];
+        for (k, &dir) in dirs.iter().enumerate() {
+            let (idx, w) = unsafe { reference_vbap_find_triplet(1, dir, &mats) };
+            cached_idx[k] = idx;
+            cached_w[k] = w;
+        }
+        let mut out_uncached = [0.0f32; 8];
+        let mut out_cached = [0.0f32; 8];
+        let r1 = recomp_audio_vbap_accum_gains(
+            1,
+            dirs.as_ptr().cast(),
+            weights.as_ptr(),
+            dirs.len() as u32,
+            (&cfg as *const MockSpeakerCfg).cast(),
+            out_uncached.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+        let r2 = recomp_audio_vbap_accum_gains(
+            1,
+            dirs.as_ptr().cast(),
+            weights.as_ptr(),
+            dirs.len() as u32,
+            (&cfg as *const MockSpeakerCfg).cast(),
+            out_cached.as_mut_ptr(),
+            cached_idx.as_ptr(),
+            cached_w.as_ptr().cast(),
+        );
+        assert_eq!(r1, r2);
+        for ch in 0..8 {
+            assert_eq!(out_uncached[ch].to_bits(), out_cached[ch].to_bits(), "ch={ch}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn env_follower_256_matches_scalar_reference_across_attack_release_transitions() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let params = [
+            (0.002f32, 0.050f32),
+            (0.0005, 0.150),
+            (0.010, 0.010),
+            (0.050, 0.002),
+            (1e-6, 0.250),
+        ];
+        let tiny = f32::from_bits(0x2338_77AA);
+        for (pi, &(atk, rel)) in params.iter().enumerate() {
+            let (c_atk, c_rel) = unsafe { env_follower_coeffs(atk, rel) };
+            let mut st_ref = [0.15f32; 4];
+            let mut st_opt = st_ref;
+            let mut max_err = 0.0f32;
+            for block in 0..4u32 {
+                // Mix pure release tails, sharp attack bursts, and sub-tiny silence.
+                let mut buf_ref = [0.0f32; 256];
+                for i in 0..256 {
+                    let t = i as f32 + (block as f32) * 256.0 + (pi as f32) * 13.0;
+                    buf_ref[i] = if (i / 32) % 3 == 0 {
+                        0.0
+                    } else if i % 29 == 0 {
+                        0.95
+                    } else {
+                        (t * 0.11).sin().abs() * 0.4
+                    };
+                }
+                let mut buf_opt = buf_ref;
+                // Exact retail scalar recurrence
+                let mut env = st_ref[0];
+                for s in &mut buf_ref {
+                    let x = *s;
+                    let c = if x <= env { c_rel } else { c_atk };
+                    env = c.mul_add(env - x, x);
+                    *s = if tiny <= env { env } else { 0.0 };
+                }
+                st_ref = [env; 4];
+
+                let ret = recomp_audio_env_follower_256(buf_opt.as_mut_ptr(), atk, rel, st_opt.as_mut_ptr());
+                assert_eq!(ret, 0x400);
+                for i in 0..256 {
+                    max_err = max_err.max((buf_opt[i] - buf_ref[i]).abs());
+                }
+                for j in 0..4 {
+                    max_err = max_err.max((st_opt[j] - st_ref[j]).abs());
+                }
+            }
+            assert!(max_err < 2e-6, "params={pi} ({atk},{rel}) max_err={max_err}");
         }
     }
 }
