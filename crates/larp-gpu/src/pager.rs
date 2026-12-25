@@ -283,11 +283,10 @@ const CPU_STREAM_CAP_MIN: u64 = 1536 << 20;
 const CPU_STREAM_CAP_MAX: u64 = 2048 << 20;
 
 /// True when `Kind::Cpu` virtual chunks are tracked against `CPU_STREAM_CAP`
-/// in PC RAM instead of `g_mem_stream_pool_used`. Default ON for `< 10 GiB`
-/// adapters (`heaps::low_end`) when no explicit `--stream-budget` is set, so
-/// long-session `Kind::Cpu` growth (`~1,000-1,080 MB` pure RAM) cannot pin the
-/// VRAM-scaled pool, trip `sub_145497190` / `sub_143E44840`, and force small and
-/// medium objects onto blurry low-res mips. Override via `LARP_PAGER_CPU_OFF_BUDGET=0|1`.
+/// in PC RAM instead of `g_mem_stream_pool_used` (opt-in via
+/// `LARP_PAGER_CPU_OFF_BUDGET=1`; default OFF after 6 GB Series X testing
+/// showed heavy texture/RT streaming churn — 18k-21k drops/30s, 300-560 RT
+/// builds/5s — cutting FPS from ~20-22 to ~11-13 and GPU busy to 50-66%).
 static CPU_OFF_BUDGET: AtomicBool = AtomicBool::new(false);
 static CPU_STREAM_CAP: AtomicU64 = AtomicU64::new(0);
 
@@ -299,11 +298,8 @@ fn parse_cpu_off_budget(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn cpu_off_budget_for(env_override: Option<bool>, asked: u64, physical: u64) -> bool {
-    if asked != 0 {
-        return false;
-    }
-    env_override.unwrap_or_else(|| crate::heaps::low_end(physical))
+fn cpu_off_budget_for(env_override: Option<bool>, asked: u64, _physical: u64) -> bool {
+    asked == 0 && env_override.unwrap_or(false)
 }
 
 fn gpu_only_stream_budget(process_budget: u64, physical: u64) -> u64 {
@@ -2366,17 +2362,18 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 3367 * MIB, 4 << 30), ((3367 * MIB) * 3 / 5) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 7100 * MIB, 8 << 30), AUTO_FLOOR);
 
-        // CPU_OFF_BUDGET defaults ON for `< 10 GiB` cards (`low_end`), OFF on `>= 10 GiB`,
-        // respects explicit env overrides, and never overrides an explicit --stream-budget.
-        assert!(cpu_off_budget_for(None, 0, 4 << 30));
-        assert!(cpu_off_budget_for(None, 0, 6 << 30));
-        assert!(cpu_off_budget_for(None, 0, 8 << 30));
+        // CPU_OFF_BUDGET is opt-in (default OFF) and never overrides an explicit --stream-budget.
+        assert!(!cpu_off_budget_for(None, 0, 4 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 6 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 8 << 30));
         assert!(!cpu_off_budget_for(None, 0, 10 << 30));
         assert!(!cpu_off_budget_for(None, 0, 12 << 30));
         assert!(!cpu_off_budget_for(None, 0, 0));
         assert!(!cpu_off_budget_for(Some(true), 2000 * MIB, 4 << 30));
         assert!(!cpu_off_budget_for(Some(false), 0, 4 << 30));
-        assert!(!cpu_off_budget_for(Some(false), 0, 6 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 4 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 6 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 8 << 30));
         assert!(cpu_off_budget_for(Some(true), 0, 12 << 30));
         // 4 GB (3,367 MiB DXGI budget): 1,473 MiB GPU-only pool + 2,048 MiB CPU RAM cap, cat[0] proportional & <= 28%.
         let gpu_pool_4g = gpu_only_stream_budget(3367 * MIB, 3962 * MIB);
