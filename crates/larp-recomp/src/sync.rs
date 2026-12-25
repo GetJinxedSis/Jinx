@@ -139,6 +139,7 @@ pub(crate) const RWLOCK_REL_SHARED_DIRECT_PROLOGUE: &[u8] = &[
     0xbf, 0xff, 0xff, 0xff,
 ];
 
+#[cfg(test)]
 pub(crate) const WAIT_GFX_FLUSH_PROLOGUE: &[u8] = &[
     0x56, 0x65, 0x48, 0x8b, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8b,
     0x00, 0x44, 0x0f, 0xb6, 0x90, 0x94, 0x12, 0x00, 0x00, 0x44, 0x8b, 0x09,
@@ -1077,12 +1078,10 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             prologue: RWLOCK_REL_SHARED_DIRECT_PROLOGUE,
             replacement: recomp_rwlock_release_shared_direct as *const () as usize,
         },
-        FunctionTarget {
-            name: "D3D12_WaitGfxFlushSyncSignal",
-            offset: WAIT_GFX_FLUSH_RVA,
-            prologue: WAIT_GFX_FLUSH_PROLOGUE,
-            replacement: recomp_wait_gfx_flush_sync as *const () as usize,
-        },
+        // Note: `D3D12_WaitGfxFlushSyncSignal` (`+0x37a50`) is intentionally NOT
+        // detoured here because `subrender.rs` patches `+0x37a5d` (`tag_index`)
+        // and relocates `SEMAPHORE_TABLE` (`0x75DEFC0`) to support 8 recording
+        // threads (index bytes `[21, 22, 23]`).
     ];
 
     let tls_verified = larp_loader::title_tls_index().is_some();

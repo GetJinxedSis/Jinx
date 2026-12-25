@@ -40,6 +40,8 @@
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod alloc;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod audio_dsp;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod core_rt;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod jobs;
@@ -109,6 +111,8 @@ pub struct Config {
     /// Replace `CPreScanGraph` (#12) CPU software occlusion rasterizer & triangle binner
     /// (`occlusion` module, AVX-512 with AVX2+FMA fallback; `LARP_OCCLUSION_AVX512=0` or `LARP_RECOMP=0` disables).
     pub occlusion: bool,
+    /// Replace audio mixer DSP biquad kernels (`audio_dsp` module, AVX2+FMA; `LARP_RECOMP_AUDIO=0` or `LARP_RECOMP=0` disables).
+    pub audio_dsp: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
@@ -131,6 +135,7 @@ impl Config {
             || self.jobs
             || self.stream_gc
             || self.occlusion
+            || self.audio_dsp
     }
 
     /// Parse configuration from environment-style values.
@@ -174,6 +179,7 @@ impl Config {
                         cfg.jobs = true;
                         cfg.stream_gc = true;
                         cfg.occlusion = true;
+                        cfg.audio_dsp = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -189,6 +195,7 @@ impl Config {
                         cfg.jobs = true;
                         cfg.stream_gc = true;
                         cfg.occlusion = true;
+                        cfg.audio_dsp = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -204,6 +211,7 @@ impl Config {
                         cfg.jobs = false;
                         cfg.stream_gc = false;
                         cfg.occlusion = false;
+                        cfg.audio_dsp = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -218,6 +226,7 @@ impl Config {
                     "jobs" => cfg.jobs = true,
                     "stream" | "stream_gc" => cfg.stream_gc = true,
                     "occlusion" | "occ" => cfg.occlusion = true,
+                    "audio" | "audio_dsp" | "dsp" => cfg.audio_dsp = true,
                     _ => {}
                 }
             }
@@ -296,6 +305,9 @@ impl Config {
         if let Some(v) = get("LARP_OCCLUSION_AVX512").as_deref().and_then(parse_bool) {
             cfg.occlusion = v;
         }
+        if let Some(v) = get("LARP_RECOMP_AUDIO").as_deref().and_then(parse_bool) {
+            cfg.audio_dsp = v;
+        }
         cfg
     }
 }
@@ -355,6 +367,8 @@ pub struct Applied {
     pub stream_gc_replaced: usize,
     /// `CPreScanGraph` software occlusion functions replaced (out of 4).
     pub occlusion_replaced: usize,
+    /// Audio mixer DSP biquad kernels replaced (out of 2).
+    pub audio_dsp_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -798,7 +812,7 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { sync::apply(base, size, &mut pool) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 13 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
+            println!("surgical recomp [sync]: {replaced} of 15 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
             tracing::info!(replaced, "surgical recomp [sync]: active");
         }
     }
@@ -883,6 +897,15 @@ pub unsafe fn apply_with_config(
             tracing::info!(replaced, isa, "surgical recomp [occlusion]: active (LARP_OCCLUSION_AVX512=0 disables)");
         }
     }
+    if cfg.audio_dsp {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { audio_dsp::apply(base, size, &mut pool) };
+        applied.audio_dsp_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [audio_dsp]: {replaced} of 2 AVX2+FMA audio biquad kernels replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [audio_dsp]: active (LARP_RECOMP_AUDIO=0 disables)");
+        }
+    }
     applied
 }
 
@@ -897,7 +920,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 0, sync: false, render: false, lookup: false,
                 alloc: false, lod: false, spatial: false, core_rt: false, jobs: false, stream_gc: false,
-                occlusion: false, skip_same: false,
+                occlusion: false, audio_dsp: false, skip_same: false,
             }
         );
         assert_eq!(
@@ -905,7 +928,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 0, sync: true, render: false, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: true, skip_same: false,
+                occlusion: true, audio_dsp: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -913,7 +936,7 @@ mod tests {
             Config {
                 tables: true, ring: true, readback: 2, sync: true, render: true, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: true, skip_same: false,
+                occlusion: true, audio_dsp: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -921,7 +944,7 @@ mod tests {
             Config {
                 tables: true, ring: false, readback: 0, sync: true, render: false, lookup: false,
                 alloc: true, lod: false, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: false, skip_same: true,
+                occlusion: false, audio_dsp: false, skip_same: true,
             }
         );
         assert_eq!(
@@ -929,7 +952,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 2, sync: true, render: false, lookup: true,
                 alloc: true, lod: false, spatial: false, core_rt: false, jobs: true, stream_gc: false,
-                occlusion: true, skip_same: false,
+                occlusion: true, audio_dsp: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -937,7 +960,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 1, sync: false, render: false, lookup: true,
                 alloc: false, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: false, skip_same: false,
+                occlusion: false, audio_dsp: false, skip_same: false,
             }
         );
     }
@@ -1096,6 +1119,8 @@ mod tests {
             ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),
             ("SCR_ReleaseGcHandle", stream_gc::SCR_RELEASE_GC_HANDLE_RVA, stream_gc::SCR_RELEASE_GC_HANDLE_PROLOGUE),
             ("SCR_FlushDeferredGcHandles", stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_RVA, stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_PROLOGUE),
+            ("AUDIO_Biquad4WideAvx2", audio_dsp::AUDIO_BIQUAD_4WIDE_RVA, audio_dsp::AUDIO_BIQUAD_4WIDE_PROLOGUE),
+            ("AUDIO_BiquadCascade2Tdf2", audio_dsp::AUDIO_BIQUAD_CASCADE2_RVA, audio_dsp::AUDIO_BIQUAD_CASCADE2_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

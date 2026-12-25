@@ -1145,6 +1145,8 @@ struct Layer {
     list_signature: usize,
     /// What is added to a filled table's address to give the handle that is bound (a qword).
     handle_delta: usize,
+    /// Depth-stencil state pointer table (`base + 0x075A_58D0`, 270 entries) for native depth-bounds flush.
+    ds_tbl: usize,
 }
 
 static LAYER: OnceLock<Layer> = OnceLock::new();
@@ -1176,11 +1178,53 @@ const ROOT_UAVS: u64 = 0xDA80;
 const BLEND_FACTOR: u64 = 0x1_2310;
 const PIPELINE_KEY: u64 = 0x1_2320; // 16 bytes of the key a pipeline is looked up by
 const PIPELINE: u64 = 0x1_2330; // the pipeline object given, or null: looked up from the state
+const VIEWPORT: u64 = 0x1_2338; // 24 bytes: [x, y, w, h, min_z, max_z]
+const SCISSOR: u64 = 0x1_2350; // 16 bytes: [x, y, w, h] (i32)
 const QUAD_MASK: u64 = 0x1_2360;
 const STENCIL_REF: u64 = 0x1_2368;
+const DS_SLOT: u64 = 0x1_236E; // u16 index into DS_TBL (`0x075A_58D0`)
+const DEPTH_BOUNDS: u64 = 0x1_2370; // 8 bytes: [min: f32, max: f32]
 const TOPOLOGY: u64 = 0x1_237D;
 const SHADING_RATE: u64 = 0x1_2380;
 const SENT: u64 = 0x80;
+const DS_TBL_RVA: usize = 0x075A_58D0;
+const DS_TBL_CAP: usize = 270;
+
+/// `LARP_REMAKE_FLUSH_EXT=1` (default ON; `=0` disables): handle shading rate,
+/// depth bounds (`bit 30`), scissors (`bits 27|28`), and viewports (`bit 27`)
+/// natively in `remake::flush_state` instead of falling back to guest `0x32520`.
+fn flush_ext_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_REMAKE_FLUSH_EXT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+/// Exact scissor clamping against viewport bounds matching `0x14003339e..0x1400333fb`:
+/// `vcvttps2dq` truncation + `vpcmpgtd(vp_min, rect)` + `vpminsd(rect, vp_max)` + `vblendvps`.
+#[inline(always)]
+fn clamp_scissor_to_viewport(vp_xy: [f32; 2], vp_wh: [f32; 2], sc_xy: [i32; 2], sc_wh: [i32; 2]) -> [i32; 4] {
+    let lo_x = vp_xy[0] as i32;
+    let lo_y = vp_xy[1] as i32;
+    let hi_x = (vp_xy[0] + vp_wh[0]) as i32;
+    let hi_y = (vp_xy[1] + vp_wh[1]) as i32;
+    let r = [
+        sc_xy[0],
+        sc_xy[1],
+        sc_xy[0].wrapping_add(sc_wh[0]),
+        sc_xy[1].wrapping_add(sc_wh[1]),
+    ];
+    let clamp = |val: i32, lo: i32, hi: i32| if lo > val { lo } else { val.min(hi) };
+    [
+        clamp(r[0], lo_x, hi_x),
+        clamp(r[1], lo_y, hi_y),
+        clamp(r[2], lo_x, hi_x),
+        clamp(r[3], lo_y, hi_y),
+    ]
+}
 const KEY_MORE: u64 = 0x1_2410; // nine more bytes of the key
 const VERTEX_BUFFERS: u64 = 0x1_2420; // buffer objects, with their count at 12530h and (stride, offset) at 12538h
 const VERTEX_COUNT: u64 = 0x1_2530;
@@ -1651,9 +1695,12 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
         if !cap {
             queue_stale();
         }
-        let reason = if mask & 0x5850_0000 != 0 {
+        let ext = flush_ext_on();
+        let fallback_mask: u64 = if ext { 0x0050_0000 } else { 0x5850_0000 };
+        let rate_changed = rate & 0xFF != rate_sent & 0xFF || (rate ^ rate_sent) & 0xFF_FF00 != 0;
+        let reason = if mask & fallback_mask != 0 {
             7
-        } else if rate & 0xFF != rate_sent & 0xFF || (rate ^ rate_sent) & 0xFF_FF00 != 0 {
+        } else if !ext && rate_changed {
             8
         } else if mask >> 29 & 1 != 0 && rd::<u32>(ctx + VERTEX_COUNT) > 32 {
             9
@@ -1669,8 +1716,8 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
             let was: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(WAS[WAS_FLUSH_STATE].load(Relaxed));
             return was(ctx, mask);
         }
-        if cap && mask & (1 << 24 | 1 << 29) != 0 {
-            // An index buffer or vertex buffers to send: this draw goes out as it comes.
+        if cap && mask & (1 << 24 | 1 << 27 | 1 << 28 | 1 << 29 | 1 << 30) != 0 {
+            // An index/vertex buffer, viewport, scissor, or depth-bounds update: flush held draws first.
             queue_immediate();
             cap = false;
         }
@@ -1684,6 +1731,10 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
                 let send: extern "system" fn(u64, u32) = std::mem::transmute(method(list, 0xA0));
                 send(list, if topology == 6 || topology == 0x13 { 4 } else { u32::from(topology) });
             }
+        }
+        if ext && rate_changed {
+            // `list->vtable[0x3F0]` (`RSSetShadingRate`) is mapped to `ignored_state` on PC.
+            wr(ctx + SHADING_RATE + SENT, rate);
         }
         // The pipeline: the object the engine gave, or the one its cache has for the state.
         let given: u64 = rd(ctx + PIPELINE);
@@ -1807,6 +1858,48 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
                 send(list, ctx + BLEND_FACTOR);
             }
             wr(ctx + BLEND_FACTOR + SENT, rd::<[u64; 2]>(ctx + BLEND_FACTOR));
+        }
+        if ext {
+            // Depth bounds (`bit 30`, `0x4000_0000`, matching `0x140033325..0x140033396`).
+            // Note: `mask & 0x0050_0000` is handled by guest fallback above, so `bit 22` is clear here.
+            if mask & 0x4000_0000 != 0 {
+                let ds_slot = usize::from(rd::<u16>(ctx + DS_SLOT));
+                let bounds_enabled = if ds_slot < DS_TBL_CAP {
+                    let ds_obj: u64 = rd(layer.ds_tbl as u64 + (ds_slot as u64) * 8);
+                    ds_obj != 0 && rd::<u32>(ds_obj + 0x44) != 0
+                } else {
+                    false
+                };
+                let [min_z, max_z]: [f32; 2] = if bounds_enabled {
+                    rd(ctx + DEPTH_BOUNDS)
+                } else {
+                    [0.0, 1.0]
+                };
+                let [sent_min, sent_max]: [f32; 2] = rd(ctx + DEPTH_BOUNDS + SENT);
+                if !(sent_min == min_z && sent_max == max_z) {
+                    wr(ctx + DEPTH_BOUNDS + SENT, [min_z, max_z]);
+                    let send: extern "system" fn(u64, f32, f32) = std::mem::transmute(method(list, 0x230));
+                    send(list, min_z, max_z);
+                }
+            }
+            // Scissors (`bits 27 | 28`, `0x1800_0000`, matching `0x140033396..0x140033419`).
+            if mask & 0x1800_0000 != 0 {
+                let vp_xy: [f32; 2] = rd(ctx + VIEWPORT);
+                let vp_wh: [f32; 2] = rd(ctx + VIEWPORT + 8);
+                let sc_xy: [i32; 2] = rd(ctx + SCISSOR);
+                let sc_wh: [i32; 2] = rd(ctx + SCISSOR + 8);
+                let rect = clamp_scissor_to_viewport(vp_xy, vp_wh, sc_xy, sc_wh);
+                let send: extern "system" fn(u64, u32, *const [i32; 4]) = std::mem::transmute(method(list, 0xB0));
+                send(list, 1, &rect);
+                wr(ctx + SCISSOR + SENT, rd::<[u64; 2]>(ctx + SCISSOR));
+            }
+            // Viewports (`bit 27`, `0x0800_0000`, matching `0x140033419..0x140033455`).
+            if mask >> 27 & 1 != 0 {
+                let send: extern "system" fn(u64, u32, u64) = std::mem::transmute(method(list, 0xA8));
+                send(list, 1, ctx + VIEWPORT);
+                wr(ctx + VIEWPORT + 16 + SENT, rd::<u64>(ctx + VIEWPORT + 16));
+                wr(ctx + VIEWPORT + SENT, rd::<[u64; 2]>(ctx + VIEWPORT));
+            }
         }
         let after: extern "system" fn(u64) -> u64 = std::mem::transmute(layer.after_flush);
         after(ctx + BLOCK);
@@ -2655,6 +2748,7 @@ pub fn place(blake3_hex: &str, base: usize) {
         signature_b: base + layer.signature_b,
         signature_c: base + layer.signature_c,
         handle_delta: base + layer.handle_delta,
+        ds_tbl: base + DS_TBL_RVA,
         quad_indices: base + layer.quad_indices,
         fan_indices: base + layer.fan_indices,
         list_signature: base + layer.list_signature,
@@ -2747,5 +2841,29 @@ pub fn place(blake3_hex: &str, base: usize) {
                 Err(e) => tracing::error!("bandaid remake (LARP_REMAKE_BIND): {name} at title+{:#x} not replaced: {e}", f.rva),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scissor_clamp_matches_sub_140032520_simd_bounds() {
+        // Inside viewport: unchanged (left, top, left+w, top+h)
+        assert_eq!(
+            clamp_scissor_to_viewport([0.0, 0.0], [1920.0, 1080.0], [100, 50], [800, 600]),
+            [100, 50, 900, 650]
+        );
+        // Out-of-bounds scissor clamps to [vp_xy, vp_xy + vp_wh]
+        assert_eq!(
+            clamp_scissor_to_viewport([16.5, 32.9], [1000.0, 500.0], [-10, 0], [2000, 900]),
+            [16, 32, 1016, 532]
+        );
+        // Scissor completely past right/bottom edge clamps to vp_max
+        assert_eq!(
+            clamp_scissor_to_viewport([0.0, 0.0], [640.0, 480.0], [700, 500], [100, 100]),
+            [640, 480, 640, 480]
+        );
     }
 }

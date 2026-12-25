@@ -1401,9 +1401,66 @@ fn job_futex_enabled() -> bool {
     })
 }
 
+fn job_futex_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_JOB_FUTEX_FAST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+#[repr(align(64))]
+struct ParkedMask(std::sync::atomic::AtomicU64);
+
+/// Per-pool parked-worker bitmasks (4 `SysDependency` pools, up to 64 workers each).
+/// Paired with `[slot + 0x10]` (`awake`) under a `SeqCst` Dekker fence so
+/// `sysdep_wake_workers` skips `WakeByAddressSingle` (`ZwAlertThreadByThreadIdEx`)
+/// whenever a worker is still spinning in user space rather than parked in `WaitOnAddress`.
+static SYSDEP_PARKED: [ParkedMask; 4] = [
+    ParkedMask(std::sync::atomic::AtomicU64::new(0)),
+    ParkedMask(std::sync::atomic::AtomicU64::new(0)),
+    ParkedMask(std::sync::atomic::AtomicU64::new(0)),
+    ParkedMask(std::sync::atomic::AtomicU64::new(0)),
+];
+
+#[inline(always)]
+unsafe fn sysdep_slot_coords(slot: usize) -> Option<(usize, u64)> {
+    // SAFETY: `slot + 0x08` holds the owning pool pointer (`sub_14221C1F0`);
+    // `pool + 0x00` holds the 64-byte-strided worker array, `pool + 0x10` the pool index,
+    // `pool + 0x14` the worker count `n`.
+    unsafe {
+        let pool = ((slot + 0x08) as *const usize).read();
+        if pool == 0 {
+            return None;
+        }
+        let pool_idx = ((pool + 0x10) as *const u32).read() as usize;
+        if pool_idx >= SYSDEP_PARKED.len() {
+            return None;
+        }
+        let slots = (pool as *const usize).read();
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if slots == 0 || slot < slots || n == 0 || n > 64 {
+            return None;
+        }
+        let delta = slot - slots;
+        if (delta & 0x3f) != 0 {
+            return None;
+        }
+        let idx = delta >> 6;
+        if idx >= n {
+            return None;
+        }
+        Some((pool_idx, 1u64 << idx))
+    }
+}
+
 /// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
 /// `WakeByAddressSingle` on `[slot + 0x10]`. Count active workers first, then
-/// wake only slots successfully claimed with the remaining wake budget.
+/// wake only slots successfully claimed with the remaining wake budget — and
+/// when `LARP_JOB_FUTEX_FAST=1` (default), skip the kernel `WakeByAddressSingle`
+/// syscall if the worker is still spinning in user space (not parked).
 extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
     if !job_futex_enabled() || pool == 0 {
         let orig: extern "system" fn(usize, i32) =
@@ -1431,6 +1488,8 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         if count <= 0 {
             return;
         }
+        let pool_idx = ((pool + 0x10) as *const u32).read() as usize;
+        let use_fast = job_futex_fast_enabled() && pool_idx < SYSDEP_PARKED.len() && n <= 64;
         for i in 0..n {
             let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
             if awake.load(Ordering::Relaxed) == 0
@@ -1438,7 +1497,14 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
                     .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
             {
-                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                let needs_syscall = if use_fast {
+                    (SYSDEP_PARKED[pool_idx].0.load(Ordering::SeqCst) & (1u64 << i)) != 0
+                } else {
+                    true
+                };
+                if needs_syscall {
+                    WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                }
                 count -= 1;
                 if count <= 0 {
                     break;
@@ -1449,7 +1515,8 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 }
 
 /// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
-/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
+/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`
+/// guarded by the `SeqCst` Dekker `SYSDEP_PARKED` bitmask.
 extern "system" fn sysdep_worker_wait(slot: usize) {
     if !job_futex_enabled() {
         let base = SYSDEP_BASE.load(Ordering::Relaxed);
@@ -1468,6 +1535,18 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
             }
             std::hint::spin_loop();
         }
+        let parked = if job_futex_fast_enabled() {
+            sysdep_slot_coords(slot)
+        } else {
+            None
+        };
+        if let Some((pool_idx, bit)) = parked {
+            SYSDEP_PARKED[pool_idx].0.fetch_or(bit, Ordering::SeqCst);
+            if awake.load(Ordering::SeqCst) != 0 {
+                SYSDEP_PARKED[pool_idx].0.fetch_and(!bit, Ordering::Relaxed);
+                return;
+            }
+        }
         let zero: u32 = 0;
         let _ = WaitOnAddress(
             (awake as *const std::sync::atomic::AtomicU32).cast(),
@@ -1475,6 +1554,9 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
             4,
             50,
         );
+        if let Some((pool_idx, bit)) = parked {
+            SYSDEP_PARKED[pool_idx].0.fetch_and(!bit, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1502,7 +1584,12 @@ fn install_sysdep_futex(base: usize) {
             return;
         }
     }
-    tracing::info!("SysDependency futex: installed (enabled={})", job_futex_enabled());
+    tracing::info!(
+        "SysDependency futex: installed (enabled={}, fast_mask={}, spin={})",
+        job_futex_enabled(),
+        job_futex_fast_enabled(),
+        crate::thread_policy::sysdep_spin_iters()
+    );
 }
 
 fn install_phase_probe(base: usize) {
@@ -4293,5 +4380,95 @@ mod range_allocator_tests {
                 "title+{step:#x} does not release the range lock"
             );
         }
+    }
+
+    #[test]
+    fn sysdep_futex_fast_parked_mask_never_misses_wake() {
+        use crate::hooks::{SYSDEP_PARKED, sysdep_slot_coords, sysdep_wake_workers, sysdep_worker_wait};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[repr(C, align(64))]
+        struct MockPool {
+            slots: usize,
+            _queues: usize,
+            pool_idx: u32,
+            n: u32,
+        }
+        #[repr(C, align(64))]
+        struct MockSlot {
+            _pad0: usize,
+            pool: usize,
+            awake: AtomicU32,
+            _pad1: [u8; 44],
+        }
+
+        const WORKERS: usize = 4;
+        const ROUNDS: u32 = 200;
+
+        let mut pool = Box::new(MockPool {
+            slots: 0,
+            _queues: 0,
+            pool_idx: 3, // isolated pool slot for unit test
+            n: WORKERS as u32,
+        });
+        let pool_ptr = (&mut *pool as *mut MockPool) as usize;
+        let mut slots: Vec<MockSlot> = (0..WORKERS)
+            .map(|_| MockSlot {
+                _pad0: 0,
+                pool: pool_ptr,
+                awake: AtomicU32::new(0),
+                _pad1: [0; 44],
+            })
+            .collect();
+        pool.slots = slots.as_mut_ptr() as usize;
+        SYSDEP_PARKED[3].0.store(0, Ordering::SeqCst);
+
+        let completed = Arc::new(AtomicU32::new(0));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for w in 0..WORKERS {
+            let slot_addr = unsafe { slots.as_mut_ptr().add(w) as usize };
+            let completed_c = Arc::clone(&completed);
+            let done_c = Arc::clone(&done);
+            handles.push(std::thread::spawn(move || {
+                assert_eq!(unsafe { sysdep_slot_coords(slot_addr) }, Some((3, 1u64 << w)));
+                let awake = unsafe { &*((slot_addr + 0x10) as *const AtomicU32) };
+                while !done_c.load(Ordering::Acquire) {
+                    if awake.load(Ordering::Acquire) == 0 {
+                        sysdep_worker_wait(slot_addr);
+                    }
+                    if awake.swap(0, Ordering::AcqRel) != 0 {
+                        completed_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }));
+        }
+
+        // Exercise both parked-in-WaitOnAddress wakes and spinning user-space wakes.
+        for round in 0..ROUNDS {
+            if round % 50 == 0 {
+                // Let workers finish spinning and actually park in WaitOnAddress.
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let target = completed.load(Ordering::Acquire) + 1;
+            sysdep_wake_workers(pool_ptr, WORKERS as i32);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while completed.load(Ordering::Acquire) < target {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "missed wake on round {round} (parked={:#x})",
+                    SYSDEP_PARKED[3].0.load(Ordering::SeqCst)
+                );
+                std::thread::yield_now();
+            }
+        }
+        done.store(true, Ordering::Release);
+        sysdep_wake_workers(pool_ptr, WORKERS as i32);
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        assert!(completed.load(Ordering::Relaxed) >= ROUNDS);
+        assert_eq!(SYSDEP_PARKED[3].0.load(Ordering::SeqCst), 0);
     }
 }

@@ -14,7 +14,7 @@
 //! inlined Rust function, falling back to the title's page-acquisition slow
 //! path (`+0x4d9f450` / `+0x4e32460`) only when a 256 KiB page runs out.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Relaxed, Release}};
 
 use super::{FunctionTarget, RecompStatus};
 
@@ -110,9 +110,35 @@ impl RingShard {
 }
 
 static SHARDS: [RingShard; 16] = [RingShard::ZERO; 16];
+/// `LARP_RECOMP_COUNTS=1` enables periodic ring-alloc stats (default OFF to avoid
+/// per-draw atomic RMW traffic on render threads).
+static RING_COUNTS_STATE: AtomicU8 = AtomicU8::new(0);
+
+#[cold]
+#[inline(never)]
+fn init_ring_counts() -> bool {
+    let on = matches!(
+        std::env::var("LARP_RECOMP_COUNTS").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes")
+    );
+    RING_COUNTS_STATE.store(if on { 2 } else { 1 }, Relaxed);
+    on
+}
+
+#[inline(always)]
+fn ring_counts_on() -> bool {
+    match RING_COUNTS_STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_ring_counts(),
+    }
+}
 
 #[inline(always)]
 fn count_ring(fast: u64, slow: u64, incs: u64) {
+    if !ring_counts_on() {
+        return;
+    }
     let stack_probe = 0u8;
     let s = &SHARDS[((&stack_probe as *const u8 as usize) >> 16) & 15];
     if fast != 0 {

@@ -2,7 +2,22 @@
 
 use std::sync::OnceLock;
 
-const SYSDEP_SPIN_ITERS: u32 = 16;
+const SYSDEP_SPIN_ITERS_DEFAULT: u32 = 16;
+const SYSDEP_SPIN_ITERS_MAX: u32 = 2048;
+
+fn parse_spin_budget(raw: Option<&str>) -> u32 {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SYSDEP_SPIN_ITERS_DEFAULT;
+    };
+    v.parse::<u32>()
+        .map(|n| n.min(SYSDEP_SPIN_ITERS_MAX))
+        .unwrap_or(SYSDEP_SPIN_ITERS_DEFAULT)
+}
+
+fn configured_spin_iters() -> u32 {
+    static BUDGET: OnceLock<u32> = OnceLock::new();
+    *BUDGET.get_or_init(|| parse_spin_budget(std::env::var("LARP_SYSDEP_SPIN").ok().as_deref()))
+}
 
 fn parse_render_park(raw: Option<&str>) -> bool {
     raw.is_some_and(|value| {
@@ -17,11 +32,11 @@ fn render_park_enabled() -> bool {
         .get_or_init(|| parse_render_park(std::env::var("LARP_SYSDEP_RENDER_PARK").ok().as_deref()))
 }
 
-fn spin_iters(render_park: bool, in_run_phases: bool) -> u32 {
+fn spin_iters(render_park: bool, in_run_phases: bool, base_spin: u32) -> u32 {
     if render_park && in_run_phases {
         0
     } else {
-        SYSDEP_SPIN_ITERS
+        base_spin
     }
 }
 
@@ -31,6 +46,7 @@ pub(crate) fn sysdep_spin_iters() -> u32 {
     spin_iters(
         render_park,
         render_park && larp_core::phase::in_run_phases(),
+        configured_spin_iters(),
     )
 }
 
@@ -59,8 +75,12 @@ mod tests {
     #[test]
     fn spin_budget_changes_only_during_render_with_the_switch_on() {
         for active in [false, true, false] {
-            assert_eq!(spin_iters(false, active), 16);
-            assert_eq!(spin_iters(true, active), if active { 0 } else { 16 });
+            assert_eq!(spin_iters(false, active, 64), 64);
+            assert_eq!(spin_iters(true, active, 64), if active { 0 } else { 64 });
         }
+        assert_eq!(parse_spin_budget(None), SYSDEP_SPIN_ITERS_DEFAULT);
+        assert_eq!(parse_spin_budget(Some("0")), 0);
+        assert_eq!(parse_spin_budget(Some("128")), 128);
+        assert_eq!(parse_spin_budget(Some("99999")), SYSDEP_SPIN_ITERS_MAX);
     }
 }
