@@ -312,12 +312,54 @@ pub fn view_slot_freed(handle: u64) {
 /// slot out again. The title releases every render-size target at a change
 /// of its settings and makes the new ones while the old slots still wait
 /// here, so in other slots, and the old targets' memory stayed.
+#[allow(dead_code)]
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
         && host.keeps(index)
     {
         mirror_now(handle);
+    }
+}
+
+/// Batch version of [`view_slot_returning`]: loads `SHADER_HEAPS_READ` once and
+/// caches the matched shader-visible heap across all returning slots, mirroring
+/// to null only slots whose materialized host heap still keeps a resource.
+pub(crate) fn view_slots_returning(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    // SAFETY: null, or a list published for the run.
+    let Some(heaps) = (unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }) else {
+        return;
+    };
+    let mut cached: Option<(u64, u64, &host::HostHeap, u64)> = None;
+    for &handle in handles {
+        if let Some((start, end, host, step)) = cached
+            && handle >= start
+            && handle < end
+            && (handle - start).is_multiple_of(step)
+        {
+            let index = ((handle - start) / step) as u32;
+            if host.keeps(index) {
+                let _ = host.mirror_by(index, handle, host::By::Drain);
+            }
+            continue;
+        }
+        let Some(&(start, end, at)) = heaps.iter().find(|&&(s, e, _)| (s..e).contains(&handle)) else {
+            continue;
+        };
+        // SAFETY: as in `shader_slot`.
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(index) = heap.index(handle) else { continue };
+        if let Some(Some(host)) = heap.host.get() {
+            if let Some(step) = increment(heap.desc.kind) {
+                cached = Some((start, end, host, u64::from(step)));
+            }
+            if host.keeps(index) {
+                let _ = host.mirror_by(index, handle, host::By::Drain);
+            }
+        }
     }
 }
 

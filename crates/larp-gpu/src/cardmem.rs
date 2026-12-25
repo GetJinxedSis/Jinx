@@ -155,6 +155,14 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 16).max(MARGIN_LEAST))
     }
 
+    /// Higher VRAM ceiling allowed during a title `STREAMING_PAUSE` sequence
+    /// load (`budget - PAUSE_MARGIN`, never below `target()`): avoids clamping
+    /// a paused mission/cutscene load under the normal lowered stream budget
+    /// while hundreds of MiB of real DXGI headroom remain below `budget`.
+    pub(crate) fn pause_ceiling(&self) -> u64 {
+        self.budget.saturating_sub(PAUSE_MARGIN).max(self.target())
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -166,6 +174,8 @@ impl Figures {
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
+/// Safety margin below `budget` during a `STREAMING_PAUSE` sequence load.
+const PAUSE_MARGIN: u64 = 128 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
@@ -190,6 +200,9 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// the room in the low 32 in [`ROOM_UNIT`]s, [`NO_FIGURES`] where the system
 /// reports none.
 static ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+/// The card's room under [`Figures::pause_ceiling`] at the last look
+/// ([`pause_room`]), lock-free for `crate::pager`'s streaming-pause settle/loan.
+static PAUSE_ROOM_LOOK: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
 const ROOM_UNIT: u64 = 64 << 10;
 const NO_FIGURES: u32 = u32::MAX;
 
@@ -207,14 +220,22 @@ fn read_room(word: &AtomicU64) -> (u64, Option<u64>) {
 }
 
 /// The card's room under the target as of the last look ([`ROOM_LOOK`]),
-/// lock-free so `crate::pager`'s loan can read it under title locks.
+/// lock-free so idle hydrators can check headroom under title locks.
 pub(crate) fn room() -> (u64, Option<u64>) {
     read_room(&ROOM_LOOK)
+}
+
+/// The card's room under [`Figures::pause_ceiling`] (`budget - 128 MiB`) as of
+/// the last look ([`PAUSE_ROOM_LOOK`]), lock-free for `crate::pager`'s
+/// streaming-pause settle/loan.
+pub(crate) fn pause_room() -> (u64, Option<u64>) {
+    read_room(&PAUSE_ROOM_LOOK)
 }
 
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
+    publish_room(&PAUSE_ROOM_LOOK, room);
 }
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -238,6 +259,7 @@ fn look() -> (std::sync::MutexGuard<'static, Look>, Option<Option<Figures>>) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+    publish_room(&PAUSE_ROOM_LOOK, l.figures.map(|f| f.pause_ceiling().saturating_sub(f.used)));
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
@@ -882,6 +904,16 @@ mod share_tests {
         }
         let next_trim = guard.observe(card_16g, over);
         assert!(!next_trim.warn && next_trim.trim);
+    }
+
+    #[test]
+    fn pause_ceiling_keeps_128_mib_budget_margin_above_target() {
+        use super::{Figures, PAUSE_MARGIN};
+        let f = Figures { budget: 5860 << 20, system: 5860 << 20, used: 5474 << 20 };
+        assert_eq!(f.pause_ceiling(), (5860 << 20) - PAUSE_MARGIN);
+        assert!(f.pause_ceiling() > f.target());
+        // With 5,474 MB used of 5,860 MB budget, target room is ~20 MB but pause room is 258 MB.
+        assert_eq!(f.pause_ceiling().saturating_sub(f.used), 258 << 20);
     }
 }
 

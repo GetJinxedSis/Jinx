@@ -3073,24 +3073,56 @@ pub(crate) fn slot_freed(handle: u64) {
 /// made from its record, which names no view (null), before the texture it
 /// showed is let go. After the push the pool may give the slot to a view on
 /// any thread, whose making finds no hold and is made as from nothing.
+#[allow(dead_code)]
 pub(crate) fn slot_returning(handle: u64) {
-    if FREED_COUNT.load(Relaxed) == 0 {
+    slots_returning(&[handle]);
+}
+
+/// Batch version of [`slot_returning`]: removes all returning held slots under a
+/// single `FREED` lock, mirrors their host descriptors to null in one cached
+/// pass, and hands released `Freed` COM handles to the completion reaper so
+/// `Host::submit`'s `Place::Begin` does not drop hundreds of textures inline.
+pub(crate) fn slots_returning(handles: &[u64]) {
+    if handles.is_empty() || FREED_COUNT.load(Relaxed) == 0 {
         return;
     }
-    let Some(f) = freed().remove(&handle) else { return };
-    FREED_COUNT.fetch_sub(1, Relaxed);
-    add(FREED_ENDED, 1);
+    let mut removed: Vec<(u64, Freed)> = Vec::new();
+    {
+        let mut all = freed();
+        for &handle in handles {
+            if let Some(f) = all.remove(&handle) {
+                removed.push((handle, f));
+            }
+        }
+    }
+    if removed.is_empty() {
+        return;
+    }
+    let n = removed.len() as u64;
+    FREED_COUNT.fetch_sub(n, Relaxed);
+    add(FREED_ENDED, n);
     #[cfg(feature = "diagnostics")]
     {
-        let subs = crate::host::started().saturating_sub(f.began);
-        let frames = crate::frame::current().saturating_sub(f.frame);
-        add(FREED_SUBMISSIONS, subs);
-        add(FREED_FRAMES, frames);
-        FREED_MOST[0].fetch_max(subs, Relaxed);
-        FREED_MOST[1].fetch_max(frames, Relaxed);
+        let started = crate::host::started();
+        let frame = crate::frame::current();
+        let (mut total_subs, mut total_frames, mut max_subs, mut max_frames) = (0u64, 0u64, 0u64, 0u64);
+        for (_, f) in &removed {
+            let subs = started.saturating_sub(f.began);
+            let frames = frame.saturating_sub(f.frame);
+            total_subs += subs;
+            total_frames += frames;
+            max_subs = max_subs.max(subs);
+            max_frames = max_frames.max(frames);
+        }
+        add(FREED_SUBMISSIONS, total_subs);
+        add(FREED_FRAMES, total_frames);
+        FREED_MOST[0].fetch_max(max_subs, Relaxed);
+        FREED_MOST[1].fetch_max(max_frames, Relaxed);
     }
-    crate::descriptor::mirror_now(handle);
-    drop(f);
+    let mirror_handles: Vec<u64> = removed.iter().map(|&(h, _)| h).collect();
+    crate::descriptor::mirror_now_batch(&mirror_handles);
+    let freed_objects: Vec<Freed> = removed.into_iter().map(|(_, f)| f).collect();
+    crate::host::retire_release(0, freed_objects);
 }
 
 /// A title slot the title freed ([`slot_freed`]) while it showed a texture

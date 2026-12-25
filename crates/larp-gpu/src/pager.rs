@@ -251,34 +251,43 @@ const AUTO_FLOOR: u64 = 2880 << 20;
 ///   (avoids the 1M/min refusal knee seen at `2,624 MiB` when `Kind::Cpu` climbs
 ///   to `~900 MiB`, while keeping stock 6 GB runs under `5,152 MiB`).
 /// - When the host exposes extra DXGI budget above `5,152 MiB` (e.g. reduced
-///   WDDM reservation), passes 40% of that surplus into the stream floor, capped
-///   at `AUTO_FLOOR` (`2,880 MiB`) so 6 GB never exceeds 8 GB and most of the
-///   gain stays as VRAM headroom.
+///   WDDM reservation), passes 50% of that surplus into the stream floor, capped
+///   at `AUTO_FLOOR_TINY_6G_MAX` (`3,072 MiB`) so long sessions where `Kind::Cpu`
+///   grows to `~1,050 MiB` in system RAM do not starve mip promotion while half
+///   of the WDDM gain still stays as VRAM headroom.
 const AUTO_FLOOR_TINY_6G: u64 = 2720 << 20;
 const AUTO_FLOOR_TINY_6G_REF: u64 = 5152 << 20;
+const AUTO_FLOOR_TINY_6G_MAX: u64 = 3072 << 20;
 
 #[inline]
 fn tiny_6g_auto_floor(process_budget: u64) -> u64 {
     let surplus = process_budget.saturating_sub(AUTO_FLOOR_TINY_6G_REF);
-    AUTO_FLOOR_TINY_6G.saturating_add(surplus * 2 / 5).min(AUTO_FLOOR)
+    AUTO_FLOOR_TINY_6G.saturating_add(surplus / 2).min(AUTO_FLOOR_TINY_6G_MAX)
 }
-/// `< 7 GiB` GPU-only stream pool bounds when `CPU_OFF_BUDGET` decouples
+/// `< 10 GiB` GPU-only stream pool bounds when `CPU_OFF_BUDGET` decouples
 /// `Kind::Cpu` virtual chunks (pure PC system RAM) from `g_mem_stream_pool_used`:
 /// - `< 5 GiB` (4 GB): `process_budget * 7 / 16` clamped `1,280..1,536 MiB` (`1,473 MiB` @ 3,367 MB)
-/// - `5..7 GiB` (6 GB): `process_budget * 3 / 8` clamped `1,792..1,984 MiB` (`1,932 MiB` @ 5,152 MB)
+/// - `5..7 GiB` (6 GB): `1,792 MiB` at stock `5,152 MiB` DXGI budget, scaling at
+///   `+100%` of DXGI surplus above `5,152 MiB` up to `2,528 MiB` (`2,204 MiB` @ 5,564,
+///   `2,382 MiB` @ 5,742, `2,500 MiB` @ 5,860) so `gpu` + `other` fit without
+///   refusal storms while `cat[0]` (`28%`) keeps local VRAM under DXGI budget (`0% OVER_BUDGET`).
+/// - `7..10 GiB` (8 GB): `process_budget * 7 / 16` clamped `2,432..3,328 MiB`
 const GPU_ONLY_POOL_4G_MIN: u64 = 1280 << 20;
 const GPU_ONLY_POOL_4G_MAX: u64 = 1536 << 20;
-const GPU_ONLY_POOL_6G_MIN: u64 = 1792 << 20;
-const GPU_ONLY_POOL_6G_MAX: u64 = 1984 << 20;
+const GPU_ONLY_POOL_6G_BASE: u64 = 1792 << 20;
+const GPU_ONLY_POOL_6G_MAX: u64 = 2528 << 20;
+const GPU_ONLY_POOL_8G_MIN: u64 = 2432 << 20;
+const GPU_ONLY_POOL_8G_MAX: u64 = 3328 << 20;
+const GPU_ONLY_POOL_LARGE_MAX: u64 = 4096 << 20;
 const CPU_STREAM_CAP_MIN: u64 = 1536 << 20;
 const CPU_STREAM_CAP_MAX: u64 = 2048 << 20;
-const CPU_OFF_UNIFIED_BIAS: u64 = 900 << 20;
 
 /// True when `Kind::Cpu` virtual chunks are tracked against `CPU_STREAM_CAP`
-/// in PC RAM instead of `g_mem_stream_pool_used` (opt-in via
-/// `LARP_PAGER_CPU_OFF_BUDGET=1`; default OFF after 6 GB Series X testing
-/// showed `+178 MB` med VRAM, `3.19M/min` refusals, and `+28 ms` frametime
-/// regression with GPU-only `1,932 MiB` pooling).
+/// in PC RAM instead of `g_mem_stream_pool_used`. Default ON for `< 10 GiB`
+/// adapters (`heaps::low_end`) when no explicit `--stream-budget` is set, so
+/// long-session `Kind::Cpu` growth (`~1,000-1,080 MB` pure RAM) cannot pin the
+/// VRAM-scaled pool, trip `sub_145497190` / `sub_143E44840`, and force small and
+/// medium objects onto blurry low-res mips. Override via `LARP_PAGER_CPU_OFF_BUDGET=0|1`.
 static CPU_OFF_BUDGET: AtomicBool = AtomicBool::new(false);
 static CPU_STREAM_CAP: AtomicU64 = AtomicU64::new(0);
 
@@ -290,8 +299,11 @@ fn parse_cpu_off_budget(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-fn cpu_off_budget_for(env_override: Option<bool>, asked: u64, _physical: u64) -> bool {
-    asked == 0 && env_override.unwrap_or(false)
+fn cpu_off_budget_for(env_override: Option<bool>, asked: u64, physical: u64) -> bool {
+    if asked != 0 {
+        return false;
+    }
+    env_override.unwrap_or_else(|| crate::heaps::low_end(physical))
 }
 
 fn gpu_only_stream_budget(process_budget: u64, physical: u64) -> u64 {
@@ -300,8 +312,18 @@ fn gpu_only_stream_budget(process_budget: u64, physical: u64) -> u64 {
     }
     if crate::heaps::ultra_tight_card(physical) {
         ((process_budget * 7 / 16).clamp(GPU_ONLY_POOL_4G_MIN, GPU_ONLY_POOL_4G_MAX)) & !0xFFFF
+    } else if crate::heaps::tiny_card(physical) {
+        let raw = if process_budget < AUTO_FLOOR_TINY_6G_REF {
+            (process_budget * 7 / 20).clamp(GPU_ONLY_POOL_4G_MIN, GPU_ONLY_POOL_6G_BASE)
+        } else {
+            let surplus = process_budget.saturating_sub(AUTO_FLOOR_TINY_6G_REF);
+            GPU_ONLY_POOL_6G_BASE.saturating_add(surplus).min(GPU_ONLY_POOL_6G_MAX)
+        };
+        raw & !0xFFFF
+    } else if crate::heaps::low_end(physical) {
+        ((process_budget * 7 / 16).clamp(GPU_ONLY_POOL_8G_MIN, GPU_ONLY_POOL_8G_MAX)) & !0xFFFF
     } else {
-        ((process_budget * 3 / 8).clamp(GPU_ONLY_POOL_6G_MIN, GPU_ONLY_POOL_6G_MAX)) & !0xFFFF
+        ((process_budget * 7 / 16).clamp(GPU_ONLY_POOL_8G_MIN, GPU_ONLY_POOL_LARGE_MAX)) & !0xFFFF
     }
 }
 
@@ -310,10 +332,13 @@ fn cpu_stream_cap_for(own: u64, gpu_pool: u64) -> u64 {
 }
 
 fn category_budget_for_cpu_off(index: usize, category: u64, gpu_pool: u64, own: u64) -> u64 {
-    let unified_equiv = gpu_pool.saturating_add(CPU_OFF_UNIFIED_BIAS).min(own);
-    let base = scaled_category_budget_for(index, category, unified_equiv, own);
+    // Scale non-invariant categories directly against `gpu_pool / own` (without
+    // inflating by `+900 MiB`), and cap `cat[0]` at `28%` (`7/25`, `700 MiB` at
+    // `2,500 MiB`) so `sub_143E439F0` regulates streamed mip textures while
+    // leaving room for `gpu + other` below `gpu_pool` without VRAM overruns.
+    let base = scaled_category_budget_for(index, category, gpu_pool, own);
     if index == 0 {
-        let gpu_cap = (gpu_pool * 7 / 16) & !0xFFFF;
+        let gpu_cap = (gpu_pool * 7 / 25) & !0xFFFF;
         base.min(gpu_cap)
     } else {
         base
@@ -876,7 +901,7 @@ impl Locked {
             }
             return Pause::Off;
         }
-        let (look, room) = crate::cardmem::room();
+        let (look, room) = crate::cardmem::pause_room();
         let Some(room) = room else {
             return Pause::Blind;
         };
@@ -1593,9 +1618,9 @@ impl RefusalKind {
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
 /// Consecutive refusals without any successful allocation or `free_map` before
 /// taking a single 1 ms breather park (woken early by any concurrent free).
-/// Lets an entire `sub_142590E60` free->alloc streaming pass finish with zero
-/// sleeps while preventing 1-core hot spinning (~18M refusals/min) when the
-/// pool stays full between frames.
+/// Lets a `sub_142590E60` free->alloc streaming pass finish with zero sleeps
+/// while preventing a sustained refusal loop from pegging a P-core and starving
+/// recording/submit threads on 4 P-core hybrid CPUs.
 const REFUSAL_BREATHER_STRIDE: u32 = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1608,7 +1633,7 @@ enum RefusalAction {
 /// Optional override (`LARP_PAGER_REFUSAL_SLEEP_MS`, `0..=10`):
 /// - unset (`None`): default anti-spin breather (yield every 16th, 1 ms park every 256th).
 /// - `0`: pure yield mode (never parks).
-/// - `1..=10`: legacy park for `N` ms on every refusal past `REFUSAL_SPIN_THRESHOLD`.
+/// - `1..=10`: explicit park for `N` ms on every refusal past `REFUSAL_SPIN_THRESHOLD`.
 fn parse_refusal_sleep_ms(raw: Option<&str>) -> Option<u64> {
     raw.and_then(|v| v.trim().parse::<u64>().ok()).map(|ms| ms.min(10))
 }
@@ -2331,35 +2356,57 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 9 << 30, 9 << 30), 3 << 30);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
         // Unified fallback: 6 GB uses 2,720 MiB at stock 5,152 MiB budget, scales
-        // smoothly (+40% of extra DXGI budget, capped at AUTO_FLOOR = 2,880 MiB)
-        // when the host exposes more local budget; 4 GB keeps 60% (~2,020+ MiB).
+        // smoothly (+50% of extra DXGI budget, capped at 3,072 MiB) when the host
+        // exposes more local budget; 4 GB keeps 60% (~2,020+ MiB).
         assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G);
-        assert_eq!(auto_stream_budget(0, 5352 * MIB, 5920 * MIB), 2800 * MIB);
-        assert_eq!(auto_stream_budget(0, 5564 * MIB, 5920 * MIB), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5741 * MIB, 5920 * MIB), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, 5352 * MIB, 5920 * MIB), 2820 * MIB);
+        assert_eq!(auto_stream_budget(0, 5564 * MIB, 5920 * MIB), 2926 * MIB);
+        assert_eq!(auto_stream_budget(0, 5742 * MIB, 5920 * MIB), 3015 * MIB);
+        assert_eq!(auto_stream_budget(0, 5860 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G_MAX);
         assert_eq!(auto_stream_budget(0, 3367 * MIB, 4 << 30), ((3367 * MIB) * 3 / 5) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 7100 * MIB, 8 << 30), AUTO_FLOOR);
 
-        // CPU_OFF_BUDGET is opt-in (default OFF) and never overrides an explicit --stream-budget.
-        assert!(!cpu_off_budget_for(None, 0, 4 << 30));
-        assert!(!cpu_off_budget_for(None, 0, 6 << 30));
-        assert!(!cpu_off_budget_for(None, 0, 8 << 30));
+        // CPU_OFF_BUDGET defaults ON for `< 10 GiB` cards (`low_end`), OFF on `>= 10 GiB`,
+        // respects explicit env overrides, and never overrides an explicit --stream-budget.
+        assert!(cpu_off_budget_for(None, 0, 4 << 30));
+        assert!(cpu_off_budget_for(None, 0, 6 << 30));
+        assert!(cpu_off_budget_for(None, 0, 8 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 10 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 12 << 30));
+        assert!(!cpu_off_budget_for(None, 0, 0));
         assert!(!cpu_off_budget_for(Some(true), 2000 * MIB, 4 << 30));
         assert!(!cpu_off_budget_for(Some(false), 0, 4 << 30));
-        assert!(cpu_off_budget_for(Some(true), 0, 4 << 30));
-        assert!(cpu_off_budget_for(Some(true), 0, 8 << 30));
-        // Opt-in 4 GB (3,367 MiB DXGI budget): 1,473 MiB GPU-only pool + 2,048 MiB CPU RAM cap.
+        assert!(!cpu_off_budget_for(Some(false), 0, 6 << 30));
+        assert!(cpu_off_budget_for(Some(true), 0, 12 << 30));
+        // 4 GB (3,367 MiB DXGI budget): 1,473 MiB GPU-only pool + 2,048 MiB CPU RAM cap, cat[0] proportional & <= 28%.
         let gpu_pool_4g = gpu_only_stream_budget(3367 * MIB, 3962 * MIB);
         assert_eq!(gpu_pool_4g, ((3367 * MIB * 7 / 16) & !0xFFFF));
         assert_eq!(cpu_stream_cap_for(3977 * MIB, gpu_pool_4g), 2048 * MIB);
         let cat0_4g = category_budget_for_cpu_off(0, 1029 * MIB, gpu_pool_4g, 3977 * MIB);
-        assert!(cat0_4g >= 600 * MIB && cat0_4g <= ((gpu_pool_4g * 7 / 16) & !0xFFFF));
-        // Opt-in 6 GB (5,152 MiB DXGI budget): 1,932 MiB GPU-only pool + 2,048 MiB CPU RAM cap.
-        let gpu_pool_6g = gpu_only_stream_budget(5152 * MIB, 5920 * MIB);
-        assert_eq!(gpu_pool_6g, 1932 * MIB);
-        assert_eq!(cpu_stream_cap_for(6236 * MIB, gpu_pool_6g), 2048 * MIB);
-        let cat0_6g = category_budget_for_cpu_off(0, 1855 * MIB, gpu_pool_6g, 6236 * MIB);
-        assert!(cat0_6g >= 800 * MIB && cat0_6g <= ((gpu_pool_6g * 7 / 16) & !0xFFFF));
+        assert_eq!(cat0_4g, scaled_category_budget_for(0, 1029 * MIB, gpu_pool_4g, 3977 * MIB).min((gpu_pool_4g * 7 / 25) & !0xFFFF));
+        // 6 GB scales smoothly from 1,792 MiB at stock 5,152 MiB (+100% of DXGI surplus, capped 2,528 MiB).
+        let gpu_pool_6g_stock = gpu_only_stream_budget(5152 * MIB, 5920 * MIB);
+        assert_eq!(gpu_pool_6g_stock, GPU_ONLY_POOL_6G_BASE);
+        assert_eq!(
+            category_budget_for_cpu_off(0, 1855 * MIB, gpu_pool_6g_stock, 6236 * MIB),
+            scaled_category_budget_for(0, 1855 * MIB, gpu_pool_6g_stock, 6236 * MIB).min((gpu_pool_6g_stock * 7 / 25) & !0xFFFF)
+        );
+        let gpu_pool_6g_bal = gpu_only_stream_budget(5564 * MIB, 5920 * MIB);
+        assert_eq!(gpu_pool_6g_bal, 2204 * MIB);
+        let gpu_pool_6g_agg = gpu_only_stream_budget(5742 * MIB, 5920 * MIB);
+        assert_eq!(gpu_pool_6g_agg, 2382 * MIB);
+        let gpu_pool_6g_ultra = gpu_only_stream_budget(5860 * MIB, 5920 * MIB);
+        assert_eq!(gpu_pool_6g_ultra, 2500 * MIB);
+        assert_eq!(cpu_stream_cap_for(6236 * MIB, gpu_pool_6g_ultra), 2048 * MIB);
+        assert_eq!(category_budget_for_cpu_off(0, 1855 * MIB, gpu_pool_6g_ultra, 6236 * MIB), 700 * MIB);
+        assert_eq!(
+            category_budget_for_cpu_off(1, 246 * MIB, gpu_pool_6g_ultra, 6236 * MIB),
+            scaled_category_budget_for(1, 246 * MIB, gpu_pool_6g_ultra, 6236 * MIB)
+        );
+        assert_eq!(gpu_only_stream_budget(6000 * MIB, 5920 * MIB), GPU_ONLY_POOL_6G_MAX);
+        // 8 GB (7,100 MiB DXGI budget): 7/16 = 3,106 MiB GPU-only pool.
+        let gpu_pool_8g = gpu_only_stream_budget(7100 * MIB, 8 << 30);
+        assert_eq!(gpu_pool_8g, ((7100 * MIB * 7 / 16) & !0xFFFF));
     }
 
     #[test]

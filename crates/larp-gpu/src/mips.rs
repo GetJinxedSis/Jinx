@@ -2552,6 +2552,7 @@ mod kept_cap_tests {
         assert_eq!(kept_limit(4830 << 20, Some(0), false, 6 << 30), 0);
         // Heavy features (DLSS-RR / FG) cap `< 7 GiB` kept_mips at 96 MiB unless overridden.
         assert_eq!(kept_limit_for(4830 << 20, None, false, 6 << 30, true), 96 << 20);
+        assert_eq!(kept_limit_for(5494 << 20, None, false, 6 << 30, true), 96 << 20);
         assert_eq!(kept_limit_for(4830 << 20, Some(128 << 20), false, 6 << 30, true), 128 << 20);
         assert_eq!(kept_limit_for(6750 << 20, None, false, 8 << 30, true), (6750u64 << 20) / 24);
     }
@@ -2675,6 +2676,16 @@ const COMPACT_URGENT_FRAG_BYTES_PROACTIVE: u64 = 64 << 20;
 const COMPACT_URGENT_FRAG_BYTES_ANYWHERE: u64 = 160 << 20;
 const COMPACT_MOST_REFUSED: u32 = 4;
 const COMPACT_HEAP_COOLDOWN: u64 = 30;
+const COMPACT_HEAP_COOLDOWN_CALM: u64 = 120;
+
+#[inline]
+const fn compact_heap_cooldown(urgent: bool) -> u64 {
+    if urgent {
+        COMPACT_HEAP_COOLDOWN
+    } else {
+        COMPACT_HEAP_COOLDOWN_CALM
+    }
+}
 
 static COMPACT_URGENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static COMPACT_LOOKS: AtomicU64 = AtomicU64::new(0);
@@ -2795,11 +2806,16 @@ impl CompactLook {
         heap != 0 && cooled.get(&heap).is_some_and(|&until| until > now)
     }
 
+    #[cfg(test)]
     fn refuse(&mut self, cooled: &mut HashMap<u64, u64>, heap: u64, now: u64) {
+        self.refuse_for(cooled, heap, now, COMPACT_HEAP_COOLDOWN);
+    }
+
+    fn refuse_for(&mut self, cooled: &mut HashMap<u64, u64>, heap: u64, now: u64, cooldown: u64) {
         self.refused += 1;
         COMPACTED[3].fetch_add(1, Relaxed);
         if heap != 0 {
-            cooled.insert(heap, now.saturating_add(COMPACT_HEAP_COOLDOWN));
+            cooled.insert(heap, now.saturating_add(cooldown));
         }
     }
 
@@ -2825,7 +2841,9 @@ fn compact_look() {
     let now = crate::host::started();
     let mut cooled = COOLDOWN.lock().unwrap_or_else(|e| e.into_inner());
     cooled.retain(|_, &mut until| until > now);
-    let (_, max_bytes, max_textures) = compact_limits(COMPACT_URGENT.load(Relaxed));
+    let urgent = COMPACT_URGENT.load(Relaxed);
+    let cooldown = compact_heap_cooldown(urgent);
+    let (_, max_bytes, max_textures) = compact_limits(urgent);
     let mut look = CompactLook::default();
     let mut placed = Vec::new();
     for g in order {
@@ -2839,7 +2857,7 @@ fn compact_look() {
         let Some(old) = g.hosted.made() else { continue };
         let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
-            look.refuse(&mut cooled, heap, now);
+            look.refuse_for(&mut cooled, heap, now, cooldown);
             continue;
         };
         let new = g.hosted.moved(texture, size);
@@ -3141,6 +3159,8 @@ mod compaction_tests {
         assert_eq!(cooled.len(), COMPACT_MOST_REFUSED as usize);
         assert!(CompactLook::cooling(&cooled, 1, now + COMPACT_HEAP_COOLDOWN - 1));
         assert!(!CompactLook::cooling(&cooled, 1, now + COMPACT_HEAP_COOLDOWN));
+        assert_eq!(compact_heap_cooldown(true), COMPACT_HEAP_COOLDOWN);
+        assert_eq!(compact_heap_cooldown(false), COMPACT_HEAP_COOLDOWN_CALM);
         assert!(!CompactLook::cooling(&cooled, 9, now));
         look.refuse(&mut cooled, 0, now);
         assert!(!CompactLook::cooling(&cooled, 0, now));

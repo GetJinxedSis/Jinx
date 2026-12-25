@@ -266,11 +266,13 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
+    // End all texture holds and null-mirror any retained host resources in
+    // batched passes BEFORE returning any slot to the title's free list: none
+    // of `ready` is in the title pool yet, so no thread can allocate or write
+    // to these slots until `push(slot)` runs below.
+    crate::texevents::slots_returning(&ready);
+    crate::descriptor::view_slots_returning(&ready);
     for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
         // The original push stores the link over the tag. Bracket it too,
         // without holding the stripe while notifying host slot users above.
         let _writing = crate::descriptor::writing(slot);
