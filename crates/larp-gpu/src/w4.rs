@@ -6,12 +6,28 @@ const ON: u8 = 2;
 
 struct Gate {
     var: &'static str,
+    default_on: bool,
     state: AtomicU8,
+}
+
+fn parse_gate_env(raw: Option<&str>, default_on: bool) -> bool {
+    let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return default_on;
+    };
+    if default_on {
+        !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+    } else {
+        v == "1"
+    }
 }
 
 impl Gate {
     const fn new(var: &'static str) -> Self {
-        Self { var, state: AtomicU8::new(UNREAD) }
+        Self { var, default_on: false, state: AtomicU8::new(UNREAD) }
+    }
+
+    const fn default_on(var: &'static str) -> Self {
+        Self { var, default_on: true, state: AtomicU8::new(UNREAD) }
     }
 
     #[inline(always)]
@@ -26,10 +42,10 @@ impl Gate {
     #[cold]
     #[inline(never)]
     fn read(&self) -> bool {
-        let on = std::env::var(self.var).is_ok_and(|value| value.trim() == "1");
+        let on = parse_gate_env(std::env::var(self.var).ok().as_deref(), self.default_on);
         self.state.store(if on { ON } else { OFF }, Relaxed);
-        if on {
-            tracing::info!(on, "perf: wave 4 lever ({})", self.var);
+        if on || self.default_on {
+            tracing::info!(on, default_on = self.default_on, "perf: wave 4 lever ({})", self.var);
         }
         on
     }
@@ -44,8 +60,8 @@ impl Gate {
 
 static MEMO_V2_GATE: Gate = Gate::new("LARP_W4_MEMO_V2");
 static STAGE_ELIDE_GATE: Gate = Gate::new("LARP_W4_STAGE_ELIDE");
-static PLACED_SRV_CACHE_GATE: Gate = Gate::new("LARP_W4_PLACED_SRV_CACHE");
-static GUEST_READ_FAST_GATE: Gate = Gate::new("LARP_W4_GUEST_READ_FAST");
+static PLACED_SRV_CACHE_GATE: Gate = Gate::default_on("LARP_W4_PLACED_SRV_CACHE");
+static GUEST_READ_FAST_GATE: Gate = Gate::default_on("LARP_W4_GUEST_READ_FAST");
 static STATS_GATE: Gate = Gate::new("LARP_W4_STATS");
 
 #[inline(always)]
@@ -174,4 +190,23 @@ pub(crate) fn line(frames: f64) {
         per_frame(Count::GuestReadsUnder256),
         per_frame(Count::GuestReadBytes) / 1024.0,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_gate_env;
+
+    #[test]
+    fn gate_env_parsing_handles_default_off_and_default_on() {
+        assert!(!parse_gate_env(None, false));
+        assert!(!parse_gate_env(Some("0"), false));
+        assert!(parse_gate_env(Some(" 1 "), false));
+
+        assert!(parse_gate_env(None, true));
+        assert!(parse_gate_env(Some(""), true));
+        assert!(parse_gate_env(Some("1"), true));
+        assert!(!parse_gate_env(Some("0"), true));
+        assert!(!parse_gate_env(Some(" off "), true));
+        assert!(!parse_gate_env(Some("false"), true));
+    }
 }

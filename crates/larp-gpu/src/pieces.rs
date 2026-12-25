@@ -323,9 +323,20 @@ struct Piece {
     bound: bool,
 }
 
-impl Piece {
-    fn meets(&self, a: usize, b: usize) -> bool {
-        self.system < b && a < self.system + self.used.max(1)
+/// Compact system-range entry stored inline in `State::by_system` buckets so
+/// [`State::meeting`] rejects non-overlapping neighbors in contiguous memory
+/// without descending `State::pieces` (`BTreeMap<u64, Piece>`).
+#[derive(Clone, Copy)]
+struct SystemEntry {
+    address: u64,
+    system: usize,
+    end: usize,
+}
+
+impl SystemEntry {
+    #[inline(always)]
+    fn meets(self, a: usize, b: usize) -> bool {
+        self.system < b && a < self.end
     }
 }
 
@@ -376,8 +387,8 @@ struct State {
     /// By address.
     pieces: BTreeMap<u64, Piece>,
     /// By each [`REACH`] bytes of the arena its system copy meets (pieces'
-    /// system ranges may meet each other's).
-    by_system: crate::host::FastMap<usize, Vec<u64>>,
+    /// system ranges may meet each other's), storing `(address, system, end)` inline.
+    by_system: crate::host::FastMap<usize, Vec<SystemEntry>>,
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     /// Last `(slot, next_unit)` placed per `4 MiB` arena band (`system >> REGION_SHIFT`)
@@ -450,13 +461,21 @@ impl State {
 
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
+        let first_part = a / REACH;
+        let last_part = (b.max(a + 1) - 1) / REACH;
         let mut found = Vec::new();
-        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
+        for part in first_part..=last_part {
             let Some(there) = self.by_system.get(&part) else { continue };
-            found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
+            for &e in there {
+                if e.meets(a, b) {
+                    found.push(e.address);
+                }
+            }
         }
-        found.sort_unstable();
-        found.dedup();
+        if first_part != last_part && found.len() > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
         found
     }
 
@@ -666,7 +685,7 @@ impl State {
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
-                there.retain(|&a| a != address);
+                there.retain(|e| e.address != address);
                 if there.is_empty() {
                     self.by_system.remove(&part);
                 }
@@ -974,8 +993,10 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bound: false,
             },
         );
-        for part in system / REACH..=(system + len.max(1) - 1) / REACH {
-            s.by_system.entry(part).or_default().push(address);
+        let sys_end = system + len.max(1);
+        let entry = SystemEntry { address, system, end: sys_end };
+        for part in system / REACH..=(sys_end - 1) / REACH {
+            s.by_system.entry(part).or_default().push(entry);
         }
         s.by_object.insert(object, address);
         (address, id)
@@ -1022,6 +1043,23 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
+/// `LARP_PIECES_FAST_READ=1` (default ON; `=0` disables): read streamed piece
+/// bytes in userspace via VEH-guarded [`crate::safecopy::copy_known`] (the
+/// streaming arena never uses `PAGE_GUARD`, and any concurrent decommit faults
+/// cleanly and falls back to `host::read_title`), eliminating per-piece
+/// `ReadProcessMemory` (`ZwReadVirtualMemory`) syscalls on the placement thread.
+fn fast_read_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_PIECES_FAST_READ").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no")
+        );
+        tracing::info!(on, "pieces: in-place VEH arena read (LARP_PIECES_FAST_READ)");
+        on
+    })
+}
+
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
 /// piece is gone by then.
@@ -1037,42 +1075,51 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         release_room(len as u64);
         return;
     };
-    // SAFETY: the upload memory cut for these `len` bytes.
-    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    // SAFETY: `data` is mapped writable upload memory for `len` bytes; `system` lies
+    // inside the streaming arena (no `PAGE_GUARD`; VEH catches any concurrent decommit).
+    let read_ok = (fast_read_on() && crate::safecopy::copy_known(system as *const u8, data, len))
+        || {
+            let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+            crate::host::read_title(system as *const u8, into)
+        };
+    if !read_ok {
         add(UNREADABLE, 1);
     }
-    let target = {
+    // Single `STATE` acquisition: verify the piece is still live, queue `CopyUp`
+    // under strict lock order (`STATE` -> `COPIES`), and mark `p.uploaded = true`
+    // atomically so sub-range dedup never sees `uploaded=true` before `CopyUp` is queued.
+    let queued = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
-        s.pieces
-            .get(&address)
-            .filter(|p| p.id == id)
-            .and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    };
-    let Some((to, offset_in)) = target else {
-        release_room(len as u64);
-        return;
-    };
-    let mut cq = copies_queue();
-    cq.copies.push(crate::host::CopyUp {
-        class: crate::host::CopyClass::Pieces,
-        to,
-        from: buffer.resource().clone(),
-        offset,
-        at: offset_in + at,
-        len: len as u64,
-        upload_guard: Some(buffer),
-    });
-    HAS_COPIES.store(true, Ordering::Release);
-    drop(cq);
-    if at == 0 {
-        let mut g = state();
-        if let Some(p) = g.as_mut().and_then(|s| s.pieces.get_mut(&address)) {
-            if p.id == id {
+        let State { pieces, buffers, .. } = s;
+        if let Some(p) = pieces.get_mut(&address).filter(|p| p.id == id)
+            && let Some(buf) = buffers.get(&p.slot)
+        {
+            let to = buf.resource.clone();
+            let offset_in = p.offset;
+            {
+                let mut cq = copies_queue();
+                cq.copies.push(crate::host::CopyUp {
+                    class: crate::host::CopyClass::Pieces,
+                    to,
+                    from: buffer.resource().clone(),
+                    offset,
+                    at: offset_in + at,
+                    len: len as u64,
+                    upload_guard: Some(buffer),
+                });
+                HAS_COPIES.store(true, Ordering::Release);
+            }
+            if at == 0 {
                 p.uploaded = true;
             }
+            true
+        } else {
+            false
         }
+    };
+    if !queued {
+        release_room(len as u64);
     }
 }
 
@@ -1942,5 +1989,27 @@ mod chunk_tests {
         assert_eq!(super::take_units_near(&mut free, 32, 540), Some(532));
         // Outside HINT_WINDOW_UNITS returns None so caller falls back to first-fit.
         assert_eq!(super::take_units_near(&mut free, 32, 2000), None);
+    }
+
+    #[test]
+    fn by_system_inline_entries_filter_overlaps_without_btree_walk() {
+        let mut s = super::State::default();
+        let entries = [
+            (0x1000u64, 0x2000_0000usize, 0x2000_0400usize),
+            (0x2000u64, 0x2000_0400usize, 0x2000_1000usize),
+            (0x3000u64, 0x2000_FC00usize, 0x2001_0400usize), // spans two 64 KiB buckets
+        ];
+        for (address, system, end) in entries {
+            let entry = super::SystemEntry { address, system, end };
+            for part in system / super::REACH..=(end - 1) / super::REACH {
+                s.by_system.entry(part).or_default().push(entry);
+            }
+        }
+        // Non-overlapping query in same 64 KiB bucket returns empty.
+        assert!(s.meeting(0x2000_1000, 0x2000_2000).is_empty());
+        // Single-bucket overlap returns exact matching piece.
+        assert_eq!(s.meeting(0x2000_0200, 0x2000_0500), vec![0x1000, 0x2000]);
+        // Multi-bucket query deduplicates the spanning piece.
+        assert_eq!(s.meeting(0x2000_F800, 0x2001_0800), vec![0x3000]);
     }
 }

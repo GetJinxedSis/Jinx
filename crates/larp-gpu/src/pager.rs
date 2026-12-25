@@ -1081,6 +1081,119 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
+/// Default bounded LRU cache of freed-but-kept-committed arena pages (`64 MiB`),
+/// mirroring `wcdemand.rs`'s `LARP_WC_KEEP` to eliminate `VirtualFree(MEM_DECOMMIT)`
+/// TLB shootdowns and `VirtualAlloc(MEM_COMMIT)` demand-zero page-fault churn on
+/// the streaming arena (`LARP_PAGER_KEEP=<MB>`, `0` disables, capped at `512` MiB).
+const KEEP_DEFAULT_MB: u64 = 64;
+const KEEP_MAX_MB: u64 = 512;
+
+fn parse_keep_pages(raw: Option<&str>) -> u32 {
+    let mb = match raw.map(str::trim) {
+        None | Some("") => KEEP_DEFAULT_MB,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<u64>().map(|n| n.min(KEEP_MAX_MB)).unwrap_or(KEEP_DEFAULT_MB),
+    };
+    ((mb << 20) / PAGE as u64) as u32
+}
+
+fn keep_budget_pages() -> u32 {
+    static PAGES: OnceLock<u32> = OnceLock::new();
+    *PAGES.get_or_init(|| {
+        let pages = parse_keep_pages(std::env::var("LARP_PAGER_KEEP").ok().as_deref());
+        tracing::info!(
+            budget_mb = (u64::from(pages) * PAGE as u64) >> 20,
+            pages,
+            "streamed memory: bounded LRU committed-page cache (LARP_PAGER_KEEP)"
+        );
+        pages
+    })
+}
+
+/// Bounded LRU tracker of freed-but-still-committed 64 KiB arena page runs `[start, end)`.
+#[derive(Default)]
+struct KeptPages {
+    /// Kept ranges by start page: `(end_page, age)`.
+    ranges: BTreeMap<u32, (u32, u64)>,
+    /// Same ranges ordered by `(age, start_page)` for O(log N) LRU eviction.
+    ages: BTreeSet<(u64, u32)>,
+    /// Total 64 KiB pages currently held in `ranges`.
+    pages: u32,
+    next_age: u64,
+}
+
+impl KeptPages {
+    fn insert(&mut self, start: u32, end: u32, age: u64) {
+        if end <= start {
+            return;
+        }
+        self.ranges.insert(start, (end, age));
+        self.ages.insert((age, start));
+        self.pages += end - start;
+    }
+
+    /// Removes `[from, to)` from kept ranges, splitting any overlapping entries.
+    fn take(&mut self, from: u32, to: u32) {
+        if to <= from || self.ranges.is_empty() {
+            return;
+        }
+        let mut hit: Vec<(u32, u32, u64)> = Vec::new();
+        if let Some((&s, &(e, age))) = self.ranges.range(..from).next_back()
+            && e > from
+        {
+            hit.push((s, e, age));
+        }
+        hit.extend(self.ranges.range(from..to).map(|(&s, &(e, age))| (s, e, age)));
+        for (s, e, age) in hit {
+            self.ranges.remove(&s);
+            self.ages.remove(&(age, s));
+            self.pages -= e - s;
+            if s < from {
+                self.insert(s, from, age);
+            }
+            if e > to {
+                self.insert(to, e, age);
+            }
+        }
+    }
+
+    /// Marks `[from, to)` as kept (youngest age).
+    fn keep(&mut self, from: u32, to: u32) {
+        if to <= from {
+            return;
+        }
+        self.take(from, to);
+        let age = self.next_age;
+        self.next_age += 1;
+        self.insert(from, to, age);
+    }
+
+    fn pop_oldest(&mut self) -> Option<(u32, u32)> {
+        let (_, start) = self.ages.pop_first()?;
+        let (end, _) = self.ranges.remove(&start)?;
+        self.pages -= end - start;
+        Some((start, end))
+    }
+}
+
+#[inline]
+fn bit_get(bits: &[u64], page: u32) -> bool {
+    let i = page as usize;
+    (bits[i >> 6] >> (i & 63)) & 1 != 0
+}
+
+#[inline]
+fn bit_set_range(bits: &mut [u64], from: u32, to: u32, on: bool) {
+    for p in from..to {
+        let i = p as usize;
+        if on {
+            bits[i >> 6] |= 1u64 << (i & 63);
+        } else {
+            bits[i >> 6] &= !(1u64 << (i & 63));
+        }
+    }
+}
+
 struct State {
     base: usize,
     pages: u32,
@@ -1095,6 +1208,10 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Per-64 KiB page bitmap of arena pages currently `MEM_COMMIT` in Windows.
+    committed_bits: Vec<u64>,
+    /// Freed-but-kept-committed arena pages awaiting reuse or LRU eviction.
+    kept: KeptPages,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -1135,6 +1252,8 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            committed_bits: vec![0u64; (pages as usize).div_ceil(64)],
+            kept: KeptPages::default(),
             counted: 0,
         }
     }
@@ -1167,14 +1286,22 @@ impl State {
     }
 
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
+    /// committed, goes back to the free ones and either enters the bounded
+    /// committed-page cache or returns to the OS, unless a storage read still
+    /// writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            Self::release_committed(
+                self.base,
+                &mut self.kept,
+                &mut self.committed_bits,
+                page,
+                committed,
+                keep_budget_pages(),
+            );
             self.buddy.give(page, order);
         }
     }
@@ -1182,50 +1309,94 @@ impl State {
     /// The resting blocks whose reads are done go back to the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let budget = keep_budget_pages();
+        let (resting, buddy, kept, bits) = (&mut self.resting, &mut self.buddy, &mut self.kept, &mut self.committed_bits);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
+                Self::release_committed(base, kept, bits, page, committed, budget);
                 buddy.give(page, order);
             },
         );
     }
 
-    /// Commits `pages` pages from `page`, which a hand-out takes from the
-    /// free ones (none of them committed); false if the host refused.
-    fn commit(&self, page: u32, pages: u32) -> bool {
+    /// Commits any uncommitted pages in `[page, page + pages)`, reusing pages
+    /// already held committed in `self.kept` with zero OS syscalls; false if
+    /// the host refused (rolling back any partial commits made during this call).
+    fn commit(&mut self, page: u32, pages: u32) -> bool {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
-        let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
-        let started = std::time::Instant::now();
-        let (at, len) = (self.address(page), pages as usize * PAGE);
-        // SAFETY: inside the arena's reservation, which is ours.
-        let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        if done.is_null() {
-            tracing::error!(
-                at = format_args!("{at:#x}"),
-                len = format_args!("{len:#x}"),
-                error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
-            );
-            return false;
+        if pages == 0 {
+            return true;
         }
-        add(COMMITS, 1);
-        COMMITTED.fetch_add(len as u64, Relaxed);
+        let end = page + pages;
+        self.kept.take(page, end);
+        let mut cur = page;
+        let mut newly_committed: Vec<(u32, u32)> = Vec::new();
+        while cur < end {
+            while cur < end && bit_get(&self.committed_bits, cur) {
+                cur += 1;
+            }
+            if cur >= end {
+                break;
+            }
+            let run_start = cur;
+            while cur < end && !bit_get(&self.committed_bits, cur) {
+                cur += 1;
+            }
+            let run_pages = cur - run_start;
+            let _zone = larp_tracy::zone_fine!("streamed: arena pages committed");
+            let started = std::time::Instant::now();
+            let (at, len) = (self.address(run_start), run_pages as usize * PAGE);
+            // SAFETY: inside the arena's reservation, which is ours.
+            let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
+            add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+            if done.is_null() {
+                tracing::error!(
+                    at = format_args!("{at:#x}"),
+                    len = format_args!("{len:#x}"),
+                    error = std::io::Error::last_os_error().to_string(),
+                    "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
+                );
+                for (rs, rn) in newly_committed {
+                    Self::decommit_at(self.base, &mut self.committed_bits, rs, rn);
+                }
+                return false;
+            }
+            bit_set_range(&mut self.committed_bits, run_start, cur, true);
+            newly_committed.push((run_start, run_pages));
+            add(COMMITS, 1);
+            COMMITTED.fetch_add(len as u64, Relaxed);
+        }
         true
     }
 
-    /// The `pages` committed pages from `page`, of a block that goes back
-    /// to the free ones, go back to the system. Refused (said): they stay
-    /// committed and counted, a later hand-out's commit finds them so, and
-    /// the count of committed bytes runs high by them from then on.
-    fn decommit(&self, page: u32, pages: u32) {
-        Self::decommit_at(self.base, page, pages);
+    fn release_committed(
+        base: usize,
+        kept: &mut KeptPages,
+        bits: &mut [u64],
+        page: u32,
+        pages: u32,
+        budget_pages: u32,
+    ) {
+        if pages == 0 {
+            return;
+        }
+        if budget_pages == 0 {
+            Self::decommit_at(base, bits, page, pages);
+            return;
+        }
+        kept.keep(page, page + pages);
+        while kept.pages > budget_pages {
+            let Some((s, e)) = kept.pop_oldest() else { break };
+            Self::decommit_at(base, bits, s, e - s);
+        }
     }
 
-    fn decommit_at(base: usize, page: u32, pages: u32) {
+    /// The `pages` committed pages from `page` go back to the system. Refused
+    /// (said): they stay committed and counted, a later hand-out's commit finds
+    /// them so, and the count of committed bytes runs high by them from then on.
+    fn decommit_at(base: usize, bits: &mut [u64], page: u32, pages: u32) {
         use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
         let _zone = larp_tracy::zone_fine!("streamed: arena pages decommitted");
         let started = std::time::Instant::now();
@@ -1243,6 +1414,7 @@ impl State {
             );
             return;
         }
+        bit_set_range(bits, page, page + pages, false);
         add(DECOMMITS, 1);
         COMMITTED.fetch_sub(len as u64, Relaxed);
     }
@@ -3582,5 +3754,54 @@ mod tests {
     fn unarm_lend_after(f: impl FnOnce()) -> bool {
         f();
         unarm_lend()
+    }
+
+    #[test]
+    fn pager_kept_pages_reuses_committed_pages_and_evicts_lru() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+        assert_eq!(parse_keep_pages(None), ((KEEP_DEFAULT_MB << 20) / PAGE as u64) as u32);
+        assert_eq!(parse_keep_pages(Some("0")), 0);
+        assert_eq!(parse_keep_pages(Some("off")), 0);
+        assert_eq!(parse_keep_pages(Some("32")), 512);
+        assert_eq!(parse_keep_pages(Some("9999")), ((KEEP_MAX_MB << 20) / PAGE as u64) as u32);
+
+        // Pure KeptPages LRU & splitting behavior
+        let mut kp = KeptPages::default();
+        kp.keep(0, 4); // age 0: [0..4)
+        kp.keep(10, 14); // age 1: [10..14)
+        assert_eq!(kp.pages, 8);
+        kp.take(1, 3); // splits [0..4) into [0..1) and [3..4)
+        assert_eq!(kp.pages, 6);
+        assert_eq!(kp.pop_oldest(), Some((0, 1)));
+        assert_eq!(kp.pop_oldest(), Some((3, 4)));
+        assert_eq!(kp.pop_oldest(), Some((10, 14)));
+        assert_eq!(kp.pages, 0);
+
+        // Live VirtualAlloc reservation test: reuse hits zero commits and LRU evicts excess
+        let pages = 8u32;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), pages as usize * PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, pages);
+        assert!(st.commit(0, 2));
+        assert!(bit_get(&st.committed_bits, 0) && bit_get(&st.committed_bits, 1));
+        // Release into a 2-page budget: pages stay committed!
+        State::release_committed(st.base, &mut st.kept, &mut st.committed_bits, 0, 2, 2);
+        assert_eq!(st.kept.pages, 2);
+        assert!(bit_get(&st.committed_bits, 0) && bit_get(&st.committed_bits, 1));
+        // Re-commit [0..2): must be a 100% cache hit (writable without fault, kept emptied)
+        assert!(st.commit(0, 2));
+        assert_eq!(st.kept.pages, 0);
+        unsafe { std::ptr::write_volatile(base as *mut u64, 0xCAFE_BABE_1234_5678) };
+        // Now release [0..2) then commit & release [4..6) with budget=2: [0..2) must evict & decommit!
+        State::release_committed(st.base, &mut st.kept, &mut st.committed_bits, 0, 2, 2);
+        assert!(st.commit(4, 2));
+        State::release_committed(st.base, &mut st.kept, &mut st.committed_bits, 4, 2, 2);
+        assert_eq!(st.kept.pages, 2);
+        assert!(!bit_get(&st.committed_bits, 0) && !bit_get(&st.committed_bits, 1));
+        assert!(bit_get(&st.committed_bits, 4) && bit_get(&st.committed_bits, 5));
+        // Clean up remaining kept pages so COMMITTED balances back to initial value.
+        State::release_committed(st.base, &mut st.kept, &mut st.committed_bits, 4, 2, 0);
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
     }
 }
