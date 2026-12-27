@@ -712,9 +712,50 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text), and gives it the console's floating
 /// point mode ([`console_float_mode`]). Called first by such a thread.
+fn ecoqos_opt_out(asked: Option<&str>) -> bool {
+    !asked
+        .map(str::trim)
+        .is_some_and(|v| ["0", "off", "false", "no", "allow"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+}
+
+/// Whether title threads and GPU frame threads opt out of Windows 11 EcoQoS
+/// (`LARP_DISABLE_ECOQOS`, default ON; `0`/`off` leaves Windows defaults).
+fn ecoqos_disabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ecoqos_opt_out(std::env::var("LARP_DISABLE_ECOQOS").ok().as_deref());
+        tracing::info!(on, "thread placement: per-thread Windows 11 EcoQoS opt-out (LARP_DISABLE_ECOQOS)");
+        on
+    })
+}
+
+/// Opts `thread` out of Windows 11 EcoQoS (`THREAD_POWER_THROTTLING_EXECUTION_SPEED`)
+/// so recording, submitting, and frame threads are never throttled to efficiency
+/// clocks even if the window briefly loses foreground focus.
+fn full_speed(thread: *mut c_void) {
+    use windows_sys::Win32::System::Threading::{
+        SetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+    };
+    if !ecoqos_disabled() {
+        return;
+    }
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: `thread` is a valid thread handle or pseudo-handle; `state` lives through the call.
+    unsafe {
+        SetThreadInformation(thread, ThreadPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
+    }
+}
+
 pub fn title_thread() {
+    let thread = current_thread();
+    full_speed(thread);
     console_float_mode();
-    bind_tier(current_thread(), Side::Title, HybridTier::TierA);
+    bind_tier(thread, Side::Title, HybridTier::TierA);
 }
 
 /// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
@@ -779,6 +820,7 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     let thread = current_thread();
+    full_speed(thread);
     raise_relay_and_land(thread);
     if !binds_frame_threads() {
         return;
@@ -935,6 +977,9 @@ pub extern "system" fn CreateThread(
     };
     if placement_plan() == PlacementPlan::None {
         let thread = free_if_not_made(create(attributes, stack, start, parameter, flags, id));
+        if !thread.is_null() {
+            full_speed(thread);
+        }
         let _ = record_thread_entry(thread, orig_start, orig_parameter);
         return thread;
     }
@@ -942,6 +987,7 @@ pub extern "system" fn CreateThread(
     if thread.is_null() {
         return thread;
     }
+    full_speed(thread);
     let rva = record_thread_entry(thread, orig_start, orig_parameter);
     // The mixer and SysDependency share a startup RVA. Their priority request
     // identifies the role before we narrow the thread's inherited CPU sets.
@@ -1891,5 +1937,32 @@ mod dpc_shield_tests {
             PlacementPlan::HardAffinity(0x0000_FFFF),
             "9950X3D must retain V-Cache CCD HardAffinity"
         );
+    }
+
+    #[test]
+    fn ecoqos_opt_out_defaults_on_and_applies_to_current_thread() {
+        assert!(ecoqos_opt_out(None));
+        assert!(ecoqos_opt_out(Some("1")));
+        for off in ["0", "off", "FALSE", "no", "allow"] {
+            assert!(!ecoqos_opt_out(Some(off)), "{off}");
+        }
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadInformation, THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_STATE, ThreadPowerThrottling,
+        };
+        let thread = unsafe { GetCurrentThread() };
+        super::full_speed(thread);
+        let mut state = THREAD_POWER_THROTTLING_STATE {
+            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        let ok = unsafe {
+            GetThreadInformation(thread, ThreadPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32)
+        };
+        if ok != 0 {
+            assert_eq!(state.ControlMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, THREAD_POWER_THROTTLING_EXECUTION_SPEED);
+            assert_eq!(state.StateMask & THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0);
+        }
     }
 }
