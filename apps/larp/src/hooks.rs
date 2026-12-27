@@ -1571,6 +1571,15 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
                 return;
             }
         }
+        if crate::thread_policy::linked_recheck_enabled()
+            && crate::thread_policy::linked_job_waiting(slot)
+        {
+            if let Some((pool_idx, bit)) = parked {
+                SYSDEP_PARKED[pool_idx].0.fetch_and(!bit, Ordering::Relaxed);
+            }
+            crate::thread_policy::note_linked_recheck_hit();
+            return;
+        }
         let zero: u32 = 0;
         let _ = WaitOnAddress(
             (awake as *const std::sync::atomic::AtomicU32).cast(),
