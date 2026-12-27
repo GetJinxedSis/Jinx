@@ -180,10 +180,12 @@ export interface SystemHealth {
 }
 
 export interface ViseItem {
-  kind: "plugin" | "script" | string;
+  kind: "plugin" | "script" | "package" | string;
   name: string;
   enabled: boolean;
   sizeKb: number;
+  displayName?: string;
+  version?: string;
 }
 
 export interface VramSegment {

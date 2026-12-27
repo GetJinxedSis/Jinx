@@ -170,6 +170,10 @@ pub struct ViseItem {
     pub name: String,
     pub enabled: bool,
     pub size_kb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1140,6 +1144,30 @@ pub fn create_desktop_shortcut() -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else { return 0 };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            total += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if p.is_dir() {
+            total += dir_size_bytes(&p);
+        }
+    }
+    total
+}
+
+fn read_vise_pkg_meta(manifest: &Path) -> (Option<String>, Option<String>) {
+    let Ok(raw) = fs::read_to_string(manifest) else { return (None, None) };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return (None, None) };
+    let display_name = val.get("name").and_then(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let version = val.get("version").and_then(|v| v.as_str()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    (display_name, version)
+}
+
+const VISE_PACKAGE_ROOTS: &[&str] = &["plugins", "mods", "packages"];
+
 #[tauri::command]
 pub fn list_vise_items(cfg: JinxConfig) -> Vec<ViseItem> {
     let vise_root = Path::new(&cfg.runtime_dir).join("bin").join("vise");
@@ -1158,7 +1186,46 @@ pub fn list_vise_items(cfg: JinxConfig) -> Vec<ViseItem> {
             let ext = Path::new(stripped).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
             if !exts.contains(&ext.as_str()) { continue; }
             let size_kb = entry.metadata().map(|m| m.len() / 1024).unwrap_or(0);
-            items.push(ViseItem { kind: kind.to_owned(), name: name.to_owned(), enabled: !name.ends_with(".disabled"), size_kb });
+            items.push(ViseItem {
+                kind: kind.to_owned(),
+                name: name.to_owned(),
+                enabled: !name.ends_with(".disabled"),
+                size_kb,
+                display_name: None,
+                version: None,
+            });
+        }
+    }
+    let mut seen_pkgs = std::collections::HashSet::new();
+    for sub in VISE_PACKAGE_ROOTS {
+        let dir = vise_root.join(sub);
+        let Ok(entries) = fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() { continue; }
+            let Some(folder) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let en = p.join("vise.mod.json");
+            let dis = p.join("vise.mod.json.disabled");
+            let (manifest, enabled) = if en.is_file() {
+                (en, true)
+            } else if dis.is_file() {
+                (dis, false)
+            } else {
+                continue;
+            };
+            if !seen_pkgs.insert(folder.to_ascii_lowercase()) {
+                continue;
+            }
+            let (display_name, version) = read_vise_pkg_meta(&manifest);
+            let size_kb = dir_size_bytes(&p) / 1024;
+            items.push(ViseItem {
+                kind: "package".to_owned(),
+                name: folder.to_owned(),
+                enabled,
+                size_kb,
+                display_name,
+                version,
+            });
         }
     }
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
@@ -1170,12 +1237,28 @@ pub fn toggle_vise_item(cfg: JinxConfig, kind: String, name: String) -> Result<V
     if name.contains("..") || name.contains('\\') || name.contains('/') {
         return Err("Invalid VISE item name.".into());
     }
+    let vise_root = Path::new(&cfg.runtime_dir).join("bin").join("vise");
+    if kind == "package" {
+        for sub in VISE_PACKAGE_ROOTS {
+            let pkg_dir = vise_root.join(sub).join(&name);
+            let en = pkg_dir.join("vise.mod.json");
+            let dis = pkg_dir.join("vise.mod.json.disabled");
+            if en.is_file() {
+                fs::rename(&en, &dis).map_err(|e| format!("disable VISE package: {e}"))?;
+                return Ok(list_vise_items(cfg));
+            } else if dis.is_file() {
+                fs::rename(&dis, &en).map_err(|e| format!("enable VISE package: {e}"))?;
+                return Ok(list_vise_items(cfg));
+            }
+        }
+        return Err(format!("VISE package '{name}' not found."));
+    }
     let sub = match kind.as_str() {
         "plugin" => "plugins",
         "script" => "scripts",
         _ => return Err(format!("Unknown VISE kind: {kind}")),
     };
-    let dir = Path::new(&cfg.runtime_dir).join("bin").join("vise").join(sub);
+    let dir = vise_root.join(sub);
     let from = dir.join(&name);
     let to_name = if let Some(stripped) = name.strip_suffix(".disabled") { stripped.to_owned() } else { format!("{name}.disabled") };
     fs::rename(&from, dir.join(&to_name)).map_err(|e| format!("toggle VISE item: {e}"))?;

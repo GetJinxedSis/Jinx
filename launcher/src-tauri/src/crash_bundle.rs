@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::diagnostics::redact_text;
-use crate::JinxConfig;
+use crate::{hidden_cmd, JinxConfig};
 
 /// Exit code returned by `jinx.exe` when the user clicks "Apply & Relaunch" in the F10 drawer.
 pub const EXIT_RELAUNCH: i32 = 42;
@@ -241,11 +241,19 @@ pub fn synthesize_hard_crash_bundle(runtime_dir: &str, exit_code: i32, since_uni
         0xC000_013A => "Process interrupted (CTRL+C / console close)",
         _ => "Abnormal process termination (synthesized by Launcher watchdog)",
     };
+    let event_site = query_windows_event_log_fault_site();
+    let fault_site = event_site
+        .as_deref()
+        .map(redact_text)
+        .unwrap_or_else(|| "watchdog-exit".to_owned());
 
     let mut md = String::new();
     md.push_str("# Jinx Crash Report (Launcher Watchdog)\n\n");
     md.push_str(&format!("- **Reason**: {reason}\n"));
     md.push_str(&format!("- **Exit Code**: `{code_hex}`\n"));
+    if event_site.is_some() {
+        md.push_str(&format!("- **Fault Site (Windows Event Log)**: `{fault_site}`\n"));
+    }
     md.push_str(&format!("- **Flight Telemetry**: `{}`\n", redact_text(&flight_summary)));
     md.push_str("- **Minidump**: `unavailable (hard exit bypassed in-process handler)`\n\n");
     if !title_lines.is_empty() {
@@ -263,14 +271,43 @@ pub fn synthesize_hard_crash_bundle(runtime_dir: &str, exit_code: i32, since_uni
         "unixTime": now,
         "reason": reason,
         "exceptionCode": code_hex,
-        "faultSite": "watchdog-exit",
-        "detail": "Process terminated without completing in-process crash handler.",
+        "faultSite": fault_site,
+        "detail": if event_site.is_some() {
+            "Process terminated without completing in-process crash handler; faulting module extracted from Windows Application Event Log (Event ID 1000)."
+        } else {
+            "Process terminated without completing in-process crash handler."
+        },
         "flightSummary": redact_text(&flight_summary),
         "hasMinidump": false,
     });
     let _ = fs::write(bundle_dir.join("crash.json"), serde_json::to_string_pretty(&json).unwrap_or_default());
 
     load_bundle_dir(&bundle_dir)
+}
+
+/// Queries Windows Application Event Log (Event ID 1000) for a recent `jinx.exe`
+/// crash (within 120 s) and returns `<module>+<offset>` when found. Useful for
+/// hard fast-fail exits (`0xC0000409`) that bypass VEH.
+fn query_windows_event_log_fault_site() -> Option<String> {
+    let script = r#"
+$cutoff = (Get-Date).AddSeconds(-120)
+$ev = Get-WinEvent -FilterHashtable @{ LogName='Application'; Id=1000; StartTime=$cutoff } -MaxEvents 10 -ErrorAction SilentlyContinue |
+  Where-Object { $_.Message -match 'jinx\.exe|larp\.exe' } | Select-Object -First 1
+if ($ev -and $ev.Properties.Count -ge 8) {
+  $mod = '' + $ev.Properties[3].Value
+  $off = '' + $ev.Properties[7].Value
+  if ($mod) {
+    if ($off -and $off -notmatch '^0x') { $off = '0x' + $off }
+    if ($off) { Write-Output ($mod + '+' + $off) } else { Write-Output $mod }
+  }
+}
+"#;
+    let out = hidden_cmd("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!line.is_empty()).then_some(line)
 }
 
 fn crc32(data: &[u8]) -> u32 {

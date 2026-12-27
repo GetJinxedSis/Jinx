@@ -288,19 +288,48 @@ pub fn analyze_last_session(runtime_dir: &str) -> CrashDiagnosis {
                 "Check for a newer Jinx release or AMD driver update.",
             ],
         )
+    } else if mod_lc.contains("nvgpucomp64") {
+        (
+            "nvidia-compiler",
+            "NVIDIA Shader Compiler Crash (nvgpucomp64.dll)",
+            "likely",
+            "The crash occurred inside NVIDIA's runtime DXIL shader compiler (nvgpucomp64.dll).",
+            vec![
+                "Clear the shader cache in Telemetry → Clear Cache and relaunch.",
+                "If on an NVIDIA 621.xx driver with DLSS Frame Generation, test driver 617.42 or disable DLSS FG.",
+            ],
+        )
     } else if matches!(
         mod_lc.as_str(),
         "nvwgf2umx.dll" | "sl.interposer.dll" | "sl.dlss_g.dll" | "mfgunlocker.dll" | "version.dll"
     ) {
+        let drv = crate::features::cached_gpu_details().driver_version.as_str();
+        let is_621 = drv.starts_with("621.");
         (
             "driver-or-fg",
-            "Graphics Driver / Frame Generation Crash",
+            if is_621 {
+                "Graphics Driver / Frame Generation Crash (NVIDIA 621.xx Warning)"
+            } else {
+                "Graphics Driver / Frame Generation Crash"
+            },
             "likely",
-            "The crash occurred inside the NVIDIA driver, Streamline, or MFG Unlocker DLL.",
-            vec![
-                "Verify NVIDIA Streamline & DLSS DLL SHA-256 digests in Settings → Runtime DLLs.",
-                "Try one run with Frame Generation and MFG Unlocker disabled to isolate the fault.",
-            ],
+            if is_621 {
+                "The crash occurred inside the NVIDIA 621.xx driver or Streamline FG DLL. Community telemetry shows significantly higher DLSS Frame Generation driver crashes on 621.xx than on 617.42."
+            } else {
+                "The crash occurred inside the NVIDIA driver, Streamline, or MFG Unlocker DLL."
+            },
+            if is_621 {
+                vec![
+                    "Consider rolling back from NVIDIA 621.xx to 617.42 when using DLSS Frame Generation.",
+                    "Verify NVIDIA Streamline & DLSS DLL SHA-256 digests in Settings → Runtime DLLs.",
+                    "Try one run with Frame Generation disabled to confirm the driver fault.",
+                ]
+            } else {
+                vec![
+                    "Verify NVIDIA Streamline & DLSS DLL SHA-256 digests in Settings → Runtime DLLs.",
+                    "Try one run with Frame Generation and MFG Unlocker disabled to isolate the fault.",
+                ]
+            },
         )
     } else if has_unimpl_import {
         (

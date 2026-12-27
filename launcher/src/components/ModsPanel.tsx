@@ -750,7 +750,7 @@ export function ModsPanel({
         <div className="noir-panel rounded-xl overflow-hidden">
           <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
             <span className="text-[13px] font-semibold text-[#F5F1EB]">
-              VISE Plugins &amp; Scripts ({viseItems.length})
+              VISE Plugins, Scripts &amp; Packages ({viseItems.length})
             </span>
             <span className="text-[10.5px] font-mono text-[#8E8579]">bin\vise\</span>
           </div>
@@ -761,11 +761,16 @@ export function ModsPanel({
                 className="flex items-center justify-between px-5 py-2"
               >
                 <div className="min-w-0">
-                  <div className="text-[12px] font-mono text-[#F5F1EB] truncate">
-                    {v.name}
+                  <div className="text-[12px] font-mono text-[#F5F1EB] truncate flex items-center gap-2">
+                    <span className="truncate">{v.displayName ?? v.name}</span>
+                    {v.version && (
+                      <span className="px-1.5 py-0.5 rounded text-[9.5px] font-sans bg-[#E4B86A]/15 border border-[#E4B86A]/30 text-[#E4B86A]">
+                        v{v.version}
+                      </span>
+                    )}
                   </div>
                   <div className="text-[10.5px] text-[#8E8579]">
-                    {v.kind} · {v.sizeKb} KB
+                    {v.kind}{v.displayName ? ` (${v.name})` : ""} · {v.sizeKb} KB
                   </div>
                 </div>
                 <button

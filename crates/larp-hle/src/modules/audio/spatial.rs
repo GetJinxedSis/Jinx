@@ -66,6 +66,21 @@ const AUDIO_OBJECT_BACK_RIGHT: i32 = 0x100;
 const AUDIO_OBJECT_SIDES: i32 = AUDIO_OBJECT_SIDE_LEFT | AUDIO_OBJECT_SIDE_RIGHT;
 const AUDIO_OBJECT_BACKS: i32 = AUDIO_OBJECT_BACK_LEFT | AUDIO_OBJECT_BACK_RIGHT;
 const MAX_ACTIVATION_BLOB_BYTES: usize = 64 * 1024;
+const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
+
+fn parse_stereo_audio(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn stereo_audio_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_stereo_audio(std::env::var("LARP_STEREO_AUDIO").ok().as_deref()))
+}
 
 fn is_51_back_endpoint(channels: u16, format_tag: u16, cb_size: u16, channel_mask: u32) -> bool {
     channels == 6
@@ -202,6 +217,18 @@ unsafe extern "system" fn activate(
         let Some(address) = DEVICE.original(table(this)) else {
             return E_FAIL.0;
         };
+        if iid.as_ref() == Some(&ISpatialAudioClient::IID) && stereo_audio_enabled() {
+            if !out.is_null() {
+                *out = std::ptr::null_mut();
+            }
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    "audio: LARP_STEREO_AUDIO=1 active; declining ISpatialAudioClient so sound routes through standard Windows stereo output"
+                );
+            }
+            return E_NOINTERFACE;
+        }
         let original = std::mem::transmute::<usize, Activate>(address);
         let hr = original(this, iid, context, params, out);
         if hr >= 0
@@ -747,5 +774,15 @@ mod tests {
         assert_eq!(remap_object_kind_for_51_back(0x01, true), 0x01); // Dynamic
         assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_LEFT, false), AUDIO_OBJECT_SIDE_LEFT);
         assert_eq!(remap_object_kind_for_51_back(AUDIO_OBJECT_SIDE_RIGHT, false), AUDIO_OBJECT_SIDE_RIGHT);
+    }
+
+    #[test]
+    fn stereo_audio_flag_is_opt_in() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!parse_stereo_audio(off), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "TRUE", "yes"] {
+            assert!(parse_stereo_audio(Some(on)), "{on:?}");
+        }
     }
 }
