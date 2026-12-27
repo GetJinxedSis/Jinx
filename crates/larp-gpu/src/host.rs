@@ -20849,6 +20849,9 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
+            if streamline {
+                crate::hudless::record_ui(self, copy, &shown.texture, &over, [width, height]);
+            }
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::rrraw::present(copy);
             crate::cardzones::layer_close(list);

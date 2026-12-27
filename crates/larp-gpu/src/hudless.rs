@@ -21,8 +21,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATES, ID3D12Resource,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
 };
 use windows::core::Interface;
 
@@ -99,6 +103,123 @@ struct HudlessTextures {
 }
 
 static HUD_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+
+struct PremultipliedUi {
+    target: usize,
+    texture: Arc<ID3D12Resource>,
+    size: [u32; 2],
+}
+
+static UI_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
+static UI_PRESENTED: Mutex<Option<PremultipliedUi>> = Mutex::new(None);
+static UI_NEXT: AtomicUsize = AtomicUsize::new(0);
+const UI_TEXTURE_COUNT: usize = 4;
+pub(crate) const UI_COPY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+
+fn is_premultiplied_ui(hdr: bool, planes: usize, viewed: DXGI_FORMAT) -> bool {
+    !hdr && planes == 1 && matches!(viewed, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+}
+
+fn ui_texture(desc: D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT, size: [u32; 2]) -> Option<Arc<ID3D12Resource>> {
+    let plain = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.MipLevels == 1
+        && desc.SampleDesc.Count == 1;
+    if !plain {
+        return None;
+    }
+    let mut slot = lock(&UI_TEXTURES);
+    if slot.as_ref().is_none_or(|t| t.size != size || t.format != viewed.0) {
+        let mut ours = desc;
+        (ours.Width, ours.Height) = (u64::from(size[0]), size[1]);
+        ours.Format = viewed;
+        ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ours.Alignment = 0;
+        let textures = (0..UI_TEXTURE_COUNT)
+            .map(|_| crate::dlssfg::texture(&ours, UI_COPY_REST).map(Arc::new))
+            .collect::<Option<Vec<_>>>()?;
+        *slot = Some(HudlessTextures { size, format: viewed.0, textures });
+    }
+    let textures = &slot.as_ref()?.textures;
+    let start = UI_NEXT.fetch_add(1, Ordering::Relaxed);
+    for i in 0..textures.len() {
+        let pick = (start + i) % textures.len();
+        if Arc::strong_count(&textures[pick]) == 1 {
+            return Some(textures[pick].clone());
+        }
+    }
+    None
+}
+
+/// Records a picture-sized SDR premultiplied UI plane copy/scale into our
+/// Streamline `BUFFER_UI_COLOR_AND_ALPHA` capture pool so mismatched UI
+/// resolutions (e.g., 4K UI on 1080p/1440p displays) do not flicker or tear
+/// on generated frames.
+pub(crate) fn record_ui(
+    host: &crate::host::Host,
+    list: &HostList,
+    shown: &ID3D12Resource,
+    over: &[(&crate::resource::HostTexture, DXGI_FORMAT, u32, u32)],
+    picture: [u32; 2],
+) {
+    if !wanted() {
+        lock(&UI_PRESENTED).take();
+        return;
+    }
+    let Some((plane, viewed, ..)) = over.first() else {
+        lock(&UI_PRESENTED).take();
+        return;
+    };
+    if !is_premultiplied_ui(crate::hdr::hdr_active(), over.len(), *viewed) {
+        lock(&UI_PRESENTED).take();
+        return;
+    }
+    let shown_addr = shown.as_raw() as usize;
+    if !lock(&HUD_SUBMITTED).iter().any(|c| c.target == shown_addr) {
+        lock(&UI_PRESENTED).take();
+        return;
+    }
+    let desc = *plane.desc();
+    let Some(texture) = ui_texture(desc, *viewed, picture) else {
+        lock(&UI_PRESENTED).take();
+        return;
+    };
+    list.hold(Box::new(texture.clone()));
+    let turn = |from, to| unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&texture, from, to)])
+    };
+    let ok = if [desc.Width as u32, desc.Height] == picture {
+        let (to, from) = crate::barriers::bracket(plane, crate::barriers::ACCESS_COPY_SOURCE);
+        crate::barriers::record_textures(&list.list, &to);
+        turn(UI_COPY_REST, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: both textures are live and matched in size and format.
+        unsafe { list.list.CopyResource(texture.as_ref(), &plane.texture) };
+        turn(D3D12_RESOURCE_STATE_COPY_DEST, UI_COPY_REST);
+        crate::barriers::record_textures(&list.list, &from);
+        true
+    } else {
+        let (readable, restored) = crate::barriers::bracket(plane, crate::barriers::ACCESS_SHADER_RESOURCE);
+        crate::barriers::record_textures(&list.list, &readable);
+        turn(UI_COPY_REST, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // SAFETY: `texture` has ALLOW_RENDER_TARGET and is in RENDER_TARGET state.
+        unsafe { list.list.ClearRenderTargetView(host.rtv(0, Some(&texture), None), &[0.0; 4], None) };
+        let drawn = crate::planes::record(host, &list.list, &texture, picture, *viewed, &plane.texture, *viewed, true);
+        turn(D3D12_RESOURCE_STATE_RENDER_TARGET, UI_COPY_REST);
+        crate::barriers::record_textures(&list.list, &restored);
+        drawn
+    };
+    *lock(&UI_PRESENTED) = ok.then_some(PremultipliedUi {
+        target: shown.as_raw() as usize,
+        texture,
+        size: picture,
+    });
+}
+
+/// Takes the scaled premultiplied UI plane recorded for `shown` at `picture` size.
+pub(crate) fn presented_ui(shown: &ID3D12Resource, picture: [u32; 2]) -> Option<Arc<ID3D12Resource>> {
+    let ui = lock(&UI_PRESENTED).take()?;
+    (ui.target == shown.as_raw() as usize && ui.size == picture).then_some(ui.texture)
+}
 
 // Since the last line about it (every ten seconds): copies recorded,
 // presents tagged with one, presents with frame generation on that had
@@ -382,7 +503,19 @@ fn hudless_needed(
 
 #[cfg(test)]
 mod tests {
-    use super::{hudless_needed, hudless_pool_count};
+    use super::{hudless_needed, hudless_pool_count, is_premultiplied_ui};
+
+    #[test]
+    fn only_one_sdr_plane_is_tagged_as_premultiplied_ui() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(is_premultiplied_ui(false, 1, DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert!(!is_premultiplied_ui(true, 1, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 0, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 2, DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert!(!is_premultiplied_ui(false, 1, DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert!(!is_premultiplied_ui(false, 1, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
 
     #[test]
     fn hudless_needed_enables_capture_for_skodar_first_frame_and_respects_off() {

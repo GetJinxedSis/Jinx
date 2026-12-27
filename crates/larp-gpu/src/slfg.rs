@@ -963,6 +963,7 @@ struct State {
     /// The input copies tagged last: kept until a later present.
     kept: VecDeque<Option<Box<dyn std::any::Any + Send>>>,
     hudless_kept: VecDeque<Option<std::sync::Arc<ID3D12Resource>>>,
+    ui_kept: VecDeque<Option<std::sync::Arc<ID3D12Resource>>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// Consecutive untagged frames while FG was desired (`wanted != 0`).
@@ -1086,6 +1087,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         let desc = unsafe { color.GetDesc() };
         [desc.Width as u32, desc.Height] == size
     });
+    let ui_color = crate::hudless::presented_ui(shown, size).filter(|_| hudless.is_some());
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -1125,10 +1127,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
             abi::VALID_UNTIL_PRESENT,
             abi::Extent::sized(size),
         );
+        let mut ui_resource = ui_color
+            .as_ref()
+            .map(|ui| abi::Resource::texture(ui.as_raw(), crate::hudless::UI_COPY_REST.0 as u32));
+        let ui_extent = if ui_resource.is_some() { abi::Extent::sized(size) } else { abi::Extent::sized([0, 0]) };
+        let ui_tag = abi::ResourceTag::new(
+            ui_resource.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
+            abi::BUFFER_UI_COLOR_AND_ALPHA,
+            abi::VALID_UNTIL_PRESENT,
+            ui_extent,
+        );
         let tags = [
             abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
             abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             hudless_tag,
+            ui_tag,
         ];
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
@@ -1159,8 +1172,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     }
     if !tagged && state.on {
         // A menu, load or rejected input invalidates the previous tags (`0` stale tag leak).
-        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR]
-            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS, abi::BUFFER_HUDLESS_COLOR, abi::BUFFER_UI_COLOR_AND_ALPHA]
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized([0, 0])));
         // SAFETY: null tags.
         unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
     }
@@ -1178,9 +1191,11 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     if tagged || state.on {
         state.kept.push_back(inputs.map(|f| f.keep));
         state.hudless_kept.push_back(hudless);
+        state.ui_kept.push_back(ui_color);
         if state.kept.len() == 3 {
             state.kept.pop_front();
             state.hudless_kept.pop_front();
+            state.ui_kept.pop_front();
         }
     }
     switch(functions, state, decision.target_on, wanted, size);
@@ -1400,6 +1415,7 @@ pub(crate) fn resizing() {
     if let Some(s) = state.as_mut() {
         s.kept.clear();
         s.hudless_kept.clear();
+        s.ui_kept.clear();
     }
     if let Some(s) = state.as_mut().filter(|s| s.on) {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
