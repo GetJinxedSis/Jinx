@@ -16,6 +16,16 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased (Post-v0.6.0) — Upstream Port Batch 4 (`Cache: NONE`)
+*Shader cache impact: **NONE**.* See [`docs/specs/upstream-port-batch4.md`](specs/upstream-port-batch4.md) for the slice design and verification criteria.
+
+- **Unzeroed PC Heaps & Whole-Heap Cover Map (`crates/larp-gpu/src/heaps.rs`, `host.rs`):** Added `LARP_PC_HEAPS_QUICK` (default ON) applying `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` (with `E_INVALIDARG` fallback) to PC `Upload`/`ReadBack`/`Shared` heaps and committed fallback upload/readback buffers, plus persistent `map_whole()` cover mapping on newly created PC heaps (released ahead of `ID3D12Heap` on `larp-heap-reaper`) to eliminate OS page-zeroing and first-piece `Map()` stalls.
+- **DirectStorage Priority Tie-Break Fix & Polled Realtime Barrier Priority (`crates/larp-hle/src/modules/dstorage.rs`):** Fixed `Lanes::start()`'s inverted priority tie-break (`l.class` → `std::cmp::Reverse(l.class)`) so Realtime queues beat Low queues on equal virtual clocks, and added `LARP_DSTORAGE_BARRIER_PRIO` (default ON) tracking lock-free `StatusArray::first_poll` generation tokens so actively polled realtime streaming barriers jump ahead of unpolled background bursts (capped at `MAX_BARRIER_OVERRIDES = 3`).
+- **Zero-Copy Plain Mip DirectStorage Reads (`crates/larp-hle/src/modules/dstorage.rs`):** Uncompressed file reads targeting private, unguarded transient mip buffers (`Destination::Buffer(_)`) now validate file range and read directly into the destination buffer via `read_into()` instead of allocating a temporary `Scratch` buffer and copying.
+- **Verified 6 GB Hardware Results (2 consecutive runs, RTX 4050 Laptop + i5-13420H, 1080p DLSS-RR Balanced + Streamline 2x FG):**
+  - Run 1 (`play-1.log`, `28` steady windows, `6,824` med / `9,986` heavy draws): `5,000–7,500` draws hit `16.6 fps` (`60.4 ms`, `p90` `70.7 ms`), heavy `9,986`-draw scenes held `14.2 fps` (`70.5 ms`, `p90` `77.5 ms`), GPU utilization rose from `62–65% → 74%` (`idle` `24.0 → 17.2 ms`), `0/33 OVER_BUDGET` (`4,979 / 5,022 MB`).
+  - Run 2 (`play.log`, `58` steady city windows, `6,168` med draws): submit-thread `preparing` dropped to `4.20 ms` med (`4.15 ms` active, `3.1–4.1 ms` during `18.0–18.7 fps` city stretches; `-47.5%` vs. Batch 3's `8.00 ms` at `5k–7.5k` draws), `flight to_phases` dropped to `20.50 ms` (`-11.7 ms` vs. pre-Batch 1 baseline), GPU busy held `69%` (`behind_us` `4.80 ms`), `184,618` placed buffers with `0` lost pieces and `0` heap failures, `0` GPU/relay stalls, `0` shader-cache rebuilds, and `0/24 OVER_BUDGET` (`5,048 / 5,082 MB`).
+
 ### Unreleased (Post-v0.6.0) — Upstream Port Batch 3 (`Cache: NONE`)
 *Shader cache impact: **NONE**.* See [`docs/specs/upstream-port-batch3.md`](specs/upstream-port-batch3.md) for the CPU-bound analysis and slice design.
 
