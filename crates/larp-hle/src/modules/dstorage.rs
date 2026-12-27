@@ -495,6 +495,9 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Exact count of active address-destination reads across all lanes
+    /// (`Release`-stored under `lanes` lock) for lock-free idle probes.
+    active_addr_dests: std::sync::atomic::AtomicUsize,
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -641,6 +644,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                active_addr_dests: std::sync::atomic::AtomicUsize::new(0),
             })
         })
         .as_ref()?;
@@ -741,6 +745,7 @@ fn work(scheduler: &'static Scheduler) {
         job.request.release_file();
         lanes = scheduler.lock();
         lanes.finish(&job, result.map(drop));
+        scheduler.active_addr_dests.store(lanes.destinations.count(), Ordering::Release);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
@@ -860,10 +865,11 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns the number of read
+    /// requests pushed.
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -875,17 +881,21 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let mut pushed = 0usize;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    lane.reads.push_back((seq, request, now, into));
+                    pushed += 1;
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -894,6 +904,7 @@ impl Lanes {
         }
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        pushed
     }
 }
 
@@ -989,6 +1000,7 @@ fn close_lane(id: u64) {
         }
     }
     lane.statuses.clear(); // releases their arrays
+    scheduler.active_addr_dests.store(lanes.destinations.count(), Ordering::Release);
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
         lanes = scheduler
             .finished
@@ -1085,10 +1097,32 @@ impl std::ops::Deref for QueuedRequest {
 /// writes title memory in `[at, at + len)` by address: the streaming
 /// allocator's question before it hands a released block out again
 /// (`larp_gpu::pager` `install`).
+fn dstorage_default_on(slot: &OnceLock<bool>, var: &str) -> bool {
+    *slot.get_or_init(|| {
+        !std::env::var(var)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| ["0", "off", "false", "no"].iter().any(|k| v.eq_ignore_ascii_case(k)))
+    })
+}
+
+fn fast_empty_probe(enabled: bool, active: &std::sync::atomic::AtomicUsize) -> bool {
+    enabled && active.load(Ordering::Acquire) == 0
+}
+
+fn submit_wakes(pushed: usize, skip_empty: bool) -> usize {
+    if pushed == 0 && !skip_empty { usize::MAX } else { pushed }
+}
+
 pub fn destination_in_flight(at: usize, len: usize) -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
     let Some(scheduler) = scheduler() else {
         return false;
     };
+    if fast_empty_probe(dstorage_default_on(&FAST, "LARP_DSTORAGE_FAST_EMPTY_PROBE"), &scheduler.active_addr_dests) {
+        return false;
+    }
     scheduler.lock().destinations.meets(at, len)
 }
 
@@ -1216,8 +1250,12 @@ fn queue(this: QueueRef, command: Command) {
         // Full with commands the title has not submitted: nothing would
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
-            lanes.submit(id);
-            scheduler.work.notify_all();
+            let pushed = lanes.submit(id);
+            if pushed == 1 {
+                scheduler.work.notify_one();
+            } else if pushed > 1 {
+                scheduler.work.notify_all();
+            }
             continue;
         }
         lanes = scheduler
@@ -1231,7 +1269,10 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(r, _) = &command {
+        destinations.add(r.address_destination());
+        scheduler.active_addr_dests.store(destinations.count(), Ordering::Release);
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -1242,11 +1283,19 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
+    static SKIP_EMPTY: OnceLock<bool> = OnceLock::new();
+    let skip_empty = dstorage_default_on(&SKIP_EMPTY, "LARP_DSTORAGE_SKIP_EMPTY_WAKE");
     let mut lanes = scheduler.lock();
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    let pushed = lanes.submit(id);
+    // Release scheduler lock before waking workers so they don't immediately re-park on it.
+    drop(lanes);
+    match submit_wakes(pushed, skip_empty) {
+        0 => {}
+        1 => scheduler.work.notify_one(),
+        _ => scheduler.work.notify_all(),
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -2633,5 +2682,18 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn fast_empty_probe_and_submit_wakes_respect_flags() {
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        assert!(fast_empty_probe(true, &active));
+        assert!(!fast_empty_probe(false, &active));
+        active.store(1, Ordering::Release);
+        assert!(!fast_empty_probe(true, &active));
+        assert_eq!(submit_wakes(0, true), 0);
+        assert_eq!(submit_wakes(0, false), usize::MAX);
+        assert_eq!(submit_wakes(1, true), 1);
+        assert_eq!(submit_wakes(5, true), 5);
     }
 }

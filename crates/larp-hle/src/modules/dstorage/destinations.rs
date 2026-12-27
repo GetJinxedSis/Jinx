@@ -10,6 +10,7 @@ pub(super) struct Destinations {
     // class only starts within one maximum length of the query can meet it.
     ranges: [BTreeMap<(usize, usize), usize>; 32],
     nonempty: u32,
+    total: usize,
 }
 
 impl Destinations {
@@ -18,11 +19,16 @@ impl Destinations {
         (len.ilog2() as usize, (at, at.saturating_add(len)))
     }
 
+    pub(super) fn count(&self) -> usize {
+        self.total
+    }
+
     pub(super) fn add(&mut self, dest: Option<(usize, usize)>) {
         let Some(dest) = dest else { return };
         let (class, key) = Self::key(dest);
         *self.ranges[class].entry(key).or_default() += 1;
         self.nonempty |= 1 << class;
+        self.total += 1;
     }
 
     pub(super) fn remove(&mut self, dest: Option<(usize, usize)>) {
@@ -31,6 +37,7 @@ impl Destinations {
         let range = &mut self.ranges[class];
         if let std::collections::btree_map::Entry::Occupied(mut e) = range.entry(key) {
             *e.get_mut() -= 1;
+            self.total -= 1;
             if *e.get() == 0 { e.remove(); }
         }
         if range.is_empty() { self.nonempty &= !(1 << class); }
