@@ -16,6 +16,14 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased (Post-v0.6.0) — Upstream Port Batch 3 (`Cache: NONE`)
+*Shader cache impact: **NONE**.* See [`docs/specs/upstream-port-batch3.md`](specs/upstream-port-batch3.md) for the CPU-bound analysis and slice design.
+
+- **Phase-Aware SysDependency Spin & Linked-Pool Recheck (`apps/larp/src/thread_policy.rs`, `hooks.rs`):** Added `LARP_PHASE_AWARE_SPIN` (default ON: `128` spin iterations in the update half for zero-syscall pickup via `SYSDEP_PARKED`, `0` during `run_phases` so idle workers yield P-cores immediately to recording threads) and `LARP_SYSDEP_LINKED_RECHECK` (default ON: checks linked pools before parking in `WaitOnAddress` to eliminate up-to-50 ms stranded linked jobs).
+- **Async Command-List Submission Thread `LARP_SUBMIT_AHEAD` (`crates/larp-gpu/src/submitahead.rs`, `lib.rs`, `queue.rs`, `fence.rs`, `host.rs`):** Default-ON dedicated `larp-submit-ahead` thread (`frame_thread()` + EcoQoS opt-out + `THREAD_PRIORITY_HIGHEST`) offloading `ExecuteCommandLists` submission prep (`execute_late`) and ordered queue `Signal`/`Wait` calls off the title render thread immediately after host list detach, with adaptive spin-before-park, spin-before-wait `drain()` boundaries (`PresentX`, final `Queue::Release`, null-event `SetEventOnCompletion`, null-queue `Execute`), and zero overhead when `LARP_SUBMIT_AHEAD=0`.
+- **Wait-Free Queue `WAITING_LEN` Mirror & `VecDeque<Held>` (`crates/larp-gpu/src/queue.rs`):** Replaced `Vec<Held>::remove(0)` O(N) shifts with O(1) `VecDeque::pop_front()` and added an atomic `WAITING_LEN` mirror so idle `release_held()` calls skip locking `WAITING`.
+- **Verified 6 GB Hardware Results (RTX 4050 Laptop + i5-13420H, 1080p DLSS-RR Balanced + Streamline 2x FG):** Across `48` active gameplay windows (`draws >= 2,500`), `flight to_phases` dropped `29.30 → 23.45 ms` (`-5.85 ms`, hitting `19.8–20.6 ms` in active city play; `32,768+` `LARP_SYSDEP_LINKED_RECHECK` saves in 4 min), `draws [5,000..7,500)` improved `14.0 → 15.6 fps` (`71.3 → 64.0 ms`, `p90` `85.7 → 73.3 ms`, `+11.4%`), active `7,600–7,900`-draw play hit `17.6–18.3 fps` (`54.7–56.7 ms`, `2.8–3.4 ms` prep) and `2,500–2,750`-draw play hit `21.0–22.8 fps` (`43.8–47.7 ms`), `larp-submit-ahead` offloaded `~9.1 ms/frame` of submission work with `~1.8 ms/frame` title detach and `~0.45 ms/frame` Present drain, with `0` GPU/relay stalls, `0` shader-cache rebuilds, and `0/21 OVER_BUDGET` (`dxgi_local` med `4,780 MB`, max `4,889 / 5,860 MB`).
+
 ### Unreleased (Post-v0.6.0) — Upstream Port Batch 2 (`Cache: NONE`)
 *Shader cache impact: **NONE**.* See [`docs/specs/upstream-port-batch2.md`](specs/upstream-port-batch2.md) for the slice design and verification criteria.
 

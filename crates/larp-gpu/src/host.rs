@@ -23534,6 +23534,7 @@ impl MeterReport {
             tracing::info!("{}", card_memory_line(groups));
         }
         crate::reflex::line();
+        crate::submitahead::line(line_frames);
         crate::cardzones::report();
         crate::shadow::memory_line();
         crate::descriptor::log_read_record_stats(false);

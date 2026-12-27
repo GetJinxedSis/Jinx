@@ -1,0 +1,434 @@
+//! `LARP_SUBMIT_AHEAD` (default ON when `crate::host::late()` is active; `0`,
+//! `off`, `false`, or `no` disables): offloads title queue submissions and
+//! subsequent queue `Signal`/`Wait` calls onto a dedicated layer thread
+//! (`larp-submit-ahead`), preserving strict FIFO call order while letting the
+//! title's `ExecuteCommandLists` return as soon as host command lists are
+//! detached.
+//!
+//! Adapted from LarpCity PR #5706 / `recompdev/tequila` `submitahead.rs`
+//! (GPL-3.0-or-later).
+//!
+//! Drain boundaries (`drain`) where the calling thread waits until every call
+//! queued so far has executed:
+//! - `PresentX` (before `release_held_at_present`)
+//! - Final `Queue::Release` (before destroying the `Queue` box or locking `RELEASING`)
+//! - Blocking `Fence::SetEventOnCompletion` with a null event handle
+//! - Null-queue `ExecuteCommandLists`
+
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Bounded queue depth so runaway unpresented frames apply back-pressure.
+const MOST_QUEUED: usize = 64;
+/// Maximum consecutive calls pulled under one lock acquisition.
+const CALL_GROUP_MOST: usize = 16;
+/// Microseconds the idle worker spins before parking on `GIVEN`.
+const IDLE_SPIN: Duration = Duration::from_micros(500);
+/// Consecutive dry spins before disabling spin until a rapid wake arrives.
+const MISSES_TO_PARK: u32 = 4;
+/// Park duration at or below which spin-before-park re-arms.
+const REARM: Duration = Duration::from_millis(2);
+/// Microseconds a drain spins on lock-free `DONE` before blocking on `RAN`.
+const DRAIN_SPIN: Duration = Duration::from_micros(50);
+
+/// Why a caller drained the submit-ahead worker.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Drain {
+    Present = 0,
+    QueueRelease = 1,
+    FenceWait = 2,
+    NullQueue = 3,
+}
+
+enum Work {
+    Lists(crate::queue::Ahead),
+    Fence(crate::queue::FenceCall),
+    #[cfg(test)]
+    Call(Box<dyn FnOnce() + Send>),
+}
+
+struct Line {
+    queue: VecDeque<(Work, Instant)>,
+    pushed: u64,
+    done: u64,
+    blocked_producers: usize,
+    parked: bool,
+}
+
+impl Line {
+    const fn new() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            pushed: 0,
+            done: 0,
+            blocked_producers: 0,
+            parked: false,
+        }
+    }
+}
+
+static LINE: Mutex<Line> = Mutex::new(Line::new());
+static GIVEN: Condvar = Condvar::new();
+static RAN: Condvar = Condvar::new();
+static ROOM: Condvar = Condvar::new();
+static PUSHED: AtomicU64 = AtomicU64::new(0);
+static DONE: AtomicU64 = AtomicU64::new(0);
+static STARTED: Once = Once::new();
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+// Periodic telemetry counters (reported alongside the 5 s frame line).
+const CALLS: usize = 0;
+const LISTS: usize = 1;
+const FENCES: usize = 2;
+const TAKE_US: usize = 3;
+const RUN_US: usize = 4;
+const DELAY_US: usize = 5;
+const PARKS: usize = 6;
+const SPUN: usize = 7;
+const DRAINS: usize = 8;
+const DRAIN_US: usize = 9;
+const DRAIN_SPUN: usize = 10;
+const FULL: usize = 11;
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+#[inline]
+fn add(i: usize, n: u64) {
+    COUNTS[i].fetch_add(n, Relaxed);
+}
+
+#[inline]
+fn take_count(i: usize) -> u64 {
+    COUNTS[i].swap(0, Relaxed)
+}
+
+fn lock() -> MutexGuard<'static, Line> {
+    LINE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn parse_default_on(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Whether `LARP_SUBMIT_AHEAD` is enabled for this run.
+pub(crate) fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !crate::host::late() {
+            tracing::info!("submit ahead: disabled because late flights are off (LARP_SUBMIT_AHEAD)");
+            return false;
+        }
+        let enabled = parse_default_on(std::env::var("LARP_SUBMIT_AHEAD").ok().as_deref());
+        tracing::info!(
+            on = enabled,
+            "perf: async command-list submission thread (LARP_SUBMIT_AHEAD, 0: off)"
+        );
+        enabled
+    })
+}
+
+/// Whether the worker has been started and has calls not yet known finished.
+/// Callers on the worker thread itself see `false` so nested operations run inline.
+#[inline]
+pub(crate) fn busy() -> bool {
+    if !LIVE.load(Acquire) || WORKER.get() {
+        return false;
+    }
+    PUSHED.load(Acquire) != DONE.load(Acquire)
+}
+
+fn ensure_started() -> bool {
+    STARTED.call_once(|| {
+        match std::thread::Builder::new()
+            .name("larp-submit-ahead".into())
+            .spawn(worker)
+        {
+            Ok(_) => LIVE.store(true, Release),
+            Err(e) => tracing::warn!(error = %e, "submit ahead: failed to spawn larp-submit-ahead; running inline"),
+        }
+    });
+    LIVE.load(Acquire)
+}
+
+fn push(work: Work, began: Instant) -> bool {
+    if !ensure_started() {
+        run(work);
+        return false;
+    }
+    let mut line = lock();
+    if line.queue.len() >= MOST_QUEUED {
+        add(FULL, 1);
+        line.blocked_producers += 1;
+        while line.queue.len() >= MOST_QUEUED {
+            line = ROOM.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        line.blocked_producers -= 1;
+    }
+    line.queue.push_back((work, began));
+    line.pushed += 1;
+    PUSHED.store(line.pushed, Release);
+    let wake = line.parked;
+    drop(line);
+    if wake {
+        GIVEN.notify_one();
+    }
+    true
+}
+
+/// Enqueues a detached title submission onto `larp-submit-ahead`.
+pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
+    add(CALLS, 1);
+    add(LISTS, ahead.lists() as u64);
+    push(Work::Lists(ahead), began);
+    add(TAKE_US, began.elapsed().as_micros() as u64);
+}
+
+/// Enqueues a queue `Signal` or `Wait` in strict FIFO order behind pending submissions.
+pub(crate) fn push_fence(call: crate::queue::FenceCall) {
+    add(FENCES, 1);
+    push(Work::Fence(call), Instant::now());
+}
+
+/// Waits until every call enqueued before this point has finished executing.
+pub(crate) fn drain(_why: Drain) {
+    if !busy() {
+        return;
+    }
+    let began = Instant::now();
+    let target = PUSHED.load(Acquire);
+    if spin_until(DRAIN_SPIN, || DONE.load(Acquire) >= target) {
+        add(DRAIN_SPUN, 1);
+        add(DRAINS, 1);
+        add(DRAIN_US, began.elapsed().as_micros() as u64);
+        return;
+    }
+    let mut line = lock();
+    let target = line.pushed;
+    while line.done < target {
+        line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(line);
+    add(DRAINS, 1);
+    add(DRAIN_US, began.elapsed().as_micros() as u64);
+}
+
+fn spin_until(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    if ready() {
+        return true;
+    }
+    let started = Instant::now();
+    loop {
+        for _ in 0..32 {
+            if ready() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if started.elapsed() >= limit {
+            return ready();
+        }
+    }
+}
+
+struct Spin {
+    on: bool,
+    misses: u32,
+}
+
+impl Spin {
+    const fn new() -> Self {
+        Self { on: true, misses: 0 }
+    }
+
+    fn spun(&mut self, found: bool) {
+        if found {
+            self.misses = 0;
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            if self.misses >= MISSES_TO_PARK {
+                self.on = false;
+                self.misses = 0;
+            }
+        }
+    }
+
+    fn woke_after(&mut self, parked: Duration) {
+        if parked <= REARM {
+            self.on = true;
+            self.misses = 0;
+        }
+    }
+}
+
+fn run(work: Work) {
+    match work {
+        Work::Lists(ahead) => ahead.run(),
+        Work::Fence(call) => call.run(),
+        #[cfg(test)]
+        Work::Call(f) => f(),
+    }
+}
+
+fn boost_worker() {
+    crate::host::frame_thread();
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+        if let Err(error) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) {
+            tracing::warn!(%error, "submit ahead: could not raise larp-submit-ahead priority");
+        }
+    }
+}
+
+fn worker() {
+    WORKER.set(true);
+    boost_worker();
+    let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
+    let mut spin = Spin::new();
+    let mut looked = false;
+    let mut line = lock();
+    line.queue.reserve(MOST_QUEUED);
+    loop {
+        while group.len() < CALL_GROUP_MOST {
+            let Some(item) = line.queue.pop_front() else {
+                break;
+            };
+            group.push(item);
+        }
+        if group.is_empty() {
+            if !looked && spin.on {
+                let idle_at = line.pushed;
+                drop(line);
+                let found = spin_until(IDLE_SPIN, || PUSHED.load(Acquire) != idle_at);
+                spin.spun(found);
+                add(SPUN, u64::from(found));
+                looked = true;
+                line = lock();
+                continue;
+            }
+            looked = true;
+            line.parked = true;
+            let parked = Instant::now();
+            line = GIVEN.wait(line).unwrap_or_else(|e| e.into_inner());
+            line.parked = false;
+            spin.woke_after(parked.elapsed());
+            add(PARKS, 1);
+            continue;
+        }
+        looked = false;
+        let needs_room = line.blocked_producers != 0;
+        drop(line);
+        if needs_room {
+            if group.len() > 1 {
+                ROOM.notify_all();
+            } else {
+                ROOM.notify_one();
+            }
+        }
+        let taken = group.len() as u64;
+        let (mut run_us, mut delay_us) = (0u64, 0u64);
+        for (work, at) in group.drain(..) {
+            let began = Instant::now();
+            delay_us += began.duration_since(at).as_micros() as u64;
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
+                tracing::error!("submit ahead (LARP_SUBMIT_AHEAD): queued call panicked on worker; aborting");
+                std::process::abort();
+            }
+            run_us += began.elapsed().as_micros() as u64;
+        }
+        add(RUN_US, run_us);
+        add(DELAY_US, delay_us);
+        line = lock();
+        line.done += taken;
+        DONE.store(line.done, Release);
+        if line.queue.is_empty() {
+            RAN.notify_all();
+        }
+    }
+}
+
+/// Logs periodic submit-ahead summary alongside the frame line when active.
+pub(crate) fn line(frames: f64) {
+    let calls = take_count(CALLS);
+    if calls == 0 || frames <= 0.0 {
+        return;
+    }
+    let lists = take_count(LISTS);
+    let fences = take_count(FENCES);
+    let take_ms = take_count(TAKE_US) as f64 / 1000.0 / frames;
+    let run_ms = take_count(RUN_US) as f64 / 1000.0 / frames;
+    let delay_us = take_count(DELAY_US) / (calls + fences).max(1);
+    let parks = take_count(PARKS);
+    let spun = take_count(SPUN);
+    let drains = take_count(DRAINS);
+    let drain_ms = take_count(DRAIN_US) as f64 / 1000.0 / frames;
+    let drain_spun = take_count(DRAIN_SPUN);
+    let full = take_count(FULL);
+    tracing::info!(
+        "  submit ahead: {:.1} submits ({:.1} lists, {:.1} fences)/frame; detach {:.2} ms, worker {:.2} ms, \
+         drain {:.2} ms ({drains}, spun {drain_spun}); avg queue delay {delay_us} us; parks {parks}, spun {spun}, full {full}",
+        calls as f64 / frames,
+        lists as f64 / frames,
+        fences as f64 / frames,
+        take_ms,
+        run_ms,
+        drain_ms,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_default_on_handles_switches() {
+        assert!(parse_default_on(None));
+        assert!(parse_default_on(Some("")));
+        assert!(parse_default_on(Some("1")));
+        assert!(parse_default_on(Some("on")));
+        for off in ["0", "off", "FALSE", "no", " 0 "] {
+            assert!(!parse_default_on(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn spin_backs_off_after_dry_misses_and_rearms_on_rapid_wake() {
+        let mut s = Spin::new();
+        assert!(s.on);
+        for _ in 0..MISSES_TO_PARK - 1 {
+            s.spun(false);
+            assert!(s.on);
+        }
+        s.spun(false);
+        assert!(!s.on);
+        s.woke_after(REARM + Duration::from_millis(5));
+        assert!(!s.on);
+        s.woke_after(REARM);
+        assert!(s.on);
+    }
+
+    #[test]
+    fn worker_executes_strictly_fifo_and_drain_waits_for_all() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..32u32 {
+            let log = order.clone();
+            push(
+                Work::Call(Box::new(move || {
+                    log.lock().unwrap().push(i);
+                })),
+                Instant::now(),
+            );
+        }
+        drain(Drain::Present);
+        assert!(!busy());
+        let got = order.lock().unwrap().clone();
+        assert_eq!(got, (0..32u32).collect::<Vec<_>>());
+    }
+}
