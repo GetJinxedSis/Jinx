@@ -232,6 +232,10 @@ impl Kind {
 }
 
 struct Heap {
+    /// Whole-heap cover buffer kept mapped for PC heaps (`map_whole`).
+    /// Declared BEFORE `heap` so COM release always drops the cover
+    /// buffer before the backing `ID3D12Heap`.
+    whole: Option<ID3D12Resource>,
     heap: ID3D12Heap,
     size: u64,
     /// Free pieces: offset to length, none touching another.
@@ -240,6 +244,79 @@ struct Heap {
     free_bytes: u64,
     /// When this heap became empty (for `#3571` 60 s PC-heap hold).
     empty_since: Option<std::time::Instant>,
+}
+
+/// `LARP_PC_HEAPS_QUICK` (default ON; `0`/`off` disables): skips OS page
+/// zeroing (`D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`) on PC upload/readback/
+/// shared heaps and keeps a whole-heap cover buffer mapped so first-piece
+/// `Map()` calls never stall recording/submit threads.
+pub(crate) fn quick_pc_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PC_HEAPS_QUICK", "unzeroed PC heaps + whole-heap cover map")
+}
+
+#[inline]
+fn unzeroed_flag(on_card: bool, quick: bool) -> D3D12_HEAP_FLAGS {
+    if !on_card && quick {
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
+/// Creates a heap with optional `extra` flags, falling back to plain flags
+/// on `E_INVALIDARG` (older Windows 10 builds or Wine).
+fn create_heap_with_fallback(
+    device: &ID3D12Device,
+    mut desc: D3D12_HEAP_DESC,
+    extra: D3D12_HEAP_FLAGS,
+) -> windows::core::Result<ID3D12Heap> {
+    let make = |d: &D3D12_HEAP_DESC| -> windows::core::Result<ID3D12Heap> {
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: the heap description and output are live across the call.
+        unsafe { device.CreateHeap(d, &mut heap) }?;
+        heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+    };
+    let plain = desc.Flags;
+    desc.Flags |= extra;
+    make(&desc).or_else(|e| {
+        if extra == D3D12_HEAP_FLAG_NONE || e.code() != windows::Win32::Foundation::E_INVALIDARG {
+            return Err(e);
+        }
+        desc.Flags = plain;
+        make(&desc)
+    })
+}
+
+/// Places and persistently maps a cover buffer spanning `heap` so subsequent
+/// placed pieces never pay first-map page-table setup latency.
+fn map_whole(device: &ID3D12Device, heap: &ID3D12Heap, kind: Kind, size: u64) -> Option<ID3D12Resource> {
+    let state = match kind {
+        Kind::Upload => D3D12_RESOURCE_STATE_GENERIC_READ,
+        Kind::ReadBack => D3D12_RESOURCE_STATE_COPY_DEST,
+        _ => D3D12_RESOURCE_STATE_COMMON,
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    let mut data = std::ptr::null_mut();
+    let no_read = D3D12_RANGE { Begin: 0, End: 0 };
+    let range = (kind == Kind::Upload).then_some(&no_read as *const D3D12_RANGE);
+    // SAFETY: `heap` is live and nothing reads/writes this cover buffer.
+    unsafe {
+        device.CreatePlacedResource(heap, 0, &desc, state, None, &mut made).ok()?;
+        made.as_ref()?.Map(0, range, Some(&mut data)).ok()?;
+    }
+    made
 }
 
 /// How long extra empty PC (`Upload`/`ReadBack`/`Shared`) 128 MiB heaps are
@@ -327,12 +404,11 @@ fn adaptive_pc_heaps(dedicated: u64) -> bool {
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let retry_pc = !kind.on_card() && adaptive_pc_heaps(dedicated());
+    let quick = quick_pc_heaps();
+    let extra = unzeroed_flag(kind.on_card(), quick);
     take_with(&POOLS, kind, heap_size, len, retry_pc, Instant::now, |desc| {
         let heap = crate::cardmem::commit::retry_d3d12_oom("placed buffer heap", heap_size, || {
-            let mut heap: Option<ID3D12Heap> = None;
-            // SAFETY: the heap description and output are live across the call.
-            unsafe { device.CreateHeap(desc, &mut heap) }?;
-            heap.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))
+            create_heap_with_fallback(device, *desc, extra)
         })
         .ok()?;
         CREATED[kind as usize].fetch_add(1, Ordering::Relaxed);
@@ -344,7 +420,12 @@ fn take(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<(
             if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
         );
         crate::host::name(&heap, || format!("heap of placed buffers ({kind:?})"));
-        Some(heap)
+        let whole = if !kind.on_card() && quick {
+            map_whole(device, &heap, kind, heap_size)
+        } else {
+            None
+        };
+        Some((heap, whole))
     })
 }
 
@@ -370,7 +451,7 @@ fn take_with(
     len: u64,
     retry_pc: bool,
     now: impl Fn() -> Instant,
-    create: impl FnOnce(&D3D12_HEAP_DESC) -> Option<ID3D12Heap>,
+    create: impl FnOnce(&D3D12_HEAP_DESC) -> Option<(ID3D12Heap, Option<ID3D12Resource>)>,
 ) -> Option<(ID3D12Heap, usize, u64)> {
     let try_existing = || -> Option<Option<(ID3D12Heap, usize, u64)>> {
         let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -432,7 +513,7 @@ fn take_with(
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let Some(heap) = create(&desc) else {
+    let Some((heap, whole)) = create(&desc) else {
         let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
         let pool = &mut pools[kind as usize];
         if pool.refused_at.is_none() {
@@ -445,7 +526,7 @@ fn take_with(
     if heap_size > len {
         free.insert(len, heap_size - len);
     }
-    let made = Heap { heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None };
+    let made = Heap { whole, heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None };
     let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
     let pool = &mut pools[kind as usize];
     pool.refused_at = None;
@@ -549,8 +630,9 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     }
 }
 
-struct SendHeap(ID3D12Heap);
-// SAFETY: D3D12 heaps are free-threaded; COM `Release()` may run on any thread.
+/// Whole-heap cover buffer drops BEFORE the backing `ID3D12Heap` (declaration order).
+struct SendHeap(Option<ID3D12Resource>, ID3D12Heap);
+// SAFETY: D3D12 resources and heaps are free-threaded; COM `Release()` may run on any thread.
 unsafe impl Send for SendHeap {}
 
 fn heap_reaper() -> Option<&'static std::sync::mpsc::Sender<SendHeap>> {
@@ -561,7 +643,7 @@ fn heap_reaper() -> Option<&'static std::sync::mpsc::Sender<SendHeap>> {
             .name("larp-heap-reaper".into())
             .spawn(move || {
                 while let Ok(heap) = rx.recv() {
-                    drop(heap.0);
+                    drop(heap);
                 }
             })
             .ok()?;
@@ -570,17 +652,17 @@ fn heap_reaper() -> Option<&'static std::sync::mpsc::Sender<SendHeap>> {
     .as_ref()
 }
 
-/// Drops a retired heap's D3D12 COM handle on `larp-heap-reaper` so WDDM
-/// `D3DKMTDestroyAllocation2` bursts (`1,000+` releases during zone unloads)
+/// Drops a retired heap's D3D12 COM handle (and cover buffer) on `larp-heap-reaper`
+/// so WDDM `D3DKMTDestroyAllocation2` bursts (`1,000+` releases during zone unloads)
 /// never stall submit, retire, or recording threads. `hostmem` accounting and
 /// `RELEASED` counters update immediately.
 fn release_heap_async(kind: Kind, heap: Heap) {
     crate::hostmem::heap_of_pieces_gone(kind.place(), heap.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     RELEASED[kind as usize].fetch_add(1, Ordering::Relaxed);
-    let Heap { heap: com, .. } = heap;
+    let Heap { whole, heap: com, .. } = heap;
     if let Some(tx) = heap_reaper()
-        && tx.send(SendHeap(com)).is_ok()
+        && tx.send(SendHeap(whole, com)).is_ok()
     {
         return;
     }
@@ -1272,5 +1354,13 @@ mod lifetime_heap_tests {
         assert_eq!(heap_size(Kind::Upload, 8 << 30, false), 64 << 20);
         assert_eq!(heap_size(Kind::Upload, 16 << 30, false), 128 << 20);
         assert_eq!(piece_len_for_dedicated(Kind::Upload, 8 << 20, 6 << 30, false), Some(8 << 20));
+    }
+
+    #[test]
+    fn unzeroed_flag_applies_only_to_pc_heaps_when_quick_enabled() {
+        assert_eq!(unzeroed_flag(false, true), D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+        assert_eq!(unzeroed_flag(false, false), D3D12_HEAP_FLAG_NONE);
+        assert_eq!(unzeroed_flag(true, true), D3D12_HEAP_FLAG_NONE);
+        assert_eq!(unzeroed_flag(true, false), D3D12_HEAP_FLAG_NONE);
     }
 }

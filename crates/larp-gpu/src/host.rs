@@ -18184,16 +18184,36 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
+        let heap_flags = if crate::heaps::quick_pc_heaps() {
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        } else {
+            D3D12_HEAP_FLAG_NONE
+        };
+        // SAFETY: plain creation of a read-back buffer (copy fills written bytes).
         let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    heap_flags,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .or_else(|e| {
+                    if heap_flags != D3D12_HEAP_FLAG_NONE && e.code() == windows::Win32::Foundation::E_INVALIDARG {
+                        self.device.CreateCommittedResource(
+                            &heap,
+                            D3D12_HEAP_FLAG_NONE,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            None,
+                            &mut buffer,
+                        )
+                    } else {
+                        Err(e)
+                    }
+                })
         };
         match made {
             Ok(()) => buffer.inspect(|b| {
@@ -18271,17 +18291,36 @@ fn committed_upload_buffer(
     };
     let mut buffer: Option<ID3D12Resource> = None;
     let mut data = std::ptr::null_mut();
-    // SAFETY: plain creation and mapping of an upload buffer.
+    let heap_flags = if crate::heaps::quick_pc_heaps() {
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    };
+    // SAFETY: plain creation and mapping of an upload buffer (CPU fills sent bytes).
     let made = unsafe {
         device
             .CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                heap_flags,
                 &desc,
                 D3D12_RESOURCE_STATE_GENERIC_READ,
                 None,
                 &mut buffer,
             )
+            .or_else(|e| {
+                if heap_flags != D3D12_HEAP_FLAG_NONE && e.code() == windows::Win32::Foundation::E_INVALIDARG {
+                    device.CreateCommittedResource(
+                        &heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &desc,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                        None,
+                        &mut buffer,
+                    )
+                } else {
+                    Err(e)
+                }
+            })
             .and_then(|()| {
                 let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                 b.Map(0, None, Some(&mut data))
