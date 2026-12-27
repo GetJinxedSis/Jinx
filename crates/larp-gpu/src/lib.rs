@@ -34,6 +34,7 @@ mod drivercache;
 mod ramtrim;
 mod bufahead;
 mod sparse;
+mod cardawake;
 pub mod cardmem;
 mod hostmem;
 mod poolheap;

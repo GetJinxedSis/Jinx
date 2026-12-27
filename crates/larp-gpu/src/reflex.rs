@@ -141,13 +141,27 @@ static API: OnceLock<Result<Api, String>> = OnceLock::new();
 /// The mode asked for, the one last given to the driver (`NONE` before the
 /// first), and whether the driver has the mode on.
 static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
+static LIFTED: AtomicBool = AtomicBool::new(false);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+const LIFT_ONLY: u8 = 3;
 const NONE: u8 = u8::MAX;
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
+}
+
+/// Temporarily raises Reflex boost while menus/loading screens keep GPU
+/// load minimal (`crate::cardawake`), without altering the user's mode.
+pub(crate) fn lift(on: bool) {
+    if LIFTED.swap(on, Relaxed) == on {
+        return;
+    }
+    let wanted = wanted_now();
+    if GIVEN.load(Relaxed) != wanted {
+        give(wanted);
+    }
 }
 
 /// For the settings menu: how the mode stands now.
@@ -195,7 +209,16 @@ fn wanted_now() -> u8 {
         }
         return Mode::Off as u8;
     }
-    if wanted == Mode::Off as u8 && (crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready())) && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    let base = if wanted == Mode::Off as u8 && (crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready())) && crate::dlssfg::asked_count() != 0 {
+        Mode::On as u8
+    } else {
+        wanted
+    };
+    if LIFTED.load(Relaxed) && base != Mode::Boost as u8 {
+        if base == Mode::Off as u8 { LIFT_ONLY } else { Mode::Boost as u8 }
+    } else {
+        base
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -214,9 +237,12 @@ fn give(wanted: u8) {
     if GIVEN.load(Relaxed) == wanted {
         return;
     }
-    let on = wanted != Mode::Off as u8;
-    // Off with NVAPI never loaded: nothing to tell the driver.
-    let api = if on { Some(API.get_or_init(load)) } else { API.get() };
+    let prev = GIVEN.load(Relaxed);
+    let on = wanted == Mode::On as u8 || wanted == Mode::Boost as u8;
+    let boost = wanted == Mode::Boost as u8 || wanted == LIFT_ONLY;
+    let prev_on = prev == Mode::On as u8 || prev == Mode::Boost as u8;
+    // Off & unboosted with NVAPI never loaded: nothing to tell the driver.
+    let api = if on || boost { Some(API.get_or_init(load)) } else { API.get() };
     let active = match api {
         None => false,
         Some(Err(why)) => {
@@ -226,7 +252,6 @@ fn give(wanted: u8) {
             false
         }
         Some(Ok(api)) => {
-            let boost = wanted == Mode::Boost as u8;
             let mut mode = SleepMode {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
@@ -240,14 +265,18 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                let mode = u32::from(on) + u32::from(boost);
-                if crate::skodar::reflex_ready() { crate::skodar::reflex_mode(mode) } else { crate::slfg::reflex_set(mode) }
+                // Streamline Reflex modes: 0=off, 1=on, 2=on+boost.
+                let sl_mode = if boost { 2 } else { u32::from(on) };
+                if crate::skodar::reflex_ready() { crate::skodar::reflex_mode(sl_mode) } else { crate::slfg::reflex_set(sl_mode) }
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
+            } else if prev != NONE && on == prev_on {
+                tracing::debug!(on, boost, "Reflex: boost lift updated");
+                on
             } else if on {
                 tracing::info!(
                     boost,

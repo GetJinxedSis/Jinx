@@ -10712,6 +10712,7 @@ impl Host {
         if ops.is_empty() {
             return;
         }
+        crate::mips::prepare_burst(&ops);
         let t_body = sub_clock();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         struct Seen<'a> {
@@ -18818,6 +18819,7 @@ impl Meter {
         if frame_draws >= 500 && !WORLD_ENTERED.load(Ordering::Relaxed) {
             WORLD_ENTERED.store(true, Ordering::Release);
         }
+        crate::cardawake::frame(frame_draws);
         bench_frame_v4::publish_frame(total_drawn, frame_draws, interval_us);
         if larp_core::phase::enabled() {
             larp_core::phase::present_end(frame_draws);
