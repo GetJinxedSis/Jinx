@@ -6898,7 +6898,11 @@ impl State {
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            warn_clamped_dispatch(self.pipeline, groups, [x, y, z]);
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
@@ -11668,6 +11672,41 @@ impl State {
     }
 }
 
+/// Clamps direct compute dispatch dimensions to D3D12's 65,535-group limit per
+/// axis (`crate::indirect::PART`), leaving X unclamped when the pipeline
+/// supports `group_base` chunked splitting. Prevents GPU TDRs from runaway
+/// particle/explosion dispatches.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let most = crate::indirect::PART;
+    let x = if has_group_base { groups[0] } else { groups[0].min(most) };
+    let out = [x, groups[1].min(most), groups[2].min(most)];
+    (out, out != groups)
+}
+
+const CLAMP_SIGNATURES: usize = 64;
+
+fn first_clamp_signature(said: &mut Vec<(usize, [u32; 3])>, signature: (usize, [u32; 3])) -> bool {
+    if said.len() >= CLAMP_SIGNATURES || said.contains(&signature) {
+        return false;
+    }
+    said.push(signature);
+    true
+}
+
+/// Logs a clamped direct dispatch once per `(pipeline, requested)` up to
+/// [`CLAMP_SIGNATURES`].
+fn warn_clamped_dispatch(pipeline: usize, asked: [u32; 3], clamped: [u32; 3]) {
+    static SAID: std::sync::Mutex<Vec<(usize, [u32; 3])>> = std::sync::Mutex::new(Vec::new());
+    if first_clamp_signature(&mut SAID.lock().unwrap_or_else(|e| e.into_inner()), (pipeline, asked)) {
+        tracing::warn!(
+            pipeline = format_args!("{pipeline:#x}"),
+            requested = format_args!("{}x{}x{}", asked[0], asked[1], asked[2]),
+            clamped = format_args!("{}x{}x{}", clamped[0], clamped[1], clamped[2]),
+            "dispatch: thread groups past D3D12's 65,535 a dimension, clamped (said once for this pipeline and size)"
+        );
+    }
+}
+
 /// The thread groups that hold `threads` threads in each dimension of a
 /// compute pipeline's program: each count divided by the console program's
 /// group size, rounded up. The host starts every lane of the last group.
@@ -13657,6 +13696,32 @@ mod const_raw_srv_tests {
         state.clear();
         hold(&mut state);
         assert_eq!(retained, 3);
+    }
+}
+
+#[cfg(test)]
+mod dispatch_clamp_tests {
+    use super::{CLAMP_SIGNATURES, clamp_direct_dispatch, first_clamp_signature};
+
+    #[test]
+    fn direct_dispatch_clamps_dimensions_over_65535() {
+        assert_eq!(clamp_direct_dispatch([65_536, 1, 1], false), ([65_535, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([65_535, 65_535, 65_535], false), ([65_535, 65_535, 65_535], false));
+        assert_eq!(clamp_direct_dispatch([1, 70_000, 80_000], false), ([1, 65_535, 65_535], true));
+        assert_eq!(clamp_direct_dispatch([131_072, 1, 1], true), ([131_072, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([131_072, 65_536, 2], true), ([131_072, 65_535, 2], true));
+    }
+
+    #[test]
+    fn clamped_dispatches_are_said_once_per_signature_and_bounded() {
+        let mut said = Vec::new();
+        assert!(first_clamp_signature(&mut said, (0x100, [70_000, 1, 1])));
+        assert!(!first_clamp_signature(&mut said, (0x100, [70_000, 1, 1])));
+        assert!(first_clamp_signature(&mut said, (0x100, [80_000, 1, 1])));
+        for i in 0..CLAMP_SIGNATURES + 10 {
+            let _ = first_clamp_signature(&mut said, (0x200 + i, [65_536, 1, 1]));
+        }
+        assert_eq!(said.len(), CLAMP_SIGNATURES);
     }
 }
 
