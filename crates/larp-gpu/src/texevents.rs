@@ -514,6 +514,10 @@ pub(crate) struct Hosted {
     left: AtomicBool,
     /// The registry's entries that hold it.
     entries: std::sync::atomic::AtomicU32,
+    /// True once this texture has been published in `Registry::entries`
+    /// (not merely queued in `Registry::waiting`), so mip upload pacing
+    /// knows readers may already reference it.
+    exposed: AtomicBool,
     /// The state each drain leaves it in, where every slot showing it reads
     /// it: the shader-read state ([`SHADER_READ`]); with a copy source too
     /// for a loaded handle's texture ([`Hosted::for_loaded`]).
@@ -597,6 +601,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             rest: SHADER_READ,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             heap: AtomicU64::new(0),
@@ -623,6 +628,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             rest: self.rest,
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
             heap: AtomicU64::new(heap),
@@ -645,6 +651,7 @@ impl Hosted {
             queued: Default::default(),
             left: AtomicBool::new(false),
             entries: Default::default(),
+            exposed: AtomicBool::new(false),
             rest: SHADER_READ,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
             heap: AtomicU64::new(heap),
@@ -767,6 +774,16 @@ impl Hosted {
             self.entries.store(0, Relaxed);
             self.left.store(true, Relaxed);
         }
+    }
+
+    fn expose(&self) {
+        self.exposed.store(true, Relaxed);
+    }
+
+    /// Whether this texture has ever been published in `Registry::entries`
+    /// (readers may already reference it, so mip upload pacing must not delay it).
+    pub(crate) fn exposed(&self) -> bool {
+        self.exposed.load(Relaxed)
     }
 
     /// Whether it has had a drain (it is in the shader-read state).
@@ -1995,6 +2012,7 @@ pub(crate) fn placed(view: &View) {
     with_registry(|r| {
         if !refilled {
             hosted.enter();
+            hosted.expose();
             r.max_size = r.max_size.max(shape.size as u64);
             let replaced = r.entries.insert(
                 address,
@@ -3246,6 +3264,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
+        entry.hosted.expose();
         r.max_size = r.max_size.max(entry.shape.size as u64);
         if let Some(old) = r.entries.insert(handle, entry) {
             old.hosted.leave();
@@ -3293,6 +3312,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
             entry.hosted.leave();
             return false;
         };
+        entry.hosted.expose();
         r.max_size = r.max_size.max(entry.shape.size as u64);
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
@@ -3330,6 +3350,7 @@ pub(crate) fn handle_sent_and_slots_batch(shows: &[(u64, Arc<Hosted>)]) -> Vec<u
                 entry.hosted.leave();
                 continue;
             };
+            entry.hosted.expose();
             r.max_size = r.max_size.max(entry.shape.size as u64);
             std::mem::replace(shown, entry).hosted.leave();
             add(HANDLE_SENT, 1);

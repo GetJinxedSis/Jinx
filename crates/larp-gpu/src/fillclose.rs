@@ -47,12 +47,97 @@ fn add(i: usize, n: u64) {
     COUNTS[i].fetch_add(n, Relaxed);
 }
 
+type Fill = (usize, usize, usize);
+
+// Adapted from SnakeD's page-bridged fill coalescing (GPL-3.0-or-later).
+// Bridge gaps only when both bordering bytes share a 4 KiB page so the
+// mapping proof never touches unverified pages, and never reorder writes.
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline]
+fn separated(end: usize, next: usize) -> bool {
+    next > end && (end - 1) >> 12 != next >> 12
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+fn copy_fills<G>(
+    mut fills: &[Fill],
+    mut readable: impl FnMut(usize, usize) -> Option<G>,
+    mut direct: impl FnMut(Fill) -> bool,
+    mut mapped: impl FnMut(Fill),
+) {
+    while let Some(&(_, mut start, len)) = fills.first() {
+        if fills.len() == 1 {
+            mapped(fills[0]);
+            return;
+        }
+        let mut n = 1;
+        let mut copied = 0;
+        if len != 0
+            && let Some(mut end) = start.checked_add(len)
+        {
+            for &(_, src, bytes) in &fills[1..] {
+                let Some(stop) = src.checked_add(bytes) else { break };
+                if bytes == 0 || separated(end, src) || separated(stop, start) {
+                    break;
+                }
+                start = start.min(src);
+                end = end.max(stop);
+                n += 1;
+            }
+            if n > 1
+                && let Some(_held) = readable(start, end - start)
+            {
+                while copied < n {
+                    let (dst, src, mut bytes) = fills[copied];
+                    let mut next = copied + 1;
+                    while next < n {
+                        let (to, from, len) = fills[next];
+                        if src + bytes != from || dst.checked_add(bytes) != Some(to) {
+                            break;
+                        }
+                        bytes += len;
+                        next += 1;
+                    }
+                    if !direct((dst, src, bytes)) {
+                        break;
+                    }
+                    copied = next;
+                }
+            }
+        }
+        // Release the non-reentrant mapping guard before retrying any uncopied
+        // fills through the full fallback path.
+        for &fill in &fills[copied..n] {
+            mapped(fill);
+        }
+        fills = &fills[n..];
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+enum Readable {
+    Committed,
+    Views { _held: crate::watch::Reading },
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn readable(start: usize, len: usize) -> Option<Readable> {
+    if crate::regions::touches_taken(start, len) {
+        return None;
+    }
+    if crate::regions::in_committed_heap(start, len) {
+        return Some(Readable::Committed);
+    }
+    let held = crate::watch::title_memory_reading_now(start, len)?;
+    crate::titleviews::shown(start, len).then_some(Readable::Views { _held: held })
+}
+
 /// A list's fills held for its close: (destination in its scratch memory,
 /// source in title memory, bytes); with the check, the bytes each copied
 /// and where they are kept.
 #[derive(Default)]
 pub(crate) struct AtClose {
-    fills: Vec<(usize, usize, usize)>,
+    fills: Vec<Fill>,
     #[cfg(feature = "diagnostics")]
     kept: Vec<u8>,
     /// (source, bytes, offset in `kept`).
@@ -83,20 +168,21 @@ impl AtClose {
     /// The held fills, done now on this thread: at the list's close, or
     /// (`closed` false) by the submission for a list that came to it
     /// without one.
+    #[inline]
     pub(crate) fn run(&mut self, closed: bool) {
-        if self.fills.is_empty() {
-            return;
+        if !self.fills.is_empty() {
+            self.run_pending(closed);
         }
+    }
+
+    fn run_pending(&mut self, closed: bool) {
         let _zone = larp_tracy::zone!("list: fills of table constant views at the close");
         #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        for &(dst, src, len) in &self.fills {
-            // Its source in place where views the runtime mapped show it
-            // (`crate::safecopy::read`), as the step at submission reads it.
-            let read = crate::safecopy::step();
-            // With the check, the bytes are kept for [`Self::check`].
-            #[cfg(feature = "diagnostics")]
-            {
+        {
+            let started = std::time::Instant::now();
+            self.copied.reserve(self.fills.len());
+            for &(dst, src, len) in &self.fills {
+                let read = crate::safecopy::step();
                 let offset = self.kept.len();
                 self.kept.resize(offset + len, 0);
                 crate::host::copy_mapped(self.kept[offset..].as_mut_ptr(), src as *const u8, len, false);
@@ -104,17 +190,10 @@ impl AtClose {
                 // which it holds until its reset; `kept` is ours.
                 unsafe { std::ptr::copy_nonoverlapping(self.kept[offset..].as_ptr(), dst as *mut u8, len) };
                 self.copied.push((src, len, offset));
+                crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
+                drop(read);
+                add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
             }
-            #[cfg(not(feature = "diagnostics"))]
-            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
-            #[cfg(feature = "diagnostics")]
-            crate::safecopy::count_step(crate::host::StepFrom::FillTable, read.how(), len);
-            drop(read);
-            #[cfg(feature = "diagnostics")]
-            add(if closed { at::DONE_BYTES } else { at::LEFT_BYTES }, len as u64);
-        }
-        #[cfg(feature = "diagnostics")]
-        {
             let n = self.fills.len() as u64;
             if closed {
                 add(at::DONE, n);
@@ -126,7 +205,17 @@ impl AtClose {
             }
         }
         #[cfg(not(feature = "diagnostics"))]
-        let _ = closed;
+        {
+            let _ = closed;
+            let read = crate::safecopy::step();
+            copy_fills(
+                &self.fills,
+                readable,
+                |(dst, src, len)| crate::safecopy::copy_known(src as *const u8, dst as *mut u8, len),
+                |(dst, src, len)| crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false),
+            );
+            drop(read);
+        }
         self.fills.clear();
     }
 
@@ -211,4 +300,57 @@ pub(crate) fn line(frames: f64) {
         f(at::LEFT_ELSEWHERE),
         f(at::UNCLOSED),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use super::{Fill, copy_fills, separated};
+
+    #[test]
+    fn separated_bridges_only_within_one_4k_page() {
+        assert!(!separated(0x1100, 0x1100));
+        assert!(!separated(0x1100, 0x1F00));
+        assert!(!separated(0x2000, 0x2000));
+        assert!(separated(0x1FF0, 0x2000));
+        assert!(separated(0x2000, 0x2001));
+    }
+
+    #[test]
+    fn copy_fills_coalesces_adjacent_same_page_runs_and_drops_guard_before_fallback() {
+        struct Guard<'a>(&'a Cell<bool>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        let held = Cell::new(false);
+        let mut direct_calls: Vec<Fill> = Vec::new();
+        let mut mapped_calls: Vec<Fill> = Vec::new();
+        let fills: [Fill; 4] = [
+            (0xA000, 0x1000, 0x100),
+            (0xA100, 0x1100, 0x100),
+            (0xA300, 0x1240, 0x80),
+            (0xB000, 0x4000, 0x40),
+        ];
+        copy_fills(
+            &fills,
+            |start, len| {
+                assert_eq!((start, len), (0x1000, 0x2C0));
+                held.set(true);
+                Some(Guard(&held))
+            },
+            |f| {
+                assert!(held.get());
+                direct_calls.push(f);
+                f.0 == 0xA000
+            },
+            |f| {
+                assert!(!held.get(), "non-reentrant guard must be dropped before mapped fallback");
+                mapped_calls.push(f);
+            },
+        );
+        assert_eq!(direct_calls, vec![(0xA000, 0x1000, 0x200), (0xA300, 0x1240, 0x80)]);
+        assert_eq!(mapped_calls, vec![(0xA300, 0x1240, 0x80), (0xB000, 0x4000, 0x40)]);
+    }
 }
