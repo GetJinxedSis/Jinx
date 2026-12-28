@@ -37,6 +37,7 @@ mod destinations;
 mod inflate_cache;
 mod stats;
 mod store;
+mod waits;
 
 use stats::{Phase, Served, Stamp};
 
@@ -599,7 +600,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, std::time::Instant, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -616,12 +617,14 @@ unsafe impl Send for Lane {}
 /// A read a worker runs.
 struct Job {
     lane: u64,
+    class: usize,
     seq: u64,
     request: QueuedRequest,
     /// Its destination ([`Command::Read`]), taken when it has run.
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    submitted_at: std::time::Instant,
 }
 
 // SAFETY: as for `Lane`.
@@ -720,6 +723,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             })
             .count();
         tracing::debug!(workers = started, "dstorage: workers");
+        larp_gpu::on_every_report(waits::report);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -771,6 +775,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        waits::started(job.class, job.submitted_at.elapsed());
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -840,7 +845,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, ..) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -870,7 +875,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, ..) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -902,7 +907,7 @@ impl Lanes {
         }
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, submitted_at, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -913,11 +918,13 @@ impl Lanes {
         lane.clock += size;
         Some(Job {
             lane: id,
+            class,
             seq,
             request,
             into,
             staging,
             queued,
+            submitted_at,
         })
     }
 
@@ -978,13 +985,14 @@ impl Lanes {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
         let now = Stamp::now();
+        let submitted_at = std::time::Instant::now();
         let mut pushed = 0usize;
         for command in std::mem::take(&mut lane.unsubmitted) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
                 Command::Read(request, into) => {
-                    lane.reads.push_back((seq, request, now, into));
+                    lane.reads.push_back((seq, request, now, submitted_at, into));
                     pushed += 1;
                 }
                 Command::Status(mut status) => {
@@ -1083,7 +1091,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (_, r, _, _, into) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {

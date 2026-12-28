@@ -16,6 +16,19 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased (Post-v0.6.0) — Upstream Port Batch 5 (`Cache: NONE`)
+*Shader cache impact: **NONE**.* Ported from `TrustNo1/Darner` (`base-next`). See [`docs/specs/upstream-port-batch5.md`](specs/upstream-port-batch5.md) for the slice design.
+
+- **D3D12 Runtime Background Compile Thread Guard (`crates/larp-gpu/src/bgidle.rs`, `host.rs`, `Cargo.toml`):** Added `LARP_D3D_BG_IDLE` (default ON) running timed ToolHelp + `GetThreadDescription` sweeps over the first 10 minutes to lower any host `"D3D*Background*"` shader re-compiler threads to `THREAD_PRIORITY_IDLE`, protecting non-Developer-Mode Windows 11 setups where `SetBackgroundProcessingMode` is refused.
+- **Skip Big Write-Combined Copy-Backs (`crates/larp-gpu/src/wcnoback.rs`, `shadow.rs`):** Added `LARP_WC_NO_BACK` (default ON, `1 MiB` cutoff; `LARP_WC_NO_BACK_MIN_KB` / `_MIN_BYTES` override) in `Shadow::gpu_writes` to keep shader writes to big write-combined card copies on the GPU instead of comparing/fetching/merging them back into title RAM, cutting copy-back overhead and preventing skinned cloth/mesh stretching (`Darner #214`).
+- **Per-List Stencil-Twin Copy Elision (`crates/larp-gpu/src/twins.rs`, `barriers.rs`, `draw.rs`, `host.rs`, `descriptor/host.rs`, `pipeline.rs`, `pipeline/host.rs`, `perf_flags.rs`):** Added `LARP_TWIN_SAME` (default ON) tracking per-command-list stencil-plane / UAV twin equality (invalidated on stencil UAV binds, unseen-bind image stores, depth writes, discard/UNDEFINED/partial barriers, and list close/reset) to elide redundant `CopyTextureRegion` transfers in `HostList::twin_copy`.
+- **BTree `RetirementQueue<T>` & Linear `copy_stream` Fast Path (`crates/larp-gpu/src/host/{retirement.rs, copy_stream.rs}`, `host.rs`):** Replaced `RETIRED` and `RETIRED_RELEASE` O(N) partition-under-lock `Vec`s with O(log N + K) fence-bucketed `RetirementQueue`s + lock-free `RETIRED_QUEUED` idle skips, and added the zero-alloc linear `copy_stream` fast path in `Host::copy_send_refs`.
+- **DirectStorage Wait Telemetry & Opt-In Anisotropic Filtering (`crates/larp-hle/src/modules/dstorage/waits.rs`, `dstorage.rs`, `crates/larp-gpu/src/aniso.rs`, `sampler.rs`, `descriptor/host.rs`):** Added always-on slow-read reporting (`>= 25 ms` normal / `>= 8 ms` high/realtime, silent when fast) via `on_every_report`, plus opt-in `LARP_ANISO=2|4|8|16` (default off) upgrading mip-ranged filtering samplers without altering point, flat-LOD, or min/max reduction samplers.
+- **Verified 6 GB Hardware Results (23-min session, `play.log`, `221` steady windows, RTX 4050 Laptop + i5-13420H, 1080p DLSS-RR Balanced + Streamline 2x FG):**
+  - `LARP_D3D_BG_IDLE` caught and lowered `D3D Background Thread 2` to `THREAD_PRIORITY_IDLE` on startup even with `SetBackgroundProcessingMode` active (`after_s=0 found=1 lowered=1`, `after_s=600 found=0`).
+  - `dstorage waits:` reported **`0` slow reads** (`>= 8 ms` high/RT, `>= 25 ms` normal) over 23 minutes of streaming, confirming Batch 4's DirectStorage fixes keep queue waits clean.
+  - `LARP_TWIN_SAME` active (`on=true`), `draws [2,500..5,000)` (`n=89`) held `17.0 fps` (`58.9 ms`, peaks `20.1–23.5 fps`), `ACTIVE` (`n=182`) held `15.4 fps` (`64.8 ms`, `6.40 ms` prep, `0.10 ms / 0.00 MB` copy-back), `larp-submit-ahead` steady at `8.0 submits (223 lists, 7.0 fences)/frame` (`1.70 ms` detach, `~10.0 ms` worker, `0.60 ms` drain), `859,343` placed buffers with `0` lost pieces, `0` GPU/relay stalls, `0` shader-cache rebuilds, and `0/91 OVER_BUDGET` (`dxgi_local` med `5,024 MB`, max `5,232 / 5,848 MB`).
+
 ### Unreleased (Post-v0.6.0) — Upstream Port Batch 4 (`Cache: NONE`)
 *Shader cache impact: **NONE**.* See [`docs/specs/upstream-port-batch4.md`](specs/upstream-port-batch4.md) for the slice design and verification criteria.
 
