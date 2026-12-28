@@ -1383,6 +1383,7 @@ extern "system" fn present(
     // `Shown::Generated(0)` submission, while still running ahead of the next
     // frame's first `ExecuteCommandLists`.
     crate::heapahead::kick();
+    crate::pauseidle::pace();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

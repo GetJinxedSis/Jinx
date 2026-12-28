@@ -356,12 +356,15 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
     let mode = *FROM_ENV.get_or_init(|| {
         // Parse env vars directly rather than reading `flight::enabled()`, because PE
         // import binding runs before `larp_core::flight::init()`.
-        let mode = mode_from_env(
+        let mut mode = mode_from_env(
             std::env::var_os("LARP_SKIP_BINK").as_deref(),
             std::env::var("LARP_SKIP_INTRO").ok().as_deref(),
             std::env::var("LARP_BINK_TELEMETRY").ok().as_deref(),
             std::env::var("LARP_FLIGHT_RECORDER").ok().as_deref(),
         );
+        if mode == Mode::Off && larp_gpu::moviegate::on() {
+            mode = Mode::Observe;
+        }
         match mode {
             Mode::Off => {}
             Mode::Observe => tracing::info!("Bink wrapper active in observe-only telemetry mode"),
@@ -464,6 +467,9 @@ fn classify(movie: *mut Movie) -> (bool, bool) {
         // Emit first-sighting log strictly outside `MOVIES` lock so concurrent
         // Bink billboards and decoder threads never stall on log I/O.
         tracing::info!(width, height, frames, looping, skip, "Bink movie");
+        if !skip {
+            larp_gpu::moviegate::bink_movie_opened();
+        }
     }
     if skip && !first_sighting {
         // SAFETY: as above; the title reads these fields, the DLL does not
@@ -499,8 +505,17 @@ extern "system" fn register_frame_buffers(movie: *mut Movie, set: usize, b: usiz
 }
 
 extern "system" fn close(movie: *mut Movie, a: usize, b: usize, c: usize) -> usize {
-    if !movie.is_null() {
-        movies().write().unwrap_or_else(|e| e.into_inner()).remove(&(movie as usize));
+    let was_playing = if !movie.is_null() {
+        movies()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(movie as usize))
+            .is_some_and(|st| st.skipped == Some(false))
+    } else {
+        false
+    };
+    if was_playing {
+        larp_gpu::moviegate::bink_movie_closed();
     }
     forward(CLOSE, movie, a, b, c)
 }
@@ -518,6 +533,7 @@ macro_rules! wrapper {
                 }
                 return $skipped;
             }
+            larp_gpu::moviegate::note_bink_movie();
             let began = Instant::now();
             let result = forward($i, movie, a, b, c);
             let us = began.elapsed().as_micros() as u64;

@@ -837,6 +837,32 @@ pub fn is_radial_wheel_active() -> bool {
     false
 }
 
+/// Whether the title is currently on its pause menu, frontend menu, or shop menu.
+pub fn is_pause_menu_open() -> bool {
+    let base = match BASE.load(Ordering::Acquire) {
+        0 => WARP_BASE.load(Ordering::Acquire),
+        base => base,
+    };
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: base is verified for this build; RVAs are in its static data section.
+    unsafe {
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
+            || *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + MENU_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0
+        {
+            return true;
+        }
+        if let Some((entries, count)) = hud_table(base) {
+            return hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU);
+        }
+    }
+    false
+}
+
 /// Installs direct mouse look on the supported title build when requested by
 /// the mouse settings or by Frame Warp with compatible controls.
 ///
@@ -850,7 +876,8 @@ pub unsafe fn install(base: usize) {
         mouse::controls_mode(),
         std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(),
     );
-    if !warp && !direct {
+    let pause_idle = larp_gpu::pauseidle::enabled();
+    if !warp && !direct && !pause_idle {
         return;
     }
     let found = bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len());
@@ -860,6 +887,10 @@ pub unsafe fn install(base: usize) {
             "mouse camera: the title's look function differs (another build?): the mouse stays on the right stick"
         );
         return;
+    }
+    if pause_idle {
+        WARP_BASE.store(base, Ordering::Release);
+        larp_gpu::pauseidle::set_probe(is_pause_menu_open);
     }
     if warp && image_size(base) > ENGINE_TIME_MS + 4 {
         WARP_BASE.store(base, Ordering::Release);

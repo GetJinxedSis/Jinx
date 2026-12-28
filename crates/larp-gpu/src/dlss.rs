@@ -2377,6 +2377,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         if code == FFX_OK {
             EVALUATED.fetch_add(1, Relaxed);
+            crate::moviegate::scene_upscaled();
             if reset {
                 RESETS.fetch_add(1, Relaxed);
             }
@@ -2759,6 +2760,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 note_rr_evaluated(rr);
             }
             EVALUATED.fetch_add(1, Relaxed);
+            crate::moviegate::scene_upscaled();
             RECONSTRUCTED.fetch_add(u64::from(rr), Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;

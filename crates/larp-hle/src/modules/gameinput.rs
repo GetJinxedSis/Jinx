@@ -329,6 +329,7 @@ pub fn set_input_source_hook(hook: fn(LastInput)) {
 }
 
 pub(crate) fn note_input(input: LastInput) {
+    larp_gpu::pauseidle::note_input();
     let prev = LAST_INPUT.swap(input.code(), Ordering::Relaxed);
     if prev != input.code() {
         let hook = *lock(&INPUT_SOURCE_HOOK);

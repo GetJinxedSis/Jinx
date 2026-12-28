@@ -20780,6 +20780,7 @@ impl Host {
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
+        let fg_held = crate::moviegate::take() | crate::pauseidle::active();
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame) || crate::hdrshot::reading();
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
@@ -20797,7 +20798,7 @@ impl Host {
                 [own.0, own.1],
                 [width, height],
                 format,
-                read_now,
+                read_now || fg_held,
             )
         {
             p.meter.frame(p.hwnd);
