@@ -21977,6 +21977,48 @@ impl Host {
         }
     }
 
+    /// Places a GPU-owned title buffer inside an `ownedslab` zeroed `DEFAULT` heap.
+    #[track_caller]
+    pub(crate) fn owned_title_buffer_in_slab(
+        &self,
+        size: u64,
+        heap: &ID3D12Heap,
+        offset: u64,
+    ) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | crate::ownedslab::slab_flags(),
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: live zeroed heap from `ownedslab`; offset/size validated by caller.
+        let made = unsafe {
+            device.CreatePlacedResource2(
+                heap,
+                offset,
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::debug!(%error, size, offset, "owned slab: CreatePlacedResource2 failed; falling back to committed");
+                None
+            }
+        }
+    }
+
 
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes (a multiple of

@@ -156,6 +156,8 @@ pub(crate) struct Shadow {
     slab: Option<crate::copyslab::Slab>,
     /// Offset and lifetime of a suballocation in a GPU_UPLOAD buffer.
     direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
+    /// Suballocation inside a shared zeroed `DEFAULT` heap (`crate::ownedslab`).
+    owned_slab: Option<crate::ownedslab::Placed>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -2101,7 +2103,13 @@ impl Shadow {
     }
 
     fn copy_capacity(&self) -> u64 {
-        self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |s| s.0)
+        if let Some(s) = &self.direct_slab {
+            s.0
+        } else if let Some(s) = &self.owned_slab {
+            s.bytes()
+        } else {
+            self.len.next_multiple_of(1 << 16)
+        }
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2357,6 +2365,7 @@ impl Shadow {
             readback: None,
             slab: None,
             direct_slab: None,
+            owned_slab: None,
             held: Default::default(),
         }
     }
@@ -2422,21 +2431,34 @@ impl Shadow {
         {
             Self::direct_copy(start, len, slice)
         } else {
+            let mut owned_slab = None;
             let buffer = match pooled {
                 Some(buffer) => buffer,
                 None => {
-                    let b = host()?.owned_title_buffer(size, None)?;
-                    crate::hostmem::note_copy_origin(&b, || {
-                        let kind = if taken { "taken" } else if window { "win" } else { "owned" };
-                        format!("{kind}@{start:#x}")
+                    let width = crate::ownedslab::width(len);
+                    let slabbed = crate::ownedslab::place(width).and_then(|(heap, offset, placed)| {
+                        let b = host()?.owned_title_buffer_in_slab(width, &heap, offset)?;
+                        crate::poolheap::hold(&b, &heap).then_some((b, placed))
                     });
-                    b
+                    if let Some((b, placed)) = slabbed {
+                        owned_slab = Some(placed);
+                        b
+                    } else {
+                        let b = host()?.owned_title_buffer(size, None)?;
+                        crate::hostmem::note_copy_origin(&b, || {
+                            let kind = if taken { "taken" } else if window { "win" } else { "owned" };
+                            format!("{kind}@{start:#x}")
+                        });
+                        b
+                    }
                 }
             };
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Self::new(buffer, std::ptr::null_mut(), gpu, start, len)
+            let mut s = Self::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            s.owned_slab = owned_slab;
+            s
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
