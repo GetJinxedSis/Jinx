@@ -131,6 +131,7 @@ pub(crate) enum Where {
 
 /// One lazily-created L1 heap holding aliased depth twins for a layout.
 struct TwinHeap {
+    _reclaim: Option<crate::residency::ReclaimHandle>,
     heap: ID3D12Heap,
     size: u64,
     /// Placed twins in this heap: `(start, end, depth_member_index)`.
@@ -147,6 +148,7 @@ struct Layout {
     /// `place()` and `lay_out()` always agree across context recreates.
     rr_exempt: bool,
     rr_render: Option<[u32; 2]>,
+    _reclaim: Vec<crate::residency::ReclaimHandle>,
     heaps: Vec<ID3D12Heap>,
     places: HashMap<usize, Place>,
     /// Depth-stencil member address -> local index into `twin_shares`.
@@ -465,6 +467,7 @@ mod replaced_tests {
             placement,
             rr_exempt: false,
             rr_render: None,
+            _reclaim: Vec::new(),
             heaps: Vec::new(),
             places: HashMap::new(),
             twin_index: HashMap::new(),
@@ -1227,6 +1230,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         [D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS]
     };
     let mut heaps: Vec<ID3D12Heap> = Vec::new();
+    let mut reclaim: Vec<crate::residency::ReclaimHandle> = Vec::new();
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
@@ -1253,6 +1257,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        if let Some(handle) = crate::residency::register_reclaimable_heap(
+            &heap,
+            crate::residency::Priority::Critical,
+            desc.SizeInBytes,
+        ) {
+            reclaim.push(handle);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -1395,6 +1406,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         placement,
         rr_exempt: rr_enabled,
         rr_render,
+        _reclaim: reclaim,
         heaps,
         places,
         twin_index,
@@ -1478,10 +1490,16 @@ pub(crate) fn twin_place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(
     .ok()?;
     crate::hostmem::heap_sub(crate::hostmem::Pool::Textures, crate::hostmem::TEX_SUB_TWIN, &heap);
     crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+    let reclaim = crate::residency::register_reclaimable_heap(
+        &heap,
+        crate::residency::Priority::Critical,
+        heap_size,
+    );
     let idx = layout.twin_heaps.len();
     let range = layout.range;
     crate::host::name(&heap, || format!("alias pool depth twin heap {:#x}+{:#x} #{idx}", range.0, range.1 - range.0));
     layout.twin_heaps.push(TwinHeap {
+        _reclaim: reclaim,
         heap: heap.clone(),
         size: heap_size,
         placed: vec![(0, size, member)],

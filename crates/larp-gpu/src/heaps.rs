@@ -236,6 +236,8 @@ struct Heap {
     /// Declared BEFORE `heap` so COM release always drops the cover
     /// buffer before the backing `ID3D12Heap`.
     whole: Option<ID3D12Resource>,
+    /// Spilled-VRAM recovery registration for card-local heaps (drops before `heap`).
+    reclaim: Option<crate::residency::ReclaimHandle>,
     heap: ID3D12Heap,
     size: u64,
     /// Free pieces: offset to length, none touching another.
@@ -414,18 +416,24 @@ fn take(device: &ID3D12Device, kind: Kind, heap_size: u64, len: u64) -> Option<(
         CREATED[kind as usize].fetch_add(1, Ordering::Relaxed);
         crate::made::at("heap of placed buffers", heap_size);
         crate::hostmem::heap_of_pieces(kind.place(), heap_size);
-        crate::residency::set_heap(
-            device,
-            &heap,
-            if kind.on_card() { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-        );
+        let priority = if kind.on_card() {
+            crate::residency::Priority::Critical
+        } else {
+            crate::residency::Priority::Low
+        };
+        crate::residency::set_heap(device, &heap, priority);
+        let reclaim = if kind.on_card() {
+            crate::residency::register_reclaimable_heap(&heap, priority, heap_size)
+        } else {
+            None
+        };
         crate::host::name(&heap, || format!("heap of placed buffers ({kind:?})"));
         let whole = if !kind.on_card() && quick {
             map_whole(device, &heap, kind, heap_size)
         } else {
             None
         };
-        Some((heap, whole))
+        Some((heap, whole, reclaim))
     })
 }
 
@@ -451,7 +459,7 @@ fn take_with(
     len: u64,
     retry_pc: bool,
     now: impl Fn() -> Instant,
-    create: impl FnOnce(&D3D12_HEAP_DESC) -> Option<(ID3D12Heap, Option<ID3D12Resource>)>,
+    create: impl FnOnce(&D3D12_HEAP_DESC) -> Option<(ID3D12Heap, Option<ID3D12Resource>, Option<crate::residency::ReclaimHandle>)>,
 ) -> Option<(ID3D12Heap, usize, u64)> {
     let try_existing = || -> Option<Option<(ID3D12Heap, usize, u64)>> {
         let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
@@ -513,7 +521,7 @@ fn take_with(
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let Some((heap, whole)) = create(&desc) else {
+    let Some((heap, whole, reclaim)) = create(&desc) else {
         let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
         let pool = &mut pools[kind as usize];
         if pool.refused_at.is_none() {
@@ -526,7 +534,7 @@ fn take_with(
     if heap_size > len {
         free.insert(len, heap_size - len);
     }
-    let made = Heap { whole, heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None };
+    let made = Heap { whole, reclaim, heap: heap.clone(), size: heap_size, free, free_bytes: heap_size - len, empty_since: None };
     let mut pools = table.lock().unwrap_or_else(|e| e.into_inner());
     let pool = &mut pools[kind as usize];
     pool.refused_at = None;
@@ -660,7 +668,9 @@ fn release_heap_async(kind: Kind, heap: Heap) {
     crate::hostmem::heap_of_pieces_gone(kind.place(), heap.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     RELEASED[kind as usize].fetch_add(1, Ordering::Relaxed);
-    let Heap { whole, heap: com, .. } = heap;
+    let Heap { whole, reclaim, heap: com, .. } = heap;
+    // Unregister from residency reclaim immediately before handing COM drop to reaper.
+    drop(reclaim);
     if let Some(tx) = heap_reaper()
         && tx.send(SendHeap(whole, com)).is_ok()
     {

@@ -376,6 +376,12 @@ fn trim_empty_heaps(refreshed: Option<Option<Figures>>) {
             crate::texheap::keep_empty(limit);
         }
         check_wddm_spill_guard(figures);
+        if crate::residency::reclaim_on()
+            && let Some(host) = crate::host::host()
+            && let Some(groups) = host.video_memory_groups()
+        {
+            crate::residency::reclaim_spilled(&host.device, groups);
+        }
     }
 }
 

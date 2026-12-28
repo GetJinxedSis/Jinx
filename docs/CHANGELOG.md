@@ -16,6 +16,18 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased (Post-v0.6.0) — Upstream Port Batch 6 (`Cache: NONE`)
+*Shader cache impact: **NONE**.* Ported from `TrustNo1/Darner` (`base-next`) and `recompdev/tequila` (v0.7.2). See [`docs/specs/upstream-port-batch6.md`](specs/upstream-port-batch6.md) for the slice design.
+
+- **Shared Zeroed Heaps for Owned GPU Buffer Copies (`crates/larp-gpu/src/ownedslab.rs`, `host.rs`, `shadow.rs`):** Added `LARP_OWNED_SLAB` (default ON; opt-in `LARP_TIGHT_COPIES=1` for 4 KiB tight alignment on Agility SDK 1.618+) placing non-pooled, non-`directslab` owned GPU buffers (`<= 1 MiB`) into shared zeroed `DEFAULT` heaps (`8 MiB` heap / `16 MiB` slack on `< 7 GiB` GPUs; `16 MiB` / `64 MiB` on `>= 7 GiB`) via `CreatePlacedResource2`, eliminating `1–3 ms` per-buffer `CreateCommittedResource3` kernel calls on render/recording threads.
+- **Windows Pagefile Growth-Aware System Commit (`crates/larp-gpu/src/commit_growth.rs`, `pipeline/make.rs`, `Cargo.toml`):** Added `LARP_COMMIT_GROWTH` (default ON) reading `PagingFiles` from the registry + `GetDiskFreeSpaceExW` (refreshed every 5 s, capped by `3x RAM`, `volume / 8`, and `free_disk - 8 GiB`) into `SystemCommit::sample()` so 16 GB RAM Windows 11 machines with system-managed pagefiles do not falsely trigger `DRAWN_COMMIT_LOW` or compile-worker throttling.
+- **WDDM Spilled-VRAM Priority Recovery (`crates/larp-gpu/src/residency.rs`, `cardmem.rs`, `heaps.rs`, `poolheap.rs`, `ownedslab.rs`):** Added `LARP_RESIDENCY_RECLAIM` (default ON) with RAII `ReclaimHandle` heap tracking across `heaps::Kind::Card*`, `poolheap`, and `ownedslab`, plus Tequila's hysteresis/cooldown spill detector (`>= 512 MiB` / `5%` local headroom, `3` calm samples, `15–120 s` exponential backoff + false-positive rebasing) hooked into `cardmem.rs` to safely re-assert `SetResidencyPriority` in bounded batches (`<= 4` heaps / `<= 256 MiB`) without unsafe mid-frame evictions.
+- **Verified 6 GB Hardware Results (`play.log`, `76` steady windows, RTX 4050 Laptop + i5-13420H, 1080p DLSS-RR Balanced + Streamline 2x FG):**
+  - Heavy-scene (`draws [5,000..7,500)`, `n=46`, med `6,554` draws) improved from `13.5 fps` (`74.1 ms` med, `7.90 ms` prep) in Batch 5 to **`14.2 fps` (`70.5 ms` med, `7.65 ms` prep; `-3.6 ms` / `+5.2%`)**.
+  - GPU active utilization rose from `62%` (`24.8 ms` idle) to **`66%` (`20.5 ms` idle)**; `flight` `submit_span` dropped from `42.30 ms` to **`40.05 ms`**, `presents` p95 improved from `82.6 ms` to **`80.3 ms`**, and `max` frame spike dropped from `810.8 ms` to **`433.5 ms`**.
+  - VRAM dropped sharply to the 6 GB sweet spot: `dxgi_local` med **`4,823 MB`** (`-201 MB` vs Batch 5's `5,024 MB`), max **`4,978 / 5,854 MB`** (`-254 MB`, `0/33 OVER_BUDGET`), with driver `unnamed_card` overhead cut by `230 MB` (`1,305 -> 1,075 MB`) via `LARP_OWNED_SLAB` placement.
+  - `LARP_COMMIT_GROWTH` detected `pagefiles=["C:\\ up to 32768 MB"]` (`commit_limit_mib=40589`); `LARP_RESIDENCY_RECLAIM` executed `2` bounded priority-refresh cycles (`8 MB`, `469 MB`) and rebased the steady L0 floor without eviction stalls; `0` slow DirectStorage reads, `0` GPU/relay stalls, `0` shader-cache rebuilds.
+
 ### Unreleased (Post-v0.6.0) — Upstream Port Batch 5 (`Cache: NONE`)
 *Shader cache impact: **NONE**.* Ported from `TrustNo1/Darner` (`base-next`). See [`docs/specs/upstream-port-batch5.md`](specs/upstream-port-batch5.md) for the slice design.
 
