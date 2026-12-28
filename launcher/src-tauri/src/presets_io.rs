@@ -89,6 +89,15 @@ fn is_rig_game_key(key: &str) -> bool {
             | "sun_shadows_above_medium"
             | "water_disturber_order"
             | "ui_half"
+            | "mip_bias"
+            | "movie_gate"
+            | "pause_idle_secs"
+            | "pause_idle_fps"
+            | "stereo_audio"
+            | "card_awake"
+            | "dstorage_low_io_prio"
+            | "tight_copies"
+            | "keep_awake"
     ) || key.starts_with("hdr_")
 }
 

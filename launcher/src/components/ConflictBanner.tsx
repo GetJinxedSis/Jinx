@@ -1,4 +1,4 @@
-import { AlertTriangle } from "lucide-react";
+import { AlertTriangle, Info } from "lucide-react";
 import { RuntimeSettings } from "../types";
 
 export interface SettingConflict {
@@ -6,12 +6,15 @@ export interface SettingConflict {
   section: string;
   title: string;
   detail: string;
+  severity?: "warn" | "info";
 }
 
 export function computeSettingConflicts(s: RuntimeSettings): SettingConflict[] {
   const out: SettingConflict[] = [];
   const fgGen = s.frameGenerator.toLowerCase();
   const fgMode = s.frameGen.toLowerCase();
+  const fgActive = fgMode !== "" && fgMode !== "off" && fgMode !== "default";
+  const extraKeys = new Set(Object.keys(s.extraEnv ?? {}).map((k) => k.trim().toUpperCase()));
 
   if (s.frameWarp && s.streamline && ["", "default", "dlss"].includes(fgGen)) {
     out.push({
@@ -37,10 +40,43 @@ export function computeSettingConflicts(s: RuntimeSettings): SettingConflict[] {
       detail: "XeFG 3x+ requires XeSS SDK 3.0+ (libxess_fg.dll v1.3+); older DLLs automatically cap to 2x.",
     });
   }
-  if (s.extraEnv && Object.keys(s.extraEnv).length > 0) {
+  if (s.movieGate && !fgActive) {
+    out.push({
+      id: "movie-gate-fg-off",
+      section: "upscaling",
+      title: "Movie Gate Inactive While FG Is Off",
+      detail: "LARP_MOVIE_GATE pauses Frame Generation during full-screen Bink videos; it has no effect until Frame Generation is enabled.",
+      severity: "info",
+    });
+  }
+  if (s.pauseIdleSecs && s.pauseIdleSecs !== "off" && (s.cardAwake === "default" || !s.cardAwake)) {
+    out.push({
+      id: "pause-idle-card-awake",
+      section: "upscaling",
+      title: "Pause-Menu Power Saver + GPU Keep-Awake",
+      detail: `Both coexist cleanly: GPU Keep-Awake prevents brief menu clock dips, and Pause Idle throttles to ${s.pauseIdleFps || "5"} FPS after ${s.pauseIdleSecs}s of menu inactivity.`,
+      severity: "info",
+    });
+  }
+  if (s.anisoLevel && s.anisoLevel !== "default" && extraKeys.has("LARP_ANISO")) {
+    out.push({
+      id: "aniso-custom-shadow",
+      section: "visuals",
+      title: "Custom LARP_ANISO Override Wins",
+      detail: `Custom extra env LARP_ANISO=${s.extraEnv["LARP_ANISO"]} overrides the Anisotropic Filtering selector at launch.`,
+    });
+  }
+  if (s.mipBias && s.mipBias !== "off" && extraKeys.has("LARP_MIP_BIAS")) {
+    out.push({
+      id: "mip-bias-custom-shadow",
+      section: "upscaling",
+      title: "Custom LARP_MIP_BIAS Override Wins",
+      detail: `Custom extra env LARP_MIP_BIAS=${s.extraEnv["LARP_MIP_BIAS"]} overrides the Texture Mip LOD Bias selector at launch.`,
+    });
+  }
+  if (extraKeys.size > 0) {
     const shadowed: string[] = [];
-    for (const key of Object.keys(s.extraEnv)) {
-      const k = key.trim().toUpperCase();
+    for (const k of extraKeys) {
       if (
         [
           "LARP_UPSCALER",
@@ -52,6 +88,13 @@ export function computeSettingConflicts(s: RuntimeSettings): SettingConflict[] {
           "LARP_RESOLUTION",
           "LARP_FPS_CAP",
           "LARP_DISPLAY_MODE",
+          "LARP_ANISO",
+          "LARP_MIP_BIAS",
+          "LARP_MOVIE_GATE",
+          "LARP_PAUSE_IDLE_SECS",
+          "LARP_STEREO_AUDIO",
+          "LARP_CARD_AWAKE",
+          "LARP_KEEP_AWAKE",
         ].includes(k)
       ) {
         shadowed.push(k);
@@ -81,18 +124,31 @@ export function ConflictBanner({
 
   return (
     <div className="space-y-1.5">
-      {shown.map((c) => (
-        <div
-          key={c.id}
-          className="rounded-xl px-3.5 py-2 bg-amber-500/10 border border-amber-400/35 flex items-start gap-2.5 text-[11.5px]"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-          <div className="min-w-0">
-            <span className="font-semibold text-amber-200">{c.title}: </span>
-            <span className="text-[#D8CEBE]">{c.detail}</span>
+      {shown.map((c) => {
+        const isInfo = c.severity === "info";
+        return (
+          <div
+            key={c.id}
+            className={`rounded-xl px-3.5 py-2 border flex items-start gap-2.5 text-[11.5px] ${
+              isInfo
+                ? "bg-sky-500/8 border-sky-400/30"
+                : "bg-amber-500/10 border-amber-400/35"
+            }`}
+          >
+            {isInfo ? (
+              <Info className="w-3.5 h-3.5 text-sky-300 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
+            )}
+            <div className="min-w-0">
+              <span className={`font-semibold ${isInfo ? "text-sky-200" : "text-amber-200"}`}>
+                {c.title}:{" "}
+              </span>
+              <span className="text-[#D8CEBE]">{c.detail}</span>
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   );
 }

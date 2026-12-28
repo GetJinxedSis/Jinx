@@ -3,58 +3,24 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getVersion } from "@tauri-apps/api/app";
+import { X } from "lucide-react";
 import {
-  Play,
-  Square,
-  ExternalLink,
-  Minus,
-  Maximize2,
-  Minimize2,
-  X,
-  Image as ImageIcon,
-  ShieldCheck,
-  AlertTriangle,
-  RefreshCw,
-  Gamepad2,
-  Monitor,
-  Sun,
-  Cpu,
-  CheckCircle2,
-  ArrowUpRight,
-  Download,
-  Sparkles,
-  SlidersHorizontal,
-  Keyboard,
-  RotateCcw,
-  Search,
-  Filter,
-  FileUp,
-  FileDown,
-  Zap,
-  Save,
-  GitFork,
-  Plus,
-  GripVertical,
-  Pencil,
-  Check,
-  CloudDownload,
-  Command as CommandIcon,
-  Wand2,
-} from "lucide-react";
-import {
+  ActiveSaveSummary,
   ActiveSessionInfo,
   BenchmarkRun,
   ControlsConfig,
+  CrashDiagnosis,
   GameSettingsIni,
   GpuRecommendation,
   JinxConfig,
+  LiveSessionMetrics,
   LiveTelemetryDelta,
   ModEntry,
   MonitorInfo,
   ParsedIniPreset,
   RuntimeComponent,
+  RuntimeProgress,
   RuntimeSettings,
-  ActiveSaveSummary,
   SaveBackup,
   SaveImportResult,
   SaveScanResult,
@@ -64,11 +30,9 @@ import {
   TrimAction,
   UpdateInfo,
   UpdateProgress,
-  RuntimeProgress,
   UserPreset,
-  VramEstimate,
-  CrashDiagnosis,
   ViseItem,
+  VramEstimate,
 } from "./types";
 import {
   applyVisualsToState,
@@ -83,41 +47,48 @@ import {
   getPresetBaselineSettings,
   slugifyPresetId,
 } from "./presets";
-import { GameSettingsPanel } from "./components/GameSettingsPanel";
-import { ControlsPanel } from "./components/ControlsPanel";
-import { DisplaySyncPanel, UpscalingPanel } from "./components/DisplayPanel";
-import {
-  ConsoleRtPanel,
-  InputAudioPanel,
-  PerfEnvPanel,
-  StartupPanel,
-} from "./components/ConfigurePanels";
-import { PresetImportModal } from "./components/PresetImportModal";
-import { PresetExportModal } from "./components/PresetExportModal";
-import { VramFitBar } from "./components/VramFitBar";
-import { CrashReporterModal, type CrashBundleInfo } from "./components/CrashReporterModal";
-import { TelemetryStage } from "./components/TelemetryStage";
+import { TopBar, type TabId } from "./components/TopBar";
+import { PlayStage } from "./components/PlayStage";
+import { ConfigureStage, type ConfigSection } from "./components/ConfigureStage";
+import { TelemetryStage, type TelemetryView } from "./components/TelemetryStage";
 import { LibraryStage } from "./components/LibraryStage";
 import { SettingsStage } from "./components/SettingsStage";
+import { PresetImportModal } from "./components/PresetImportModal";
+import { PresetExportModal } from "./components/PresetExportModal";
+import { LaunchPreviewModal } from "./components/LaunchPreviewModal";
+import { CrashReporterModal, type CrashBundleInfo } from "./components/CrashReporterModal";
 import { CommandPalette, type CommandItem } from "./components/CommandPalette";
-import { ConflictBanner, computeSettingConflicts } from "./components/ConflictBanner";
+import { computeSettingConflicts } from "./components/ConflictBanner";
 
-type TabId = "play" | "configure" | "telemetry" | "library" | "settings";
-type ConfigSection =
-  | "visuals"
-  | "ingame"
-  | "display"
-  | "upscaling"
-  | "startup"
-  | "input"
-  | "keybinds"
-  | "memory";
+const EMPTY_LIVE_METRICS: LiveSessionMetrics = {
+  fps: null,
+  gapMs: null,
+  gpuBusyPct: null,
+  prepMs: null,
+  drawsPerFrame: null,
+  presentP95Ms: null,
+  vramUsedMb: null,
+  vramBudgetMb: null,
+  vramText: null,
+};
+
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
 
 export default function App() {
   const [tab, setTab] = useState<TabId>("play");
   const [cfgSec, setCfgSec] = useState<ConfigSection>("visuals");
-  const [telView, setTelView] = useState<"charts" | "log" | "bench">("charts");
-  const [appVersion, setAppVersion] = useState("0.5.0");
+  const [telView, setTelView] = useState<TelemetryView>("charts");
+  const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
+  const [setSec, setSetSec] = useState<"health" | "dlls" | "updates">("health");
+  const [appVersion, setAppVersion] = useState("0.7.0");
+  const [isMaximized, setIsMaximized] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [launchPreviewOpen, setLaunchPreviewOpen] = useState(false);
+
   const [session, setSession] = useState<ActiveSessionInfo>({
     running: false,
     pid: null,
@@ -125,11 +96,8 @@ export default function App() {
     safeMode: false,
   });
   const [sessionElapsedSec, setSessionElapsedSec] = useState(0);
-  const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [libSec, setLibSec] = useState<"saves" | "mods" | "screenshots">("saves");
-  const [setSec, setSetSec] = useState<"health" | "dlls" | "updates">("health");
-  const [isMaximized, setIsMaximized] = useState(false);
+  const [liveMetrics, setLiveMetrics] = useState<LiveSessionMetrics>(EMPTY_LIVE_METRICS);
+
   const [cfg, setCfg] = useState<JinxConfig | null>(null);
   const [draftSettings, setDraftSettings] = useState<RuntimeSettings>(DEFAULT_RUNTIME_SETTINGS);
   const [savedGs, setSavedGs] = useState<GameSettingsIni>(DEFAULT_GAME_SETTINGS);
@@ -138,7 +106,9 @@ export default function App() {
   const [heroUrl, setHeroUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
+  const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
   const [mods, setMods] = useState<ModEntry[]>([]);
+  const [viseItems, setViseItems] = useState<ViseItem[]>([]);
   const [backups, setBackups] = useState<SaveBackup[]>([]);
   const [activeSave, setActiveSave] = useState<ActiveSaveSummary | null>(null);
   const [saveScan, setSaveScan] = useState<SaveScanResult | null>(null);
@@ -158,7 +128,6 @@ export default function App() {
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingTag, setInstallingTag] = useState<string | null>(null);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
-  const [viseItems, setViseItems] = useState<ViseItem[]>([]);
   const [toasts, setToasts] = useState<{ id: number; text: string; kind: "ok" | "err" }[]>([]);
   const toastIdRef = useRef(1);
   const [consoleOut, setConsoleOut] = useState("");
@@ -169,7 +138,6 @@ export default function App() {
   const [cfgSearch, setCfgSearch] = useState("");
   const [modifiedOnly, setModifiedOnly] = useState(false);
 
-  // Preset Save-As & Import Modal state
   const [showSaveAs, setShowSaveAs] = useState(false);
   const [saveAsName, setSaveAsName] = useState("");
   const [parsedImport, setParsedImport] = useState<ParsedIniPreset | null>(null);
@@ -204,7 +172,6 @@ export default function App() {
   );
 
   const allPresets = useMemo(() => (cfg ? getAllPresets(cfg) : []), [cfg]);
-
   const baseSettings = useMemo(
     () => (cfg ? getPresetBaselineSettings(cfg, cfg.activeProfile) : DEFAULT_RUNTIME_SETTINGS),
     [cfg]
@@ -214,14 +181,12 @@ export default function App() {
     [cfg]
   );
 
-  // Two-way sync from settings.ini (pulls live in-game F10 edits into launcher)
   const syncFromIni = useCallback(
     async (targetCfg: JinxConfig, silent = true) => {
       try {
         const res = await invoke<SyncFromIniResult>("sync_from_settings_ini", { cfg: targetCfg });
         setSavedGs(res.gameSettings);
         setDraftGs(res.gameSettings);
-
         if (res.found && Object.keys(res.runtimePatch).length > 0) {
           let changed = false;
           const nextSettings: RuntimeSettings = { ...targetCfg.settings };
@@ -237,9 +202,7 @@ export default function App() {
             setCfg(updated);
             setDraftSettings(nextSettings);
             await invoke("save_config", { cfg: updated }).catch(() => {});
-            if (!silent) {
-              notify("Synced latest in-game F10 changes from settings.ini");
-            }
+            if (!silent) notify("Synced latest in-game F10 changes from settings.ini");
             return updated;
           } else if (!silent) {
             notify("Pulled latest settings.ini");
@@ -260,14 +223,10 @@ export default function App() {
       .then((quick) =>
         setStatus((prev) => ({
           ...quick,
-          cpuName:
-            prev && !prev.cpuName.startsWith("Detecting") ? prev.cpuName : quick.cpuName,
-          gpuName:
-            prev && !prev.gpuName.startsWith("Detecting") ? prev.gpuName : quick.gpuName,
+          cpuName: prev && !prev.cpuName.startsWith("Detecting") ? prev.cpuName : quick.cpuName,
+          gpuName: prev && !prev.gpuName.startsWith("Detecting") ? prev.gpuName : quick.gpuName,
           runtimeSha256Short:
-            prev && prev.runtimeSha256Short !== "…"
-              ? prev.runtimeSha256Short
-              : quick.runtimeSha256Short,
+            prev && prev.runtimeSha256Short !== "…" ? prev.runtimeSha256Short : quick.runtimeSha256Short,
           cacheSizeMb: prev ? prev.cacheSizeMb : quick.cacheSizeMb,
         }))
       )
@@ -281,16 +240,10 @@ export default function App() {
       setHeroUrl(null);
     }
 
-    invoke<RuntimeComponent[]>("get_runtime_components", { cfg: c })
-      .then(setComponents)
-      .catch(() => {});
+    invoke<RuntimeComponent[]>("get_runtime_components", { cfg: c }).then(setComponents).catch(() => {});
     invoke<ModEntry[]>("list_mods", { cfg: c }).then(setMods).catch(() => {});
-    invoke<SaveBackup[]>("list_save_backups", { cfg: c })
-      .then(setBackups)
-      .catch(() => {});
-    invoke<ActiveSaveSummary>("get_active_save_summary", { cfg: c })
-      .then(setActiveSave)
-      .catch(() => {});
+    invoke<SaveBackup[]>("list_save_backups", { cfg: c }).then(setBackups).catch(() => {});
+    invoke<ActiveSaveSummary>("get_active_save_summary", { cfg: c }).then(setActiveSave).catch(() => {});
     setScanningSaves(true);
     invoke<SaveScanResult>("scan_discovered_saves", { cfg: c })
       .then((res) => {
@@ -299,9 +252,7 @@ export default function App() {
       })
       .catch(() => {})
       .finally(() => setScanningSaves(false));
-    invoke<TelemetrySummary>("get_play_log_summary", { cfg: c })
-      .then(setTelemetry)
-      .catch(() => {});
+    invoke<TelemetrySummary>("get_play_log_summary", { cfg: c }).then(setTelemetry).catch(() => {});
     invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
     invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: c }).then(setCrashDiag).catch(() => {});
     invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg: c }).then(setLatestCrashBundle).catch(() => {});
@@ -315,6 +266,10 @@ export default function App() {
   useEffect(() => {
     let unlistenRelaunch: (() => void) | null = null;
     let unlistenCrash: (() => void) | null = null;
+    let unlistenStarted: (() => void) | null = null;
+    let unlistenExited: (() => void) | null = null;
+    let unlistenLiveTel: (() => void) | null = null;
+    let unlistenIniChanged: (() => void) | null = null;
 
     listen("jinx-relaunch-requested", async () => {
       const current = cfgRef.current;
@@ -338,37 +293,28 @@ export default function App() {
       setActiveCrashBundle(bundle);
       const current = cfgRef.current;
       if (current) {
-        invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: current })
-          .then(setCrashDiag)
-          .catch(() => {});
+        invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: current }).then(setCrashDiag).catch(() => {});
       }
       notify(`Crash captured (${bundle.exceptionCode}) — bundle ready to export.`, "err");
     }).then((fn) => {
       unlistenCrash = fn;
     });
 
-    let unlistenStarted: (() => void) | null = null;
-    let unlistenExited: (() => void) | null = null;
-    let unlistenLiveTel: (() => void) | null = null;
-    let unlistenIniChanged: (() => void) | null = null;
-
     listen<ActiveSessionInfo>("jinx-game-started", (ev) => {
       setSession(ev.payload);
       setSessionElapsedSec(0);
+      setLiveMetrics(EMPTY_LIVE_METRICS);
     }).then((fn) => {
       unlistenStarted = fn;
     });
 
     listen<{ pid: number; exitCode: number }>("jinx-game-exited", () => {
       setSession({ running: false, pid: null, startedUnix: 0, safeMode: false });
+      setLiveMetrics(EMPTY_LIVE_METRICS);
       const current = cfgRef.current;
       if (current) {
-        invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg: current })
-          .then(setBenchmarks)
-          .catch(() => {});
-        invoke<TelemetrySummary>("get_play_log_summary", { cfg: current })
-          .then(setTelemetry)
-          .catch(() => {});
+        invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg: current }).then(setBenchmarks).catch(() => {});
+        invoke<TelemetrySummary>("get_play_log_summary", { cfg: current }).then(setTelemetry).catch(() => {});
       }
     }).then((fn) => {
       unlistenExited = fn;
@@ -376,6 +322,17 @@ export default function App() {
 
     listen<LiveTelemetryDelta>("jinx-live-telemetry", (ev) => {
       const d = ev.payload;
+      setLiveMetrics((prev) => ({
+        fps: d.fpsEstimate ?? prev.fps,
+        gapMs: d.gapMs ?? prev.gapMs,
+        gpuBusyPct: d.gpuBusyPct ?? prev.gpuBusyPct,
+        prepMs: d.prepMs ?? prev.prepMs,
+        drawsPerFrame: d.drawsPerFrame ?? prev.drawsPerFrame,
+        presentP95Ms: d.presentP95Ms ?? prev.presentP95Ms,
+        vramUsedMb: d.vramUsedMb ?? prev.vramUsedMb,
+        vramBudgetMb: d.vramBudgetMb ?? prev.vramBudgetMb,
+        vramText: d.vramText ?? prev.vramText,
+      }));
       setTelemetry((prev) => {
         const base: TelemetrySummary = prev ?? {
           found: true,
@@ -388,8 +345,6 @@ export default function App() {
           samples: [],
           tailLines: [],
         };
-        const mergedSamples = [...base.samples, ...d.newSamples].slice(-60);
-        const mergedLines = [...base.tailLines, ...d.newLines].slice(-60);
         return {
           ...base,
           found: true,
@@ -398,8 +353,8 @@ export default function App() {
           submitSpanMs: d.submitSpanMs ?? base.submitSpanMs,
           maxSubmitMs: d.maxSubmitMs ?? base.maxSubmitMs,
           vramText: d.vramText ?? base.vramText,
-          samples: mergedSamples,
-          tailLines: mergedLines,
+          samples: [...base.samples, ...d.newSamples].slice(-60),
+          tailLines: [...base.tailLines, ...d.newLines].slice(-60),
         };
       });
     }).then((fn) => {
@@ -408,24 +363,21 @@ export default function App() {
 
     listen("jinx-settings-ini-changed", () => {
       const current = cfgRef.current;
-      if (current && dirtyRef.current === 0) {
-        syncFromIni(current, true);
-      }
+      if (current && dirtyRef.current === 0) syncFromIni(current, true);
     }).then((fn) => {
       unlistenIniChanged = fn;
     });
 
     return () => {
-      if (unlistenRelaunch) unlistenRelaunch();
-      if (unlistenCrash) unlistenCrash();
-      if (unlistenStarted) unlistenStarted();
-      if (unlistenExited) unlistenExited();
-      if (unlistenLiveTel) unlistenLiveTel();
-      if (unlistenIniChanged) unlistenIniChanged();
+      unlistenRelaunch?.();
+      unlistenCrash?.();
+      unlistenStarted?.();
+      unlistenExited?.();
+      unlistenLiveTel?.();
+      unlistenIniChanged?.();
     };
   }, [notify, syncFromIni]);
 
-  // Track native window maximized state for titlebar toggle & flush border
   useEffect(() => {
     const currentWin = getCurrentWindow();
     let disposed = false;
@@ -448,11 +400,10 @@ export default function App() {
       .catch(() => {});
     return () => {
       disposed = true;
-      if (unlistenResize) unlistenResize();
+      unlistenResize?.();
     };
   }, []);
 
-  // Dynamic app version + initial session status + Ctrl+K global shortcut
   useEffect(() => {
     getVersion().then(setAppVersion).catch(() => {});
     invoke<ActiveSessionInfo>("get_active_session").then(setSession).catch(() => {});
@@ -466,16 +417,12 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Session elapsed timer while game is running
   useEffect(() => {
     if (!session.running || !session.startedUnix) {
       setSessionElapsedSec(0);
       return;
     }
-    const tick = () => {
-      const now = Math.floor(Date.now() / 1000);
-      setSessionElapsedSec(Math.max(0, now - session.startedUnix));
-    };
+    const tick = () => setSessionElapsedSec(Math.max(0, Math.floor(Date.now() / 1000) - session.startedUnix));
     tick();
     const id = setInterval(tick, 1000);
     return () => clearInterval(id);
@@ -491,9 +438,7 @@ export default function App() {
         setSaveScan(res);
         setActiveSave(res.active);
         if (!silent) {
-          notify(
-            `Found ${res.sources.length} save source${res.sources.length === 1 ? "" : "s"} in ${res.scannedMs} ms`
-          );
+          notify(`Found ${res.sources.length} save source${res.sources.length === 1 ? "" : "s"} in ${res.scannedMs} ms`);
         }
       } catch (e) {
         if (!silent) notify(String(e), "err");
@@ -546,28 +491,17 @@ export default function App() {
       setDraftSettings(normalized.settings);
       refreshData(normalized);
       syncFromIni(normalized, true);
-      invoke<UpdateInfo>("check_for_update", { cfg: normalized })
-        .then(setLatestUpdate)
-        .catch(() => {});
-      invoke<UpdateInfo[]>("list_releases", { cfg: normalized })
-        .then(setReleaseHistory)
-        .catch(() => {});
+      invoke<UpdateInfo>("check_for_update", { cfg: normalized }).then(setLatestUpdate).catch(() => {});
+      invoke<UpdateInfo[]>("list_releases", { cfg: normalized }).then(setReleaseHistory).catch(() => {});
     });
-    invoke<MonitorInfo[]>("list_monitors")
-      .then(setMonitors)
-      .catch(() => {});
+    invoke<MonitorInfo[]>("list_monitors").then(setMonitors).catch(() => {});
   }, [refreshData, syncFromIni]);
 
-  // Re-sync from settings.ini whenever the launcher window regains focus (if no unsaved edits)
   useEffect(() => {
     const onFocus = () => {
       if (cfgRef.current) {
-        invoke<ActiveSaveSummary>("get_active_save_summary", { cfg: cfgRef.current })
-          .then(setActiveSave)
-          .catch(() => {});
-        if (dirtyRef.current === 0) {
-          syncFromIni(cfgRef.current, true);
-        }
+        invoke<ActiveSaveSummary>("get_active_save_summary", { cfg: cfgRef.current }).then(setActiveSave).catch(() => {});
+        if (dirtyRef.current === 0) syncFromIni(cfgRef.current, true);
       }
     };
     window.addEventListener("focus", onFocus);
@@ -590,18 +524,12 @@ export default function App() {
     [cfg, notify, refreshData]
   );
 
-  // Switch preset: applies ONLY Visuals & Console Target; preserves ALL PC/Rig preferences!
   const activatePreset = useCallback(
     async (presetId: string) => {
       if (!cfg) return;
       const target = findPresetById(cfg, presetId);
       if (!target) return;
-
-      const { nextSettings, nextGs, resetExtraKeys } = applyVisualsToState(
-        cfg.settings,
-        savedGs,
-        target.visuals
-      );
+      const { nextSettings, nextGs, resetExtraKeys } = applyVisualsToState(cfg.settings, savedGs, target.visuals);
       const nextCfg: JinxConfig = {
         ...cfg,
         activeProfile: target.id,
@@ -613,14 +541,9 @@ export default function App() {
       setSavedGs(nextGs);
       setDraftGs(nextGs);
       setShowSaveAs(false);
-
       try {
         await invoke("save_config", { cfg: nextCfg });
-        await invoke("save_game_settings", {
-          cfg: nextCfg,
-          settings: nextGs,
-          resetExtraKeys,
-        });
+        await invoke("save_game_settings", { cfg: nextCfg, settings: nextGs, resetExtraKeys });
         notify(`Switched to "${target.name}" (PC/Display/Upscaler prefs preserved)`);
       } catch (e) {
         notify(String(e), "err");
@@ -629,19 +552,16 @@ export default function App() {
     [cfg, savedGs, notify]
   );
 
-  // Apply staged changes: forks into Custom if visual preset keys changed; otherwise saves Rig only
   const applyStagedChanges = useCallback(
     async (mode: "fork-or-rig" | "overwrite-active" | "save-new", newName?: string) => {
       if (!cfg) return;
       const visualsChanged = dirtyDiff.visualCount > 0;
       const prevExtraKeys = Object.keys(savedGs.extraCvars ?? {});
       const resetExtraKeys = prevExtraKeys.filter((k) => !(k in (draftGs.extraCvars ?? {})));
-
       let nextCfg: JinxConfig = {
         ...cfg,
         settings: { ...draftSettings, extraEnv: { ...draftSettings.extraEnv } },
       };
-
       let toastMsg = "Applied PC / Rig preferences";
 
       if (mode === "save-new" && newName && newName.trim()) {
@@ -672,10 +592,7 @@ export default function App() {
         if (current?.isBuiltin) {
           nextCfg = {
             ...nextCfg,
-            presetOverrides: {
-              ...(cfg.presetOverrides ?? {}),
-              [current.id]: visuals,
-            },
+            presetOverrides: { ...(cfg.presetOverrides ?? {}), [current.id]: visuals },
           };
           toastMsg = `Updated "${current.name}" preset (factory default still restorable)`;
         } else if (current) {
@@ -689,14 +606,8 @@ export default function App() {
         }
       } else if (visualsChanged) {
         const baseForCustom =
-          cfg.activeProfile === "custom"
-            ? (cfg.customBaseProfile ?? "series-x")
-            : cfg.activeProfile;
-        nextCfg = {
-          ...nextCfg,
-          activeProfile: "custom",
-          customBaseProfile: baseForCustom,
-        };
+          cfg.activeProfile === "custom" ? (cfg.customBaseProfile ?? "series-x") : cfg.activeProfile;
+        nextCfg = { ...nextCfg, activeProfile: "custom", customBaseProfile: baseForCustom };
         toastMsg =
           dirtyDiff.rigCount > 0
             ? "Forked visual changes to Custom & applied Rig preferences"
@@ -711,11 +622,7 @@ export default function App() {
 
       try {
         await invoke("save_config", { cfg: nextCfg });
-        await invoke("save_game_settings", {
-          cfg: nextCfg,
-          settings: draftGs,
-          resetExtraKeys,
-        });
+        await invoke("save_game_settings", { cfg: nextCfg, settings: draftGs, resetExtraKeys });
         notify(toastMsg);
         return nextCfg;
       } catch (e) {
@@ -742,18 +649,13 @@ export default function App() {
       delete nextOverrides[presetId];
       const nextRenames = { ...(cfg.presetRenames ?? {}) };
       delete nextRenames[presetId];
-      const tempCfg: JinxConfig = {
-        ...cfg,
-        presetOverrides: nextOverrides,
-        presetRenames: nextRenames,
-      };
+      const tempCfg: JinxConfig = { ...cfg, presetOverrides: nextOverrides, presetRenames: nextRenames };
       const factoryPreset = findPresetById(tempCfg, presetId);
       if (!factoryPreset) return;
 
       let nextCfg = tempCfg;
       let nextGs = savedGs;
       let resetExtraKeys: string[] = [];
-
       if (cfg.activeProfile === presetId) {
         const applied = applyVisualsToState(cfg.settings, savedGs, factoryPreset.visuals);
         nextCfg = { ...tempCfg, settings: applied.nextSettings };
@@ -768,11 +670,7 @@ export default function App() {
       try {
         await invoke("save_config", { cfg: nextCfg });
         if (cfg.activeProfile === presetId) {
-          await invoke("save_game_settings", {
-            cfg: nextCfg,
-            settings: nextGs,
-            resetExtraKeys,
-          });
+          await invoke("save_game_settings", { cfg: nextCfg, settings: nextGs, resetExtraKeys });
         }
         notify(`Restored "${factoryPreset.name}" to factory defaults`);
       } catch (e) {
@@ -785,9 +683,7 @@ export default function App() {
   const deleteUserPreset = useCallback(
     async (presetId: string, presetName: string) => {
       if (!cfg) return;
-      const remaining = (cfg.userPresets ?? []).filter(
-        (p) => p.id !== presetId && p.name !== presetName
-      );
+      const remaining = (cfg.userPresets ?? []).filter((p) => p.id !== presetId && p.name !== presetName);
       const nextCfg: JinxConfig = {
         ...cfg,
         activeProfile: cfg.activeProfile === presetId ? "custom" : cfg.activeProfile,
@@ -834,19 +730,16 @@ export default function App() {
         vram: opts.vram,
         visuals: parsedImport.visuals,
       };
-
       let nextSettings: RuntimeSettings = { ...cfg.settings };
       if (opts.importRig) {
         for (const [k, v] of Object.entries(parsedImport.rigSettings)) {
           (nextSettings as unknown as Record<string, unknown>)[k] = v;
         }
       }
-
       let nextGs = savedGs;
       let resetExtraKeys: string[] = [];
       let nextActiveProfile = cfg.activeProfile;
       let nextCustomBase = cfg.customBaseProfile;
-
       if (opts.activateNow) {
         const applied = applyVisualsToState(nextSettings, savedGs, newPreset.visuals);
         nextSettings = applied.nextSettings;
@@ -855,7 +748,6 @@ export default function App() {
         nextActiveProfile = id;
         nextCustomBase = null;
       }
-
       const nextCfg: JinxConfig = {
         ...cfg,
         activeProfile: nextActiveProfile,
@@ -866,7 +758,6 @@ export default function App() {
           newPreset,
         ],
       };
-
       setCfg(nextCfg);
       setDraftSettings(nextSettings);
       if (opts.activateNow) {
@@ -874,23 +765,17 @@ export default function App() {
         setDraftGs(nextGs);
       }
       setParsedImport(null);
-
       try {
         await invoke("save_config", { cfg: nextCfg });
         if (opts.activateNow) {
-          await invoke("save_game_settings", {
-            cfg: nextCfg,
-            settings: nextGs,
-            resetExtraKeys,
-          });
+          await invoke("save_game_settings", { cfg: nextCfg, settings: nextGs, resetExtraKeys });
         }
         if (opts.importBindings && Object.keys(parsedImport.bindings).length > 0) {
           const curCtrl = await invoke<ControlsConfig>("load_controls_ini", { cfg: nextCfg });
-          const mergedCtrl: ControlsConfig = {
-            ...curCtrl,
-            bindings: { ...curCtrl.bindings, ...parsedImport.bindings },
-          };
-          await invoke("save_controls_ini", { cfg: nextCfg, controls: mergedCtrl });
+          await invoke("save_controls_ini", {
+            cfg: nextCfg,
+            controls: { ...curCtrl, bindings: { ...curCtrl.bindings, ...parsedImport.bindings } },
+          });
         }
         notify(`Imported preset "${opts.name}"`);
       } catch (e) {
@@ -920,17 +805,12 @@ export default function App() {
       setRenamingId(null);
       if (!cfg || !clean) return;
       if (isBuiltin) {
-        await updateCfg((p) => ({
-          ...p,
-          presetRenames: { ...(p.presetRenames ?? {}), [presetId]: clean },
-        }));
+        await updateCfg((p) => ({ ...p, presetRenames: { ...(p.presetRenames ?? {}), [presetId]: clean } }));
       } else {
         await updateCfg((p) => ({
           ...p,
           userPresets: (p.userPresets ?? []).map((u) =>
-            u.id === presetId || `user:${slugifyPresetId(u.name)}` === presetId
-              ? { ...u, name: clean }
-              : u
+            u.id === presetId || `user:${slugifyPresetId(u.name)}` === presetId ? { ...u, name: clean } : u
           ),
         }));
       }
@@ -939,17 +819,8 @@ export default function App() {
     [cfg, updateCfg, notify]
   );
 
-  const handleExportIni = useCallback(() => {
-    setShowExportModal(true);
-  }, []);
-
   const handleConfirmExportIni = useCallback(
-    async (opts: {
-      name: string;
-      includeVisuals: boolean;
-      includeRig: boolean;
-      includeBindings: boolean;
-    }) => {
+    async (opts: { name: string; includeVisuals: boolean; includeRig: boolean; includeBindings: boolean }) => {
       if (!cfg) return;
       setShowExportModal(false);
       const visuals = extractVisualsFromState(draftSettings, draftGs);
@@ -1003,8 +874,7 @@ export default function App() {
 
   const handleFocusGame = async () => {
     try {
-      const msg = await invoke<string>("focus_game_window");
-      notify(msg, "ok");
+      notify(await invoke<string>("focus_game_window"), "ok");
     } catch (e) {
       notify(String(e), "err");
     }
@@ -1013,8 +883,7 @@ export default function App() {
   const handleStopGame = async () => {
     setBusy("stop");
     try {
-      const msg = await invoke<string>("stop_game_process");
-      notify(msg, "ok");
+      notify(await invoke<string>("stop_game_process"), "ok");
     } catch (e) {
       notify(String(e), "err");
     } finally {
@@ -1085,8 +954,7 @@ export default function App() {
     if (!cfg) return;
     setDownloadingId(id);
     try {
-      const msg = await invoke<string>("download_component", { cfg, id });
-      notify(msg || `Installed ${name}`);
+      notify((await invoke<string>("download_component", { cfg, id })) || `Installed ${name}`);
       refreshData(cfg);
     } catch (e) {
       notify(String(e), "err");
@@ -1099,8 +967,7 @@ export default function App() {
     if (!cfg) return;
     setDownloadingId("recommended");
     try {
-      const msg = await invoke<string>("install_recommended_components", { cfg });
-      notify(msg);
+      notify(await invoke<string>("install_recommended_components", { cfg }));
       refreshData(cfg);
     } catch (e) {
       notify(String(e), "err");
@@ -1176,14 +1043,15 @@ export default function App() {
         total: rel.assetSize,
       });
       try {
-        const msg = await invoke<string>("install_update", {
-          cfg: c,
-          tag: rel.latestVersion,
-          assetUrl: rel.assetUrl,
-          assetName: rel.assetName,
-          checksumsUrl: rel.checksumsUrl,
-        });
-        notify(msg);
+        notify(
+          await invoke<string>("install_update", {
+            cfg: c,
+            tag: rel.latestVersion,
+            assetUrl: rel.assetUrl,
+            assetName: rel.assetName,
+            checksumsUrl: rel.checksumsUrl,
+          })
+        );
         refreshData(c);
       } catch (e) {
         notify(String(e), "err");
@@ -1226,8 +1094,7 @@ export default function App() {
     if (!cfg) return;
     setDownloadingId("import");
     try {
-      const msg = await invoke<string>("import_components_from_dir", { cfg });
-      notify(msg);
+      notify(await invoke<string>("import_components_from_dir", { cfg }));
       refreshData(cfg);
     } catch (e) {
       notify(String(e), "err");
@@ -1243,10 +1110,7 @@ export default function App() {
       ? findPresetById(cfg, cfg.customBaseProfile)
       : undefined;
 
-  const activeTitle =
-    cfg?.activeProfile === "custom"
-      ? "Custom"
-      : activePresetObj?.name ?? "Series X";
+  const activeTitle = cfg?.activeProfile === "custom" ? "Custom" : activePresetObj?.name ?? "Series X";
   const activeTag =
     cfg?.activeProfile === "custom"
       ? customBaseObj
@@ -1274,75 +1138,75 @@ export default function App() {
     setDraftGs((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const PRESET_NAV: [ConfigSection, string, typeof Sun][] = [
-    ["visuals", "Console & RT", Sun],
-    ["ingame", "In-Game Quality", SlidersHorizontal],
-  ];
-  const RIG_NAV: [ConfigSection, string, typeof Monitor][] = [
-    ["display", "Display & HDR", Monitor],
-    ["upscaling", "Upscaling & FG", Zap],
-    ["startup", "Startup & DLC", Sparkles],
-    ["input", "Input & Audio", Gamepad2],
-    ["keybinds", "Keybinds", Keyboard],
-    ["memory", "Perf & Env", ShieldCheck],
-  ];
+  const settingConflicts = useMemo(() => computeSettingConflicts(draftSettings), [draftSettings]);
 
-  const settingConflicts = useMemo(
-    () => computeSettingConflicts(draftSettings),
-    [draftSettings]
-  );
-
-  const formatDuration = (sec: number) => {
-    const m = Math.floor(sec / 60);
-    const s = sec % 60;
-    return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  };
+  const navigate = useCallback((targetTab: TabId, sub?: string) => {
+    setTab(targetTab);
+    if (targetTab === "telemetry" && sub) setTelView(sub as TelemetryView);
+    if (targetTab === "library" && sub) setLibSec(sub as "saves" | "mods" | "screenshots");
+    if (targetTab === "settings" && sub) setSetSec(sub as "health" | "dlls" | "updates");
+    if (targetTab === "configure" && sub) setCfgSec(sub as ConfigSection);
+  }, []);
 
   const commandItems = useMemo<CommandItem[]>(() => {
     const list: CommandItem[] = [];
     if (session.running) {
-      list.push({
-        id: "focus-game",
-        label: "Focus Running Game Window",
-        subtitle: `PID ${session.pid} · ${formatDuration(sessionElapsedSec)}`,
-        category: "Action",
-        keywords: "play game window bring front",
-        run: () => handleFocusGame(),
-      });
-      list.push({
-        id: "stop-game",
-        label: "Stop Running Game Process",
-        subtitle: "Sends clean WM_CLOSE before terminating",
-        category: "Action",
-        keywords: "kill close quit exit",
-        run: () => handleStopGame(),
-      });
+      list.push(
+        {
+          id: "focus-game",
+          label: "Focus Running Game Window",
+          subtitle: `PID ${session.pid} · ${formatDuration(sessionElapsedSec)}`,
+          category: "Action",
+          keywords: "play game window bring front",
+          run: () => handleFocusGame(),
+        },
+        {
+          id: "stop-game",
+          label: "Stop Running Game Process",
+          subtitle: "Sends clean WM_CLOSE before terminating",
+          category: "Action",
+          keywords: "kill close quit exit",
+          run: () => handleStopGame(),
+        }
+      );
     } else if (ready) {
-      list.push({
-        id: "launch-game",
-        label: dirtyDiff.total > 0 ? "Apply Changes & Launch Jinx" : "Launch Jinx",
-        subtitle: `${activeTitle} · ${cfg?.settings.consoleTarget.toUpperCase()}`,
-        category: "Action",
-        keywords: "play start run",
-        run: () => handleLaunch(),
-      });
-      list.push({
-        id: "launch-safe-mode",
-        label: "Launch in Safe Mode (Single-Boot)",
-        subtitle: "Disables RT Ultra / FG / VISE, trims VRAM by 512 MB, enables DRED",
-        category: "Action",
-        keywords: "crash troubleshoot recovery",
-        run: () => handleLaunchSafeMode(),
-      });
+      list.push(
+        {
+          id: "launch-game",
+          label: dirtyDiff.total > 0 ? "Apply Changes & Launch Jinx" : "Launch Jinx",
+          subtitle: `${activeTitle} · ${cfg?.settings.consoleTarget.toUpperCase()}`,
+          category: "Action",
+          keywords: "play start run",
+          run: () => handleLaunch(),
+        },
+        {
+          id: "launch-safe-mode",
+          label: "Launch in Safe Mode (Single-Boot)",
+          subtitle: "Disables RT Ultra / FG / VISE, trims VRAM by 512 MB, enables DRED",
+          category: "Action",
+          keywords: "crash troubleshoot recovery",
+          run: () => handleLaunchSafeMode(),
+        }
+      );
     }
-    list.push({
-      id: "recommend-gpu",
-      label: "Recommend Settings for My GPU (Auto-Tune)",
-      subtitle: status?.gpuName || "Detect via DXGI and calibrate tier",
-      category: "Action",
-      keywords: "optimize vram preset hardware dxgi",
-      run: () => handleAutoTuneGpu(),
-    });
+    list.push(
+      {
+        id: "preview-launch-plan",
+        label: "Preview Effective Launch Plan (CLI & LARP_* Env)",
+        subtitle: "Inspect exact command line, env layers, and settings.ini sync",
+        category: "Action",
+        keywords: "cli env preview powershell flags",
+        run: () => setLaunchPreviewOpen(true),
+      },
+      {
+        id: "recommend-gpu",
+        label: "Recommend Settings for My GPU (Auto-Tune)",
+        subtitle: status?.gpuName || "Detect via DXGI and calibrate tier",
+        category: "Action",
+        keywords: "optimize vram preset hardware dxgi",
+        run: () => handleAutoTuneGpu(),
+      }
+    );
     for (const p of allPresets) {
       list.push({
         id: `preset-${p.id}`,
@@ -1354,14 +1218,14 @@ export default function App() {
       });
     }
     const secLinks: [ConfigSection, string, string][] = [
-      ["visuals", "Console & RT Settings", "series x s rt ultra probes view distance weather"],
+      ["visuals", "Console & RT Settings", "series x s rt ultra probes aniso view distance weather"],
       ["ingame", "In-Game Quality (settings.ini)", "shadows reflections gi texture detail motion blur taa"],
       ["display", "Display, Window & HDR", "resolution monitor borderless vsync hdr paper white nits"],
-      ["upscaling", "Upscaling, DLSS & Frame Generation", "dlss fsr xess fg xefg streamline frame warp reflex"],
+      ["upscaling", "Upscaling, DLSS & Frame Generation", "dlss fsr xess fg mip bias movie gate pause idle reflex"],
       ["startup", "Startup, Movies & DLC", "skip intro bink vise overlay dlc first person fov"],
-      ["input", "Input, DualSense & Audio", "mouse gamepad triggers haptics prompts reverb"],
+      ["input", "Input, DualSense & Audio", "mouse gamepad triggers haptics prompts stereo reverb"],
       ["keybinds", "Keybinds & Controls", "bindings rdr2 sensitivity rebind"],
-      ["memory", "Performance, VRAM Budgets & Env", "stream card budget vram limit cvv dred extra env"],
+      ["memory", "Performance, VRAM Budgets & Env", "stream card budget awake dstorage tight copies extra env"],
     ];
     for (const [sec, title, kw] of secLinks) {
       list.push({
@@ -1370,52 +1234,44 @@ export default function App() {
         subtitle: "Configure",
         category: "Setting",
         keywords: kw,
-        run: () => {
-          setTab("configure");
-          setCfgSec(sec);
-        },
+        run: () => navigate("configure", sec),
       });
     }
     list.push(
       {
         id: "nav-telemetry-charts",
-        label: "Open Live Telemetry Charts",
+        label: "Open Telemetry Analyzer & Draw Buckets",
         category: "Navigate",
-        keywords: "fps frametime graph play.log",
-        run: () => {
-          setTab("telemetry");
-          setTelView("charts");
-        },
+        keywords: "fps frametime p95 gpu busy prep graph play.log",
+        run: () => navigate("telemetry", "charts"),
+      },
+      {
+        id: "nav-telemetry-compare",
+        label: "Compare Play Logs (A/B Session Diff)",
+        category: "Navigate",
+        keywords: "compare diff play-1.log markdown buckets",
+        run: () => navigate("telemetry", "compare"),
       },
       {
         id: "nav-telemetry-bench",
-        label: "Open F12 Benchmark Comparator (Run A vs B)",
+        label: "Open F12 Benchmark Comparator",
         category: "Navigate",
         keywords: "compare benchmark csv json lows hitches",
-        run: () => {
-          setTab("telemetry");
-          setTelView("bench");
-        },
+        run: () => navigate("telemetry", "bench"),
       },
       {
         id: "nav-saves",
         label: "Open Saves & Smart Save Finder",
         category: "Navigate",
         keywords: "backup import restore",
-        run: () => {
-          setTab("library");
-          setLibSec("saves");
-        },
+        run: () => navigate("library", "saves"),
       },
       {
         id: "nav-settings-health",
-        label: "Open System Health & DLLs",
+        label: "Open System Health, Cache Inspector & DLLs",
         category: "Navigate",
-        keywords: "defender pagefile nvidia heap dlls updates",
-        run: () => {
-          setTab("settings");
-          setSetSec("health");
-        },
+        keywords: "defender pagefile nvidia heap viccert cache dlls updates",
+        run: () => navigate("settings", "health"),
       }
     );
     if (cfg) {
@@ -1437,11 +1293,20 @@ export default function App() {
       }
     }
     return list;
-  }, [session, sessionElapsedSec, ready, dirtyDiff.total, activeTitle, cfg, status, allPresets, activatePreset]);
+  }, [session, sessionElapsedSec, ready, dirtyDiff.total, activeTitle, cfg, status, allPresets, activatePreset, navigate]);
+
+  const effectiveDraftCfg = useMemo(
+    () => (cfg ? { ...cfg, settings: draftSettings } : null),
+    [cfg, draftSettings]
+  );
 
   return (
-    <div className={`relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col ${isMaximized ? "border-0" : "border border-[#F5E8D0]/10"}`}>
-      {/* Full-bleed Hero Artwork or Warm Noir Architectural Backdrop */}
+    <div
+      className={`relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col ${
+        isMaximized ? "border-0" : "border border-[#F5E8D0]/10"
+      }`}
+    >
+      {/* Full-bleed Hero Artwork or Warm Noir 2.0 Backdrop */}
       <div className="pointer-events-none fixed inset-0">
         {heroUrl ? (
           <img
@@ -1457,1101 +1322,138 @@ export default function App() {
         <div className="noir-hero-scrim absolute inset-0" />
       </div>
 
-      {/* Minimal Floating Top Navigation Bar */}
-      <header
-        data-tauri-drag-region
-        className="noir-topbar relative z-30 h-14 px-6 flex items-center justify-between border-b border-[#F5E8D0]/[0.08] shrink-0"
-      >
-        <div data-tauri-drag-region className="flex items-center gap-3">
-          <div className="w-2.5 h-2.5 rounded-full bg-gradient-to-br from-[#F3D59B] to-[#B9822E] shadow-[0_0_12px_rgba(228,184,106,0.65)]" />
-          <span className="text-[14px] font-semibold tracking-[0.26em] text-[#F5F1EB]">JINX</span>
-          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-[#F5E8D0]/[0.06] border border-[#F5E8D0]/10 text-[#A39A8E]">
-            v{appVersion}
-          </span>
-          {session.running && (
-            <button
-              type="button"
-              onClick={() => setTab("telemetry")}
-              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10.5px] font-mono bg-emerald-500/15 border border-emerald-400/35 text-emerald-300 cursor-pointer"
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>{session.safeMode ? "SAFE" : "LIVE"} {formatDuration(sessionElapsedSec)}</span>
-              {telemetry?.fpsEstimate ? <span>· {telemetry.fpsEstimate.toFixed(0)} FPS</span> : null}
-              {telemetry?.vramText ? <span>· {telemetry.vramText}</span> : null}
-            </button>
-          )}
-        </div>
+      <TopBar
+        tab={tab}
+        setTab={setTab}
+        appVersion={appVersion}
+        session={session}
+        sessionElapsedSec={sessionElapsedSec}
+        telemetry={telemetry}
+        liveMetrics={liveMetrics}
+        dirtyCount={dirtyDiff.total}
+        latestUpdate={latestUpdate}
+        status={status}
+        isMaximized={isMaximized}
+        onOpenPalette={() => setPaletteOpen(true)}
+        onJumpUpdates={() => navigate("settings", "updates")}
+        onMinimize={() => win.minimize()}
+        onToggleMaximize={() => win.toggleMaximize().catch(() => {})}
+        onClose={() => win.close()}
+      />
 
-        <nav className="flex items-center gap-1">
-          {(
-            [
-              ["play", "Play"],
-              ["configure", "Configure"],
-              ["telemetry", "Telemetry"],
-              ["library", "Library"],
-              ["settings", "Settings"],
-            ] as [TabId, string][]
-          ).map(([id, label]) => {
-            const active = tab === id;
-            return (
-              <button
-                key={id}
-                onClick={() => setTab(id)}
-                className={`relative px-4 py-2 text-[13px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
-                  active ? "text-[#F5F1EB]" : "text-[#9C9387] hover:text-[#E7DFD3]"
-                }`}
-              >
-                <span>{label}</span>
-                {id === "configure" && dirtyDiff.total > 0 && (
-                  <span
-                    title={`${dirtyDiff.total} unsaved change${dirtyDiff.total > 1 ? "s" : ""}`}
-                    className="px-1.5 py-0.2 rounded-full text-[10px] font-mono bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                  >
-                    {dirtyDiff.total}
-                  </span>
-                )}
-                {active && (
-                  <span className="absolute left-3 right-3 -bottom-[11px] h-[2px] bg-gradient-to-r from-transparent via-[#E4B86A] to-transparent" />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setPaletteOpen(true)}
-            title="Command Palette (Ctrl+K)"
-            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono text-[#A39A8E] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.08] border border-[#F5E8D0]/[0.08] cursor-pointer transition-colors"
-          >
-            <CommandIcon className="w-3 h-3 text-[#E4B86A]" />
-            <span>Ctrl+K</span>
-          </button>
-          {latestUpdate?.updateAvailable && (
-            <button
-              type="button"
-              onClick={() => {
-                setTab("settings");
-                setSetSec("updates");
-              }}
-              className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[#E4B86A]/20 hover:bg-[#E4B86A]/30 border border-[#E4B86A]/50 text-[#F3D59B] flex items-center gap-1 cursor-pointer"
-            >
-              <CloudDownload className="w-3 h-3" /> {latestUpdate.latestVersion} Ready
-            </button>
-          )}
-          {status && (
-            <div className="hidden xl:flex items-center gap-2 text-[11px] text-[#A39A8E] px-3 py-1 rounded-full bg-[#F5E8D0]/[0.04] border border-[#F5E8D0]/[0.08]">
-              <Cpu className="w-3.5 h-3.5 text-[#E4B86A]" />
-              <span className="truncate max-w-[210px]">{status.gpuName}</span>
-            </div>
-          )}
-          <button
-            onClick={() => win.minimize()}
-            title="Minimize"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/10 transition-colors cursor-pointer"
-          >
-            <Minus className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => win.toggleMaximize().catch(() => {})}
-            title={isMaximized ? "Restore" : "Maximize"}
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/10 transition-colors cursor-pointer"
-          >
-            {isMaximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
-          <button
-            onClick={() => win.close()}
-            title="Close"
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-white hover:bg-rose-600/80 transition-colors cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      </header>
-
-      {/* Main Content Stage */}
       <main className="relative z-10 flex-1 overflow-hidden">
         {!cfg ? (
           <div className="h-full flex items-center justify-center text-[#A39A8E] text-sm">
             Loading Jinx...
           </div>
         ) : tab === "play" ? (
-          /* ART-FORWARD CINEMATIC HERO HUB */
-          <div className="h-full overflow-y-auto px-6 sm:px-8 py-5">
-            <div className="max-w-[1280px] mx-auto min-h-full flex flex-col justify-between gap-5">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium border backdrop-blur-md ${
-                    ready
-                      ? "bg-emerald-500/10 border-emerald-400/25 text-emerald-300"
-                      : "bg-amber-500/10 border-amber-400/30 text-amber-300"
-                  }`}
-                >
-                  {ready ? (
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                  )}
-                  {ready ? `${status?.runtimeExeName} · Ready` : "Configure paths in Settings"}
-                </span>
-                {missingRequiredDlls.length > 0 && (
-                  <button
-                    onClick={() => {
-                      setTab("settings");
-                      setSetSec("dlls");
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium bg-amber-500/15 border border-amber-400/35 text-amber-200 hover:bg-amber-500/25 backdrop-blur-md transition-colors cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    Install {missingRequiredDlls.length} Required DLL
-                    {missingRequiredDlls.length > 1 ? "s" : ""}
-                  </button>
-                )}
-                {telemetry?.fpsEstimate && (
-                  <button
-                    onClick={() => setTab("telemetry")}
-                    className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-mono bg-[#14120F]/75 border border-[#E4B86A]/25 text-[#E4B86A] hover:border-[#E4B86A]/55 backdrop-blur-md transition-colors cursor-pointer"
-                  >
-                    <span>Last: {telemetry.fpsEstimate.toFixed(1)} FPS</span>
-                    <span className="text-[#A39A8E]">·</span>
-                    <span>{telemetry.gapMs?.toFixed(1)} ms</span>
-                    <ArrowUpRight className="w-3 h-3" />
-                  </button>
-                )}
-                {activeSave?.hasSaves ? (
-                  <button
-                    onClick={() => {
-                      setTab("library");
-                      setLibSec("saves");
-                    }}
-                    title={`Active Save · ${activeSave.bestMission} (${activeSave.maxCompletionPct}%) · ${activeSave.slotCount} slots · ${activeSave.latestFormatted}`}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] bg-[#14120F]/75 border border-[#F5E8D0]/15 hover:border-[#E4B86A]/50 text-[#E7DFD3] backdrop-blur-md transition-colors cursor-pointer max-w-[280px]"
-                  >
-                    <Save className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
-                    <span className="truncate">{activeSave.bestMission}</span>
-                    <span className="text-[#8E8579]">·</span>
-                    <span className="font-mono text-[#E4B86A] shrink-0">
-                      {activeSave.maxCompletionPct}%
-                    </span>
-                    {saveScan?.hasBetterExternal && (
-                      <span
-                        title="A newer or further-progressed save was found on this PC"
-                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-                      />
-                    )}
-                  </button>
-                ) : recommendedExternalSave ? (
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] bg-[#241C12]/90 border border-[#E4B86A]/45 text-[#F3D59B] backdrop-blur-md">
-                    <Sparkles className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
-                    <span className="truncate max-w-[200px]">
-                      Save found: {recommendedExternalSave.bestSlot?.displayMission ?? recommendedExternalSave.sourceLabel} ({recommendedExternalSave.maxCompletionPct}%)
-                    </span>
-                    <button
-                      type="button"
-                      disabled={quickImportingSave}
-                      onClick={handleQuickImportBestSave}
-                      className="px-2 py-0.5 rounded-full bg-[#E4B86A] text-[#0B0A09] text-[10.5px] font-semibold hover:bg-[#ECC57C] cursor-pointer disabled:opacity-50"
-                    >
-                      {quickImportingSave ? "Importing..." : "Use Best"}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab("library");
-                        setLibSec("saves");
-                      }}
-                      className="text-[10.5px] text-[#C8BFB3] hover:text-white px-1 cursor-pointer"
-                    >
-                      All
-                    </button>
-                  </div>
-                ) : null}
-              </div>
-
-              <button
-                onClick={handlePickHero}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] text-[#C8BFB3] hover:text-[#F5F1EB] bg-[#14120F]/70 border border-[#F5E8D0]/12 hover:border-[#E4B86A]/40 backdrop-blur-md transition-colors cursor-pointer"
-              >
-                <ImageIcon className="w-3.5 h-3.5 text-[#E4B86A]" />
-                {heroUrl ? "Change Backdrop" : "Set Hero Artwork"}
-              </button>
-            </div>
-
-            {!heroUrl ? (
-              <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_350px] gap-6 items-end my-auto py-2">
-                <div className="space-y-4 min-w-0">
-                  <div className="space-y-2 max-w-[680px]">
-                    <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
-                      {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
-                      {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
-                      {cfg.settings.upscaler.toUpperCase()} ·{" "}
-                      {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
-                    </div>
-                    <h1 className="text-[40px] sm:text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
-                      {activeTitle}
-                    </h1>
-                    <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-4 pt-1">
-                    {session.running ? (
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          onClick={handleFocusGame}
-                          className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
-                        >
-                          <ExternalLink className="w-4 h-4" />
-                          FOCUS ({formatDuration(sessionElapsedSec)})
-                        </button>
-                        <button
-                          disabled={busy === "stop"}
-                          onClick={handleStopGame}
-                          className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          <Square className="w-3.5 h-3.5 fill-current" />
-                          {busy === "stop" ? "STOPPING..." : "STOP"}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        disabled={!ready || busy === "launch"}
-                        onClick={handleLaunch}
-                        className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <Play className="w-4 h-4 fill-[#0B0A09]" />
-                        {busy === "launch"
-                          ? "LAUNCHING..."
-                          : dirtyDiff.total > 0
-                            ? `APPLY & LAUNCH (${dirtyDiff.total})`
-                            : "PLAY"}
-                      </button>
-                    )}
-                    <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={cfg.autoExitOnLaunch}
-                        onChange={(e) =>
-                          updateCfg((p) => ({ ...p, autoExitOnLaunch: e.target.checked }))
-                        }
-                        className="accent-[#E4B86A]"
-                      />
-                      Auto-exit on launch (0 MB in-game)
-                    </label>
-                  </div>
-                </div>
-
-                {/* Right Column: Compact Rig & Session Snapshot */}
-                <aside className="noir-panel rounded-2xl p-4 space-y-3 min-w-0">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#E4B86A]">
-                      Rig &amp; Session
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setTab("configure")}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#C8BFB3] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.09] border border-[#F5E8D0]/10 transition-colors cursor-pointer"
-                    >
-                      <SlidersHorizontal className="w-3 h-3 text-[#E4B86A]" />
-                      Configure
-                    </button>
-                  </div>
-
-                  {/* Hardware / Readiness */}
-                  <div className="rounded-xl bg-[#0C0B09]/70 border border-[#F5E8D0]/[0.08] p-3 space-y-1.5">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Cpu className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
-                      <span className="text-[12.5px] font-medium text-[#F5F1EB] truncate">
-                        {status?.gpuName || "Detecting GPU..."}
-                      </span>
-                    </div>
-                    <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[#8E8579]">
-                      <span className="truncate">
-                        {status?.runtimeExeName || "Runtime not detected"}
-                      </span>
-                      {status?.runtimeSha256Short && (
-                        <span className="shrink-0 text-[#A39A8E]">
-                          #{status.runtimeSha256Short}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Active Save Mini-Block */}
-                  {activeSave?.hasSaves ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab("library");
-                        setLibSec("saves");
-                      }}
-                      className="w-full text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-3 space-y-2 transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#E7DFD3] min-w-0">
-                          <Save className="w-3 h-3 text-[#E4B86A] shrink-0" />
-                          <span className="truncate">{activeSave.bestMission}</span>
-                        </span>
-                        <span className="text-[11px] font-mono text-[#E4B86A] shrink-0">
-                          {activeSave.maxCompletionPct}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full rounded-full bg-[#1C1814] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-[#B9822E] to-[#F3D59B]"
-                          style={{
-                            width: `${Math.max(2, Math.min(100, activeSave.maxCompletionPct))}%`,
-                          }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8579]">
-                        <span>
-                          {activeSave.slotCount} slot{activeSave.slotCount === 1 ? "" : "s"}
-                        </span>
-                        <span className="inline-flex items-center gap-0.5 text-[#A39A8E]">
-                          Saves <ArrowUpRight className="w-2.5 h-2.5" />
-                        </span>
-                      </div>
-                    </button>
-                  ) : recommendedExternalSave ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab("library");
-                        setLibSec("saves");
-                      }}
-                      className="w-full text-left rounded-xl bg-[#241C12]/70 hover:bg-[#2E2316]/85 border border-[#E4B86A]/35 p-3 space-y-1 transition-colors cursor-pointer"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#F3D59B] min-w-0">
-                          <Sparkles className="w-3 h-3 text-[#E4B86A] shrink-0" />
-                          <span className="truncate">External save found</span>
-                        </span>
-                        <span className="text-[10.5px] font-mono text-[#E4B86A] shrink-0">
-                          {recommendedExternalSave.maxCompletionPct}%
-                        </span>
-                      </div>
-                      <div className="text-[10.5px] text-[#C8BFB3] truncate">
-                        {recommendedExternalSave.bestSlot?.displayMission ??
-                          recommendedExternalSave.sourceLabel}
-                      </div>
-                    </button>
-                  ) : (
-                    <div className="rounded-xl bg-[#0C0B09]/70 border border-[#F5E8D0]/[0.08] p-3 flex items-center justify-between gap-2 text-[11px] text-[#8E8579]">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Save className="w-3 h-3 text-[#6E675D]" />
-                        No active saves yet
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTab("library");
-                          setLibSec("saves");
-                        }}
-                        className="text-[10.5px] font-mono text-[#A39A8E] hover:text-[#F3D59B] cursor-pointer"
-                      >
-                        Manage
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Last Telemetry / Mods Mini-Grid */}
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setTab("telemetry")}
-                      className="text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-2.5 space-y-0.5 transition-colors cursor-pointer min-w-0"
-                    >
-                      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
-                        Last Telemetry
-                      </div>
-                      {telemetry?.fpsEstimate ? (
-                        <>
-                          <div className="text-[13px] font-mono font-semibold text-[#F5F1EB] truncate">
-                            {telemetry.fpsEstimate.toFixed(1)} FPS
-                          </div>
-                          <div className="text-[10px] font-mono text-[#E4B86A] truncate">
-                            {telemetry.gapMs != null ? `${telemetry.gapMs.toFixed(1)} ms gap` : "View chart"}
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <div className="text-[12px] font-medium text-[#C8BFB3]">No run yet</div>
-                          <div className="text-[10px] font-mono text-[#8E8579]">Open logs</div>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setTab("library");
-                        setLibSec("mods");
-                      }}
-                      className="text-left rounded-xl bg-[#0C0B09]/70 hover:bg-[#191511]/90 border border-[#F5E8D0]/[0.08] hover:border-[#E4B86A]/40 p-2.5 space-y-0.5 transition-colors cursor-pointer min-w-0"
-                    >
-                      <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
-                        Mods &amp; VISE
-                      </div>
-                      <div className="text-[12px] font-mono font-semibold text-[#F5F1EB] truncate">
-                        {mods.filter((m) => m.enabled).length} loaders
-                      </div>
-                      <div className="text-[10px] font-mono text-[#A39A8E] truncate">
-                        {viseItems.filter((v) => v.enabled).length} VISE enabled
-                      </div>
-                    </button>
-                  </div>
-                </aside>
-              </div>
-            ) : (
-              <div className="flex-1 min-h-[120px]" />
-            )}
-
-            <div className="space-y-4">
-              {heroUrl && (
-                <div className="flex flex-wrap items-end justify-between gap-6">
-                  <div className="space-y-2 max-w-[640px] min-w-0">
-                    <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
-                      {activeTag} · {cfg.settings.consoleTarget.toUpperCase()} ·{" "}
-                      {cfg.settings.resolution === "default" ? "AUTO RES" : cfg.settings.resolution} ·{" "}
-                      {cfg.settings.upscaler.toUpperCase()} ·{" "}
-                      {cfg.settings.fpsCap === "menu" ? "MENU FPS" : `${cfg.settings.fpsCap} FPS`}
-                    </div>
-                    <h1 className="text-[40px] sm:text-[46px] leading-[1.04] font-semibold tracking-tight text-[#F5F1EB]">
-                      {activeTitle}
-                    </h1>
-                    <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
-                  </div>
-
-                  <div className="flex flex-col items-end gap-3 shrink-0">
-                    {session.running ? (
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          onClick={handleFocusGame}
-                          className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
-                        >
-                          <ExternalLink className="w-4 h-4" />
-                          FOCUS ({formatDuration(sessionElapsedSec)})
-                        </button>
-                        <button
-                          disabled={busy === "stop"}
-                          onClick={handleStopGame}
-                          className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        >
-                          <Square className="w-3.5 h-3.5 fill-current" />
-                          {busy === "stop" ? "STOPPING..." : "STOP"}
-                        </button>
-                      </div>
-                    ) : (
-                      <button
-                        disabled={!ready || busy === "launch"}
-                        onClick={handleLaunch}
-                        className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-9 py-4 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
-                      >
-                        <Play className="w-4 h-4 fill-[#0B0A09]" />
-                        {busy === "launch"
-                          ? "LAUNCHING..."
-                          : dirtyDiff.total > 0
-                            ? `APPLY & LAUNCH (${dirtyDiff.total})`
-                            : "PLAY"}
-                      </button>
-                    )}
-                    <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={cfg.autoExitOnLaunch}
-                        onChange={(e) =>
-                          updateCfg((p) => ({ ...p, autoExitOnLaunch: e.target.checked }))
-                        }
-                        className="accent-[#E4B86A]"
-                      />
-                      Auto-exit on launch (0 MB in-game)
-                    </label>
-                  </div>
-                </div>
-              )}
-
-              <VramFitBar
-                compact
-                estimate={vramFit}
-                onApplyTrim={handleApplyTrim}
-                canUndoTrim={trimUndoSettings !== null}
-                onUndoTrim={() => {
-                  if (trimUndoSettings) {
-                    setDraftSettings(trimUndoSettings);
-                    setTrimUndoSettings(null);
-                    notify("Restored settings before VRAM trim");
-                  }
-                }}
-              />
-
-              {/* Unified Preset Dock (Shipped + User + Imported + Custom Fork) */}
-              <div className="space-y-2 pt-1">
-                <div className="flex items-center justify-between px-0.5">
-                  <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#8E8579]">
-                    Visual &amp; Console Presets · Your PC/DLSS/Monitor settings stay untouched
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleAutoTuneGpu}
-                      title="Detect GPU via DXGI and apply calibrated console target, upscaler, and VRAM settings"
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/30 hover:bg-emerald-500/20 cursor-pointer transition-colors"
-                    >
-                      <Wand2 className="w-3 h-3" /> Recommend for My GPU
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleStartImportIni}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#F3D59B] bg-[#191510]/85 border border-[#E4B86A]/30 hover:bg-[#241E16] cursor-pointer transition-colors"
-                    >
-                      <Plus className="w-3 h-3" /> Import Preset
-                    </button>
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
-                  {allPresets.map((prof) => {
-                    const selected = cfg.activeProfile === prof.id;
-                    const isDragTarget = dragOverId === prof.id && dragPresetId && dragPresetId !== prof.id;
-                    const isRenaming = renamingId === prof.id;
-                    return (
-                      <div
-                        key={prof.id}
-                        draggable={!isRenaming}
-                        onDragStart={(e) => {
-                          setDragPresetId(prof.id);
-                          e.dataTransfer.effectAllowed = "move";
-                        }}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          if (dragOverId !== prof.id) setDragOverId(prof.id);
-                        }}
-                        onDragLeave={() => {
-                          if (dragOverId === prof.id) setDragOverId(null);
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          if (dragPresetId) reorderPresets(dragPresetId, prof.id);
-                          setDragPresetId(null);
-                          setDragOverId(null);
-                        }}
-                        onDragEnd={() => {
-                          setDragPresetId(null);
-                          setDragOverId(null);
-                        }}
-                        onClick={() => {
-                          if (!isRenaming) activatePreset(prof.id);
-                        }}
-                        className={`group relative min-w-0 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl ${
-                          isDragTarget
-                            ? "ring-2 ring-[#E4B86A] scale-[1.02] bg-[#262018]"
-                            : selected
-                              ? "bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]"
-                              : "bg-[#14120F]/72 border border-[#F5E8D0]/[0.09] hover:border-[#F5E8D0]/25 hover:bg-[#1B1814]/82"
-                        } ${dragPresetId === prof.id ? "opacity-55" : ""}`}
-                      >
-                        <div className="flex items-center justify-between gap-1">
-                          <div className="flex items-center gap-1 min-w-0 flex-1">
-                            <GripVertical
-                              className="w-3 h-3 text-[#6E675D] opacity-0 group-hover:opacity-100 cursor-grab shrink-0 transition-opacity"
-                            />
-                            {isRenaming ? (
-                              <input
-                                type="text"
-                                autoFocus
-                                value={renameText}
-                                onClick={(e) => e.stopPropagation()}
-                                onChange={(e) => setRenameText(e.target.value)}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") {
-                                    commitRenamePreset(prof.id, prof.isBuiltin, renameText);
-                                  } else if (e.key === "Escape") {
-                                    setRenamingId(null);
-                                  }
-                                }}
-                                onBlur={() => commitRenamePreset(prof.id, prof.isBuiltin, renameText)}
-                                className="w-full px-1.5 py-0.5 rounded bg-[#0C0B09] border border-[#E4B86A]/60 text-[12px] text-[#F5F1EB] focus:outline-none"
-                              />
-                            ) : (
-                              <span
-                                className={`text-[13px] font-semibold truncate ${
-                                  selected ? "text-[#F3D59B]" : "text-[#F5F1EB]"
-                                }`}
-                              >
-                                {prof.name}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-0.5 shrink-0">
-                            {isRenaming ? (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  commitRenamePreset(prof.id, prof.isBuiltin, renameText);
-                                }}
-                                className="p-0.5 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
-                              >
-                                <Check className="w-3 h-3" />
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                title="Rename preset"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setRenamingId(prof.id);
-                                  setRenameText(prof.name);
-                                }}
-                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-[#F3D59B] cursor-pointer transition-opacity"
-                              >
-                                <Pencil className="w-2.5 h-2.5" />
-                              </button>
-                            )}
-                            {prof.isBuiltin && prof.isEdited && (
-                              <button
-                                type="button"
-                                title="Restore factory defaults"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  restoreBuiltinFactory(prof.id);
-                                }}
-                                className="p-0.5 rounded text-[#E4B86A] hover:bg-[#E4B86A]/20 cursor-pointer"
-                              >
-                                <RotateCcw className="w-3 h-3" />
-                              </button>
-                            )}
-                            {!prof.isBuiltin && (
-                              <button
-                                type="button"
-                                title={`Delete "${prof.name}"`}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  deleteUserPreset(prof.id, prof.name);
-                                }}
-                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer transition-opacity"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex items-center justify-between gap-1.5 mt-1 pl-4">
-                          <span className="text-[10px] font-mono text-[#8E8579] truncate">
-                            {prof.vram}
-                          </span>
-                          <span className="text-[9.5px] font-mono uppercase text-[#A39A8E]">
-                            {prof.visuals.consoleTarget === "series-s" ? "S" : "X"}
-                            {prof.isEdited ? " · Edited" : !prof.isBuiltin ? " · User" : ""}
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                  {cfg.activeProfile === "custom" && (
-                    <div className="min-w-0 rounded-xl p-3 bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]">
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="text-[13px] font-semibold text-[#F3D59B] truncate">
-                          Custom
-                        </span>
-                        <GitFork className="w-3 h-3 text-[#E4B86A] shrink-0" />
-                      </div>
-                      <div className="text-[10px] font-mono text-[#A39A8E] mt-1 truncate">
-                        {customBaseObj ? `From ${customBaseObj.name}` : "Forked"}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-            </div>
-          </div>
+          <PlayStage
+            cfg={cfg}
+            status={status}
+            ready={ready}
+            heroUrl={heroUrl}
+            session={session}
+            sessionElapsedSec={sessionElapsedSec}
+            liveMetrics={liveMetrics}
+            telemetry={telemetry}
+            activeSave={activeSave}
+            hasBetterExternalSave={Boolean(saveScan?.hasBetterExternal)}
+            recommendedExternalSave={recommendedExternalSave}
+            quickImportingSave={quickImportingSave}
+            missingRequiredDlls={missingRequiredDlls}
+            mods={mods}
+            viseItems={viseItems}
+            vramFit={vramFit}
+            canUndoTrim={trimUndoSettings !== null}
+            dirtyTotal={dirtyDiff.total}
+            busy={busy}
+            activeTitle={activeTitle}
+            activeTag={activeTag}
+            activeSummary={activeSummary}
+            allPresets={allPresets}
+            customBaseObj={customBaseObj}
+            dragPresetId={dragPresetId}
+            dragOverId={dragOverId}
+            renamingId={renamingId}
+            renameText={renameText}
+            setDragPresetId={setDragPresetId}
+            setDragOverId={setDragOverId}
+            setRenamingId={setRenamingId}
+            setRenameText={setRenameText}
+            onNavigate={navigate}
+            onLaunch={handleLaunch}
+            onLaunchSafeMode={handleLaunchSafeMode}
+            onOpenLaunchPreview={() => setLaunchPreviewOpen(true)}
+            onFocusGame={handleFocusGame}
+            onStopGame={handleStopGame}
+            onToggleAutoExit={(checked) => updateCfg((p) => ({ ...p, autoExitOnLaunch: checked }))}
+            onPickHero={handlePickHero}
+            onQuickImportBestSave={handleQuickImportBestSave}
+            onApplyTrim={handleApplyTrim}
+            onUndoTrim={() => {
+              if (trimUndoSettings) {
+                setDraftSettings(trimUndoSettings);
+                setTrimUndoSettings(null);
+                notify("Restored settings before VRAM trim");
+              }
+            }}
+            onAutoTuneGpu={handleAutoTuneGpu}
+            onStartImportIni={handleStartImportIni}
+            onActivatePreset={activatePreset}
+            onReorderPresets={reorderPresets}
+            onCommitRenamePreset={commitRenamePreset}
+            onRestoreBuiltinFactory={restoreBuiltinFactory}
+            onDeleteUserPreset={deleteUserPreset}
+          />
         ) : tab === "configure" ? (
-          /* COMPACT 2-COLUMN RUNTIME CONFIGURATOR WITH STICKY SIDEBAR & DIRTY BAR */
-          <div className="h-full flex overflow-hidden">
-            {/* Left Sidebar Navigation */}
-            <aside className="w-[200px] shrink-0 border-r border-[#F5E8D0]/[0.08] bg-[#110F0D]/85 flex flex-col justify-between p-3 overflow-y-auto">
-              <div className="space-y-5">
-                {/* Active Preset Mini Card */}
-                <div className="rounded-xl p-3 bg-[#181511] border border-[#E4B86A]/25 space-y-2">
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-[9.5px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-                      Active Preset
-                    </span>
-                    {activePresetObj?.isBuiltin && activePresetObj.isEdited && (
-                      <button
-                        type="button"
-                        onClick={() => restoreBuiltinFactory(activePresetObj.id)}
-                        title="Restore factory defaults"
-                        className="text-[10px] text-[#E4B86A] hover:underline flex items-center gap-0.5 cursor-pointer"
-                      >
-                        <RotateCcw className="w-2.5 h-2.5" /> Factory
-                      </button>
-                    )}
-                  </div>
-                  <div className="text-[13.5px] font-semibold text-[#F5F1EB] truncate">
-                    {activeTitle}
-                  </div>
-                  <div className="flex items-center gap-1.5 pt-0.5">
-                    <button
-                      type="button"
-                      onClick={handleStartImportIni}
-                      className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <FileUp className="w-3 h-3 text-[#E4B86A]" /> Import
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleExportIni}
-                      className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
-                    >
-                      <FileDown className="w-3 h-3 text-[#E4B86A]" /> Export
-                    </button>
-                  </div>
-                </div>
-
-                {/* Group 1: Visual Preset Sections */}
-                <div className="space-y-1">
-                  <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#E4B86A]" />
-                    Visual Preset
-                  </div>
-                  {PRESET_NAV.map(([sec, label, Icon]) => {
-                    const active = cfgSec === sec;
-                    const count = modCounts ? modCounts[sec] : 0;
-                    return (
-                      <button
-                        key={sec}
-                        onClick={() => setCfgSec(sec)}
-                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                          active
-                            ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                            : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 truncate">
-                          <Icon className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">{label}</span>
-                        </span>
-                        {count > 0 && (
-                          <span
-                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                              active
-                                ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                                : "bg-[#E4B86A]/20 text-[#F3D59B]"
-                            }`}
-                          >
-                            {count}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* Group 2: PC / Rig Preferences */}
-                <div className="space-y-1">
-                  <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-emerald-300/90">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    PC / Rig Prefs
-                  </div>
-                  {RIG_NAV.map(([sec, label, Icon]) => {
-                    const active = cfgSec === sec;
-                    const count = modCounts ? modCounts[sec] : 0;
-                    return (
-                      <button
-                        key={sec}
-                        onClick={() => setCfgSec(sec)}
-                        className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
-                          active
-                            ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                            : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-                        }`}
-                      >
-                        <span className="flex items-center gap-2 truncate">
-                          <Icon className="w-3.5 h-3.5 shrink-0" />
-                          <span className="truncate">{label}</span>
-                        </span>
-                        {count > 0 && (
-                          <span
-                            className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                              active
-                                ? "bg-[#0B0A09]/20 text-[#0B0A09]"
-                                : "bg-emerald-500/15 text-emerald-300"
-                            }`}
-                          >
-                            {count}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-[#F5E8D0]/[0.07] text-[10.5px] text-[#7D756A] leading-snug px-1">
-                <span className="text-[#E4B86A]">Gold</span> sections switch with presets.{" "}
-                <span className="text-emerald-300">Green</span> sections stay locked to your PC.
-              </div>
-            </aside>
-
-            {/* Right Pane: Sticky Filter Bar + Scrollable Settings + Floating Dirty Bar */}
-            <div className="relative flex-1 flex flex-col overflow-hidden">
-              <div className="px-6 py-3 border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/80 backdrop-blur-md shrink-0">
-                <div className="max-w-[1280px] mx-auto w-full flex items-center justify-between gap-3">
-                <div className="relative flex-1 max-w-sm">
-                  <Search className="w-3.5 h-3.5 text-[#8E8579] absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    placeholder="Filter settings (dlss, shadow, hdr, console)..."
-                    value={cfgSearch}
-                    onChange={(e) => setCfgSearch(e.target.value)}
-                    className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0C0B09] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
-                  />
-                  {cfgSearch && (
-                    <button
-                      type="button"
-                      onClick={() => setCfgSearch("")}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setModifiedOnly((v) => !v)}
-                    className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
-                      modifiedOnly
-                        ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold"
-                        : "bg-[#0C0B09] text-[#C8BFB3] border-[#F5E8D0]/12 hover:border-[#E4B86A]/40"
-                    }`}
-                  >
-                    <Filter className="w-3 h-3" />
-                    Modified Only{modCounts && modCounts.total > 0 ? ` (${modCounts.total})` : ""}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => syncFromIni(cfg, false)}
-                    title="Pull live in-game F10 changes from settings.ini"
-                    className="px-2.5 py-1.5 rounded-lg bg-[#0C0B09] hover:bg-[#1C1814] border border-[#F5E8D0]/12 text-[11.5px] text-[#C8BFB3] flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className="w-3 h-3 text-emerald-300" /> Sync F10
-                  </button>
-                </div>
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-y-auto px-6 py-5 pb-24">
-                <div className="@container max-w-[1280px] mx-auto w-full space-y-4">
-                  <ConflictBanner conflicts={settingConflicts} section={cfgSec} />
-                  {cfgSec === "visuals" && (
-                    <ConsoleRtPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                    />
-                  )}
-
-                  {cfgSec === "ingame" && (
-                    <GameSettingsPanel
-                      gs={draftGs}
-                      baseline={baseGs}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      onChangeGs={patchDraftGs}
-                      onReloadIni={() => syncFromIni(cfg, false)}
-                    />
-                  )}
-
-                  {cfgSec === "display" && (
-                    <DisplaySyncPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      monitors={monitors}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                    />
-                  )}
-
-                  {cfgSec === "upscaling" && (
-                    <UpscalingPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                      mfgDllInstalled={mfgDllInstalled}
-                      mfgInstalling={downloadingId === "mfg_unlocker"}
-                      onInstallMfg={() => handleDownloadComponent("mfg_unlocker", "MFG Unlocker")}
-                      latewarpDllInstalled={latewarpDllInstalled}
-                      latewarpInstalling={downloadingId === "dlss_latewarp"}
-                      onInstallLatewarp={() =>
-                        handleDownloadComponent("dlss_latewarp", "NVIDIA Reflex 2 Frame Warp")
-                      }
-                    />
-                  )}
-
-                  {cfgSec === "startup" && (
-                    <StartupPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                    />
-                  )}
-
-                  {cfgSec === "input" && (
-                    <InputAudioPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                    />
-                  )}
-
-                  {cfgSec === "keybinds" && <ControlsPanel cfg={cfg} notify={notify} />}
-
-                  {cfgSec === "memory" && (
-                    <PerfEnvPanel
-                      settings={draftSettings}
-                      baseline={baseSettings}
-                      search={cfgSearch}
-                      modifiedOnly={modifiedOnly}
-                      updateSettings={patchDraftSettings}
-                      envKey={envKey}
-                      envVal={envVal}
-                      setEnvKey={setEnvKey}
-                      setEnvVal={setEnvVal}
-                    />
-                  )}
-                </div>
-              </div>
-
-              {/* Floating Staged Dirty Bar */}
-              {dirtyDiff.total > 0 && (
-                <div className="absolute bottom-4 left-6 right-6 z-30">
-                  <div className="max-w-[1280px] mx-auto rounded-xl px-4 py-3 bg-[#1B1611]/95 backdrop-blur-xl border border-[#E4B86A]/55 shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex items-center gap-2.5 text-[12.5px]">
-                      <span className="w-2 h-2 rounded-full bg-[#E4B86A] animate-pulse" />
-                      <span className="font-medium text-[#F5F1EB]">
-                        {dirtyDiff.total} unsaved change{dirtyDiff.total > 1 ? "s" : ""}
-                      </span>
-                      <span className="text-[11px] font-mono text-[#A39A8E]">
-                        {[
-                          dirtyDiff.visualCount > 0 ? `${dirtyDiff.visualCount} preset` : "",
-                          dirtyDiff.rigCount > 0 ? `${dirtyDiff.rigCount} rig` : "",
-                        ]
-                          .filter(Boolean)
-                          .join(" · ")}
-                      </span>
-                    </div>
-
-                    {showSaveAs ? (
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          autoFocus
-                          placeholder="New preset name..."
-                          value={saveAsName}
-                          onChange={(e) => setSaveAsName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" && saveAsName.trim()) {
-                              applyStagedChanges("save-new", saveAsName);
-                            } else if (e.key === "Escape") {
-                              setShowSaveAs(false);
-                            }
-                          }}
-                          className="w-44 px-2.5 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/45 text-[12px] text-[#F5F1EB] focus:outline-none"
-                        />
-                        <button
-                          type="button"
-                          disabled={!saveAsName.trim()}
-                          onClick={() => applyStagedChanges("save-new", saveAsName)}
-                          className="gold-cta disabled:opacity-40 px-3.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
-                        >
-                          Save
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setShowSaveAs(false)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#14120F] border border-[#F5E8D0]/12 text-[12px] text-[#A39A8E] cursor-pointer"
-                        >
-                          Cancel
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <button
-                          type="button"
-                          onClick={discardStagedChanges}
-                          className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[12px] text-[#C8BFB3] cursor-pointer"
-                        >
-                          Discard
-                        </button>
-
-                        {dirtyDiff.visualCount > 0 ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setSaveAsName("");
-                                setShowSaveAs(true);
-                              }}
-                              className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#E4B86A]/35 text-[12px] text-[#F3D59B] flex items-center gap-1 cursor-pointer"
-                            >
-                              <Plus className="w-3.5 h-3.5" /> Save as New
-                            </button>
-                            {cfg.activeProfile !== "custom" && (
-                              <button
-                                type="button"
-                                onClick={() => applyStagedChanges("overwrite-active")}
-                                className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/20 hover:bg-[#E4B86A]/30 border border-[#E4B86A]/50 text-[12px] text-[#F3D59B] font-medium flex items-center gap-1 cursor-pointer"
-                              >
-                                <Save className="w-3.5 h-3.5" /> Update &ldquo;{activeTitle}&rdquo;
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => applyStagedChanges("fork-or-rig")}
-                              className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <GitFork className="w-3.5 h-3.5" />
-                              {cfg.activeProfile === "custom" ? "Apply" : "Apply as Custom"}
-                            </button>
-                          </>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => applyStagedChanges("fork-or-rig")}
-                            className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
-                          >
-                            <Save className="w-3.5 h-3.5" /> Apply Rig Changes
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
+          <ConfigureStage
+            cfg={cfg}
+            cfgSec={cfgSec}
+            setCfgSec={setCfgSec}
+            cfgSearch={cfgSearch}
+            setCfgSearch={setCfgSearch}
+            modifiedOnly={modifiedOnly}
+            setModifiedOnly={setModifiedOnly}
+            activeTitle={activeTitle}
+            activePresetObj={activePresetObj}
+            draftSettings={draftSettings}
+            baseSettings={baseSettings}
+            draftGs={draftGs}
+            baseGs={baseGs}
+            monitors={monitors}
+            modCounts={modCounts}
+            dirtyDiff={dirtyDiff}
+            settingConflicts={settingConflicts}
+            mfgDllInstalled={mfgDllInstalled}
+            latewarpDllInstalled={latewarpDllInstalled}
+            downloadingId={downloadingId}
+            envKey={envKey}
+            envVal={envVal}
+            setEnvKey={setEnvKey}
+            setEnvVal={setEnvVal}
+            showSaveAs={showSaveAs}
+            setShowSaveAs={setShowSaveAs}
+            saveAsName={saveAsName}
+            setSaveAsName={setSaveAsName}
+            patchDraftSettings={patchDraftSettings}
+            patchDraftGs={patchDraftGs}
+            onSyncFromIni={() => syncFromIni(cfg, false)}
+            onStartImportIni={handleStartImportIni}
+            onExportIni={() => setShowExportModal(true)}
+            onRestoreBuiltinFactory={restoreBuiltinFactory}
+            onApplyStaged={applyStagedChanges}
+            onDiscardStaged={discardStagedChanges}
+            onDownloadComponent={handleDownloadComponent}
+            onOpenLaunchPreview={() => setLaunchPreviewOpen(true)}
+            notify={notify}
+          />
         ) : tab === "telemetry" ? (
           <TelemetryStage
             cfg={cfg}
             status={status}
             session={session}
             telemetry={telemetry}
+            liveMetrics={liveMetrics}
             benchmarks={benchmarks}
             telView={telView}
             setTelView={setTelView}
@@ -2566,9 +1468,7 @@ export default function App() {
             onOpenCrashModal={setActiveCrashBundle}
             onRefreshAll={() => refreshData(cfg)}
             onRefreshBenchmarks={() => {
-              invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg })
-                .then(setBenchmarks)
-                .catch(() => {});
+              invoke<BenchmarkRun[]>("list_benchmark_runs", { cfg }).then(setBenchmarks).catch(() => {});
             }}
             onDeleteBenchmark={async (id) => {
               try {
@@ -2581,9 +1481,7 @@ export default function App() {
             }}
             onRefreshCrash={() => {
               invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg }).then(setCrashDiag);
-              invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg }).then(
-                setLatestCrashBundle
-              );
+              invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg }).then(setLatestCrashBundle);
             }}
           />
         ) : tab === "library" ? (
@@ -2637,7 +1535,15 @@ export default function App() {
         )}
       </main>
 
-      {/* Preset .ini Import Modal */}
+      {effectiveDraftCfg && (
+        <LaunchPreviewModal
+          open={launchPreviewOpen}
+          cfg={effectiveDraftCfg}
+          onClose={() => setLaunchPreviewOpen(false)}
+          notify={notify}
+        />
+      )}
+
       {parsedImport && (
         <PresetImportModal
           parsed={parsedImport}
@@ -2646,7 +1552,6 @@ export default function App() {
         />
       )}
 
-      {/* Preset .ini Export Modal */}
       {showExportModal && (
         <PresetExportModal
           defaultName={activeTitle === "Custom" ? "Jinx Custom Preset" : activeTitle}
@@ -2655,11 +1560,7 @@ export default function App() {
         />
       )}
 
-      <CommandPalette
-        open={paletteOpen}
-        items={commandItems}
-        onClose={() => setPaletteOpen(false)}
-      />
+      <CommandPalette open={paletteOpen} items={commandItems} onClose={() => setPaletteOpen(false)} />
 
       <CrashReporterModal
         bundle={activeCrashBundle}
@@ -2676,7 +1577,7 @@ export default function App() {
               bundleDir,
               includeMinidump,
             });
-            notify(`Exported crash bundle zip`, "ok");
+            notify("Exported crash bundle zip", "ok");
             return zipPath;
           } catch (e) {
             notify(String(e), "err");
@@ -2685,7 +1586,6 @@ export default function App() {
         }}
       />
 
-      {/* Top-Right Dismissible Toast Stack (never covers Dirty Bar or Play controls) */}
       {toasts.length > 0 && (
         <div className="fixed top-16 right-5 z-50 flex flex-col items-end gap-2 pointer-events-none max-w-sm">
           {toasts.map((t) => (

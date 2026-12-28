@@ -114,10 +114,28 @@ export function SystemHealthCard({
                 <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">{health.ramTotalGb.toFixed(1)} GB</div>
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Commit Limit</div>
-                <div className={`text-[14.5px] font-mono mt-0.5 ${health.commitLimitGb > 0 && health.commitLimitGb < 24 ? "text-amber-300" : "text-emerald-400"}`}>
-                  {health.commitLimitGb.toFixed(1)} GB
-                </div>
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Effective Commit</div>
+                {(() => {
+                  const eff = health.effectiveCommitGb && health.effectiveCommitGb > health.commitLimitGb
+                    ? health.effectiveCommitGb
+                    : health.commitLimitGb;
+                  const growth = health.pagefileGrowthGb ?? 0;
+                  return (
+                    <>
+                      <div className={`text-[14.5px] font-mono mt-0.5 ${eff > 0 && eff < 24 ? "text-amber-300" : "text-emerald-400"}`}>
+                        {eff.toFixed(1)} GB
+                      </div>
+                      <div
+                        className="text-[10px] font-mono text-[#8E8579] truncate"
+                        title={`Current commit limit: ${health.commitLimitGb.toFixed(1)} GB + ${growth.toFixed(1)} GB growable pagefile`}
+                      >
+                        {growth >= 0.5
+                          ? `${health.commitLimitGb.toFixed(1)} + ${growth.toFixed(0)}G growth`
+                          : "Static pagefile"}
+                      </div>
+                    </>
+                  );
+                })()}
               </div>
               <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">HAGS</div>
@@ -350,6 +368,15 @@ export function SystemHealthCard({
                 >
                   <Shield className="w-3.5 h-3.5 text-[#E4B86A]" /> Exclude Cache (Admin)
                 </button>
+              </div>
+            )}
+            {health.driverWarning && (
+              <div className="flex items-start gap-2.5 text-[12px] text-amber-200 bg-amber-500/12 border border-amber-400/40 rounded-xl px-3.5 py-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold text-amber-200">Proactive Driver Advisory: </span>
+                  {health.driverWarning}
+                </div>
               </div>
             )}
             {health.warnings.length === 0 ? (

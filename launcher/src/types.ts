@@ -9,6 +9,7 @@ export interface RuntimeSettings {
   ownedAddons: string;
   screenOverlay: boolean;
   vise: boolean;
+  keepAwake: boolean;
   firstPerson: boolean;
   firstPersonFov: string;
   // Display & Upscaling (PC / Rig, except rrRtBlend which is Preset-scoped)
@@ -26,6 +27,7 @@ export interface RuntimeSettings {
   upscalerSharpening: string;
   sharpenMode: string;
   textureBias: string;
+  mipBias: string;
   dlssPreset: string;
   rrMode: string;
   rrPreset: string;
@@ -41,6 +43,9 @@ export interface RuntimeSettings {
   fgHudless: string;
   fgTarget: string;
   fgMinFps: string;
+  movieGate: boolean;
+  pauseIdleSecs: string;
+  pauseIdleFps: string;
   mfgUnlocker: boolean;
   reflex: string;
   frameWarp: boolean;
@@ -60,6 +65,7 @@ export interface RuntimeSettings {
   rtProbes: number;
   viewDistance: number;
   aniso16: boolean;
+  anisoLevel: string;
   hairShadows: boolean;
   waterDisturberOrder: boolean;
   uiHalf: string;
@@ -86,10 +92,14 @@ export interface RuntimeSettings {
   audioBuffer: string;
   audioPriority: boolean;
   audioReverb: boolean;
+  stereoAudio: boolean;
   // Performance, Shader Compile, Budgets & Env (PC / Rig)
   compileThreads: string;
   cpuCores: string;
   pipelineWait: string;
+  cardAwake: string;
+  dstorageLowIoPrio: boolean;
+  tightCopies: boolean;
   vramLimit: string;
   nvapiCvv: boolean;
   gpuDebug: boolean;
@@ -108,6 +118,7 @@ export interface PresetVisualPayload {
   rtProbes: number;
   viewDistance: number;
   aniso16: boolean;
+  anisoLevel?: string;
   hairShadows: boolean;
   waterDisturberOrder: boolean;
   weatherFix: boolean;
@@ -142,6 +153,49 @@ export interface JinxConfig {
   presetRenames?: Record<string, string>;
 }
 
+export interface LaunchEnvEntry {
+  key: string;
+  value: string;
+  layer: "core" | "setting" | "custom" | string;
+}
+
+export interface LaunchIniEntry {
+  section: string;
+  key: string;
+  value: string;
+}
+
+export interface LaunchPlan {
+  runtimeExe: string;
+  workingDir: string;
+  args: string[];
+  env: LaunchEnvEntry[];
+  iniUpdates: LaunchIniEntry[];
+  powershellSnippet: string;
+  safeMode: boolean;
+}
+
+export interface CacheFolderInfo {
+  id: string;
+  label: string;
+  path: string;
+  exists: boolean;
+  sizeMb: number;
+  fileCount: number;
+  protected: boolean;
+  note: string;
+}
+
+export interface CacheInspection {
+  cacheRoot: string;
+  totalSizeMb: number;
+  folders: CacheFolderInfo[];
+  hasCreatedPipelines: boolean;
+  hasCreatedShaders: boolean;
+  viccertPath: string | null;
+  viccertSummary: string | null;
+}
+
 export interface ScreenshotEntry {
   name: string;
   path: string;
@@ -154,11 +208,14 @@ export interface ScreenshotEntry {
 export interface SystemHealth {
   ramTotalGb: number;
   commitLimitGb: number;
+  pagefileGrowthGb?: number;
+  effectiveCommitGb?: number;
   cacheFreeGb: number;
   vramGb: number;
   vramDedicatedMb: number;
   vramBudgetMb: number | null;
   driverVersion: string;
+  driverWarning?: string | null;
   gpuVendor: string;
   gpuArch: string;
   hagsEnabled: boolean;
@@ -370,6 +427,165 @@ export interface TelemetrySummary {
   tailLines: string[];
 }
 
+export interface VramCensus {
+  dxgiLocalMb: number;
+  dxgiBudgetMb: number;
+  dxgiSharedMb: number;
+  dxgiSharedBudgetMb: number;
+  layerCardMb: number;
+  unnamedCardMb: number;
+  freeCardMb: number;
+  streamedTexturesMb: number;
+  geometryPiecesMb: number;
+  textureObjectsMb: number;
+  aliasPoolMb: number;
+  titleCopiesMb: number;
+  fedGraphicsHeapMb: number;
+  rayTracingMb: number;
+  bindScratchMb: number;
+  sharpeningMb: number;
+  frameGenerationMb: number;
+  rtDsMb: number;
+  uavMb: number;
+  srvMb: number;
+  twinMb: number;
+  texheapPooledMb: number;
+  texheapTakenMb: number;
+  texheapFragMb: number;
+  texheapEmptyMb: number;
+  keptMipsMb: number;
+  retiredWait: number;
+}
+
+export interface VramSeriesPoint {
+  index: number;
+  label: string;
+  usedMb: number;
+  budgetMb: number;
+  sharedMb: number;
+  overBudget: boolean;
+  refusalSpike: boolean;
+  isGameplay: boolean;
+}
+
+export interface PerfSeriesPoint {
+  index: number;
+  label: string;
+  fps: number;
+  gapMs: number;
+  submitSpanMs: number | null;
+  maxSubmitMs: number | null;
+  isGameplay: boolean;
+  prepMs?: number | null;
+  draws?: number | null;
+  gpuBusyPct?: number | null;
+  presentP95Ms?: number | null;
+  jitterMs?: number | null;
+}
+
+export interface DrawDensityBucket {
+  id: string;
+  label: string;
+  windows: number;
+  fpsMed: number;
+  msMed: number;
+  msP90: number;
+  prepMedMs: number;
+  prepP90Ms: number;
+  gpuBusyMedPct: number | null;
+}
+
+export interface TelemetryRunSummary {
+  fileName: string;
+  filePath: string;
+  modified: string;
+  sizeKb: number;
+  lineCount: number;
+  durationLabel: string | null;
+  gameplayStartLabel: string | null;
+  introCensusCount: number;
+  gameplayCensusCount: number;
+  introPerfCount: number;
+  gameplayPerfCount: number;
+  dxgiBudgetMb: number | null;
+  dxgiLocalAvgMb: number | null;
+  dxgiLocalPeakMb: number | null;
+  dxgiLocalAvgGameplayMb: number | null;
+  dxgiLocalPeakGameplayMb: number | null;
+  dxgiLocalMedGameplayMb?: number | null;
+  unnamedCardMedGameplayMb?: number | null;
+  dxgiLocalLastMb: number | null;
+  dxgiSharedLastMb: number | null;
+  dxgiSharedBudgetMb: number | null;
+  streamBudgetFromMb: number | null;
+  streamBudgetToMb: number | null;
+  streamUsedLastMb: number | null;
+  streamCpuMb: number | null;
+  streamGpuMb: number | null;
+  streamOtherMb: number | null;
+  overBudgetCount: number;
+  compactionRefusedCount: number;
+  streamRefusals: number;
+  streamRefusalMb: number;
+  avgFps: number | null;
+  minFps: number | null;
+  avgFpsGameplay: number | null;
+  minFpsGameplay: number | null;
+  avgGapMs: number | null;
+  avgGapMsGameplay?: number | null;
+  avgSubmitSpanMs: number | null;
+  avgSubmitSpanMsGameplay?: number | null;
+  avgMaxSubmitMs: number | null;
+  avgMaxSubmitMsGameplay?: number | null;
+  presentP50Ms?: number | null;
+  presentP95Ms?: number | null;
+  presentP99Ms?: number | null;
+  presentLongestMs?: number | null;
+  presentJitterP50Ms?: number | null;
+  presentJitterP95Ms?: number | null;
+  frameFpsMedGameplay?: number | null;
+  frameMsMedGameplay?: number | null;
+  frameMsP90Gameplay?: number | null;
+  prepMsMedGameplay?: number | null;
+  prepMsP90Gameplay?: number | null;
+  drawsMedGameplay?: number | null;
+  gpuBusyMedPct?: number | null;
+  gpuIdleMedMs?: number | null;
+  gpuBehindUsMedMs?: number | null;
+  gpuBehindUsP90Ms?: number | null;
+  gpuStoodMedMs?: number | null;
+  flightToPhasesMedMs?: number | null;
+  flightSubmitSpanMedMs?: number | null;
+  flightPresentMedMs?: number | null;
+  submitAheadActive?: boolean;
+  submitAheadSubmitsAvg?: number | null;
+  submitAheadDetachMs?: number | null;
+  submitAheadWorkerMs?: number | null;
+  submitAheadDrainMs?: number | null;
+  dstorageSlowReads?: number;
+  dstorageLongestWaitMs?: number | null;
+  residencyReclaimCycles?: number;
+  residencyReclaimMb?: number;
+  commitGrowthInfo?: string | null;
+  streamlineSlowFrameWarns?: number;
+  streamlineOomWarns?: number;
+  drawBuckets?: DrawDensityBucket[];
+  lastCensus: VramCensus | null;
+  vramSeries: VramSeriesPoint[];
+  perfSeries: PerfSeriesPoint[];
+  viseVersion: string | null;
+  viseWarnCount: number;
+  viseErrorCount: number;
+}
+
+export interface TelemetryLogResponse {
+  source: string;
+  path: string;
+  found: boolean;
+  totalLines: number;
+  lines: string[];
+}
+
 export interface ActiveSessionInfo {
   running: boolean;
   pid: number | null;
@@ -383,8 +599,26 @@ export interface LiveTelemetryDelta {
   submitSpanMs: number | null;
   maxSubmitMs: number | null;
   vramText: string | null;
+  gpuBusyPct?: number | null;
+  prepMs?: number | null;
+  drawsPerFrame?: number | null;
+  presentP95Ms?: number | null;
+  vramUsedMb?: number | null;
+  vramBudgetMb?: number | null;
   newSamples: TelemetrySample[];
   newLines: string[];
+}
+
+export interface LiveSessionMetrics {
+  fps: number | null;
+  gapMs: number | null;
+  gpuBusyPct: number | null;
+  prepMs: number | null;
+  drawsPerFrame: number | null;
+  presentP95Ms: number | null;
+  vramUsedMb: number | null;
+  vramBudgetMb: number | null;
+  vramText: string | null;
 }
 
 export interface GpuRecommendation {
@@ -553,6 +787,7 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
+      anisoLevel: "default",
       hairShadows: true,
       waterDisturberOrder: true,
       weatherFix: true,
@@ -577,6 +812,7 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
+      anisoLevel: "default",
       hairShadows: true,
       waterDisturberOrder: true,
       weatherFix: true,
@@ -601,6 +837,7 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       rtProbes: 32,
       viewDistance: 1.0,
       aniso16: true,
+      anisoLevel: "default",
       hairShadows: true,
       waterDisturberOrder: true,
       weatherFix: true,
@@ -660,6 +897,7 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       rtProbes: 16,
       viewDistance: 1.0,
       aniso16: true,
+      anisoLevel: "default",
       hairShadows: true,
       waterDisturberOrder: true,
       weatherFix: true,
@@ -684,6 +922,7 @@ export const BUILTIN_PRESETS: BuiltinPresetDef[] = [
       rtProbes: 32,
       viewDistance: 1.15,
       aniso16: true,
+      anisoLevel: "default",
       hairShadows: true,
       waterDisturberOrder: true,
       weatherFix: true,

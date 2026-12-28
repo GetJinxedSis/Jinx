@@ -408,6 +408,30 @@ const TEX_BIAS_OPTS: ChoiceOption[] = [
   { value: "1", label: "1.00" },
 ];
 
+const MIP_BIAS_OPTS: ChoiceOption[] = [
+  { value: "off", label: "Off (Title Default)", tooltip: "Leaves sampler MipLODBias untouched (LARP_MIP_BIAS unset)" },
+  { value: "auto", label: "Auto (DLSS Formula)", tooltip: "NVIDIA DLSS formula: log2(render/display) - 1.0 on mip-filtered samplers" },
+  { value: "auto-soft", label: "Auto-Soft (XeSS)", tooltip: "Softer flicker-free curve: log2(render/display) on mip-filtered samplers" },
+  { value: "-0.5", label: "-0.50" },
+  { value: "-1.0", label: "-1.00" },
+  { value: "-1.5", label: "-1.50" },
+];
+
+const PAUSE_IDLE_SECS_OPTS: ChoiceOption[] = [
+  { value: "off", label: "Off (Default)", tooltip: "No idle throttling on pause/shop menus" },
+  { value: "30", label: "30 sec" },
+  { value: "60", label: "60 sec" },
+  { value: "120", label: "2 min" },
+  { value: "300", label: "5 min" },
+];
+
+const PAUSE_IDLE_FPS_OPTS: ChoiceOption[] = [
+  { value: "5", label: "5 FPS" },
+  { value: "10", label: "10 FPS" },
+  { value: "15", label: "15 FPS" },
+  { value: "30", label: "30 FPS" },
+];
+
 const RR_PRESET_OPTS: ChoiceOption[] = [
   { value: "default", label: "Default (F on 580+)", tooltip: "Runtime default: Preset F on NVIDIA 580+ drivers, auto-downgrades to Preset E on older drivers" },
   { value: "d", label: "Preset D" },
@@ -672,6 +696,24 @@ export function UpscalingPanel({
               defaultValue={base.textureBias}
               options={TEX_BIAS_OPTS}
               onChange={(v) => updateSettings({ textureBias: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("mipBias", "Sampler Mip LOD Bias", "LARP_MIP_BIAS auto-soft dlss xess texture sharpness") && (
+          <SettingRow
+            label="Sampler Mip LOD Bias (LARP_MIP_BIAS)"
+            description="Applies DLSS or softer XeSS LOD bias directly to mip-filtered samplers (leaves point/flat-LOD samplers untouched)."
+            isModified={diff("mipBias")}
+            defaultLabel={base.mipBias}
+            onReset={() => updateSettings({ mipBias: base.mipBias })}
+          >
+            <ChoicePills
+              value={s.mipBias || "off"}
+              defaultValue={base.mipBias}
+              options={MIP_BIAS_OPTS}
+              forceSelect
+              onChange={(v) => updateSettings({ mipBias: v })}
             />
           </SettingRow>
         )}
@@ -954,6 +996,52 @@ export function UpscalingPanel({
               defaultValue={base.fgMinFps}
               options={FG_MIN_FPS_OPTS}
               onChange={(v) => updateSettings({ fgMinFps: v })}
+            />
+          </SettingRow>
+        )}
+
+        {showWhen(fgActive, "movieGate", "Bink Movie FG Gate", "LARP_MOVIE_GATE letterbox video cutscene") && (
+          <ToggleSettingRow
+            label="Bink Movie FG Gate (LARP_MOVIE_GATE)"
+            description="Pauses Frame Generation during full-screen Bink movies to prevent letterbox border flicker (keeps FG on for in-world TVs)."
+            checked={s.movieGate}
+            defaultValue={base.movieGate}
+            onChange={(v) => updateSettings({ movieGate: v })}
+            dimmed={!fgActive}
+          />
+        )}
+
+        {show("pauseIdleSecs", "Pause-Menu Idle Power Saver", "LARP_PAUSE_IDLE_SECS laptop thermals power") && (
+          <SettingRow
+            label="Pause-Menu Power Saver (LARP_PAUSE_IDLE_SECS)"
+            description="Throttles idle pause/shop menus and holds FG off after inactivity to cool laptop GPUs (instant input wake)."
+            isModified={diff("pauseIdleSecs")}
+            defaultLabel={base.pauseIdleSecs}
+            onReset={() => updateSettings({ pauseIdleSecs: base.pauseIdleSecs })}
+          >
+            <ChoicePills
+              value={s.pauseIdleSecs || "off"}
+              defaultValue={base.pauseIdleSecs}
+              options={PAUSE_IDLE_SECS_OPTS}
+              forceSelect
+              onChange={(v) => updateSettings({ pauseIdleSecs: v })}
+            />
+          </SettingRow>
+        )}
+
+        {showWhen(s.pauseIdleSecs !== "off" && Boolean(s.pauseIdleSecs), "pauseIdleFps", "Idle Pause Target FPS", "LARP_PAUSE_IDLE_FPS") && (
+          <SettingRow
+            label="Idle Pause FPS Cap (LARP_PAUSE_IDLE_FPS)"
+            description="Target framerate while Pause-Menu Power Saver is engaged."
+            isModified={diff("pauseIdleFps")}
+            defaultLabel={base.pauseIdleFps}
+            onReset={() => updateSettings({ pauseIdleFps: base.pauseIdleFps })}
+          >
+            <ChoicePills
+              value={s.pauseIdleFps || "5"}
+              defaultValue={base.pauseIdleFps}
+              options={PAUSE_IDLE_FPS_OPTS}
+              onChange={(v) => updateSettings({ pauseIdleFps: v })}
             />
           </SettingRow>
         )}

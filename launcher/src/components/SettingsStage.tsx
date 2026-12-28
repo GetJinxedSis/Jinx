@@ -1,6 +1,17 @@
+import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { CloudDownload, Download, FolderOpen, Laptop, ShieldCheck } from "lucide-react";
 import {
+  CloudDownload,
+  Database,
+  Download,
+  FolderOpen,
+  Laptop,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+} from "lucide-react";
+import {
+  CacheInspection,
   JinxConfig,
   RuntimeComponent,
   RuntimeProgress,
@@ -68,6 +79,27 @@ export function SettingsStage({
   const activeSec: "health" | "dlls" | "updates" =
     setSec === "dlls" || setSec === "updates" ? setSec : "health";
 
+  const [cacheInfo, setCacheInfo] = useState<CacheInspection | null>(null);
+  const [cacheLoading, setCacheLoading] = useState(false);
+
+  const refreshCache = async () => {
+    setCacheLoading(true);
+    try {
+      const info = await invoke<CacheInspection>("inspect_cache_state", { cfg });
+      setCacheInfo(info);
+    } catch {
+      // ignore
+    } finally {
+      setCacheLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSec === "health" && cfg.runtimeDir) {
+      refreshCache();
+    }
+  }, [activeSec, cfg.runtimeDir]);
+
   return (
     <div className="h-full flex flex-col overflow-hidden">
       <SubNavBar
@@ -113,6 +145,7 @@ export function SettingsStage({
                 <div className="flex items-center gap-2 shrink-0 flex-wrap">
                   {pendingRecommendedDlls.length > 0 && (
                     <button
+                      type="button"
                       disabled={downloadingId !== null}
                       onClick={onInstallRecommended}
                       className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold disabled:opacity-45 cursor-pointer"
@@ -123,6 +156,7 @@ export function SettingsStage({
                     </button>
                   )}
                   <button
+                    type="button"
                     disabled={downloadingId !== null}
                     onClick={() =>
                       invoke<RuntimeComponent[]>("get_runtime_components", { cfg })
@@ -137,6 +171,7 @@ export function SettingsStage({
                     Verify All
                   </button>
                   <button
+                    type="button"
                     disabled={downloadingId !== null}
                     onClick={onImportLocalDlls}
                     className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] disabled:opacity-45 cursor-pointer"
@@ -223,6 +258,7 @@ export function SettingsStage({
                               : "Missing"}
                         </span>
                         <button
+                          type="button"
                           disabled={downloadingId !== null}
                           onClick={() => onDownloadComponent(comp.id, comp.name)}
                           className="px-3 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
@@ -253,7 +289,7 @@ export function SettingsStage({
               onInstall={onInstallUpdate}
             />
           ) : (
-            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.45fr)_minmax(320px,1fr)] gap-4 items-start">
+            <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1.45fr)_minmax(340px,1fr)] gap-4 items-start">
               <div className="min-w-0">
                 <SystemHealthCard
                   cfg={cfg}
@@ -302,94 +338,174 @@ export function SettingsStage({
                 />
               </div>
 
-              <div className="noir-panel rounded-xl overflow-hidden min-w-0">
-                <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F]">
-                  <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
-                    Directories &amp; Build Identity
-                  </h2>
-                  <p className="text-[11.5px] text-[#9E9589]">
-                    Game and runtime folder bindings, hardware identity, and quick folder access.
-                  </p>
-                </div>
-
-                <div className="p-4 space-y-3">
-                  {[
-                    { label: "Game Directory", key: "gameDir" as const, val: cfg.gameDir },
-                    { label: "Runtime Directory", key: "runtimeDir" as const, val: cfg.runtimeDir },
-                  ].map((row) => (
-                    <div
-                      key={row.key}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
-                    >
-                      <div className="min-w-0">
-                        <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
-                          {row.label}
-                        </div>
-                        <div
-                          className="text-[12px] font-mono text-[#F5F1EB] truncate mt-0.5"
-                          title={row.val || undefined}
-                        >
-                          {row.val || "Not configured"}
-                        </div>
-                      </div>
-                      <button
-                        onClick={() => onPickFolder(row.key)}
-                        className="px-3 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[11.5px] font-medium shrink-0 cursor-pointer"
-                      >
-                        Browse...
-                      </button>
-                    </div>
-                  ))}
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2 text-[12px] px-3.5 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                    <div className="truncate">
-                      <span className="text-[#8E8579]">CPU: </span>
-                      <span>{status?.cpuName}</span>
-                    </div>
-                    <div>
-                      <span className="text-[#8E8579]">Runtime SHA-256: </span>
-                      <span className="font-mono text-[#E4B86A]">
-                        #{status?.runtimeSha256Short}
-                      </span>
-                    </div>
+              <div className="space-y-4 min-w-0">
+                <div className="noir-panel rounded-xl overflow-hidden">
+                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F]">
+                    <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+                      Directories &amp; Build Identity
+                    </h2>
+                    <p className="text-[11.5px] text-[#9E9589]">
+                      Game and runtime folder bindings, hardware identity, and quick folder access.
+                    </p>
                   </div>
 
-                  <div className="flex flex-wrap gap-2 pt-1">
+                  <div className="p-4 space-y-3">
                     {[
-                      { label: "Open Runtime", kind: "runtime" },
-                      { label: "Open Game", kind: "game" },
-                      { label: "Open Logs", kind: "logs" },
-                      { label: "Open Config (jinx.json)", kind: "config" },
-                    ].map((b) => (
+                      { label: "Game Directory", key: "gameDir" as const, val: cfg.gameDir },
+                      { label: "Runtime Directory", key: "runtimeDir" as const, val: cfg.runtimeDir },
+                    ].map((row) => (
+                      <div
+                        key={row.key}
+                        className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                            {row.label}
+                          </div>
+                          <div className="text-[12px] font-mono text-[#F5F1EB] truncate mt-0.5" title={row.val || undefined}>
+                            {row.val || "Not configured"}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onPickFolder(row.key)}
+                          className="px-3 py-1.5 rounded-lg bg-[#1D1A16] hover:bg-[#27221D] border border-[#F5E8D0]/15 text-[11.5px] font-medium shrink-0 cursor-pointer"
+                        >
+                          Browse...
+                        </button>
+                      </div>
+                    ))}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2 text-[12px] px-3.5 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+                      <div className="truncate">
+                        <span className="text-[#8E8579]">CPU: </span>
+                        <span>{status?.cpuName}</span>
+                      </div>
+                      <div>
+                        <span className="text-[#8E8579]">Runtime SHA-256: </span>
+                        <span className="font-mono text-[#E4B86A]">#{status?.runtimeSha256Short}</span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {[
+                        { label: "Open Runtime", kind: "runtime" },
+                        { label: "Open Game", kind: "game" },
+                        { label: "Open Logs", kind: "logs" },
+                        { label: "Open Config (jinx.json)", kind: "config" },
+                      ].map((b) => (
+                        <button
+                          key={b.kind}
+                          type="button"
+                          onClick={() => invoke("open_folder", { cfg, kind: b.kind })}
+                          className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+                          {b.label}
+                        </button>
+                      ))}
                       <button
-                        key={b.kind}
-                        onClick={() => invoke("open_folder", { cfg, kind: b.kind })}
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const msg = await invoke<string>("create_desktop_shortcut");
+                            notify(msg);
+                          } catch (e) {
+                            notify(String(e), "err");
+                          }
+                        }}
                         className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
                       >
-                        <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
-                        {b.label}
+                        <Laptop className="w-3.5 h-3.5 text-[#E4B86A]" /> Create Desktop Shortcut
                       </button>
-                    ))}
+                      {heroUrl && (
+                        <button
+                          type="button"
+                          onClick={onResetHero}
+                          className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-rose-950/50 border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] cursor-pointer"
+                        >
+                          Reset Hero Backdrop
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Read-Only Cache & VICCERT2 Inspector */}
+                <div className="noir-panel rounded-xl overflow-hidden">
+                  <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-emerald-400/75 bg-gradient-to-r from-[#1A211B] via-[#161613] to-[#14120F] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Database className="w-4 h-4 text-emerald-300 shrink-0" />
+                      <div className="min-w-0">
+                        <h2 className="text-[14px] font-semibold text-[#FBF7F0]">
+                          Cache &amp; VICCERT2 Inspector
+                        </h2>
+                        <p className="text-[11px] text-[#9E9589] truncate">
+                          Read-only breakdown · {cacheInfo ? `${cacheInfo.totalSizeMb.toFixed(1)} MB total` : "Inspecting..."}
+                        </p>
+                      </div>
+                    </div>
                     <button
-                      onClick={async () => {
-                        try {
-                          const msg = await invoke<string>("create_desktop_shortcut");
-                          notify(msg);
-                        } catch (e) {
-                          notify(String(e), "err");
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#1E1B17] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                      type="button"
+                      disabled={cacheLoading}
+                      onClick={refreshCache}
+                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center gap-1 cursor-pointer shrink-0"
                     >
-                      <Laptop className="w-3.5 h-3.5 text-[#E4B86A]" /> Create Desktop Shortcut
+                      <RefreshCw className={`w-3 h-3 text-[#E4B86A] ${cacheLoading ? "animate-spin" : ""}`} />
+                      Scan
                     </button>
-                    {heroUrl && (
-                      <button
-                        onClick={onResetHero}
-                        className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-rose-950/50 border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] cursor-pointer"
-                      >
-                        Reset Hero Backdrop
-                      </button>
+                  </div>
+
+                  <div className="p-4 space-y-2.5">
+                    {cacheInfo ? (
+                      <>
+                        <div className="space-y-1.5">
+                          {cacheInfo.folders.map((f) => (
+                            <div
+                              key={f.id}
+                              title={f.note}
+                              className="px-3 py-2 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/[0.07] flex items-center justify-between gap-3"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-[12px] font-medium text-[#EFEAE2] truncate">{f.label}</span>
+                                  {f.protected && (
+                                    <span className="inline-flex items-center gap-0.5 text-[9.5px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300 shrink-0">
+                                      <Lock className="w-2.5 h-2.5" /> Protected
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[10.5px] font-mono text-[#8E8579]">
+                                  {f.exists ? `${f.fileCount.toLocaleString()} files` : "Not created yet"}
+                                </div>
+                              </div>
+                              <span className="text-[12px] font-mono text-[#F3D59B] shrink-0 tabular-nums">
+                                {f.sizeMb.toFixed(1)} MB
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+
+                        <div className="px-3 py-2 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/[0.07] text-[11px] font-mono space-y-1">
+                          <div className="flex items-center justify-between text-[#A39A8E]">
+                            <span>Pipeline manifests:</span>
+                            <span className="text-[#EFEAE2]">
+                              {cacheInfo.hasCreatedPipelines ? "created-pipelines.bin OK" : "no pipelines.bin"}
+                              {cacheInfo.hasCreatedShaders ? " · shaders.bin OK" : ""}
+                            </span>
+                          </div>
+                          <div className="text-[#8E8579] truncate" title={cacheInfo.viccertSummary ?? undefined}>
+                            <span className="text-[#A39A8E]">VICCERT2: </span>
+                            {cacheInfo.viccertSummary
+                              ? cacheInfo.viccertSummary
+                              : cacheInfo.viccertPath
+                                ? `Found at ${cacheInfo.viccertPath}`
+                                : "No translations.viccert detected"}
+                          </div>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="text-[11.5px] text-[#8E8579]">Scanning runtime cache directories...</div>
                     )}
                   </div>
                 </div>

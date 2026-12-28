@@ -322,6 +322,7 @@ pub struct RuntimeSettings {
     pub owned_addons: String,
     pub screen_overlay: bool,
     pub vise: bool,
+    pub keep_awake: bool,
     pub first_person: bool,
     pub first_person_fov: String,
     // Display & Upscaling
@@ -340,6 +341,7 @@ pub struct RuntimeSettings {
     pub upscaler_sharpening: String,
     pub sharpen_mode: String,
     pub texture_bias: String,
+    pub mip_bias: String,
     pub dlss_preset: String,
     pub rr_mode: String,
     pub rr_preset: String,
@@ -356,6 +358,9 @@ pub struct RuntimeSettings {
     pub fg_hudless: String,
     pub fg_target: String,
     pub fg_min_fps: String,
+    pub movie_gate: bool,
+    pub pause_idle_secs: String,
+    pub pause_idle_fps: String,
     pub mfg_unlocker: bool,
     pub reflex: String,
     pub frame_warp: bool,
@@ -378,6 +383,7 @@ pub struct RuntimeSettings {
     pub rt_probes: u32,
     pub view_distance: f32,
     pub aniso_16: bool,
+    pub aniso_level: String,
     pub hair_shadows: bool,
     pub water_disturber_order: bool,
     pub ui_half: String,
@@ -404,10 +410,14 @@ pub struct RuntimeSettings {
     pub audio_buffer: String,
     pub audio_priority: bool,
     pub audio_reverb: bool,
+    pub stereo_audio: bool,
     // Performance, Shader Compile, Budgets & Env
     pub compile_threads: String,
     pub cpu_cores: String,
     pub pipeline_wait: String,
+    pub card_awake: String,
+    pub dstorage_low_io_prio: bool,
+    pub tight_copies: bool,
     pub vram_limit: String,
     pub nvapi_cvv: bool,
     pub gpu_debug: bool,
@@ -429,6 +439,7 @@ impl Default for RuntimeSettings {
             owned_addons: String::new(),
             screen_overlay: true,
             vise: true,
+            keep_awake: true,
             first_person: false,
             first_person_fov: "default".into(),
             resolution: "default".into(),
@@ -445,6 +456,7 @@ impl Default for RuntimeSettings {
             upscaler_sharpening: "default".into(),
             sharpen_mode: "cas".into(),
             texture_bias: "auto".into(),
+            mip_bias: "off".into(),
             dlss_preset: "default".into(),
             rr_mode: "default".into(),
             rr_preset: "default".into(),
@@ -460,6 +472,9 @@ impl Default for RuntimeSettings {
             fg_hudless: "auto".into(),
             fg_target: "off".into(),
             fg_min_fps: "off".into(),
+            movie_gate: false,
+            pause_idle_secs: "off".into(),
+            pause_idle_fps: "5".into(),
             mfg_unlocker: false,
             reflex: "default".into(),
             frame_warp: false,
@@ -479,6 +494,7 @@ impl Default for RuntimeSettings {
             rt_probes: 32,
             view_distance: 1.0,
             aniso_16: true,
+            aniso_level: "default".into(),
             hair_shadows: true,
             water_disturber_order: true,
             ui_half: "default".into(),
@@ -504,9 +520,13 @@ impl Default for RuntimeSettings {
             audio_buffer: "default".into(),
             audio_priority: true,
             audio_reverb: true,
+            stereo_audio: false,
             compile_threads: "default".into(),
             cpu_cores: "fast".into(),
             pipeline_wait: "full".into(),
+            card_awake: "default".into(),
+            dstorage_low_io_prio: false,
+            tight_copies: false,
             vram_limit: "menu".into(),
             nvapi_cvv: false,
             gpu_debug: false,
@@ -529,6 +549,7 @@ pub struct PresetVisualPayload {
     pub rt_probes: u32,
     pub view_distance: f32,
     pub aniso_16: bool,
+    pub aniso_level: String,
     pub hair_shadows: bool,
     pub water_disturber_order: bool,
     pub weather_fix: bool,
@@ -549,6 +570,7 @@ impl Default for PresetVisualPayload {
             rt_probes: 32,
             view_distance: 1.0,
             aniso_16: true,
+            aniso_level: "default".into(),
             hair_shadows: true,
             water_disturber_order: true,
             weather_fix: true,
@@ -1133,13 +1155,35 @@ fn read_hero_data_url(path: String) -> Option<String> {
     Some(format!("data:{mime};base64,{}", encode_base64(&bytes)))
 }
 
-#[tauri::command]
-fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String> {
-    launch_game_inner(app, cfg, false)
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchEnvEntry {
+    pub key: String,
+    pub value: String,
+    pub layer: String, // "core" | "setting" | "custom"
 }
 
-#[tauri::command]
-fn launch_game_safe_mode(app: tauri::AppHandle, mut cfg: JinxConfig) -> Result<String, String> {
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchIniEntry {
+    pub section: String,
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LaunchPlan {
+    pub runtime_exe: String,
+    pub working_dir: String,
+    pub args: Vec<String>,
+    pub env: Vec<LaunchEnvEntry>,
+    pub ini_updates: Vec<LaunchIniEntry>,
+    pub powershell_snippet: String,
+    pub safe_mode: bool,
+}
+
+fn apply_safe_mode_overrides(cfg: &mut JinxConfig) {
     cfg.settings.rt_ultra = "off".into();
     cfg.settings.rt_experimental = "off".into();
     cfg.settings.rt_gi_ultra = false;
@@ -1154,48 +1198,86 @@ fn launch_game_safe_mode(app: tauri::AppHandle, mut cfg: JinxConfig) -> Result<S
             .unwrap_or(5120)
     });
     cfg.settings.card_budget_mb = Some(base_mb.saturating_sub(512).max(2048));
-    launch_game_inner(app, cfg, true)
 }
 
-fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) -> Result<String, String> {
-    if features::is_game_running() {
-        return Err("Jinx / Larp is already running. Close the existing game window first.".into());
-    }
-    let runtime_exe = resolve_runtime_exe(&cfg)
-        .ok_or_else(|| "Runtime executable (jinx.exe / larp.exe) not found.".to_owned())?;
-    let game_exe = resolve_game_exe(&cfg)
-        .ok_or_else(|| "game_scarlett_master.exe not found in Game Directory.".to_owned())?;
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
 
-    if let Some(bin_dir) = runtime_exe.parent() {
-        let root_dir = bin_dir.parent().unwrap_or(bin_dir);
-        features::rotate_play_logs(root_dir);
-    }
+fn build_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bool) -> Result<LaunchPlan, String> {
+    let runtime_exe = match resolve_runtime_exe(cfg) {
+        Some(p) => p,
+        None if require_paths => {
+            return Err("Runtime executable (jinx.exe / larp.exe) not found.".to_owned());
+        }
+        None => {
+            let root = if cfg.runtime_dir.trim().is_empty() {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from(&cfg.runtime_dir)
+            };
+            root.join("bin").join("jinx.exe")
+        }
+    };
+    let game_exe = match resolve_game_exe(cfg) {
+        Some(p) => p,
+        None if require_paths => {
+            return Err("game_scarlett_master.exe not found in Game Directory.".to_owned());
+        }
+        None => {
+            let root = if cfg.game_dir.trim().is_empty() {
+                PathBuf::from("<game_dir>")
+            } else {
+                PathBuf::from(&cfg.game_dir)
+            };
+            root.join("game_scarlett_master.exe")
+        }
+    };
 
     let console_arg = match cfg.settings.console_target.as_str() {
         "series-s" | "s" => "series-s",
         _ => "series-x",
     };
 
-    let mut cmd = Command::new(&runtime_exe);
-    cmd.arg("run")
-        .arg("--execute")
-        .arg("--console")
-        .arg(console_arg);
-
+    let mut args: Vec<String> = vec![
+        "run".into(),
+        "--execute".into(),
+        "--console".into(),
+        console_arg.into(),
+    ];
     if let Some(mb) = cfg.settings.stream_budget_mb {
-        cmd.arg("--stream-budget").arg(mb.to_string());
+        args.push("--stream-budget".into());
+        args.push(mb.to_string());
     }
     if let Some(mb) = cfg.settings.card_budget_mb {
-        cmd.arg("--card-budget").arg(mb.to_string());
+        args.push("--card-budget".into());
+        args.push(mb.to_string());
     }
-    cmd.arg(&game_exe);
+    args.push(game_exe.to_string_lossy().into_owned());
     if cfg.settings.skip_to_iis {
-        cmd.arg("--").arg("-skipToIIS");
+        args.push("--".into());
+        args.push("-skipToIIS".into());
     }
 
-    if let Some(bin_dir) = runtime_exe.parent() {
+    let mut env_map: Vec<LaunchEnvEntry> = Vec::new();
+    let mut set_env = |key: &str, value: String, layer: &str| {
+        if let Some(pos) = env_map.iter().position(|e| e.key.eq_ignore_ascii_case(key)) {
+            env_map[pos] = LaunchEnvEntry {
+                key: key.to_owned(),
+                value,
+                layer: layer.to_owned(),
+            };
+        } else {
+            env_map.push(LaunchEnvEntry {
+                key: key.to_owned(),
+                value,
+                layer: layer.to_owned(),
+            });
+        }
+    };
+
+    let working_dir = if let Some(bin_dir) = runtime_exe.parent() {
         let root_dir = bin_dir.parent().unwrap_or(bin_dir);
-        cmd.current_dir(root_dir);
         for (key, sub) in [
             ("LARP_DLSS_PATH", "dlss"),
             ("LARP_FSR_PATH", "fsr"),
@@ -1205,23 +1287,28 @@ fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) ->
         ] {
             let d = bin_dir.join(sub);
             if d.is_dir() {
-                cmd.env(key, d);
+                set_env(key, d.to_string_lossy().into_owned(), "core");
             }
         }
-        cmd.env("LARP_SDL_PATH", bin_dir);
+        set_env("LARP_SDL_PATH", bin_dir.to_string_lossy().into_owned(), "core");
         let tune = bin_dir.join("shader_tune_table.json");
         if tune.is_file() {
-            cmd.env("LARP_SHADER_TUNE_JSON", tune);
+            set_env("LARP_SHADER_TUNE_JSON", tune.to_string_lossy().into_owned(), "core");
         }
-        cmd.env("LARP_DATA_DIR", root_dir.join("data"));
-        cmd.env("LARP_CACHE_DIR", root_dir.join("cache"));
-        cmd.env("LARP_SCREENSHOTS", root_dir.join("screenshots"));
+        set_env("LARP_DATA_DIR", root_dir.join("data").to_string_lossy().into_owned(), "core");
+        set_env("LARP_CACHE_DIR", root_dir.join("cache").to_string_lossy().into_owned(), "core");
+        set_env("LARP_SCREENSHOTS", root_dir.join("screenshots").to_string_lossy().into_owned(), "core");
         if cfg.settings.hdr {
-            cmd.env("LARP_HDR_SHOTS", root_dir.join("hdrcalibration"));
+            set_env("LARP_HDR_SHOTS", root_dir.join("hdrcalibration").to_string_lossy().into_owned(), "core");
         }
-    }
+        root_dir.to_string_lossy().into_owned()
+    } else {
+        cfg.runtime_dir.clone()
+    };
 
-    cmd.env("LARP_GAME_DIR", &cfg.game_dir);
+    if !cfg.game_dir.trim().is_empty() {
+        set_env("LARP_GAME_DIR", cfg.game_dir.clone(), "core");
+    }
 
     for (k, v) in [
         ("LARP_DXCACHE_WS_TRIM", "once"),
@@ -1240,22 +1327,16 @@ fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) ->
         ("LARP_SINGLE_READ_STAND", "1"),
         ("LARP_XMA_SIMD", "1"),
     ] {
-        cmd.env(k, v);
+        set_env(k, v.to_owned(), "core");
     }
 
     let s = &cfg.settings;
 
     // Startup movies & Bink skip
     match s.movies.as_str() {
-        "intro" => {
-            cmd.env("LARP_SKIP_INTRO", "1");
-        }
-        "once" => {
-            cmd.env("LARP_SKIP_BINK", "1");
-        }
-        "all" => {
-            cmd.env("LARP_SKIP_BINK", "all");
-        }
+        "intro" => set_env("LARP_SKIP_INTRO", "1".into(), "setting"),
+        "once" => set_env("LARP_SKIP_BINK", "1".into(), "setting"),
+        "all" => set_env("LARP_SKIP_BINK", "all".into(), "setting"),
         _ => {}
     }
 
@@ -1279,106 +1360,101 @@ fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) ->
             push_id(part);
         }
         if !ids.is_empty() {
-            cmd.env("LARP_OWNED", ids.join(","));
+            set_env("LARP_OWNED", ids.join(","), "setting");
         }
     }
 
-    // Overlay & VISE (launch-only env vars)
+    // Overlay, VISE & Keep-Awake
     if !s.screen_overlay {
-        cmd.env("LARP_SCREEN_OVERLAY", "0");
+        set_env("LARP_SCREEN_OVERLAY", "0".into(), "setting");
     }
-    cmd.env("LARP_VISE", if s.vise { "1" } else { "0" });
-
-    // Collect F10-live settings to write directly into data\*\settings.ini instead of
-    // locking them with LARP_* env vars, so every launcher setting applies cleanly on
-    // launch AND remains editable live in-game via the F10 menu!
-    let f10_ini = collect_f10_ini_updates(&cfg);
+    set_env("LARP_VISE", if s.vise { "1".into() } else { "0".into() }, "setting");
+    if !s.keep_awake {
+        set_env("LARP_KEEP_AWAKE", "0".into(), "setting");
+    }
 
     // Display & Windowing
     if s.display_mode != "default" {
-        cmd.env("LARP_DISPLAY_MODE", &s.display_mode);
+        set_env("LARP_DISPLAY_MODE", s.display_mode.clone(), "setting");
     } else if s.borderless {
-        cmd.env("LARP_DISPLAY_MODE", "borderless");
+        set_env("LARP_DISPLAY_MODE", "borderless".into(), "setting");
     }
     if s.monitor != "primary" && !s.monitor.trim().is_empty() {
-        cmd.env("LARP_MONITOR", s.monitor.trim());
+        set_env("LARP_MONITOR", s.monitor.trim().to_owned(), "setting");
     }
     match s.vsync.as_str() {
-        "on" => {
-            cmd.env("LARP_VSYNC", "1");
-        }
-        "off" => {
-            cmd.env("LARP_VSYNC", "0");
-        }
+        "on" => set_env("LARP_VSYNC", "1".into(), "setting"),
+        "off" => set_env("LARP_VSYNC", "0".into(), "setting"),
         _ => {}
     }
     match s.no_tearing.as_str() {
-        "on" => {
-            cmd.env("LARP_NO_TEARING", "1");
-        }
-        "off" => {
-            cmd.env("LARP_NO_TEARING", "0");
-        }
+        "on" => set_env("LARP_NO_TEARING", "1".into(), "setting"),
+        "off" => set_env("LARP_NO_TEARING", "0".into(), "setting"),
         _ => {}
     }
     match s.background_fps.as_str() {
         "default" | "" => {}
-        "off" | "0" => {
-            cmd.env("LARP_UNFOCUSED_FPS", "0");
-        }
-        v => {
-            cmd.env("LARP_UNFOCUSED_FPS", v);
-        }
+        "off" | "0" => set_env("LARP_UNFOCUSED_FPS", "0".into(), "setting"),
+        v => set_env("LARP_UNFOCUSED_FPS", v.to_owned(), "setting"),
     }
 
-    // Upscaling, DLSS / Ray Reconstruction, Frame Generation & Reflex
+    // Upscaling, Texture Mip Bias, Ray Reconstruction, Frame Generation & Power Saving
+    let mip_bias_trimmed = s.mip_bias.trim();
+    if !mip_bias_trimmed.is_empty() && !mip_bias_trimmed.eq_ignore_ascii_case("off") {
+        set_env("LARP_MIP_BIAS", mip_bias_trimmed.to_owned(), "setting");
+    }
     let upscaler_lc = s.upscaler.to_ascii_lowercase();
     if upscaler_lc == "dlss-rr" {
-        cmd.env("LARP_RR_HIT_DISTANCE", "1");
+        set_env("LARP_RR_HIT_DISTANCE", "1".into(), "setting");
         if s.rr_rt_blend != "auto" && s.rr_rt_blend != "off" {
-            cmd.env("LARP_RR_RT_BLEND", &s.rr_rt_blend);
+            set_env("LARP_RR_RT_BLEND", s.rr_rt_blend.clone(), "setting");
         }
         if !s.dlss_rr_mask.is_empty() && s.dlss_rr_mask != "bias" {
-            cmd.env("LARP_DLSS_RR_MASK", &s.dlss_rr_mask);
+            set_env("LARP_DLSS_RR_MASK", s.dlss_rr_mask.clone(), "setting");
         }
         if !s.rr_sanitize_color {
-            cmd.env("LARP_RR_SANITIZE_COLOR", "0");
+            set_env("LARP_RR_SANITIZE_COLOR", "0".into(), "setting");
         }
         match s.beer_rr.trim().to_ascii_lowercase().as_str() {
-            "arm" => {
-                cmd.env("LARP_RR_RAW", "arm");
-            }
-            "1" | "on" => {
-                cmd.env("LARP_RR_RAW", "1");
-            }
+            "arm" => set_env("LARP_RR_RAW", "arm".into(), "setting"),
+            "1" | "on" => set_env("LARP_RR_RAW", "1".into(), "setting"),
             _ => {}
         }
         if !s.sun_rr {
-            cmd.env("LARP_SUN_RR", "0");
+            set_env("LARP_SUN_RR", "0".into(), "setting");
         }
     }
     if s.fg_camera == "real" {
-        cmd.env("LARP_FG_CAMERA", "real");
+        set_env("LARP_FG_CAMERA", "real".into(), "setting");
     }
     let warp_active = s.frame_warp || (s.reflex2 != "off" && !s.reflex2.is_empty());
     let fg_gen_lc = s.frame_generator.to_ascii_lowercase();
     match s.fg_hudless.as_str() {
-        "on" => {
-            cmd.env("LARP_FG_HUDLESS", "1");
-        }
-        "off" if !warp_active => {
-            cmd.env("LARP_FG_HUDLESS", "0");
-        }
+        "on" => set_env("LARP_FG_HUDLESS", "1".into(), "setting"),
+        "off" if !warp_active => set_env("LARP_FG_HUDLESS", "0".into(), "setting"),
         _ => {}
     }
     if s.fg_target != "off" && !s.fg_target.is_empty() {
-        cmd.env("LARP_FG_TARGET", &s.fg_target);
+        set_env("LARP_FG_TARGET", s.fg_target.clone(), "setting");
     }
     if s.fg_min_fps != "off" && !s.fg_min_fps.is_empty() {
-        cmd.env("LARP_FG_MIN_FPS", &s.fg_min_fps);
+        set_env("LARP_FG_MIN_FPS", s.fg_min_fps.clone(), "setting");
+    }
+    if s.movie_gate {
+        set_env("LARP_MOVIE_GATE", "1".into(), "setting");
+    }
+    if let Ok(secs) = s.pause_idle_secs.trim().parse::<u64>() {
+        if secs > 0 {
+            set_env("LARP_PAUSE_IDLE_SECS", secs.to_string(), "setting");
+            if let Ok(fps) = s.pause_idle_fps.trim().parse::<u32>() {
+                if (1..=30).contains(&fps) {
+                    set_env("LARP_PAUSE_IDLE_FPS", fps.to_string(), "setting");
+                }
+            }
+        }
     }
     if s.mfg_unlocker {
-        cmd.env("LARP_MFG_UNLOCKER", "1");
+        set_env("LARP_MFG_UNLOCKER", "1".into(), "setting");
     }
     if warp_active {
         let backend = match s.frame_warp_backend.trim().to_ascii_lowercase().as_str() {
@@ -1386,173 +1462,266 @@ fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) ->
             "ngx" => "ngx",
             _ => "auto",
         };
-        cmd.env("LARP_FRAME_WARP", "on");
-        cmd.env("LARP_FRAME_WARP_BACKEND", backend);
+        set_env("LARP_FRAME_WARP", "on".into(), "setting");
+        set_env("LARP_FRAME_WARP_BACKEND", backend.into(), "setting");
         let deg = s.frame_warp_max_deg.clamp(0.5, 4.0);
-        cmd.env("LARP_FRAME_WARP_MAX_DEG", format!("{deg:.1}"));
-        cmd.env("LARP_FG_BACKEND", "native");
+        set_env("LARP_FRAME_WARP_MAX_DEG", format!("{deg:.1}"), "setting");
+        set_env("LARP_FG_BACKEND", "native".into(), "setting");
     } else if matches!(fg_gen_lc.as_str(), "" | "default" | "dlss") {
-        cmd.env("LARP_FG_BACKEND", if s.streamline { "streamline" } else { "native" });
+        set_env("LARP_FG_BACKEND", if s.streamline { "streamline".into() } else { "native".into() }, "setting");
     }
 
     // Native HDR
     if s.hdr {
-        cmd.env("LARP_HDR", "1");
+        set_env("LARP_HDR", "1".into(), "setting");
         if !s.hdr_auto {
-            cmd.env("LARP_HDR_AUTO", "0");
+            set_env("LARP_HDR_AUTO", "0".into(), "setting");
         }
-        cmd.env("LARP_HDR_PAPER_WHITE", s.hdr_paper_white.to_string());
+        set_env("LARP_HDR_PAPER_WHITE", s.hdr_paper_white.to_string(), "setting");
         if s.hdr_max_nits != "display" && !s.hdr_max_nits.trim().is_empty() {
-            cmd.env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim());
+            set_env("LARP_HDR_MAX_NITS", s.hdr_max_nits.trim().to_owned(), "setting");
         }
         if (s.hdr_brightness - 1.0).abs() > 0.005 {
-            cmd.env("LARP_HDR_BRIGHTNESS", format!("{:.2}", s.hdr_brightness.clamp(0.5, 2.0)));
+            set_env("LARP_HDR_BRIGHTNESS", format!("{:.2}", s.hdr_brightness.clamp(0.5, 2.0)), "setting");
         }
     }
     if s.no_letterbox {
-        cmd.env("LARP_NO_LETTERBOX", "1");
+        set_env("LARP_NO_LETTERBOX", "1".into(), "setting");
     }
 
     // RT & Visuals
-    cmd.env("LARP_RT_ULTRA", &s.rt_ultra);
-    cmd.env("LARP_RT_EXPERIMENTAL", &s.rt_experimental);
+    set_env("LARP_RT_ULTRA", s.rt_ultra.clone(), "setting");
+    set_env("LARP_RT_EXPERIMENTAL", s.rt_experimental.clone(), "setting");
     if s.rt_gi_ultra {
-        cmd.env("LARP_RT_GI_ULTRA", "1");
+        set_env("LARP_RT_GI_ULTRA", "1".into(), "setting");
     }
     if s.sun_shadows_above_medium {
-        cmd.env("LARP_SUN_SHADOWS_ABOVE_MEDIUM", "1");
+        set_env("LARP_SUN_SHADOWS_ABOVE_MEDIUM", "1".into(), "setting");
     }
-    cmd.env("LARP_RT_Q3_PROBES", s.rt_probes.to_string());
-    cmd.env("LARP_LOD_SCALE_DEFAULT", format!("{:.2}", s.view_distance));
-    cmd.env("LARP_ANISO_16", if s.aniso_16 { "1" } else { "0" });
-    cmd.env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1" } else { "0" });
-    if !s.water_disturber_order {
-        cmd.env("LARP_WATER_DISTURBER_ORDER", "0");
-    }
-    match s.ui_half.trim().to_ascii_lowercase().as_str() {
-        "on" | "1" => {
-            cmd.env("LARP_UI_HALF", "1");
+    set_env("LARP_RT_Q3_PROBES", s.rt_probes.to_string(), "setting");
+    set_env("LARP_LOD_SCALE_DEFAULT", format!("{:.2}", s.view_distance), "setting");
+    match s.aniso_level.trim().to_ascii_lowercase().as_str() {
+        "2" | "4" | "8" | "16" => {
+            let lvl = s.aniso_level.trim();
+            set_env("LARP_ANISO", lvl.to_owned(), "setting");
+            if lvl == "16" {
+                set_env("LARP_ANISO_16", "1".into(), "setting");
+            }
         }
         "off" | "0" => {
-            cmd.env("LARP_UI_HALF", "0");
+            set_env("LARP_ANISO", "0".into(), "setting");
+            set_env("LARP_ANISO_16", "0".into(), "setting");
         }
+        _ => {
+            set_env("LARP_ANISO_16", if s.aniso_16 { "1".into() } else { "0".into() }, "setting");
+        }
+    }
+    set_env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1".into() } else { "0".into() }, "setting");
+    if !s.water_disturber_order {
+        set_env("LARP_WATER_DISTURBER_ORDER", "0".into(), "setting");
+    }
+    match s.ui_half.trim().to_ascii_lowercase().as_str() {
+        "on" | "1" => set_env("LARP_UI_HALF", "1".into(), "setting"),
+        "off" | "0" => set_env("LARP_UI_HALF", "0".into(), "setting"),
         _ => {}
     }
     match s.weather_mode.trim().to_ascii_lowercase().as_str() {
         "varied" => {
-            cmd.env("LARP_WEATHER", "varied");
+            set_env("LARP_WEATHER", "varied".into(), "setting");
             if !s.weather_variance.trim().is_empty() && s.weather_variance != "high" {
-                cmd.env("LARP_WEATHER_VARIANCE", s.weather_variance.trim());
+                set_env("LARP_WEATHER_VARIANCE", s.weather_variance.trim().to_owned(), "setting");
             }
         }
         "off" => {
-            cmd.env("LARP_WEATHER", "off");
-            cmd.env("LARP_WEATHER_FIX", "0");
+            set_env("LARP_WEATHER", "off".into(), "setting");
+            set_env("LARP_WEATHER_FIX", "0".into(), "setting");
         }
         _ => {
             let on = s.weather_fix;
-            cmd.env("LARP_WEATHER", if on { "fix" } else { "off" });
-            cmd.env("LARP_WEATHER_FIX", if on { "1" } else { "0" });
+            set_env("LARP_WEATHER", if on { "fix".into() } else { "off".into() }, "setting");
+            set_env("LARP_WEATHER_FIX", if on { "1".into() } else { "0".into() }, "setting");
         }
     }
     if !s.depth_of_field {
-        cmd.env("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449");
+        set_env("LARP_SKIP_PIPELINES", "456f02b52910aabc,03c01507703d7449".into(), "setting");
     }
     if !s.dark_edges {
-        cmd.env("LARP_VIGNETTE", "0");
-        cmd.env("LARP_HDR_VIGNETTE", "0");
+        set_env("LARP_VIGNETTE", "0".into(), "setting");
+        set_env("LARP_HDR_VIGNETTE", "0".into(), "setting");
     }
     if !s.aim_vignette {
-        cmd.env("LARP_AIM_VIGNETTE", "0");
+        set_env("LARP_AIM_VIGNETTE", "0".into(), "setting");
     }
     if !s.rain_fix {
-        cmd.env("LARP_RAIN_FIX", "0");
+        set_env("LARP_RAIN_FIX", "0".into(), "setting");
     }
     if s.first_person_fov != "default" && !s.first_person_fov.trim().is_empty() {
-        cmd.env("LARP_FP_FOV", s.first_person_fov.trim());
+        set_env("LARP_FP_FOV", s.first_person_fov.trim().to_owned(), "setting");
     }
 
     // Input, DualSense & Audio
     if s.prompts != "auto" {
         let p = if s.prompts == "kbm" { "keys" } else { s.prompts.as_str() };
-        cmd.env("LARP_PROMPTS", p);
+        set_env("LARP_PROMPTS", p.to_owned(), "setting");
     }
     if s.darner_mouse {
-        cmd.env("LARP_CONTROLS", "mnk");
+        set_env("LARP_CONTROLS", "mnk".into(), "setting");
     }
     if !s.mouse_confine {
-        cmd.env("LARP_MOUSE_CONFINE", "0");
+        set_env("LARP_MOUSE_CONFINE", "0".into(), "setting");
     }
     if !s.ds_triggers {
-        cmd.env("LARP_DS_TRIGGERS", "0");
+        set_env("LARP_DS_TRIGGERS", "0".into(), "setting");
     }
     if !s.ds_haptics {
-        cmd.env("LARP_DS_HAPTICS", "0");
+        set_env("LARP_DS_HAPTICS", "0".into(), "setting");
     }
-    cmd.env("LARP_HAPTICS_GAIN_DB", s.ds_haptics_gain.to_string());
-    cmd.env("LARP_DS_TRIGGER_STRENGTH", &s.ds_trigger_strength);
+    set_env("LARP_HAPTICS_GAIN_DB", s.ds_haptics_gain.to_string(), "setting");
+    set_env("LARP_DS_TRIGGER_STRENGTH", s.ds_trigger_strength.clone(), "setting");
     if s.ds_trigger_rumble == "wall" {
-        cmd.env("LARP_DS_TRIGGER_RUMBLE", "wall");
+        set_env("LARP_DS_TRIGGER_RUMBLE", "wall".into(), "setting");
     }
     if s.ds_lightbar != "game" {
-        cmd.env("LARP_DS_LIGHTBAR", &s.ds_lightbar);
+        set_env("LARP_DS_LIGHTBAR", s.ds_lightbar.clone(), "setting");
     }
     if !s.mixed_input {
-        cmd.env("LARP_MIXED_INPUT", "0");
+        set_env("LARP_MIXED_INPUT", "0".into(), "setting");
     }
     if !s.ds_touchpad_map {
-        cmd.env("LARP_DS_TOUCHPAD_MAP", "0");
+        set_env("LARP_DS_TOUCHPAD_MAP", "0".into(), "setting");
     }
     if !s.ds_ps5_feel.is_empty() && s.ds_ps5_feel != "auto" {
-        cmd.env("LARP_DS_PS5_FEEL", &s.ds_ps5_feel);
+        set_env("LARP_DS_PS5_FEEL", s.ds_ps5_feel.clone(), "setting");
     }
     match s.audio_buffer.as_str() {
-        "low" => {
-            cmd.env("LARP_AUDIO_DEVICE_MS", "40");
-        }
-        "medium" => {
-            cmd.env("LARP_AUDIO_DEVICE_MS", "80");
-        }
-        "high" => {
-            cmd.env("LARP_AUDIO_DEVICE_MS", "120");
-        }
-        "40" | "80" | "120" => {
-            cmd.env("LARP_AUDIO_DEVICE_MS", &s.audio_buffer);
-        }
+        "low" => set_env("LARP_AUDIO_DEVICE_MS", "40".into(), "setting"),
+        "medium" => set_env("LARP_AUDIO_DEVICE_MS", "80".into(), "setting"),
+        "high" => set_env("LARP_AUDIO_DEVICE_MS", "120".into(), "setting"),
+        "40" | "80" | "120" => set_env("LARP_AUDIO_DEVICE_MS", s.audio_buffer.clone(), "setting"),
         _ => {}
     }
     if !s.audio_priority {
-        cmd.env("LARP_AUDIO_PRIORITY", "0");
+        set_env("LARP_AUDIO_PRIORITY", "0".into(), "setting");
     }
     if !s.audio_reverb {
-        cmd.env("LARP_AUDIO_REVERB", "0");
+        set_env("LARP_AUDIO_REVERB", "0".into(), "setting");
+    }
+    if s.stereo_audio {
+        set_env("LARP_STEREO_AUDIO", "1".into(), "setting");
     }
 
-    // Shader compilation, CPU & Memory tuning
+    // Shader compilation, CPU, Storage & Memory tuning
     if s.compile_threads != "default" {
-        cmd.env("LARP_PRELOAD_THREADS", &s.compile_threads);
+        set_env("LARP_PRELOAD_THREADS", s.compile_threads.clone(), "setting");
     }
     if s.cpu_cores != "fast" {
-        cmd.env("LARP_CORES", &s.cpu_cores);
+        set_env("LARP_CORES", s.cpu_cores.clone(), "setting");
     }
     if s.pipeline_wait != "full" {
-        cmd.env("LARP_PIPELINE_WAIT_MS", &s.pipeline_wait);
+        set_env("LARP_PIPELINE_WAIT_MS", s.pipeline_wait.clone(), "setting");
+    }
+    match s.card_awake.trim().to_ascii_lowercase().as_str() {
+        "boost" => set_env("LARP_CARD_AWAKE", "boost".into(), "setting"),
+        "load" => set_env("LARP_CARD_AWAKE", "load".into(), "setting"),
+        "off" | "0" => set_env("LARP_CARD_AWAKE", "0".into(), "setting"),
+        _ => {}
+    }
+    if s.dstorage_low_io_prio {
+        set_env("LARP_DSTORAGE_LOW_IO_PRIO", "1".into(), "setting");
+    }
+    if s.tight_copies {
+        set_env("LARP_TIGHT_COPIES", "1".into(), "setting");
     }
     if s.gpu_debug {
-        cmd.env("LARP_D3D12_DRED", "1");
+        set_env("LARP_D3D12_DRED", "1".into(), "setting");
     }
-
-    // Write F10-live settings into data\*\settings.ini before launch so they apply
-    // immediately while staying editable live via the in-game F10 menu.
-    features::sync_launch_settings_to_ini(&cfg.runtime_dir, &f10_ini);
-    live::sync_user_presets_to_data(&cfg);
 
     // Custom LARP_* overrides always win last
     for (k, v) in &s.extra_env {
         if !k.trim().is_empty() {
-            cmd.env(k.trim(), v.trim());
+            set_env(k.trim(), v.trim().to_owned(), "custom");
         }
     }
+
+    let ini_updates: Vec<LaunchIniEntry> = collect_f10_ini_updates(cfg)
+        .into_iter()
+        .map(|(sec, key, value)| LaunchIniEntry {
+            section: sec.to_owned(),
+            key: key.to_owned(),
+            value,
+        })
+        .collect();
+
+    let runtime_exe_str = runtime_exe.to_string_lossy().into_owned();
+    let mut ps_lines: Vec<String> = Vec::with_capacity(env_map.len() + 2);
+    if !working_dir.is_empty() {
+        ps_lines.push(format!("Set-Location -LiteralPath {}", ps_quote(&working_dir)));
+    }
+    for e in &env_map {
+        ps_lines.push(format!("$env:{} = {}", e.key, ps_quote(&e.value)));
+    }
+    let arg_str = args
+        .iter()
+        .map(|a| if a.contains(' ') || a.contains('\\') { ps_quote(a) } else { a.clone() })
+        .collect::<Vec<_>>()
+        .join(" ");
+    ps_lines.push(format!("& {} {}", ps_quote(&runtime_exe_str), arg_str));
+
+    Ok(LaunchPlan {
+        runtime_exe: runtime_exe_str,
+        working_dir,
+        args,
+        env: env_map,
+        ini_updates,
+        powershell_snippet: ps_lines.join("\n"),
+        safe_mode,
+    })
+}
+
+#[tauri::command]
+fn preview_launch_plan(mut cfg: JinxConfig, safe_mode: Option<bool>) -> Result<LaunchPlan, String> {
+    let safe = safe_mode.unwrap_or(false);
+    if safe {
+        apply_safe_mode_overrides(&mut cfg);
+    }
+    build_launch_plan(&cfg, safe, false)
+}
+
+#[tauri::command]
+fn launch_game(app: tauri::AppHandle, cfg: JinxConfig) -> Result<String, String> {
+    launch_game_inner(app, cfg, false)
+}
+
+#[tauri::command]
+fn launch_game_safe_mode(app: tauri::AppHandle, mut cfg: JinxConfig) -> Result<String, String> {
+    apply_safe_mode_overrides(&mut cfg);
+    launch_game_inner(app, cfg, true)
+}
+
+fn launch_game_inner(app: tauri::AppHandle, cfg: JinxConfig, safe_mode: bool) -> Result<String, String> {
+    if features::is_game_running() {
+        return Err("Jinx / Larp is already running. Close the existing game window first.".into());
+    }
+    let plan = build_launch_plan(&cfg, safe_mode, true)?;
+
+    if !plan.working_dir.is_empty() {
+        features::rotate_play_logs(Path::new(&plan.working_dir));
+    }
+
+    let mut cmd = Command::new(&plan.runtime_exe);
+    cmd.args(&plan.args);
+    if !plan.working_dir.is_empty() {
+        cmd.current_dir(&plan.working_dir);
+    }
+    for entry in &plan.env {
+        cmd.env(&entry.key, &entry.value);
+    }
+
+    // Write F10-live settings into data\*\settings.ini before launch so they apply
+    // immediately while staying editable live via the in-game F10 menu.
+    let f10_ini = collect_f10_ini_updates(&cfg);
+    features::sync_launch_settings_to_ini(&cfg.runtime_dir, &f10_ini);
+    live::sync_user_presets_to_data(&cfg);
 
     // Redirect runtime stdout/stderr to <runtimeDir>\logs\play.log so the Telemetry
     // tab and VRAM diagnostics always capture every session.
@@ -1687,16 +1856,49 @@ async fn clear_shader_cache(cfg: JinxConfig) -> Result<String, String> {
         if !cache_dir.is_dir() {
             return Ok("Cache folder is already empty.".into());
         }
-        let before = dir_size_bytes(&cache_dir) as f64 / (1024.0 * 1024.0);
-        for entry in fs::read_dir(&cache_dir).map_err(|e| e.to_string())?.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
-            } else {
-                fs::remove_file(&p).map_err(|e| e.to_string())?;
+        let mut freed_bytes = 0u64;
+        // Only clear compiled shader blobs & driver PSO blobs; ALWAYS preserve
+        // dstorage/, images/, translations.viccert, created-pipelines.bin, and created-shaders.bin.
+        let shaders_dir = cache_dir.join("shaders");
+        if shaders_dir.is_dir() {
+            for entry in fs::read_dir(&shaders_dir).map_err(|e| e.to_string())?.flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.eq_ignore_ascii_case("translations.viccert") {
+                    continue;
+                }
+                if p.is_dir() {
+                    freed_bytes += dir_size_bytes(&p);
+                    fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+                } else {
+                    freed_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    fs::remove_file(&p).map_err(|e| e.to_string())?;
+                }
             }
         }
-        Ok(format!("Cleared {before:.1} MB from shader/pipeline cache."))
+        let pipelines_dir = cache_dir.join("pipelines");
+        if pipelines_dir.is_dir() {
+            for entry in fs::read_dir(&pipelines_dir).map_err(|e| e.to_string())?.flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.eq_ignore_ascii_case("created-pipelines.bin")
+                    || name.eq_ignore_ascii_case("created-shaders.bin")
+                {
+                    continue;
+                }
+                if p.is_dir() {
+                    freed_bytes += dir_size_bytes(&p);
+                    fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
+                } else {
+                    freed_bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    fs::remove_file(&p).map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        let freed_mb = freed_bytes as f64 / (1024.0 * 1024.0);
+        Ok(format!(
+            "Cleared {freed_mb:.1} MB of compiled shaders/PSOs (preserved created-pipelines.bin, dstorage/, images/)."
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2069,6 +2271,7 @@ fn main() {
             pick_folder,
             pick_hero_image,
             read_hero_data_url,
+            preview_launch_plan,
             launch_game,
             launch_game_safe_mode,
             live::recommend_gpu_settings,
@@ -2096,6 +2299,7 @@ fn main() {
             features::list_screenshots,
             features::open_file,
             features::get_system_health,
+            features::inspect_cache_state,
             features::list_monitors,
             features::load_game_settings,
             features::save_game_settings,
@@ -2146,4 +2350,54 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Jinx Launcher");
+}
+
+#[cfg(test)]
+mod launch_plan_tests {
+    use super::{build_launch_plan, JinxConfig};
+
+    #[test]
+    fn emits_batch1_to_9_env_flags_and_custom_overrides_win() {
+        let mut cfg = JinxConfig {
+            game_dir: "C:\\Games\\Title".into(),
+            runtime_dir: "C:\\Games\\Jinx\\runtime".into(),
+            ..Default::default()
+        };
+        cfg.settings.aniso_level = "8".into();
+        cfg.settings.mip_bias = "auto-soft".into();
+        cfg.settings.movie_gate = true;
+        cfg.settings.pause_idle_secs = "60".into();
+        cfg.settings.pause_idle_fps = "10".into();
+        cfg.settings.stereo_audio = true;
+        cfg.settings.card_awake = "boost".into();
+        cfg.settings.dstorage_low_io_prio = true;
+        cfg.settings.tight_copies = true;
+        cfg.settings.keep_awake = false;
+        cfg.settings.extra_env.insert("LARP_MIP_BIAS".into(), "-1.25".into());
+
+        let plan = build_launch_plan(&cfg, false, false).expect("launch plan");
+        let get = |k: &str| plan.env.iter().find(|e| e.key == k);
+
+        assert_eq!(get("LARP_ANISO").map(|e| e.value.as_str()), Some("8"));
+        assert!(get("LARP_ANISO_16").is_none());
+        assert_eq!(get("LARP_MIP_BIAS").map(|e| (e.value.as_str(), e.layer.as_str())), Some(("-1.25", "custom")));
+        assert_eq!(get("LARP_MOVIE_GATE").map(|e| e.value.as_str()), Some("1"));
+        assert_eq!(get("LARP_PAUSE_IDLE_SECS").map(|e| e.value.as_str()), Some("60"));
+        assert_eq!(get("LARP_PAUSE_IDLE_FPS").map(|e| e.value.as_str()), Some("10"));
+        assert_eq!(get("LARP_STEREO_AUDIO").map(|e| e.value.as_str()), Some("1"));
+        assert_eq!(get("LARP_CARD_AWAKE").map(|e| e.value.as_str()), Some("boost"));
+        assert_eq!(get("LARP_DSTORAGE_LOW_IO_PRIO").map(|e| e.value.as_str()), Some("1"));
+        assert_eq!(get("LARP_TIGHT_COPIES").map(|e| e.value.as_str()), Some("1"));
+        assert_eq!(get("LARP_KEEP_AWAKE").map(|e| e.value.as_str()), Some("0"));
+    }
+
+    #[test]
+    fn preserves_legacy_aniso16_when_aniso_level_is_default() {
+        let mut cfg = JinxConfig::default();
+        cfg.settings.aniso_level = "default".into();
+        cfg.settings.aniso_16 = true;
+        let plan = build_launch_plan(&cfg, false, false).expect("launch plan");
+        assert!(plan.env.iter().any(|e| e.key == "LARP_ANISO_16" && e.value == "1"));
+        assert!(!plan.env.iter().any(|e| e.key == "LARP_ANISO"));
+    }
 }

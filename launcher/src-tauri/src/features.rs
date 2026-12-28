@@ -138,11 +138,14 @@ Write-Output ("{0:F2}|{1}|{2}" -f ($vram / 1GB), $drv, $hags)
 pub struct SystemHealth {
     pub ram_total_gb: f64,
     pub commit_limit_gb: f64,
+    pub pagefile_growth_gb: f64,
+    pub effective_commit_gb: f64,
     pub cache_free_gb: f64,
     pub vram_gb: f64,
     pub vram_dedicated_mb: u64,
     pub vram_budget_mb: Option<u64>,
     pub driver_version: String,
+    pub driver_warning: Option<String>,
     pub gpu_vendor: String,
     pub gpu_arch: String,
     pub hags_enabled: bool,
@@ -161,6 +164,31 @@ pub struct SystemHealth {
     pub large_pages_status: String,
     pub game_running: bool,
     pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheFolderInfo {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub exists: bool,
+    pub size_mb: f64,
+    pub file_count: usize,
+    pub protected: bool,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheInspection {
+    pub cache_root: String,
+    pub total_size_mb: f64,
+    pub folders: Vec<CacheFolderInfo>,
+    pub has_created_pipelines: bool,
+    pub has_created_shaders: bool,
+    pub viccert_path: Option<String>,
+    pub viccert_summary: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -633,10 +661,56 @@ fn classify_wddm_vram_state(
     }
 }
 
+/// Computes additional Windows pagefile growth headroom (GB) matching crates/larp-gpu/src/commit_growth.rs.
+pub(crate) fn compute_pagefile_growth_gb(
+    ram_total_gb: f64,
+    commit_limit_gb: f64,
+    paging_files_raw: &str,
+    sys_vol_total_gb: f64,
+    sys_vol_free_gb: f64,
+) -> f64 {
+    if ram_total_gb <= 0.0 || sys_vol_total_gb <= 0.0 {
+        return 0.0;
+    }
+    let current_pf_gb = (commit_limit_gb - ram_total_gb).max(0.0);
+    let mut max_pf_gb = 0.0_f64;
+    let mut saw_any = false;
+
+    for entry in paging_files_raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        saw_any = true;
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let max_mb = parts.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if max_mb > 0 {
+            max_pf_gb += max_mb as f64 / 1024.0;
+        } else {
+            let cap = (ram_total_gb * 3.0).max(4.0).min(sys_vol_total_gb / 8.0);
+            max_pf_gb += cap;
+        }
+    }
+    if !saw_any {
+        return 0.0;
+    }
+    let disk_room_gb = (sys_vol_free_gb - 8.0).max(0.0);
+    (max_pf_gb - current_pf_gb).max(0.0).min(disk_room_gb)
+}
+
+pub(crate) fn evaluate_driver_warning(vendor: &str, driver_version: &str) -> Option<String> {
+    if vendor.eq_ignore_ascii_case("nvidia") && driver_version.trim().starts_with("621.") {
+        Some(format!(
+            "NVIDIA {driver_version} detected — community telemetry shows elevated DLSS Frame Generation driver crashes on 621.xx compared to 617.42. Consider 617.42 if using DLSS FG."
+        ))
+    } else {
+        None
+    }
+}
+
 pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     let mut ram_total_gb = 0.0_f64;
     let mut commit_limit_gb = 0.0_f64;
     let mut cache_free_gb = 0.0_f64;
+    let mut sys_vol_total_gb = 0.0_f64;
+    let mut sys_vol_free_gb = 0.0_f64;
+    let mut paging_files_raw = String::new();
 
     let drive_root = Path::new(&cfg.runtime_dir)
         .ancestors()
@@ -658,6 +732,10 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     let ps_mem = format!(
         "$os = Get-CimInstance Win32_OperatingSystem; \
          $di = [IO.DriveInfo]::new('{drive_root}'); \
+         $sysDrv = ($env:SystemDrive.TrimEnd('\\') + '\\'); \
+         $sysDi = [IO.DriveInfo]::new($sysDrv); \
+         $pfRaw = ''; \
+         try {{ $pf = (Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -ErrorAction Stop).PagingFiles; $pfRaw = (@($pf) -join ';') -replace '\\|','/' }} catch {{}}; \
          $vbs = 0; $hvci = 0; \
          try {{ $dg = Get-CimInstance -Namespace root\\Microsoft\\Windows\\DeviceGuard -ClassName Win32_DeviceGuard -ErrorAction Stop; if ($dg.VirtualizationBasedSecurityStatus -eq 2) {{ $vbs = 1 }}; if ($dg.SecurityServicesRunning -contains 2) {{ $hvci = 1 }} }} catch {{}}; \
          if ($hvci -eq 0) {{ try {{ $hKey = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\DeviceGuard\\Scenarios\\HypervisorEnforcedCodeIntegrity' -ErrorAction Stop; if ($hKey.Enabled -eq 1) {{ $hvci = 1 }} }} catch {{}} }}; \
@@ -675,7 +753,7 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
          $mmMF = if ($mm -and $null -ne $mm.PSObject.Properties['MaxVideoMemoryFragmentationBuffer']) {{ $mm.MaxVideoMemoryFragmentationBuffer }} else {{ '' }}; \
          $mmMC = if ($mm -and $null -ne $mm.PSObject.Properties['MaxProcessBudgetCapBuffer']) {{ $mm.MaxProcessBudgetCapBuffer }} else {{ '' }}; \
          $pNameClean = $pName -replace '\\|','/'; \
-         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}|{{9}}|{{10}}|{{11}}|{{12}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB), $vbs, $hvci, $pNameClean, $pSaver, $lp, $lpStat, $mmF, $mmC, $mmMF, $mmMC)"
+         Write-Output ('{{0:F1}}|{{1:F1}}|{{2:F1}}|{{3}}|{{4}}|{{5}}|{{6}}|{{7}}|{{8}}|{{9}}|{{10}}|{{11}}|{{12}}|{{13:F1}}|{{14:F1}}|{{15}}' -f ($os.TotalVisibleMemorySize/1MB), ($os.TotalVirtualMemorySize/1MB), ($di.AvailableFreeSpace/1GB), $vbs, $hvci, $pNameClean, $pSaver, $lp, $lpStat, $mmF, $mmC, $mmMF, $mmMC, ($sysDi.TotalSize/1GB), ($sysDi.AvailableFreeSpace/1GB), $pfRaw)"
     );
     if let Ok(out) = hidden_cmd("powershell")
         .args(["-NoProfile", "-Command", &ps_mem])
@@ -699,8 +777,22 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
                 wddm_max_frag_mb = parts[11].trim().parse().ok();
                 wddm_max_cap_mb = parts[12].trim().parse().ok();
             }
+            if parts.len() >= 16 {
+                sys_vol_total_gb = parts[13].trim().parse().unwrap_or(0.0);
+                sys_vol_free_gb = parts[14].trim().parse().unwrap_or(0.0);
+                paging_files_raw = parts[15].trim().to_owned();
+            }
         }
     }
+
+    let pagefile_growth_gb = compute_pagefile_growth_gb(
+        ram_total_gb,
+        commit_limit_gb,
+        &paging_files_raw,
+        sys_vol_total_gb,
+        sys_vol_free_gb,
+    );
+    let effective_commit_gb = (commit_limit_gb + pagefile_growth_gb).max(commit_limit_gb);
 
     let gpu = cached_gpu_details();
     let nv_shader_heap_target_mb: u32 = if gpu.vram_gb > 0.0 && gpu.vram_gb < 9.5 { 1024 } else { 2048 };
@@ -744,12 +836,19 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     }
 
     let game_running = is_game_running();
+    let driver_warning = evaluate_driver_warning(&gpu.vendor, &gpu.driver_version);
     let mut warnings = Vec::new();
-    if commit_limit_gb > 0.0 && commit_limit_gb < 24.0 {
+    if effective_commit_gb > 0.0 && effective_commit_gb < 24.0 {
         warnings.push(format!(
-            "Windows commit limit (RAM + pagefile) is {:.1} GB — recommend >= 24 GB to avoid out-of-memory during shader builds.",
-            commit_limit_gb
+            "Windows effective commit headroom (RAM + growable pagefile) is {:.1} GB — recommend >= 24 GB to avoid out-of-memory during shader builds.",
+            effective_commit_gb
         ));
+    }
+    if let Some(ref dw) = driver_warning {
+        let fg_lc = cfg.settings.frame_gen.trim().to_ascii_lowercase();
+        if !fg_lc.is_empty() && fg_lc != "off" && fg_lc != "default" {
+            warnings.push(dw.clone());
+        }
     }
     if cache_free_gb > 0.0 && cache_free_gb < 10.0 {
         warnings.push(format!(
@@ -803,11 +902,14 @@ pub fn get_system_health_sync(cfg: &JinxConfig) -> SystemHealth {
     SystemHealth {
         ram_total_gb,
         commit_limit_gb,
+        pagefile_growth_gb,
+        effective_commit_gb,
         cache_free_gb,
         vram_gb: gpu.vram_gb,
         vram_dedicated_mb,
         vram_budget_mb,
         driver_version: gpu.driver_version.clone(),
+        driver_warning,
         gpu_vendor: gpu.vendor.clone(),
         gpu_arch: gpu.arch.clone(),
         hags_enabled: gpu.hags_enabled,
@@ -836,11 +938,14 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
         .unwrap_or(SystemHealth {
             ram_total_gb: 0.0,
             commit_limit_gb: 0.0,
+            pagefile_growth_gb: 0.0,
+            effective_commit_gb: 0.0,
             cache_free_gb: 0.0,
             vram_gb: 0.0,
             vram_dedicated_mb: 0,
             vram_budget_mb: None,
             driver_version: "Unknown".into(),
+            driver_warning: None,
             gpu_vendor: "unknown".into(),
             gpu_arch: "unknown".into(),
             hags_enabled: false,
@@ -860,6 +965,108 @@ pub async fn get_system_health(cfg: JinxConfig) -> SystemHealth {
             game_running: false,
             warnings: vec![],
         })
+}
+
+fn dir_stats(path: &Path) -> (u64, usize) {
+    let Ok(entries) = fs::read_dir(path) else {
+        return (0, 0);
+    };
+    let mut bytes = 0u64;
+    let mut files = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            files += 1;
+        } else if p.is_dir() {
+            let (b, f) = dir_stats(&p);
+            bytes += b;
+            files += f;
+        }
+    }
+    (bytes, files)
+}
+
+/// Strictly read-only inspection of cache/ subdirectories and optional translations.viccert.
+#[tauri::command]
+pub async fn inspect_cache_state(cfg: JinxConfig) -> CacheInspection {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = Path::new(&cfg.runtime_dir);
+        let cache_root = root.join("cache");
+        let pipelines_dir = cache_root.join("pipelines");
+        let has_created_pipelines = pipelines_dir.join("created-pipelines.bin").is_file();
+        let has_created_shaders = pipelines_dir.join("created-shaders.bin").is_file();
+
+        let specs = [
+            ("shaders", "Shader Translation Cache (VSH4)", false, "Translated DXIL shaders — rebuilds automatically when cleared"),
+            ("pipelines", "Compiled D3D12 Pipeline Blobs", has_created_pipelines, "Per-driver PSO blobs (created-pipelines.bin is always preserved)"),
+            ("dstorage", "DirectStorage Cache", true, "Protected streaming staging cache ��� never auto-deleted"),
+            ("images", "Converted Title Images", true, "Protected converted texture/image cache — never auto-deleted"),
+        ];
+
+        let mut folders = Vec::with_capacity(specs.len());
+        let mut total_bytes = 0u64;
+        for (id, label, protected, note) in specs {
+            let dir = cache_root.join(id);
+            let exists = dir.is_dir();
+            let (bytes, file_count) = if exists { dir_stats(&dir) } else { (0, 0) };
+            total_bytes += bytes;
+            folders.push(CacheFolderInfo {
+                id: id.to_owned(),
+                label: label.to_owned(),
+                path: dir.to_string_lossy().into_owned(),
+                exists,
+                size_mb: (bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+                file_count,
+                protected,
+                note: note.to_owned(),
+            });
+        }
+
+        let viccert_candidates = [
+            root.join("bin").join("translations.viccert"),
+            cache_root.join("translations.viccert"),
+            cache_root.join("shaders").join("translations.viccert"),
+        ];
+        let viccert_path = viccert_candidates.into_iter().find(|p| p.is_file());
+        let viccert_summary = match (&viccert_path, resolve_runtime_exe(&cfg)) {
+            (Some(cert), Some(exe)) => hidden_cmd(&exe)
+                .args(["shader-cert", "inspect"])
+                .arg(cert)
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let stdout = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+                    let stderr = String::from_utf8_lossy(&o.stderr).trim().to_owned();
+                    let combined = if !stdout.is_empty() { stdout } else { stderr };
+                    combined
+                        .lines()
+                        .find(|l| l.contains("shader-cert inspect:") || !l.trim().is_empty())
+                        .map(|l| l.trim().to_owned())
+                }),
+            _ => None,
+        };
+
+        CacheInspection {
+            cache_root: cache_root.to_string_lossy().into_owned(),
+            total_size_mb: (total_bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0,
+            folders,
+            has_created_pipelines,
+            has_created_shaders,
+            viccert_path: viccert_path.map(|p| p.to_string_lossy().into_owned()),
+            viccert_summary,
+        }
+    })
+    .await
+    .unwrap_or(CacheInspection {
+        cache_root: String::new(),
+        total_size_mb: 0.0,
+        folders: vec![],
+        has_created_pipelines: false,
+        has_created_shaders: false,
+        viccert_path: None,
+        viccert_summary: None,
+    })
 }
 
 #[tauri::command]
@@ -1806,5 +2013,20 @@ mod wddm_vram_tests {
         let igpu = classify_wddm_vram_state(128, Some(7350), None, None, None, None);
         assert!(!igpu.eligible);
         assert!(!igpu.reboot_pending);
+    }
+
+    #[test]
+    fn computes_pagefile_growth_and_driver_warnings() {
+        use super::{compute_pagefile_growth_gb, evaluate_driver_warning};
+
+        let g = compute_pagefile_growth_gb(16.0, 20.0, r"?:\pagefile.sys", 512.0, 80.0);
+        assert!((g - 44.0).abs() < 0.01);
+
+        let g2 = compute_pagefile_growth_gb(16.0, 32.0, r"C:\pagefile.sys 16384 32768", 512.0, 60.0);
+        assert!((g2 - 16.0).abs() < 0.01);
+
+        assert!(evaluate_driver_warning("nvidia", "621.15").is_some());
+        assert!(evaluate_driver_warning("nvidia", "617.42").is_none());
+        assert!(evaluate_driver_warning("amd", "621.00").is_none());
     }
 }

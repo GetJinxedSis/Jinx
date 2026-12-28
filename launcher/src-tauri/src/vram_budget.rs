@@ -105,15 +105,20 @@ pub fn compute_vram_estimate(
     let is_x = s.console_target != "series-s";
     let low_vram_card = total_mb <= 7168.0;
 
-    // Calibrated to Jinx's verified 6 GB optimizations (Series X 1080p Balanced FG off = ~4,828 MB;
-    // Series S 1080p = ~4,350 MB; larger cards allow larger auto stream pool + kept mips).
+    // Calibrated to Jinx's verified 6 GB optimizations (including LARP_OWNED_SLAB -230 MB
+    // unnamed_card savings: Series X 1080p Balanced FG off <= 4,700 MB; Series S 1080p ~4,150 MB).
     let mut base_mb: f64 = if is_x {
-        if low_vram_card { 4560.0 } else { 5400.0 }
+        if low_vram_card { 4430.0 } else { 5400.0 }
     } else if low_vram_card {
-        4080.0
+        3960.0
     } else {
         4650.0
     };
+
+    // Half-size 4K UI target & DSV savings (LARP_UI_HALF=1: -46 MB gameplay / -93 MB boot)
+    if matches!(s.ui_half.trim().to_ascii_lowercase().as_str(), "on" | "1") {
+        base_mb -= 48.0;
+    }
 
     // Texture detail reduction
     let tex_lc = gs.texture_detail.trim().to_ascii_lowercase();
@@ -334,5 +339,17 @@ mod tests {
         cfg.settings.card_budget_mb = None;
         let fallback = compute_vram_estimate(&cfg, &gs, 6.0, None, "nvidia", "ada");
         assert_eq!(fallback.budget_gb, 5.03);
+    }
+
+    #[test]
+    fn ui_half_reduces_estimated_vram() {
+        let mut cfg = JinxConfig::default();
+        let gs = GameSettingsIni::default();
+        cfg.settings.resolution = "1920x1080".into();
+        cfg.settings.ui_half = "off".into();
+        let full_ui = compute_vram_estimate(&cfg, &gs, 6.0, Some(5152), "nvidia", "ada");
+        cfg.settings.ui_half = "on".into();
+        let half_ui = compute_vram_estimate(&cfg, &gs, 6.0, Some(5152), "nvidia", "ada");
+        assert!(half_ui.estimated_gb < full_ui.estimated_gb);
     }
 }

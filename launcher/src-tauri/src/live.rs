@@ -344,13 +344,15 @@ pub fn recommend_gpu_settings() -> GpuRecommendation {
         patch.insert("consoleTarget".into(), serde_json::json!("series-x"));
         patch.insert("resolution".into(), serde_json::json!("1920x1080"));
         patch.insert("upscalerMode".into(), serde_json::json!("balanced"));
+        patch.insert("mipBias".into(), serde_json::json!("auto-soft"));
+        patch.insert("uiHalf".into(), serde_json::json!("on"));
         patch.insert("frameGen".into(), serde_json::json!("off"));
         patch.insert("frameGenerator".into(), serde_json::json!(if is_rtx40_50 { "dlss" } else { "fsr" }));
         patch.insert("rtUltra".into(), serde_json::json!("off"));
         patch.insert("rtExperimental".into(), serde_json::json!("off"));
         patch.insert("rtProbes".into(), serde_json::json!(32));
         reasons.push(format!(
-            "{vram_mb} MB VRAM detected — calibrated to Jinx's 6 GB Series X profile (1080p Balanced, steady-state <= 4.8 GB)."
+            "{vram_mb} MB VRAM detected — calibrated to Jinx's 6 GB Series X profile (1080p Balanced, UI Half ON, Auto-Soft Mip Bias; steady-state <= 4.7–4.85 GB)."
         ));
         ("6 GB Calibrated Tier", "series-x")
     } else if vram_mb > 0 && vram_mb <= 10240 {
@@ -412,6 +414,12 @@ pub struct LiveTelemetryDelta {
     pub submit_span_ms: Option<f64>,
     pub max_submit_ms: Option<f64>,
     pub vram_text: Option<String>,
+    pub gpu_busy_pct: Option<f64>,
+    pub prep_ms: Option<f64>,
+    pub draws_per_frame: Option<u64>,
+    pub present_p95_ms: Option<f64>,
+    pub vram_used_mb: Option<u64>,
+    pub vram_budget_mb: Option<u64>,
     pub new_samples: Vec<TelemetrySample>,
     pub new_lines: Vec<String>,
 }
@@ -627,16 +635,26 @@ pub fn spawn_session_monitors(app: tauri::AppHandle, runtime_dir: String, pid: u
 
                             let mut new_samples = Vec::new();
                             let mut vram_text = None;
-                            for line in &lines {
-                                if let Some(g) = extract_metric(line, "gap=")
-                                    .or_else(|| extract_metric(line, "gap ="))
+                            let mut gpu_busy_pct = None;
+                            let mut prep_ms = None;
+                            let mut draws_per_frame = None;
+                            let mut present_p95_ms = None;
+                            let mut vram_used_mb = None;
+                            let mut vram_budget_mb = None;
+                            let mut frame_fps = None;
+                            let mut frame_ms = None;
+
+                            for raw_line in &lines {
+                                let line = crate::telemetry::strip_ansi(raw_line);
+                                if let Some(g) = extract_metric(&line, "gap=")
+                                    .or_else(|| extract_metric(&line, "gap ="))
                                 {
                                     if g > 1.0 && g < 500.0 {
                                         sample_idx += 1;
-                                        let sub = extract_metric(line, "submit_span=")
-                                            .or_else(|| extract_metric(line, "submit_span ="));
-                                        let max_s = extract_metric(line, "max_submit=")
-                                            .or_else(|| extract_metric(line, "max_submit ="));
+                                        let sub = extract_metric(&line, "submit_span=")
+                                            .or_else(|| extract_metric(&line, "submit_span ="));
+                                        let max_s = extract_metric(&line, "max_submit=")
+                                            .or_else(|| extract_metric(&line, "max_submit ="));
                                         new_samples.push(TelemetrySample {
                                             index: sample_idx,
                                             fps: 1000.0 / g,
@@ -646,16 +664,37 @@ pub fn spawn_session_monitors(app: tauri::AppHandle, runtime_dir: String, pid: u
                                         });
                                     }
                                 }
-                                if line.contains("VRAM") || line.contains("vram") {
-                                    if let Some(mb) = extract_metric(line, "VRAM=")
-                                        .or_else(|| extract_metric(line, "vram="))
+                                if let Some(fm) = crate::telemetry::parse_frame_summary_line(&line) {
+                                    frame_fps = Some(fm.fps);
+                                    frame_ms = Some(fm.ms);
+                                    prep_ms = fm.prep_ms;
+                                    draws_per_frame = Some(fm.draws);
+                                    if fm.gpu_busy_pct.is_some() {
+                                        gpu_busy_pct = fm.gpu_busy_pct;
+                                    }
+                                }
+                                if let Some(pr) = crate::telemetry::parse_present_intervals_line(&line) {
+                                    present_p95_ms = Some(pr.p95_ms);
+                                }
+                                if let Some((used, budget)) = crate::telemetry::parse_live_vram_pair(&line) {
+                                    vram_used_mb = Some(used);
+                                    vram_budget_mb = Some(budget);
+                                    vram_text = Some(format!("{used} / {budget} MB"));
+                                } else if line.contains("VRAM") || line.contains("vram") {
+                                    if let Some(mb) = extract_metric(&line, "VRAM=")
+                                        .or_else(|| extract_metric(&line, "vram="))
                                     {
                                         vram_text = Some(format!("{mb:.0} MB"));
                                     }
                                 }
                             }
 
-                            if !new_samples.is_empty() || vram_text.is_some() || !lines.is_empty() {
+                            if !new_samples.is_empty()
+                                || vram_text.is_some()
+                                || frame_fps.is_some()
+                                || gpu_busy_pct.is_some()
+                                || !lines.is_empty()
+                            {
                                 let last = new_samples.last();
                                 let tail: Vec<String> = if lines.len() > 25 {
                                     lines[lines.len() - 25..].to_vec()
@@ -665,11 +704,17 @@ pub fn spawn_session_monitors(app: tauri::AppHandle, runtime_dir: String, pid: u
                                 let _ = app.emit(
                                     "jinx-live-telemetry",
                                     LiveTelemetryDelta {
-                                        fps_estimate: last.map(|s| s.fps),
-                                        gap_ms: last.map(|s| s.gap_ms),
+                                        fps_estimate: last.map(|s| s.fps).or(frame_fps),
+                                        gap_ms: last.map(|s| s.gap_ms).or(frame_ms),
                                         submit_span_ms: last.and_then(|s| s.submit_span_ms),
                                         max_submit_ms: last.and_then(|s| s.max_submit_ms),
                                         vram_text,
+                                        gpu_busy_pct,
+                                        prep_ms,
+                                        draws_per_frame,
+                                        present_p95_ms,
+                                        vram_used_mb,
+                                        vram_budget_mb,
                                         new_samples,
                                         new_lines: tail,
                                     },
@@ -713,8 +758,22 @@ pub fn sync_user_presets_to_data(cfg: &JinxConfig) {
         out.push_str(&format!("rt_ultra = {}\n", p.visuals.rt_ultra));
         out.push_str(&format!("rt_experimental = {}\n", p.visuals.rt_experimental));
         out.push_str(&format!("rt_gi_ultra = {}\n", if p.visuals.rt_gi_ultra { "1" } else { "0" }));
+        out.push_str(&format!(
+            "sun_shadows_above_medium = {}\n",
+            if p.visuals.sun_shadows_above_medium { "1" } else { "0" }
+        ));
+        out.push_str(&format!("rt_probes = {}\n", p.visuals.rt_probes));
+        out.push_str(&format!("lod_scale_default = {:.2}\n", p.visuals.view_distance));
         out.push_str(&format!("aniso_16 = {}\n", if p.visuals.aniso_16 { "1" } else { "0" }));
+        if !p.visuals.aniso_level.is_empty() && p.visuals.aniso_level != "default" {
+            out.push_str(&format!("aniso_level = {}\n", p.visuals.aniso_level));
+        }
         out.push_str(&format!("hair_shadows = {}\n", if p.visuals.hair_shadows { "1" } else { "0" }));
+        out.push_str(&format!(
+            "water_disturber_order = {}\n",
+            if p.visuals.water_disturber_order { "1" } else { "0" }
+        ));
+        out.push_str(&format!("rr_rt_blend = {}\n", p.visuals.rr_rt_blend));
         out.push_str(&format!("vignette = {}\n", if p.visuals.dark_edges { "on" } else { "off" }));
         for (k, v) in &p.visuals.game_settings {
             if !k.trim().is_empty() && !v.trim().is_empty() {

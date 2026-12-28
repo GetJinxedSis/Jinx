@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { AlertTriangle, ClipboardPaste, Copy, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { AlertTriangle, ClipboardPaste, Copy, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
 import { RuntimeSettings } from "../types";
 import { isSettingDifferent } from "../presets";
+import { ADVANCED_FLAG_GROUPS } from "../advancedFlags";
 import {
   ChoiceOption,
   ChoicePills,
@@ -125,14 +126,30 @@ const CPU_CORES_OPTS: ChoiceOption[] = [
   { value: "title", label: "Title" },
 ];
 
+const ANISO_LEVEL_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (16× Legacy)", tooltip: "Uses legacy LARP_ANISO_16 toggle (runtime default)" },
+  { value: "off", label: "Off (Title)" },
+  { value: "2", label: "2×", tooltip: "LARP_ANISO=2 — preserves point, flat-LOD, and reduction samplers" },
+  { value: "4", label: "4×", tooltip: "LARP_ANISO=4 — preserves point, flat-LOD, and reduction samplers" },
+  { value: "8", label: "8×", tooltip: "LARP_ANISO=8 — preserves point, flat-LOD, and reduction samplers" },
+  { value: "16", label: "16×", tooltip: "LARP_ANISO=16 — crispest oblique ground/road textures with safe sampler filtering" },
+];
+
+const CARD_AWAKE_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Default (Boost + Load)", tooltip: "Reflex boost behind menus + dark-screen micro-compute counter (eliminates 40–96 ms unpause hitches)" },
+  { value: "boost", label: "Boost Only", tooltip: "LARP_CARD_AWAKE=boost — Reflex boost lift only, no dark-screen compute counter" },
+  { value: "load", label: "Load Only", tooltip: "LARP_CARD_AWAKE=load — dark-screen compute counter only, no Reflex boost lift" },
+  { value: "off", label: "Off (0)", tooltip: "LARP_CARD_AWAKE=0 — lets GPU clocks drop freely on menus and dark screens" },
+];
+
 const FP_FOV_OPTS: ChoiceOption[] = [
   { value: "default", label: "Default (Game)" },
-  { value: "70", label: "70?" },
-  { value: "80", label: "80?" },
-  { value: "90", label: "90?" },
-  { value: "100", label: "100?" },
-  { value: "110", label: "110?" },
-  { value: "120", label: "120?" },
+  { value: "70", label: "70°" },
+  { value: "80", label: "80°" },
+  { value: "90", label: "90°" },
+  { value: "100", label: "100°" },
+  { value: "110", label: "110°" },
+  { value: "120", label: "120°" },
 ];
 
 const DS_PS5_FEEL_OPTS: ChoiceOption[] = [
@@ -310,14 +327,27 @@ export function ConsoleRtPanel({
           />
         )}
 
-        {show("aniso16", "16x Anisotropic Filtering", "textures road sharp") && (
-          <ToggleSettingRow
-            label="16× Anisotropic Filtering"
-            description="Crisp roads and ground textures at oblique angles."
-            checked={s.aniso16}
-            defaultValue={base.aniso16}
-            onChange={(v) => updateSettings({ aniso16: v })}
-          />
+        {show("anisoLevel", "Anisotropic Filtering", "16x 8x 4x 2x aniso textures road sharp LARP_ANISO") && (
+          <SettingRow
+            label="Anisotropic Filtering (LARP_ANISO)"
+            description="Enforces minimum AF on mip-ranged filtering samplers while preserving point, flat-LOD, and reduction samplers."
+            isModified={diff("anisoLevel") || (s.anisoLevel === "default" && diff("aniso16"))}
+            defaultLabel={base.anisoLevel}
+            onReset={() => updateSettings({ anisoLevel: base.anisoLevel, aniso16: base.aniso16 })}
+          >
+            <ChoicePills
+              value={s.anisoLevel || "default"}
+              defaultValue={base.anisoLevel}
+              options={ANISO_LEVEL_OPTS}
+              forceSelect
+              onChange={(v) =>
+                updateSettings({
+                  anisoLevel: v,
+                  aniso16: v === "off" ? false : v === "16" || v === "default" ? true : s.aniso16,
+                })
+              }
+            />
+          </SettingRow>
         )}
 
         {show("hairShadows", "Hair Tile Shadows", "shader fix") && (
@@ -505,6 +535,16 @@ export function StartupPanel({
             checked={s.vise}
             defaultValue={base.vise}
             onChange={(v) => updateSettings({ vise: v })}
+          />
+        )}
+
+        {show("keepAwake", "Prevent Display & System Sleep", "LARP_KEEP_AWAKE power request modern standby gamepad") && (
+          <ToggleSettingRow
+            label="Prevent Display & System Sleep (LARP_KEEP_AWAKE)"
+            description="Holds a Windows PowerCreateRequest while the game runs so Modern Standby laptops stay awake during gamepad sessions."
+            checked={s.keepAwake}
+            defaultValue={base.keepAwake}
+            onChange={(v) => updateSettings({ keepAwake: v })}
           />
         )}
 
@@ -823,119 +863,21 @@ export function InputAudioPanel({
             onChange={(v) => updateSettings({ audioReverb: v })}
           />
         )}
+
+        {show("stereoAudio", "Stereo Audio Fallback", "LARP_STEREO_AUDIO realtek nahimic apo spatial") && (
+          <ToggleSettingRow
+            label="Stereo Audio Fallback (LARP_STEREO_AUDIO)"
+            description="Declines ISpatialAudioClient so Realtek, Nahimic, and Equalizer APO setups route clean Windows stereo output."
+            checked={s.stereoAudio}
+            defaultValue={base.stereoAudio}
+            onChange={(v) => updateSettings({ stereoAudio: v })}
+          />
+        )}
       </SectionCard>
     </div>
   );
 }
 
-
-interface AdvancedFlagSpec {
-  key: string;
-  desc: string;
-  defaultLabel: string;
-  options: { value: string; label: string }[];
-}
-
-interface AdvancedFlagGroup {
-  title: string;
-  subtitle: string;
-  flags: AdvancedFlagSpec[];
-}
-
-const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
-  {
-    title: "CPU Layer & Title Remake",
-    subtitle: "Default ON — click 0 to disable or check for parity",
-    flags: [
-      { key: "LARP_RECOMP_TUPDATE_OPT", desc: "Recomp tupdate prefetch optimization", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE", desc: "Master switch for native Rust render-layer remake", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_FILL", desc: "Native descriptor table fill replacement", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_BIND", desc: "Native buffer bind & shape cache", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_DIRECT", desc: "Direct GPU command-list state bridge", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_ADDRESS", desc: "Fast address-only buffer recording", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_MATERIAL", desc: "Native material binding path", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_REMAKE_WORDS", desc: "Gather table words directly during fill", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-    ],
-  },
-  {
-    title: "GPU Bind & Descriptor Fast Paths",
-    subtitle: "Default ON — recording & descriptor optimizations",
-    flags: [
-      { key: "LARP_BIND_PLAN", desc: "Precomputed per-PSO stage bind steps", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_HOST_DEDUPE", desc: "OMSetRenderTargets host deduplication", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_PLAIN_VIEWS", desc: "Fast plain-view descriptor classification", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_PLAIN_PLACED", desc: "Plain-view path for placed textures/buffers", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_PLAIN_TARGETS", desc: "Skip redundant target tracking on plain reads/writes", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "reads", label: "reads" }, { value: "writes", label: "writes" }, { value: "0", label: "0" }] },
-      { key: "LARP_PORT_FILL", desc: "Ported fill words without per-list walk", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_ONCE_WIDE", desc: "Wider once-view cache for descriptor slots", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_BUFFER_SEQ_ISOLATE", desc: "Keep buffer find caches valid across texture changes", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_TABLE_NATIVE", desc: "Per-frame native view word buffers (~54 MB VRAM)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-    ],
-  },
-  {
-    title: "v0.8.1 Engine, RT & CPU Hot Paths",
-    subtitle: "Default ON ? NVAPI RT VRAM savings, AVX2 occlusion, Intel SSE4a & descriptor/heap speedups",
-    flags: [
-      { key: "LARP_RT_NVAPI_NATIVE", desc: "Native NVAPI op98 RT triangle-vertex fetch (NVIDIA)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_RT_NVAPI_ELIDE_COPIES", desc: "Elide BLAS positions pool copies under NVAPI op98 (-42% RT VRAM)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_RECOMP_OCCLUSION", desc: "AVX2+FMA / AVX-512 CPreScanGraph software occlusion", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_PATCH_INSERTQ", desc: "Patch faulting console SSE4a insertq with SSE2 thunk on Intel CPUs", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_TEXHEAP_FAST_SEARCH", desc: "Narrow D3D12MA TLSF worst-case free-list search on fragmented pools", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_MIPS_READ_POOL", desc: "Pool mip streaming read buffers outside the handles lock", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_CONST_RAW_SRV_CACHE", desc: "Per-list deduplication cache for constant raw SRV descriptors", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_DESC_BATCH_32", desc: "Batched 32-slot seqlock descriptor record reads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_PLACED_WORDS_FAST", desc: "Single-hash zero-clone placed descriptor word resolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_COMMIT_GIVE_BACK", desc: "Emergency synchronous VRAM reclaim + single retry on E_OUTOFMEMORY", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_D16_BIAS", desc: "Scale 16-bit depth bias (D16_S8 -> D24) to fix headlight shadow ripples", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_WATER_DISTURBER_ORDER", desc: "Per-frame water disturber foam/ripple ordering fix (#217)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_CUBE_ARRAYS", desc: "Cube-array sampling fix for distant lamps past ~80 m (#248)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_RT_DROP_UNBUILT", desc: "Drop RT dispatches naming an unbuilt TLAS (auto ON on AMD/Intel, OFF on NVIDIA)", defaultLabel: "Auto", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_HOST_BOUNDED_REAP", desc: "Bounded background COM completion reaper off submit/present threads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_WAVEC_OPT", desc: "Wave C Bucket D shader IR optimizer passes (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_FAST_FP", desc: "Fast-math float flags in shader codegen (full on NVIDIA, off on AMD)", defaultLabel: "Auto (NV full)", options: [{ value: "full", label: "full" }, { value: "safe", label: "safe" }, { value: "off", label: "off" }] },
-      { key: "LARP_FLM3_FAST", desc: "Depth-3 finite-taint legacy-mul pruning in shaders (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_WAVE_FAST_SKIP", desc: "Dynamic waveAnyTrue fast-skip branches in shaders (ON on NVIDIA, OFF on AMD)", defaultLabel: "Auto (NV ON)", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_F1_FAST_SCAN", desc: "Fast shader constant/resource pre-scan", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_RR_RAW_TITLE", desc: "Beer RR title hook mode when LARP_RR_RAW is armed/on", defaultLabel: "beer", options: [{ value: "beer", label: "beer" }, { value: "hooks", label: "hooks" }, { value: "full", label: "full" }] },
-    ],
-  },
-  {
-    title: "Audio DSP & Subrender Scheduler",
-    subtitle: "Default ON — async SIMD audio & wake optimizations",
-    flags: [
-      { key: "LARP_DSP_AHEAD", desc: "Async convolution reverb helper thread", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_CONV_SIMD", desc: "8-wide SIMD audio convolution", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_AUDIO_HELPER", desc: "Run audio helper threads as Pro Audio MMCSS", defaultLabel: "fast", options: [{ value: "fast", label: "fast" }, { value: "0", label: "off" }] },
-      { key: "LARP_DSP_SILENCE_SKIP", desc: "Skip silent convolution reverb partitions", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_AUDIO_MIXER_DEMOTE", desc: "Keep audio mixer priority below render threads", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_SUBRENDER_UNLOCK_WAKE", desc: "Fire subrender worker wakes after mutex unlock", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-    ],
-  },
-  {
-    title: "Parallel Deferred Recording (Opt-In)",
-    subtitle: "Default OFF — experimental worker count & core placement tuning",
-    flags: [
-      { key: "LARP_DEFER", desc: "Record command lists as notes & translate in parallel", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_DEFER_WORKERS", desc: "Deferred translator worker thread count", defaultLabel: "Auto (4)", options: [{ value: "2", label: "2" }, { value: "3", label: "3" }, { value: "4", label: "4" }, { value: "6", label: "6" }] },
-      { key: "LARP_XLATE_PLACE", desc: "Hybrid CPU placement for defer translators", defaultLabel: "OFF", options: [{ value: "slow-first", label: "slow-first" }, { value: "0", label: "off" }] },
-      { key: "LARP_REPLAY", desc: "Replay lock mode for deferred command lists", defaultLabel: "default", options: [{ value: "lean", label: "lean" }] },
-      { key: "LARP_NOTE_WORDS", desc: "Record gathered table words into deferred notes", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_EXEC_HELP", desc: "Submit thread helps translate queued lists while waiting", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_EXEC_ORDER", desc: "Prioritize executing lists to front of translator queue", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-    ],
-  },
-  {
-    title: "Experimental Native Flat & LPT (Opt-In)",
-    subtitle: "Default OFF — experimental A/B flags",
-    flags: [
-      { key: "LARP_FLAT_NATIVE", desc: "Bind flat descriptor tables from native words", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
-      { key: "LARP_FLAT_MEMO", desc: "Memoize repeated flat table copies per list", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_SUBRENDER_LPT", desc: "Alternative subrender LPT scheduler", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_LPT_HEAD_FIRST", desc: "Pop oldest queued subrender task first", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-      { key: "LARP_LPT_EARLY_WAKE", desc: "Wake subrender workers on batch first task", defaultLabel: "OFF", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
-    ],
-  },
-];
 
 function parseEnvBlock(raw: string): Record<string, string> {
   const parsed: Record<string, string> = {};
@@ -978,6 +920,7 @@ export function PerfEnvPanel({
   const [bulkText, setBulkText] = useState("");
   const [bulkNote, setBulkNote] = useState<string | null>(null);
   const [copiedEnv, setCopiedEnv] = useState(false);
+  const [advSearch, setAdvSearch] = useState("");
 
   const setEnvOverride = (key: string, val: string | null) => {
     const next = { ...(s.extraEnv ?? {}) };
@@ -1123,6 +1066,44 @@ export function PerfEnvPanel({
           />
         )}
 
+        {show("cardAwake", "GPU Keep-Awake Behind Menus", "LARP_CARD_AWAKE boost load clocks unpause hitch") && (
+          <SettingRow
+            label="GPU Keep-Awake (LARP_CARD_AWAKE)"
+            description="Prevents GPU clock ramp-down hitches behind pause menus and black loading screens."
+            isModified={diff("cardAwake")}
+            defaultLabel={base.cardAwake}
+            onReset={() => updateSettings({ cardAwake: base.cardAwake })}
+          >
+            <ChoicePills
+              value={s.cardAwake || "default"}
+              defaultValue={base.cardAwake}
+              options={CARD_AWAKE_OPTS}
+              forceSelect
+              onChange={(v) => updateSettings({ cardAwake: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("dstorageLowIoPrio", "DirectStorage Low Background I/O", "LARP_DSTORAGE_LOW_IO_PRIO ssd streaming") && (
+          <ToggleSettingRow
+            label="DirectStorage Low Background I/O (LARP_DSTORAGE_LOW_IO_PRIO)"
+            description="Uses low-priority handles for bulk background reads while keeping texture mips and realtime lanes at normal I/O priority."
+            checked={s.dstorageLowIoPrio}
+            defaultValue={base.dstorageLowIoPrio}
+            onChange={(v) => updateSettings({ dstorageLowIoPrio: v })}
+          />
+        )}
+
+        {show("tightCopies", "Tight Buffer Slab Alignment", "LARP_TIGHT_COPIES ownedslab 4kb alignment agility") && (
+          <ToggleSettingRow
+            label="Tight Buffer Slab Alignment (LARP_TIGHT_COPIES)"
+            description="Opt-in 4 KiB tight buffer placement inside owned GPU buffer slabs on D3D12 Agility SDK 1.618+."
+            checked={s.tightCopies}
+            defaultValue={base.tightCopies}
+            onChange={(v) => updateSettings({ tightCopies: v })}
+          />
+        )}
+
         {show("gpuDebug", "GPU Crash Diagnostics", "dred device removed") && (
           <ToggleSettingRow
             label="GPU Crash Diagnostics (DRED)"
@@ -1221,10 +1202,17 @@ export function PerfEnvPanel({
           defaultCollapsed={true}
         >
           <div className="p-4 space-y-4">
-            <div className="flex items-center justify-between gap-2 pb-1">
-              <span className="text-[11px] text-[#8E8579]">
-                Default-ON flags run automatically even with no overrides set.
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
+              <div className="relative flex-1 min-w-[180px] max-w-xs">
+                <Search className="w-3 h-3 text-[#8E8579] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={advSearch}
+                  onChange={(e) => setAdvSearch(e.target.value)}
+                  placeholder="Search LARP_* flag or subsystem..."
+                  className="w-full pl-7 pr-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[11px] font-mono text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
+                />
+              </div>
               <button
                 type="button"
                 disabled={advOverrideCount === 0}
@@ -1234,14 +1222,25 @@ export function PerfEnvPanel({
                 <RotateCcw className="w-3 h-3" /> Reset Flags to Defaults
               </button>
             </div>
-            {ADVANCED_FLAG_GROUPS.map((group) => (
+            {ADVANCED_FLAG_GROUPS.map((group) => {
+              const q = (advSearch || search).trim().toLowerCase();
+              const visibleFlags = q
+                ? group.flags.filter(
+                    (f) =>
+                      f.key.toLowerCase().includes(q) ||
+                      f.desc.toLowerCase().includes(q) ||
+                      group.title.toLowerCase().includes(q)
+                  )
+                : group.flags;
+              if (visibleFlags.length === 0) return null;
+              return (
               <div key={group.title} className="space-y-2">
                 <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
                   <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
                   <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
                 </div>
                 <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-1.5">
-                  {group.flags.map((flag) => {
+                  {visibleFlags.map((flag) => {
                     const current = (s.extraEnv ?? {})[flag.key];
                     const isOverridden = current !== undefined;
                     return (
@@ -1297,7 +1296,8 @@ export function PerfEnvPanel({
                   })}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </SectionCard>
       )}
