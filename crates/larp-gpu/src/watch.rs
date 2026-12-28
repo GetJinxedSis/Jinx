@@ -1105,6 +1105,12 @@ pub(crate) fn read_only_why(at: usize, len: usize) -> u8 {
     if first_missing(&g.protected, first, last) == last {
         return 0;
     }
+    let open_view = |b: usize| {
+        !g.absent.contains(b) && (g.protected.contains(b) || g.views.contains(b))
+    };
+    if (first..last).all(open_view) {
+        return 4;
+    }
     let known = |b: usize| {
         g.protected.contains(b) || g.absent.contains(b) || g.views.contains(b) || g.alias.contains_key(&b) || g.alias_of.contains_key(&b)
     };

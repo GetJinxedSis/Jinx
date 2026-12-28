@@ -840,18 +840,24 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     coherent(base, len, protect);
     committed_heap(base, len, kind, flags, protect);
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
-    if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+    let prev_flags = if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
+        let prev = r.flags;
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
-        return;
+        prev
+    } else {
+        regions.push(Region {
+            base,
+            len,
+            kind,
+            flags,
+            protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS],
+        });
+        0
+    };
+    if flags == GRAPHICS_HEAP || prev_flags == GRAPHICS_HEAP {
+        rebuild_graphics_runs(&regions);
     }
-    regions.push(Region {
-        base,
-        len,
-        kind,
-        flags,
-        protect,
-        counts: [const { AtomicU64::new(0) }; COUNTS],
-    });
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -993,18 +999,116 @@ pub(crate) fn with_flags(flags: u64) -> Vec<(usize, usize)> {
 
 /// The flags of the title's reservations that make up its graphics heap.
 const GRAPHICS_HEAP: u64 = 0x27;
+const GRAPHICS_INLINE: usize = 16;
 
-/// Whether `[at, end)` lies in the title's graphics heap.
-pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
-    let mut regions = with_flags(GRAPHICS_HEAP);
-    regions.sort_unstable();
-    let mut reached = at;
-    for (base, len) in regions {
-        if base <= reached && base + len > reached {
-            reached = base + len;
+/// Lock-free, zero-allocation seqlock holding merged sorted `[start, end)` runs
+/// for `GRAPHICS_HEAP` reservations so `safecopy::read` never acquires `REGIONS`
+/// or allocates a `Vec` on the hot path.
+struct MergedRuns<const INLINE: usize> {
+    seq: AtomicUsize,
+    len: AtomicUsize,
+    slots: [(AtomicUsize, AtomicUsize); INLINE],
+    overflow: RwLock<Vec<(usize, usize)>>,
+}
+
+impl<const INLINE: usize> MergedRuns<INLINE> {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; INLINE],
+            overflow: RwLock::new(Vec::new()),
         }
     }
-    reached >= end
+
+    /// Replaces the published runs (caller holds `REGIONS.write()`).
+    fn replace(&self, runs: &[(usize, usize)]) {
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Release);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        if runs.len() <= INLINE {
+            for (i, &(b, e)) in runs.iter().enumerate() {
+                self.slots[i].0.store(b, Relaxed);
+                self.slots[i].1.store(e, Relaxed);
+            }
+            self.len.store(runs.len(), Relaxed);
+        } else {
+            *self.overflow.write().unwrap_or_else(|e| e.into_inner()) = runs.to_vec();
+            self.len.store(usize::MAX, Relaxed);
+        }
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// Whether `[at, end)` lies entirely inside one merged run (`at >= end` is `true`).
+    #[inline]
+    fn contains_range(&self, at: usize, end: usize) -> bool {
+        if at >= end {
+            return true;
+        }
+        loop {
+            let s1 = self.seq.load(Acquire);
+            if s1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let n = self.len.load(Relaxed);
+            if n == 0 {
+                std::sync::atomic::fence(Acquire);
+                if self.seq.load(Relaxed) == s1 {
+                    return false;
+                }
+                continue;
+            }
+            if n == usize::MAX {
+                let guard = self.overflow.read().unwrap_or_else(|e| e.into_inner());
+                return guard.iter().any(|&(b, e)| b <= at && end <= e);
+            }
+            let mut found = false;
+            for i in 0..n.min(INLINE) {
+                let b = self.slots[i].0.load(Relaxed);
+                let e = self.slots[i].1.load(Relaxed);
+                if b <= at && end <= e {
+                    found = true;
+                    break;
+                }
+            }
+            std::sync::atomic::fence(Acquire);
+            if self.seq.load(Relaxed) == s1 {
+                return found;
+            }
+        }
+    }
+}
+
+static GRAPHICS: MergedRuns<GRAPHICS_INLINE> = MergedRuns::new();
+
+fn merge_sorted_runs(mut pairs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    pairs.sort_unstable();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(pairs.len());
+    for (base, len) in pairs {
+        let end = base.saturating_add(len);
+        match runs.last_mut() {
+            Some(run) if base <= run.1 => run.1 = run.1.max(end),
+            _ => runs.push((base, end)),
+        }
+    }
+    runs
+}
+
+fn rebuild_graphics_runs(regions: &[Region]) {
+    let pairs: Vec<(usize, usize)> = regions
+        .iter()
+        .filter(|r| r.flags == GRAPHICS_HEAP)
+        .map(|r| (r.base, r.len))
+        .collect();
+    let runs = merge_sorted_runs(pairs);
+    GRAPHICS.replace(&runs);
+}
+
+/// Whether `[at, end)` lies in the title's graphics heap (lock-free, zero-alloc).
+#[inline]
+pub(crate) fn in_graphics_heap(at: usize, end: usize) -> bool {
+    GRAPHICS.contains_range(at, end)
 }
 
 /// The title's graphics heap as runs of addresses `[start, end)`, in
@@ -1576,6 +1680,30 @@ mod tests {
         assert!(!touches_taken(base, 0x1000));
         // (Not that `ANY_TAKEN` is clear: other tests of this binary take and
         // untake buffers of their own meanwhile.)
+    }
+
+    #[test]
+    fn merged_runs_handles_disjoint_touching_overlapping_and_overflow() {
+        let runs: MergedRuns<2> = MergedRuns::new();
+        assert!(!runs.contains_range(0x1000, 0x2000));
+        assert!(runs.contains_range(0x2000, 0x2000));
+        let merged = merge_sorted_runs(vec![
+            (0x2000, 0x1000),
+            (0x1000, 0x1000),
+            (0x5000, 0x2000),
+            (0x6000, 0x2000),
+        ]);
+        assert_eq!(merged, vec![(0x1000, 0x3000), (0x5000, 0x8000)]);
+        runs.replace(&merged);
+        assert!(runs.contains_range(0x1000, 0x3000));
+        assert!(runs.contains_range(0x1800, 0x2800));
+        assert!(!runs.contains_range(0x2800, 0x5800));
+        assert!(runs.contains_range(0x5000, 0x8000));
+        // Overflow past INLINE=2
+        let big = merge_sorted_runs(vec![(0x1000, 0x1000), (0x4000, 0x1000), (0x8000, 0x1000)]);
+        runs.replace(&big);
+        assert!(runs.contains_range(0x8000, 0x9000));
+        assert!(!runs.contains_range(0x2000, 0x3000));
     }
 
     #[test]

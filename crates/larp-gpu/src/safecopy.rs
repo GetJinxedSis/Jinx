@@ -519,8 +519,10 @@ pub(crate) mod how {
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
     pub(crate) const NONE: u8 = 8;
+    /// In place: private committed RW pages in the title's graphics heap.
+    pub(crate) const PRIVATE: u8 = 9;
     #[cfg(feature = "diagnostics")]
-    pub(crate) const N: usize = 9;
+    pub(crate) const N: usize = 10;
 }
 
 /// Outside a step.
@@ -606,13 +608,14 @@ pub(crate) fn steps_line(frames: f64) {
         };
         tracing::debug!(
             "  copy and fill steps per frame, {}: {steps:.0} steps, {mb:.2} MB; in place by the runtime's views {}, \
-             by the guards' rule {}, in a heap committed at its reservation {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
+             by the guards' rule {}, in a heap committed at its reservation {}, private graphics heap {}; on the card {}; through the kernel {kernel:.0}: the destination title memory {}, \
              views not showing every byte {}, the runtime changing the mapping {}, the copy in place faulted {}; \
              no read {}",
             from.name(),
             f(how::VIEWS),
             f(how::GUARDS),
             f(how::HEAPS),
+            f(how::PRIVATE),
             f(how::CARD),
             f(how::TITLE_DST),
             f(how::NOT_SHOWN),
@@ -738,10 +741,121 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// mapping and protection only through the runtime. If not, the copy
 /// faults, the vectored handler sends it to the failure return, and the
 /// kernel reads the range (counted as "the copy faulted").
+/// `LARP_SAFECOPY_PRIVATE` (default ON; `0`/`off` disables): fast in-place reads
+/// for committed private RW pages inside `regions::in_graphics_heap`.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn private_heap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SAFECOPY_PRIVATE", "in-place reads of private graphics-heap pages")
+}
+
+#[cfg(target_arch = "x86_64")]
+fn private_heap_span(at: usize) -> Option<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
+    };
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&info);
+    let n = crate::vmcalls::timed(
+        // SAFETY: VirtualQuery only inspects `at` and writes into local `info`.
+        || unsafe { VirtualQuery(at as *const _, &mut info, size) },
+        |_| crate::vmcalls::Vm::Query,
+    );
+    if n != size || info.State != MEM_COMMIT || info.Type != MEM_PRIVATE || info.Protect != PAGE_READWRITE {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    Some((base, base.checked_add(info.RegionSize)?))
+}
+
+#[cfg(target_arch = "x86_64")]
+thread_local! {
+    static PRIVATE_RUNS: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cached_private_limit(at: usize) -> Option<usize> {
+    PRIVATE_RUNS.with(|cache| {
+        cache
+            .get()
+            .into_iter()
+            .find(|&(base, limit)| base <= at && at < limit)
+            .map(|r| r.1)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn private_graphics_heap(mut at: usize, end: usize) -> bool {
+    while at < end {
+        if let Some(limit) = cached_private_limit(at) {
+            at = limit;
+            continue;
+        }
+        let Some((base, limit)) = private_heap_span(at) else { return false };
+        if at < base || limit <= at {
+            return false;
+        }
+        PRIVATE_RUNS.with(|cache| {
+            let mut runs = cache.get();
+            runs.rotate_right(1);
+            runs[0] = (base, limit);
+            cache.set(runs);
+        });
+        at = limit;
+    }
+    true
+}
+
+/// Amortized 1 MiB mapping-hold for sequential reads over adjacent addresses.
+#[allow(dead_code)]
+pub(crate) struct Hold {
+    at: usize,
+    end: usize,
+    _held: crate::watch::Reading,
+}
+
+#[allow(dead_code)]
+impl Hold {
+    const BLOCK: usize = 1 << 20;
+
+    pub(crate) fn around(src: usize, len: usize) -> Option<Self> {
+        let at = src & !(Self::BLOCK - 1);
+        let end = src.checked_add(len)?.max(at.checked_add(Self::BLOCK)?);
+        let held = crate::watch::title_memory_reading_now(at, end - at)?;
+        Some(Self { at, end, _held: held })
+    }
+
+    pub(crate) fn covers(&self, src: usize, len: usize) -> bool {
+        src >= self.at && src.checked_add(len).is_some_and(|end| end <= self.end)
+    }
+
+    pub(crate) fn read(&self, src: *const u8, dst: *mut u8, len: usize) -> bool {
+        debug_assert!(self.covers(src as usize, len));
+        read_held(src, dst, len, Some(self), crate::regions::in_graphics_heap)
+    }
+}
+
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_held(src, dst, len, None, crate::regions::in_graphics_heap)
+}
+
+#[inline]
+fn read_held(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    hold: Option<&Hold>,
+    in_heap: impl FnOnce(usize, usize) -> bool,
+) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         install();
+        let Some(end) = (src as usize).checked_add(len) else {
+            step_read(how::FAULTED);
+            return false;
+        };
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.
@@ -758,20 +872,31 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
         }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
-        let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
-            not_in_place(2, len);
-            step_read(how::CHANGING);
-            return false;
+        let _held = match hold {
+            Some(_) => None,
+            None => match crate::watch::title_memory_reading_now(src as usize, len) {
+                held @ Some(_) => held,
+                None => {
+                    not_in_place(2, len);
+                    step_read(how::CHANGING);
+                    return false;
+                }
+            },
         };
-        // A source that views the runtime mapped show whole, asked while
-        // the mapping holds still: a step's or any other reader's.
-        let shown = crate::titleviews::shown(src as usize, len);
-        let taken = if shown {
+        let at = src as usize;
+        let priv_on = private_heap_enabled();
+        let cached = priv_on && at < end && cached_private_limit(at).is_some_and(|limit| end <= limit);
+        let taken = if !cached && crate::titleviews::shown(at, len) {
+            how::VIEWS
+        } else if priv_on && at < end && in_heap(at, end) && (cached || private_graphics_heap(at, end)) {
+            how::PRIVATE
+        } else if cached && crate::titleviews::shown(at, len) {
             how::VIEWS
         } else {
-            // Known readable, asked while the mapping holds still.
-            let why = crate::watch::read_only_why(src as usize, len);
-            if why != 0 {
+            // Known readable (0 = read-only by us, 4 = committed non-absent title view
+            // memory open for writing; guaranteed never a thread stack guard page).
+            let why = crate::watch::read_only_why(at, len);
+            if why != 0 && why != 4 {
                 not_in_place(2 + usize::from(why), len);
                 step_read(how::NOT_SHOWN);
                 return false;
@@ -779,9 +904,9 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             how::GUARDS
         };
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
-        // bytes; the source's pages are committed and read-only by our
-        // hand, or shown by views the runtime mapped committed, and stay
-        // committed while `_held` is held.
+        // bytes; the source's pages are committed title views or private heap
+        // pages (never a stack guard page), stay mapped while `_held`/`hold`
+        // is held, and any unexpected page fault is caught by the VEH backstop.
         let done = crate::vmcalls::timed(
             || unsafe { read_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
@@ -791,7 +916,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (src, dst, len);
+        let _ = (src, dst, len, hold, in_heap);
         false
     }
 }
