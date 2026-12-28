@@ -520,6 +520,18 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+    .pipe_aniso()
+}
+
+trait PipeAniso {
+    fn pipe_aniso(self) -> Self;
+}
+
+impl PipeAniso for D3D12_SAMPLER_DESC {
+    #[inline]
+    fn pipe_aniso(self) -> Self {
+        crate::aniso::adjust(self)
+    }
 }
 
 #[cfg(test)]

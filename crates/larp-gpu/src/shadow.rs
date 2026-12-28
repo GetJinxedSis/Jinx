@@ -2694,6 +2694,12 @@ impl Shadow {
             crate::regions::unbacked(address as usize, len as usize);
             return;
         }
+        // Skip GPU-to-CPU compare/copy-back for big (>= 1 MiB) write-combined card copies.
+        if crate::wcnoback::leaves(self.card.is_some() && !self.window, self.start, self.len) {
+            list.hold_copy(self);
+            crate::wcnoback::left(len);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
