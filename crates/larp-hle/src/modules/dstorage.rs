@@ -286,6 +286,68 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 static NEXT_FILE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// `FILE_IO_PRIORITY_HINT_INFO` at an 8-byte aligned address.
+#[repr(C, align(8))]
+struct AlignedIoHint(windows_sys::Win32::Storage::FileSystem::FILE_IO_PRIORITY_HINT_INFO);
+
+/// Opt-in `LARP_DSTORAGE_LOW_IO_PRIO=1` (default OFF): hints bulk reopened readers
+/// `IoPriorityHintLow` while keeping texture mips & High/Realtime lanes at normal I/O priority.
+fn low_io_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_LOW_IO_PRIO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// `LARP_DSTORAGE_MIP_NORMAL_PRIO` (default ON): keeps texture mip & High/Realtime
+/// reads at normal I/O priority when `LARP_DSTORAGE_LOW_IO_PRIO=1` is active.
+fn mip_normal_priority_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_DSTORAGE_MIP_NORMAL_PRIO")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn read_is_foreground(mip_normal: bool, class: usize, into: Option<&Destination>) -> bool {
+    mip_normal && (class >= 2 || matches!(into, Some(Destination::Buffer(_))))
+}
+
+fn hint_low_io_priority(reader: &std::fs::File) {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle,
+    };
+    let hint = AlignedIoHint(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: `reader` is a live handle and `hint` is 8-byte aligned.
+    let accepted = unsafe {
+        SetFileInformationByHandle(
+            reader.as_raw_handle(),
+            FileIoPriorityHintInfo,
+            (&raw const hint.0).cast(),
+            size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        )
+    } != 0;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(accepted, "dstorage: LARP_DSTORAGE_LOW_IO_PRIO background reader hint");
+    });
+}
+
+thread_local! {
+    static USE_LOW_IO_PRIO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct LowIoPrioScope(bool);
+impl Drop for LowIoPrioScope {
+    fn drop(&mut self) {
+        USE_LOW_IO_PRIO.set(self.0);
+    }
+}
+
 struct File {
     generation: u64,
     file: std::fs::File,
@@ -293,6 +355,8 @@ struct File {
     /// back after each read. A synchronous handle runs one read at a time,
     /// so workers sharing `file` would wait for each other's reads.
     readers: Mutex<Vec<std::fs::File>>,
+    /// Separate reopened handles hinted `IoPriorityHintLow` when `LARP_DSTORAGE_LOW_IO_PRIO=1`.
+    low_readers: Mutex<Vec<std::fs::File>>,
     /// No more handles are opened: `file` is on a drive that seeks (or one
     /// the host can't tell), or the host refused to reopen it. Reads that
     /// find `readers` empty go through `file`, one at a time as before.
@@ -308,7 +372,7 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let generation = NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed);
-        File { generation, file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, length: OnceLock::new() }
+        File { generation, file, readers: Mutex::new(Vec::new()), low_readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, length: OnceLock::new() }
     }
 
     fn length(&self) -> std::io::Result<u64> {
@@ -344,6 +408,33 @@ impl File {
         }
         // SAFETY: a handle we just opened and nobody else owns.
         Some(unsafe { std::fs::File::from_raw_handle(handle) })
+    }
+
+    fn reader_with_prio(&self, low: bool) -> Option<std::fs::File> {
+        if !low {
+            return self.reader();
+        }
+        if let Some(reader) = self.low_readers.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(reader);
+        }
+        if self.no_readers.load(Ordering::Relaxed) {
+            return None;
+        }
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
+        const GENERIC_READ: u32 = 0x8000_0000;
+        // SAFETY: `file` is an open handle; the reopened handle is ours alone.
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            if !self.no_readers.swap(true, Ordering::Relaxed) {
+                tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: reopening a file failed");
+            }
+            return None;
+        }
+        // SAFETY: a handle we just opened and nobody else owns.
+        let file = unsafe { std::fs::File::from_raw_handle(handle) };
+        hint_low_io_priority(&file);
+        Some(file)
     }
 }
 
@@ -777,7 +868,12 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         waits::started(job.class, job.submitted_at.elapsed());
         stats::started(job.queued);
+        let use_low = low_io_priority_enabled()
+            && !read_is_foreground(mip_normal_priority_enabled(), job.class, job.into.as_ref());
+        let prev_low = USE_LOW_IO_PRIO.replace(use_low);
+        let _low_scope = LowIoPrioScope(prev_low);
         let result = execute(&job.request, job.into.as_ref());
+        drop(_low_scope);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -2108,10 +2204,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = request.file_source().ok_or(E_INVALIDARG)?;
     // SAFETY: a file object held by this request.
     let state = &unsafe { &*file }.state;
-    let reader = state.reader();
+    let low = USE_LOW_IO_PRIO.get();
+    let reader = state.reader_with_prio(low);
     let read = read_exact_at(reader.as_ref().unwrap_or(&state.file), out, request.offset);
     if let Some(reader) = reader {
-        state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
+        let pool = if low { &state.low_readers } else { &state.readers };
+        pool.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read.map_err(|(done, hr)| fail_with_read(request, hr, "reading file source", Some(done)))
 }
@@ -2273,6 +2371,7 @@ mod queue_tests {
             generation: 1,
             file: std::fs::File::open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            low_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
             length: OnceLock::new(),
@@ -2306,6 +2405,15 @@ mod queue_tests {
 
     /// Only a drive known not to seek reads side by side: one that seeks,
     /// or one the host can't tell, keeps reading through its one handle.
+    #[test]
+    fn foreground_io_priority_protects_mips_and_high_realtime_lanes() {
+        assert!(!read_is_foreground(true, 0, Some(&Destination::Title)));
+        assert!(!read_is_foreground(true, 1, Some(&Destination::Title)));
+        assert!(read_is_foreground(true, 2, Some(&Destination::Title)));
+        assert!(read_is_foreground(true, 3, Some(&Destination::Title)));
+        assert!(!read_is_foreground(false, 3, Some(&Destination::Title)));
+    }
+
     #[test]
     fn only_a_drive_known_not_to_seek_reads_side_by_side() {
         let path = std::env::temp_dir().join(format!("larp-dstorage-seeks-{}", std::process::id()));
@@ -2355,6 +2463,7 @@ mod queue_tests {
             generation: 1,
             file: std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap(),
             readers: Mutex::new(Vec::new()),
+            low_readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
             length: OnceLock::new(),

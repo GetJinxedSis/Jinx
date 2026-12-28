@@ -16,6 +16,18 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased (Post-v0.6.0) — Upstream Port Batch 8 (`Cache: NONE`)
+*Shader cache impact: **NONE**.* Ported from `TrustNo1/Darner` (`base-next`) and `recompdev/tequila` (v0.7.2). See [`docs/specs/upstream-port-batch8.md`](specs/upstream-port-batch8.md) for the slice design.
+
+- **Direct Mapped Buffer-Object Writes & Private-Heap `fillclose` Fast Path (`crates/larp-gpu/src/shadow/objdirect.rs`, `directslab.rs`, `shadow.rs`, `host.rs`, `perf_flags.rs`, `safecopy.rs`, `fillclose.rs`):** Added `LARP_OBJECT_DIRECT` (default ON) exposing `directslab::DirectAlloc::mapped` (`<= 48 KiB` slices) and `card_mapped_buffer_as` (`> 48 KiB` uploaded buffer objects) to write full or dirty-4 KiB-span buffer-object closes directly into BAR1 VRAM whenever `(copy_sub, direct_sub)` hazard marks allow — eliminating staging allocations, copy-queue DMAs, and graphics-queue copy waits; also extended `fillclose::readable` with `safecopy::private_graphics_heap_readable` for batched private-heap constant fills.
+- **Submit-Ahead Early-Drain Wake & Burst Queue (`crates/larp-gpu/src/submitahead.rs`):** Raised queue/group burst bounds to `128`/`128` (`MOST_QUEUED`/`CALL_GROUP_MOST`), added Tequila's sorted `drains` + lock-free `DRAIN_AT` watermark and mid-group `finish_early()` wake so `PresentX` and fence drains unblock the instant their target call completes instead of waiting for later queued work to empty.
+- **DirectStorage Opt-In Background I/O Priority (`crates/larp-hle/src/modules/dstorage.rs`):** Added opt-in `LARP_DSTORAGE_LOW_IO_PRIO=1` / `LARP_DSTORAGE_MIP_NORMAL_PRIO` (default ON) using separate `IoPriorityHintLow` reopened handles (`low_readers`) for bulk background reads while keeping texture mips (`Destination::Buffer(_)`) and High/Realtime lanes (`class >= 2`) at normal I/O priority.
+- **Verified 6 GB Hardware Results (`play.log`, `85` steady windows / ~9 min gameplay, RTX 4050 Laptop + i5-13420H, 1080p DLSS-RR Balanced + Streamline 3x FG):**
+  - GPU active utilization jumped from `72%` (`15.2 ms` idle, `behind_us 4.60 ms` / p90 `8.9 ms`) in Batch 7 to **`82%` (`10.4 ms` idle, `behind_us 3.60 ms` / p90 `5.8 ms`; `+10%` GPU busy, `-4.8 ms` idle)**.
+  - Overall steady gameplay (`draws [2,500..12,000)`, `n=85`) improved from `16.9 fps` (`59.4 ms` med, `p90 72.5 ms`) to **`17.3 fps` (`57.7 ms` med, `p90 68.0 ms`, `prep p90 9.4 ms`)**; medium scenes (`2,500–5,000` draws, `n=57`) hit **`17.5 fps` (`57.1 ms` med, `p90 66.3 ms` vs `78.8 ms`)** and heavy scenes (`5,000–7,500` draws, `n=27`) reached **`17.0 fps` (`58.9 ms` med, `p90 69.9 ms`, `prep p90 7.7 ms`)**.
+  - `flight` gap fell from `60.50 ms` to **`58.10 ms`** (`to_phases 18.10 ms`, `submit_span 37.30 ms`), `presents` improved across every metric (`med 55.9 ms`, `p95 69.4 ms`, `p99 78.4 ms`, `jitter 5.00 ms`), and Streamline `>100 ms` frame resets dropped `4x` (`0.28/window` vs `1.12/window`).
+  - VRAM stayed strictly under the 6 GB ceiling with **`dxgi_local` med `4,621 MB`** (`max 4,941 / 5,860 MB`, `0/39 OVER_BUDGET`) and driver `unnamed_card` dropping below 1 GB to **`993 MB`**; `LARP_OBJECT_DIRECT=true` active with `0` stalls, `0` lost heap pieces (`389,552` placed), `0` failed textures (`183,810` made), and `0` shader-cache rebuilds.
+
 ### Unreleased (Post-v0.6.0) — Upstream Port Batch 7 (`Cache: NONE`)
 *Shader cache impact: **NONE**.* Ported from `recompdev/tequila` (v0.7.2) and `TrustNo1/Darner` (`base-next`). See [`docs/specs/upstream-port-batch7.md`](specs/upstream-port-batch7.md) for the slice design.
 
