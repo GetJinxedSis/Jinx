@@ -129,7 +129,9 @@ fn readable(start: usize, len: usize) -> Option<Readable> {
         return Some(Readable::Committed);
     }
     let held = crate::watch::title_memory_reading_now(start, len)?;
-    crate::titleviews::shown(start, len).then_some(Readable::Views { _held: held })
+    (crate::titleviews::shown(start, len)
+        || crate::safecopy::private_graphics_heap_readable(start, len))
+        .then_some(Readable::Views { _held: held })
 }
 
 /// A list's fills held for its close: (destination in its scratch memory,

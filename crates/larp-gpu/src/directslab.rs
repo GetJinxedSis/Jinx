@@ -270,6 +270,7 @@ pub(crate) struct DirectAlloc {
     pub(crate) gpu: u64,
     pub(crate) base_offset: u64,
     pub(crate) alloc_len: u64,
+    pub(crate) mapped: *mut u8,
     pub(crate) lease: Arc<DirectLease>,
 }
 
@@ -412,8 +413,9 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
     // SAFETY: `offset + alloc_len <= USABLE <= SLAB_SIZE`; the slice is
     // exclusively owned by this `DirectAlloc` (either fresh from bump or
     // reclaimed only after `finished >= retired_at`).
+    // SAFETY: `offset + alloc_len <= USABLE <= SLAB_SIZE`; slab stays mapped while `DirectLease` lives.
+    let slice_ptr = unsafe { slab_data.add(offset as usize) };
     if needs_zero {
-        let slice_ptr = unsafe { slab_data.add(offset as usize) };
         // SAFETY: exclusively owned write-combined slice; flush WC buffers so
         // the GPU observes zeroes before any shader reads tail padding or
         // untouched bytes.
@@ -428,6 +430,7 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
         gpu,
         base_offset: offset,
         alloc_len,
+        mapped: slice_ptr,
         lease: Arc::new(DirectLease {
             kind,
             slab_id,

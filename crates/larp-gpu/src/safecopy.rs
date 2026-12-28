@@ -808,6 +808,29 @@ fn private_graphics_heap(mut at: usize, end: usize) -> bool {
     true
 }
 
+/// Whether `[at, at + len)` lies inside `regions::in_graphics_heap` and its
+/// pages are verified committed `MEM_PRIVATE | PAGE_READWRITE` (caller holds
+/// `title_memory_reading_now`).
+#[cfg(not(feature = "diagnostics"))]
+#[inline]
+pub(crate) fn private_graphics_heap_readable(at: usize, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(end) = at.checked_add(len) else { return false };
+        if at >= end || !private_heap_enabled() {
+            return false;
+        }
+        crate::regions::in_graphics_heap(at, end)
+            && (cached_private_limit(at).is_some_and(|limit| end <= limit)
+                || private_graphics_heap(at, end))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (at, len);
+        false
+    }
+}
+
 /// Amortized 1 MiB mapping-hold for sequential reads over adjacent addresses.
 #[allow(dead_code)]
 pub(crate) struct Hold {

@@ -49,7 +49,17 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+mod objdirect;
+
 use crate::host::{HostList, host};
+
+pub(crate) fn object_direct_note_cut(number: u64) {
+    objdirect::note_cut(number);
+}
+
+pub(crate) fn object_direct_line(frames: f64) {
+    objdirect::line(frames);
+}
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
@@ -158,6 +168,8 @@ pub(crate) struct Shadow {
     direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
     /// Suballocation inside a shared zeroed `DEFAULT` heap (`crate::ownedslab`).
     owned_slab: Option<crate::ownedslab::Placed>,
+    /// Direct BAR1 VRAM write state for uploaded buffer objects (`LARP_OBJECT_DIRECT`).
+    object_direct: Option<Box<objdirect::Direct>>,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -2366,6 +2378,7 @@ impl Shadow {
             slab: None,
             direct_slab: None,
             owned_slab: None,
+            object_direct: None,
             held: Default::default(),
         }
     }
@@ -2640,16 +2653,30 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let readback = len <= crate::directslab::MAX_SLICE
             && crate::copyback::readbacks::of(start as usize, len as usize).is_some();
+        let direct_on = crate::perf_flags::object_direct();
         let mut shadow = if let Some(slice) = crate::directslab::alloc(crate::directslab::PoolKind::Uploaded, len, readback) {
-            Self::direct_copy(start, len, slice)
+            let mapped = slice.mapped;
+            let mut s = Self::direct_copy(start, len, slice);
+            if direct_on && !mapped.is_null() {
+                s.object_direct = Some(Box::new(objdirect::Direct::new(mapped)));
+            }
+            s
         } else {
             let size = len.next_multiple_of(1 << 16);
-            let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+            let (buffer, object_direct) = if direct_on
+                && let Some((b, map)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+            {
+                (b, Some(Box::new(objdirect::Direct::new(map))))
+            } else {
+                (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None)
+            };
             crate::hostmem::note_copy_origin(&buffer, || format!("up@{start:#x}"));
             crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Self::new(buffer, std::ptr::null_mut(), gpu, start, len)
+            let mut s = Self::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            s.object_direct = object_direct;
+            s
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
@@ -4409,6 +4436,11 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
                             }
                             let dirty_bytes: usize = spans.iter().map(|&(a, b)| b - a).sum();
                             if (dirty_bytes as u64) * 4 < shadow.len * 3 {
+                                if shadow.object_direct.is_some()
+                                    && objdirect::written_spans(&shadow, &spans, dirty_bytes as u64)
+                                {
+                                    return crate::bufobj::Closed::Sent;
+                                }
                                 owned_upload_spans(&shadow, &spans, dirty_bytes as u64, Upload::Written);
                                 return crate::bufobj::Closed::Sent;
                             }
@@ -4418,7 +4450,13 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
                         }
                     }
                 }
+                if shadow.object_direct.is_some() && objdirect::written(&shadow) {
+                    return crate::bufobj::Closed::Sent;
+                }
                 owned_upload(&shadow, Upload::Written);
+                return crate::bufobj::Closed::Sent;
+            }
+            if shadow.object_direct.is_some() && objdirect::written(&shadow) {
                 return crate::bufobj::Closed::Sent;
             }
             owned_upload(&shadow, Upload::Written);
@@ -4703,6 +4741,7 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
     OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
+    objdirect::queued(shadow);
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, dst_at: shadow.buffer_offset(shadow.start), offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
     drop(sends);
@@ -4776,6 +4815,7 @@ fn owned_upload_spans(shadow: &Arc<Shadow>, spans: &[(usize, usize)], total_len:
                 let epoch = OWNED_EPOCH.load(Ordering::Relaxed);
                 OWNED_IN_FLIGHT[epoch].fetch_add(1, Ordering::AcqRel);
                 let mut cursor = 0u64;
+                objdirect::queued(shadow);
                 for &(a, b) in spans {
                     let span_len = (b - a) as u64;
                     sends.sends.push(OwnedSend {
@@ -4852,8 +4892,10 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         OWNED_WAITING.store(false, Ordering::Release);
         let sends = std::mem::take(&mut s.sends);
         for send in &sends {
+            objdirect::taken(&send.copy, number);
             s.staging.taken(send.arena, number);
         }
+        objdirect::note_cut(number);
         (old_epoch, sends)
     };
     owned_wait_in_flight(old_epoch);

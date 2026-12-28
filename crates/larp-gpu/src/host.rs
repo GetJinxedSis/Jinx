@@ -13746,6 +13746,7 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        crate::shadow::object_direct_note_cut(this_submission);
         if let Err(e) = prelude.finish(this_submission, &mut gfx_batch) {
             fail(format_args!("the shared prelude list could not be closed ({e})"));
         }
@@ -19011,6 +19012,7 @@ impl Meter {
             );
         }
         late_line(frames);
+        crate::shadow::object_direct_line(frames);
         crate::w4::line(frames);
         sendprep::report(frames);
         crate::t4::report();

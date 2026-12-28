@@ -586,6 +586,14 @@ pub(crate) fn host_bounded_reap() -> bool {
 /// Per-command-list stencil-plane / UAV twin equality tracking (`LARP_TWIN_SAME`,
 /// default ON) to elide redundant `CopyTextureRegion` transfers.
 #[inline]
+/// `LARP_OBJECT_DIRECT` (default ON; `0`/`off` disables): write buffer-object
+/// closes directly into persistently mapped `GPU_UPLOAD` VRAM when safe.
+#[inline]
+pub(crate) fn object_direct() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OBJECT_DIRECT", "buffer objects written in place in CPU-visible VRAM")
+}
+
 pub(crate) fn twin_same() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_TWIN_SAME", "elide redundant stencil-twin copies")
