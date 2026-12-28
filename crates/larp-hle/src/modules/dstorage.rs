@@ -35,6 +35,7 @@ use larp_gpu::mips::Destination;
 
 mod destinations;
 mod inflate_cache;
+mod prefetch;
 mod stats;
 mod store;
 mod waits;
@@ -365,6 +366,7 @@ struct File {
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
     length: OnceLock<u64>,
+    mapping: prefetch::Mapping,
 }
 
 impl File {
@@ -372,7 +374,7 @@ impl File {
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
         let generation = NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed);
-        File { generation, file, readers: Mutex::new(Vec::new()), low_readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, length: OnceLock::new() }
+        File { generation, file, readers: Mutex::new(Vec::new()), low_readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, length: OnceLock::new(), mapping: prefetch::Mapping::default() }
     }
 
     fn length(&self) -> std::io::Result<u64> {
@@ -859,11 +861,17 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
         );
     }
+    let prefetch_on = prefetch::enabled();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
+        };
+        let next = if prefetch_on {
+            lanes.lanes.get(&job.lane).and_then(|l| l.reads.front()).map(|r| r.1.request)
+        } else {
+            None
         };
         drop(lanes);
         waits::started(job.class, job.submitted_at.elapsed());
@@ -872,7 +880,7 @@ fn work(scheduler: &'static Scheduler) {
             && !read_is_foreground(mip_normal_priority_enabled(), job.class, job.into.as_ref());
         let prev_low = USE_LOW_IO_PRIO.replace(use_low);
         let _low_scope = LowIoPrioScope(prev_low);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), next.as_ref().map(|n| (&job.request, n)));
         drop(_low_scope);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
@@ -1266,6 +1274,14 @@ impl QueuedRequest {
 
     /// Releases the held file reference early (outside the scheduler lock and
     /// before status completion is published).
+    fn prefetch_next(&self, next: &Request) {
+        let Some(file) = self.request.file_source() else { return };
+        if next.file_source() != Some(file) || next.destination.is_null() || (next.options == 0 && next.source_size > next.destination_size) { return }
+        let entry = &unsafe { &*file }.state;
+        let Ok(file_len) = entry.length() else { return };
+        entry.mapping.hint(&entry.file, file_len, next.offset, next.source_size);
+    }
+
     fn release_file(&mut self) {
         if let Some(file) = self.request.file_source() {
             self.request.source = std::ptr::null();
@@ -1533,7 +1549,7 @@ fn fail_with_read(request: &Request, hr: HRESULT, why: &str, read: Option<usize>
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, prefetch: Option<(&QueuedRequest, &Request)>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1593,6 +1609,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = if options & MEMORY_SOURCE == 0 {
             Some(read_file_source(request)?)
         } else { None };
+        if let Some((running, next)) = prefetch { running.prefetch_next(next); }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
@@ -1647,6 +1664,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Decoded);
     }
     let source = unpacked_source(request, bc)?;
+    if let Some((running, next)) = prefetch { running.prefetch_next(next); }
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -2375,6 +2393,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             length: OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -2467,6 +2486,7 @@ mod queue_tests {
             no_readers: AtomicBool::new(false),
             id: None,
             length: OnceLock::new(),
+            mapping: prefetch::Mapping::default(),
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
