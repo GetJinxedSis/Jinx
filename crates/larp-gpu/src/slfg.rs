@@ -23,7 +23,7 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer and the Ada DLSS-G preload. `LARP_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 2):
+//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 4):
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
@@ -206,16 +206,35 @@ pub(crate) fn vsync_supported() -> bool {
     VSYNC_SUPPORTED.load(Relaxed)
 }
 
+const DEFAULT_SL_BUFFERS: u32 = 4;
+const DEFAULT_WARMUP_FRAMES: u32 = 4;
+const KEPT_PRESENTS: usize = 4;
+
 fn parse_sl_buffers(raw: Option<&str>) -> u32 {
     raw.and_then(|v| v.trim().parse::<u32>().ok())
         .filter(|n| (2..=8).contains(n))
-        .unwrap_or(2)
+        .unwrap_or(DEFAULT_SL_BUFFERS)
 }
 
-/// The back buffers of a swap chain Streamline owns (`LARP_SL_BUFFERS`, 2..=8, default 2).
+/// The back buffers of a swap chain Streamline owns (`LARP_SL_BUFFERS`, 2..=8, default 4).
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| parse_sl_buffers(std::env::var("LARP_SL_BUFFERS").ok().as_deref()))
+}
+
+fn parse_warmup_frames(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(DEFAULT_WARMUP_FRAMES, |n| n.min(60))
+}
+
+fn warmup_frames() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_warmup_frames(std::env::var("LARP_SL_WARMUP_FRAMES").ok().as_deref());
+        if n != DEFAULT_WARMUP_FRAMES {
+            tracing::info!(warmup_frames = n, "Streamline: DLSS-G activation warmup overridden (LARP_SL_WARMUP_FRAMES)");
+        }
+        n
+    })
 }
 
 /// Consecutive transient untagged frames to hold `DLSSG_ON` (while still clearing
@@ -947,7 +966,29 @@ pub(crate) fn pcl_marker(frame: u64, kind: u32) -> i32 {
 // Frame generation at the present.
 
 #[derive(Default)]
+struct FocusGate { held: bool, returning: bool, pressure: bool }
+
+impl FocusGate {
+    fn update(&mut self, foreground: bool) -> bool {
+        if !foreground { self.held = true; self.returning = false; }
+        else if self.held { self.held = !self.returning; self.returning = self.held; }
+        self.held
+    }
+    fn retain(&self, enabling: bool) -> bool { enabling || !self.held || !self.pressure }
+}
+
+fn process_has_foreground() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    if crate::host::on_wine() { return true; }
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    pid == std::process::id()
+}
+
+#[derive(Default)]
 struct State {
+    focus: FocusGate,
+    retained: bool,
     /// Frame generation on, and the frames generated to each it was asked.
     on: bool,
     generated: u32,
@@ -968,6 +1009,7 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
     /// Consecutive untagged frames while FG was desired (`wanted != 0`).
     untagged_streak: u32,
+    tagged_streak: u32,
     /// Forces `sl::Constants::reset = TRUE` on the next valid tagged frame (set after any
     /// untagged / grace-held frame so Streamline never interpolates across a cut or menu).
     force_reset: bool,
@@ -983,6 +1025,7 @@ struct TagDropDecision {
     held_by_grace: bool,
     /// Next consecutive untagged streak value.
     next_streak: u32,
+    next_tagged_streak: u32,
     /// Whether the next valid tagged frame must send `constants.reset = TRUE`.
     arm_reset: bool,
 }
@@ -1000,24 +1043,16 @@ const fn decide_before_present(
     tagged: bool,
     untagged_streak: u32,
     grace_frames: u32,
+    tagged_streak: u32,
+    warmup_frames: u32,
 ) -> TagDropDecision {
     if wanted == 0 || !has_frame_and_token {
-        return TagDropDecision {
-            clear_null_tags: false,
-            target_on: false,
-            held_by_grace: false,
-            next_streak: 0,
-            arm_reset: true,
-        };
+        return TagDropDecision { clear_null_tags: false, target_on: false, held_by_grace: false, next_streak: 0, next_tagged_streak: 0, arm_reset: true };
     }
     if tagged {
-        return TagDropDecision {
-            clear_null_tags: false,
-            target_on: true,
-            held_by_grace: false,
-            next_streak: 0,
-            arm_reset: false,
-        };
+        let next_tagged_streak = tagged_streak.saturating_add(1);
+        let target_on = currently_on || next_tagged_streak > warmup_frames;
+        return TagDropDecision { clear_null_tags: false, target_on, held_by_grace: false, next_streak: 0, next_tagged_streak, arm_reset: !target_on };
     }
     let next_streak = untagged_streak.saturating_add(1);
     let clear_null_tags = currently_on;
@@ -1027,6 +1062,7 @@ const fn decide_before_present(
         target_on: held_by_grace,
         held_by_grace,
         next_streak,
+        next_tagged_streak: if held_by_grace { tagged_streak } else { 0 },
         arm_reset: true,
     }
 }
@@ -1075,16 +1111,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     }
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     PRESENTS.fetch_add(1, Relaxed);
-    let asked = if crate::moviegate::held_now() || crate::pauseidle::active() {
-        0
-    } else {
-        crate::dlssfg::asked_count()
-    };
+    let requested = crate::dlssfg::asked_count();
+    let front = requested == 0 || process_has_foreground();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if asked == 0 && state.is_none() {
+    if requested == 0 && state.is_none() {
         return;
     }
     let state = state.get_or_insert_with(State::default);
+    let was_held = state.focus.held;
+    let focus_held = state.focus.update(front);
+    if focus_held != was_held {
+        tracing::info!(held = focus_held, pressure = state.focus.pressure, "Streamline: focus guard");
+    }
+    let asked = if focus_held || crate::moviegate::held_now() || crate::pauseidle::active() {
+        0
+    } else {
+        requested
+    };
     let wanted = state.cap.limit(swap_chain, asked);
     let hudless = crate::hudless::presented(shown).filter(|color| {
         // SAFETY: the captured texture remains live through this tag.
@@ -1100,14 +1143,16 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         state.untagged_streak = 0;
-        switch(functions, state, false, wanted, size);
+        state.tagged_streak = 0;
+        switch(functions, state, false, [wanted, requested], size);
         LAST_FLIGHT_FG_STATE.store(larp_core::flight::encode_fg_state(1, state.on, state.generated as u8, false, 0), Relaxed);
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
         state.untagged_streak = 0;
-        switch(functions, state, false, wanted, size);
+        state.tagged_streak = 0;
+        switch(functions, state, false, [wanted, requested], size);
         LAST_FLIGHT_FG_STATE.store(larp_core::flight::encode_fg_state(1, state.on, state.generated as u8, false, 0), Relaxed);
         return;
     };
@@ -1170,7 +1215,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
         );
         true
     });
-    let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, tag_drop_grace());
+    let decision = decide_before_present(state.on, wanted, true, tagged, state.untagged_streak, tag_drop_grace(), state.tagged_streak, warmup_frames());
     if decision.clear_null_tags {
         TAG_DROPS.fetch_add(1, Relaxed);
     }
@@ -1184,25 +1229,26 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], shown: &ID3D12Resource,
     if decision.held_by_grace {
         GRACE_HELD.fetch_add(1, Relaxed);
     }
-    if tagged {
+    if tagged && decision.target_on {
         state.force_reset = false;
     } else {
         state.previous_sizes = None;
         state.force_reset = true;
     }
     state.untagged_streak = decision.next_streak;
+    state.tagged_streak = decision.next_tagged_streak;
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if tagged || state.on {
         state.kept.push_back(inputs.map(|f| f.keep));
         state.hudless_kept.push_back(hudless);
         state.ui_kept.push_back(ui_color);
-        if state.kept.len() == 3 {
+        while state.kept.len() > KEPT_PRESENTS {
             state.kept.pop_front();
             state.hudless_kept.pop_front();
             state.ui_kept.pop_front();
         }
     }
-    switch(functions, state, decision.target_on, wanted, size);
+    switch(functions, state, decision.target_on, [wanted, requested], size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
@@ -1226,7 +1272,7 @@ const fn dlssg_result_ok(code: i32) -> bool {
     code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, [wanted, requested]: [u32; 2], size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
@@ -1257,7 +1303,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     let target = if on && state.dynamic_supported { state.cap.dynamic_target() } else { None };
-    if on == state.on && generated == state.generated && target == state.dynamic_target {
+    let retain = state.focus.retain(on) && (on || requested != 0);
+    let release_now = !on && !retain && state.retained;
+    if on == state.on && generated == state.generated && target == state.dynamic_target && !release_now {
         return;
     }
     if on {
@@ -1272,7 +1320,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         let mut options = abi::DlssgOptions::new(mode);
         options.dynamic_target_frame_rate = target.unwrap_or_default() as f32;
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = if retain { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1299,6 +1347,9 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         result = abi::result_name(code),
         "Streamline: DLSS Frame Generation switched"
     );
+    if !on && !retain { state.retained = false; }
+    if !on && !retain && code == abi::RESULT_OK { state.focus.pressure = false; }
+    state.focus.pressure |= code == abi::RESULT_WARN_OUT_OF_VRAM;
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on && !was_on {
             SWITCHES_ON.fetch_add(1, Relaxed);
@@ -1311,6 +1362,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         state.on = on;
         state.generated = generated;
         state.dynamic_target = target;
+        if on || retain { state.retained = true; }
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = crate::mfg::effective_max_generated(state.native_most.max(1)).clamp(1, 5);
@@ -1430,6 +1482,8 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         s.untagged_streak = 0;
+        s.tagged_streak = 0;
+        s.retained = false;
         s.force_reset = true;
         SWITCHES_OFF.fetch_add(1, Relaxed);
         FG_PER.store(1, Relaxed);
@@ -1511,12 +1565,18 @@ mod tests {
 
     #[test]
     fn sl_buffers_and_tag_drop_grace_parse_safely_with_conservative_defaults() {
-        assert_eq!(parse_sl_buffers(None), 2);
-        assert_eq!(parse_sl_buffers(Some("")), 2);
-        assert_eq!(parse_sl_buffers(Some("1")), 2);
+        assert_eq!(parse_sl_buffers(None), 4);
+        assert_eq!(parse_sl_buffers(Some("")), 4);
+        assert_eq!(parse_sl_buffers(Some("1")), 4);
+        assert_eq!(parse_sl_buffers(Some("2")), 2);
         assert_eq!(parse_sl_buffers(Some("3")), 3);
         assert_eq!(parse_sl_buffers(Some("8")), 8);
-        assert_eq!(parse_sl_buffers(Some("9")), 2);
+        assert_eq!(parse_sl_buffers(Some("9")), 4);
+
+        assert_eq!(parse_warmup_frames(None), 4);
+        assert_eq!(parse_warmup_frames(Some("0")), 0);
+        assert_eq!(parse_warmup_frames(Some("12")), 12);
+        assert_eq!(parse_warmup_frames(Some("999")), 60);
 
         assert_eq!(parse_tag_drop_grace(None), 0);
         assert_eq!(parse_tag_drop_grace(Some("0")), 0);
@@ -1525,56 +1585,71 @@ mod tests {
     }
 
     #[test]
+    fn warmup_and_focus_gate_defer_first_frame_activation() {
+        let mut streak = 0u32;
+        for frame in 1..=4 {
+            let d = decide_before_present(false, 1, true, true, 0, 0, streak, 4);
+            assert!(!d.target_on, "frame {frame} must stay in warmup");
+            assert!(d.arm_reset);
+            streak = d.next_tagged_streak;
+        }
+        assert_eq!(streak, 4);
+        let engage = decide_before_present(false, 1, true, true, 0, 0, streak, 4);
+        assert!(engage.target_on, "frame 5 must engage DLSSG_ON");
+        assert!(!engage.arm_reset);
+
+        let mut focus = FocusGate::default();
+        assert!(!focus.update(true));
+        assert!(focus.update(false));
+        assert!(focus.update(true), "first refocused frame stays held");
+        assert!(!focus.update(true), "second refocused frame releases");
+    }
+
+    #[test]
     fn tag_drop_state_machine_clears_null_tags_honors_grace_and_has_zero_impact_when_fg_off() {
-        // When FG is OFF (`wanted == 0`), always off immediately regardless of grace.
-        let off = decide_before_present(true, 0, true, false, 0, 4);
+        let off = decide_before_present(true, 0, true, false, 0, 4, 10, 4);
         assert!(!off.target_on);
         assert!(!off.held_by_grace);
         assert_eq!(off.next_streak, 0);
-        // When Streamline is not live, `flight_fg_state()` reports 0 (no impact when FG is off).
+        assert_eq!(off.next_tagged_streak, 0);
         assert_eq!(flight_fg_state(), 0);
 
-        // Missing Reflex frame/token always forces FG off immediately even with grace > 0.
-        let no_token = decide_before_present(true, 1, false, false, 0, 4);
+        let no_token = decide_before_present(true, 1, false, false, 0, 4, 10, 4);
         assert!(!no_token.target_on);
         assert!(!no_token.held_by_grace);
 
-        // Legacy grace == 0: 1 untagged frame clears null tags and switches FG off immediately.
-        let legacy = decide_before_present(true, 1, true, false, 0, 0);
+        let legacy = decide_before_present(true, 1, true, false, 0, 0, 10, 4);
         assert!(legacy.clear_null_tags, "stale tags must always be cleared");
         assert!(!legacy.target_on);
         assert!(!legacy.held_by_grace);
         assert_eq!(legacy.next_streak, 1);
 
-        // With grace == 2: frames 1 and 2 clear null tags AND hold DLSSG_ON; frame 3 switches OFF.
-        let d1 = decide_before_present(true, 1, true, false, 0, 2);
+        let d1 = decide_before_present(true, 1, true, false, 0, 2, 10, 4);
         assert!(d1.clear_null_tags);
         assert!(d1.target_on);
         assert!(d1.held_by_grace);
         assert_eq!(d1.next_streak, 1);
 
-        let d2 = decide_before_present(true, 1, true, false, d1.next_streak, 2);
+        let d2 = decide_before_present(true, 1, true, false, d1.next_streak, 2, d1.next_tagged_streak, 4);
         assert!(d2.clear_null_tags);
         assert!(d2.target_on);
         assert!(d2.held_by_grace);
         assert_eq!(d2.next_streak, 2);
 
-        let d3 = decide_before_present(true, 1, true, false, d2.next_streak, 2);
+        let d3 = decide_before_present(true, 1, true, false, d2.next_streak, 2, d2.next_tagged_streak, 4);
         assert!(d3.clear_null_tags);
         assert!(!d3.target_on, "sustained menu/load past grace must switch FG off");
         assert!(!d3.held_by_grace);
         assert_eq!(d3.next_streak, 3);
 
         assert!(d1.arm_reset && d2.arm_reset, "grace-held frames must arm history reset for the returning valid frame");
-        // Returning valid tag resets streak to 0, enables FG, and clears arm_reset after consuming reset.
-        let back = decide_before_present(true, 1, true, true, d2.next_streak, 2);
+        let back = decide_before_present(true, 1, true, true, d2.next_streak, 2, d2.next_tagged_streak, 4);
         assert!(!back.clear_null_tags);
         assert!(back.target_on);
         assert_eq!(back.next_streak, 0);
         assert!(!back.arm_reset);
 
-        // Never turns FG on from an off state when untagged.
-        let stay_off = decide_before_present(false, 1, true, false, 0, 2);
+        let stay_off = decide_before_present(false, 1, true, false, 0, 2, 0, 4);
         assert!(!stay_off.clear_null_tags);
         assert!(!stay_off.target_on);
     }
