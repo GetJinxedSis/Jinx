@@ -8,6 +8,8 @@
 
 mod cardwait;
 mod completion_reaper;
+mod copy_stream;
+mod retirement;
 pub(crate) mod sendprep;
 pub(crate) mod slow_submit;
 mod submit_batch;
@@ -164,7 +166,9 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<Vec<(u64, Retired)>> = Mutex::new(Vec::new());
+static RETIRED: Mutex<retirement::RetirementQueue<Retired>> = Mutex::new(retirement::RetirementQueue::new());
+/// Exact count of entries queued across `RETIRED` and `RETIRED_RELEASE` for lock-free idle skips.
+static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Cache-line-isolated wrapper to prevent false sharing between adjacent
 /// hot atomics accessed by different threads.
 #[repr(align(64))]
@@ -1563,14 +1567,16 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired.push((started, Retired(Box::new(object))));
+    retired.push(started, Retired(Box::new(object)));
+    RETIRED_QUEUED.fetch_add(1, Ordering::Release);
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
-static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
+type ReleaseEntry = (u64, (usize, Box<dyn std::any::Any + Send>));
+static RETIRED_RELEASE: Mutex<retirement::RetirementQueue<(usize, Box<dyn std::any::Any + Send>)>> =
+    Mutex::new(retirement::RetirementQueue::new());
 static COMPLETION_REAPER: OnceLock<Option<std::sync::Arc<completion_reaper::Reaper>>> = OnceLock::new();
 
 #[inline(never)]
@@ -1607,7 +1613,8 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired.push((started, bytes, Box::new(object)));
+    retired.push(started, (bytes, Box::new(object)));
+    RETIRED_QUEUED.fetch_add(1, Ordering::Release);
 }
 
 fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
@@ -1640,39 +1647,35 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            Vec::new()
-        } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
-            done
+    if RETIRED_QUEUED.load(Ordering::Acquire) != 0 {
+        let mut done: Vec<(u64, Retired)> = Vec::new();
+        {
+            let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+            retired.select_ready(finished, &mut done);
         }
-    };
-    drop(done);
+        if !done.is_empty() {
+            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::Release);
+            drop(done);
+        }
+    }
     if let Some(reaper) = completion_reaper() {
         reaper.complete(finished);
     }
-    let release_done: Vec<ReleaseEntry> = {
+    if RETIRED_QUEUED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut release_done: Vec<ReleaseEntry> = Vec::new();
+    {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
-    };
+        retired.select_ready(finished, &mut release_done);
+    }
     if release_done.is_empty() {
         return;
     }
+    RETIRED_QUEUED.fetch_sub(release_done.len(), Ordering::Release);
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, (_, (b, _))| acc.saturating_add(*b));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1711,7 +1714,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+            let entry: ReleaseEntry = (0, (bytes, Box::new(object)));
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
@@ -1744,9 +1747,8 @@ pub(crate) fn drain_completed_retired() {
 }
 
 pub(crate) fn retired_waiting() -> usize {
-    let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
-    retired + release + completion_reaper().map_or(0, completion_reaper::Reaper::waiting)
+    let queued = RETIRED_QUEUED.load(Ordering::Acquire);
+    queued + completion_reaper().map_or(0, completion_reaper::Reaper::waiting)
 }
 
 /// What the layer did to the host's objects lately, newest last (sweeps
@@ -2625,6 +2627,7 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let (device, dynamic_depth_bias) = create_host_device()?;
+        crate::bgidle::start();
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
@@ -3041,6 +3044,8 @@ pub(crate) struct HostList {
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
+    planes: Mutex<crate::twins::Planes>,
+    has_planes: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -9328,6 +9333,8 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
+                planes: Mutex::default(),
+                has_planes: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicU8::new(PASS_NONE),
                 views_bound: Mutex::new(None),
                 open_picks: std::sync::atomic::AtomicBool::new(false),
@@ -10088,60 +10095,32 @@ impl Host {
         }
         let _copy_phase = CopyPhaseGuard(if larp_core::phase::enabled() { larp_core::phase::now_us().max(1) } else { 0 });
         let opt = crate::perf_flags::opt_copy_batch();
-        let mut runs = copy_runs(copies);
-        if runs.is_empty() {
+        let copy_info = |i: usize| -> copy_stream::Info {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut runs = copy_stream::prepare(copies.len(), copy_info, || copy_runs(copies));
+        let run_count = runs.len();
+        if run_count == 0 {
             return;
         }
-        let emit_run = |list: &ID3D12GraphicsCommandList,
-                        run: &mut [usize],
-                        local: &mut [u64; 2 * COPY_CLASSES]| unsafe {
-            if opt {
-                if run.len() > 2 {
-                    run.sort_unstable_by_key(|&i| {
-                        let c = &copies[i];
-                        (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at)
-                    });
-                }
-                let mut i = 0;
-                while i < run.len() {
-                    let first = &copies[run[i]];
-                    let mut len = first.len;
-                    let to_raw = first.to.as_raw();
-                    let from_raw = first.from.as_raw();
-                    while i + 1 < run.len() {
-                        let next = &copies[run[i + 1]];
-                        if next.class as usize == first.class as usize
-                            && next.to.as_raw() == to_raw
-                            && next.from.as_raw() == from_raw
-                            && first.at + len == next.at
-                            && first.offset + len == next.offset
-                        {
-                            len += next.len;
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    list.CopyBufferRegion(first.to, first.at, first.from, first.offset, len);
-                    local[2 * first.class as usize] += 1;
-                    local[2 * first.class as usize + 1] += len;
-                    i += 1;
-                }
-            } else {
-                for &idx in run.iter() {
-                    let copy = &copies[idx];
-                    list.CopyBufferRegion(copy.to, copy.at, copy.from, copy.offset, copy.len);
-                    local[2 * copy.class as usize] += 1;
-                    local[2 * copy.class as usize + 1] += copy.len;
-                }
-            }
+        let mut emit_run = |list: &ID3D12GraphicsCommandList,
+                            k: usize,
+                            local: &mut [u64; 2 * COPY_CLASSES]| {
+            runs.emit(k, copy_info, opt, |i, len| {
+                let c = &copies[i];
+                // SAFETY: `list` is open and caller keeps both buffers alive.
+                unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                local[2 * c.class as usize] += 1;
+                local[2 * c.class as usize + 1] += len;
+            });
         };
         let mut first_list: Option<Small> = None;
         // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
         // trigger 0x887A0006 device hangs on AMD Windows drivers; order
         // overlapping runs via separate ExecuteCommandLists submissions when
         // `copy_enhanced_barrier` is false (default on AMD).
-        if copy_submission_path(opt, runs.len(), self.copy_enhanced_barrier)
+        if copy_submission_path(opt, run_count, self.copy_enhanced_barrier)
             == CopySubmissionPath::SingleListGlobalBarrier
         {
             let Some((lease, list)) = self.copy_list() else {
@@ -10165,11 +10144,11 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for (r_idx, run) in runs.iter_mut().enumerate() {
+                        for r_idx in 0..run_count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, run, &mut local);
+                            emit_run(&list, r_idx, &mut local);
                         }
                         list.Close()?;
                         let cmd: ID3D12CommandList = list.cast()?;
@@ -10201,8 +10180,8 @@ impl Host {
             first_list = Some((lease, list));
         }
         let mut prepared: Vec<(Small, ID3D12CommandList, [u64; 2 * COPY_CLASSES])> =
-            Vec::with_capacity(runs.len());
-        for run in &mut runs {
+            Vec::with_capacity(run_count);
+        for r_idx in 0..run_count {
             let Some((lease, list)) = first_list.take().or_else(|| self.copy_list()) else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -10211,7 +10190,7 @@ impl Host {
             // caller keeps them until this one has).
             let closed = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
-                    emit_run(&list, run, &mut local);
+                    emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     list.cast()
                 })
@@ -14981,6 +14960,7 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        self.planes_over();
         if !self.untouched() {
             crate::cardzones::close(self);
         }
@@ -15117,6 +15097,7 @@ impl HostList {
         self.pending_barriers.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.planes_over();
         self.pass_state.store(PASS_NONE, Ordering::Relaxed);
         self.views_unbound();
         self.open_picks.store(false, Ordering::Relaxed);
@@ -15218,6 +15199,10 @@ impl HostList {
         let legal = legal_for(copy.flags(), wanted);
         if copy.rest().is_some() {
             self.own_use(copy, wanted);
+        }
+        const DEPTH: u32 = 0x2;
+        if copy.flags() & DEPTH != 0 && self.keeps_planes() {
+            self.plane_used(copy, wanted);
         }
         if crate::copyback::writes(legal) {
             self.deferred().wrote.entry(resource as usize).or_insert_with(|| copy.clone());
@@ -15478,6 +15463,54 @@ impl HostList {
     /// texture, the depth texture in the common layout
     /// (`crate::barriers`); the twin from its resting state and back.
     /// False, counted and said once, for a range of a depth texture with a
+    #[inline]
+    pub(crate) fn keeps_planes(&self) -> bool {
+        self.has_planes.load(Ordering::Relaxed)
+    }
+
+    fn planes(&self) -> std::sync::MutexGuard<'_, crate::twins::Planes> {
+        self.planes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn plane_stored(&self, depth: &std::sync::Arc<crate::resource::HostTexture>) {
+        self.planes().stored(std::sync::Arc::as_ptr(depth) as usize);
+    }
+
+    pub(crate) fn planes_stored_unseen(&self) {
+        self.planes().stored_unseen();
+    }
+
+    pub(crate) fn plane_used(&self, depth: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.planes().used(std::sync::Arc::as_ptr(depth) as usize, wanted);
+    }
+
+    pub(crate) fn plane_lost(&self, depth: &std::sync::Arc<crate::resource::HostTexture>) {
+        if self.keeps_planes() {
+            self.planes().lost(std::sync::Arc::as_ptr(depth) as usize);
+        }
+    }
+
+    fn planes_over(&self) {
+        if self.has_planes.swap(false, Ordering::Relaxed) {
+            self.planes().clear();
+        }
+    }
+
+    fn plane_copy_due(&self, depth: &std::sync::Arc<crate::resource::HostTexture>, colour: bool) -> bool {
+        if !crate::twins::kept() {
+            return true;
+        }
+        let texture = std::sync::Arc::as_ptr(depth) as usize;
+        let (due, since) = {
+            let mut planes = self.planes();
+            if colour { planes.enter(texture) } else { (planes.leave(texture), None) }
+        };
+        self.has_planes.store(true, Ordering::Relaxed);
+        self.uses_changed.fetch_add(1, Ordering::Relaxed);
+        crate::twins::count(colour, due, since);
+        due || !crate::perf_flags::twin_same()
+    }
+
     /// stencil plane: its planes' twins are copied whole.
     fn twin_copy(
         &self,
@@ -15513,6 +15546,13 @@ impl HostList {
             let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
             n.write_epoch = n.write_epoch.wrapping_add(1);
             n.write = true;
+        }
+        let due = !twin.has_through() || self.plane_copy_due(depth, colour);
+        if !due {
+            if !colour {
+                crate::cardzones::own(self, "layer: depth textures and their twins");
+            }
+            return true;
         }
         let through = if ct.through_bytes != 0 {
             let queue_idx = usize::from(
@@ -23574,6 +23614,7 @@ impl MeterReport {
         }
         crate::reflex::line();
         crate::submitahead::line(line_frames);
+        crate::twins::report(line_frames);
         crate::cardzones::report();
         crate::shadow::memory_line();
         crate::descriptor::log_read_record_stats(false);

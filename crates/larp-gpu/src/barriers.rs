@@ -1078,6 +1078,8 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// Places in `copies` whose stencil-plane equality state is invalidated by a barrier.
+    lost: Vec<usize>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1116,6 +1118,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.copies.clear();
     read.says.clear();
     read.twins.clear();
+    read.lost.clear();
     read.refused = 0;
     read.zeroed.clear();
     read.copied.clear();
@@ -1539,6 +1542,13 @@ impl Read {
                     // entry does not name: its sync and access also as a global
                     // barrier when touching UAV or shader-visible COMMON.
                     self.take(Global { sync: r.sync, access: r.access });
+                }
+                if twin.has_through()
+                    && (r.layout.iter().any(|&l| l == LAYOUT_UNDEFINED || matches!(l, 18 | 20 | 24 | 26))
+                        || r.flags != 0
+                        || r.sub != WHOLE)
+                {
+                    self.lost.push(at);
                 }
                 if let Some(into_twin) = twin_copy {
                     self.twins.push((into_twin, at, twin.clone(), r.sub));
@@ -2694,6 +2704,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if has_out_twins(&read.twins) {
             flush(list);
         }
+        read.lost.iter().for_each(|&at| list.plane_lost(&read.copies[at]));
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -2739,14 +2750,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
+        read.lost.iter().for_each(|&at| list.plane_lost(&read.copies[at]));
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        read.lost.iter().for_each(|&at| list.plane_lost(&read.copies[at]));
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
         read.says.clear();
         read.twins.clear();
+        read.lost.clear();
         read.zeroed.clear();
         read.copied.clear();
         read.orders_indirect

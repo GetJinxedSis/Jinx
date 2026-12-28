@@ -154,6 +154,8 @@ pub(crate) struct Translated {
     /// Whether it can store to textures through unordered access
     /// ([`stores_images`]); true when its code is not known.
     pub(crate) stores_images: bool,
+    /// Whether it binds the resource heap directly (unseen-view stores).
+    pub(crate) picks_views: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
     pub(crate) threads: Option<[u32; 3]>,
@@ -953,6 +955,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        picks_views: false,
         threads: None,
         replaced: false,
         packed_shifts: true,
@@ -1022,6 +1025,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
     let stores = programs.is_empty() || programs.iter().any(stores);
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
     let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let picks_views = programs.is_empty()
+        || programs.iter().any(|p| p.layout.iter().any(|e| e.root == larp_shader::RootType::ResourceHeap));
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -1036,7 +1041,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, dxil: Dxil::default(), used, stores, stores_by_address, stores_images, threads, replaced: false, packed_shifts: true }
+    Translated { host, dxil: Dxil::default(), used, stores, stores_by_address, stores_images, picks_views, threads, replaced: false, packed_shifts: true }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

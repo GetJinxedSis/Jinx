@@ -5443,6 +5443,9 @@ impl State {
             if plan.memory && !plan.structures {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
+            if plan.stores_unseen && list.keeps_planes() {
+                list.planes_stored_unseen();
+            }
             STORES.set(t.stores);
             #[cfg(feature = "diagnostics")]
             crate::nullviews::begin();
@@ -12819,6 +12822,18 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     if found == drawstat::OTHER && view.is_buffer() {
         found = drawstat::BUFFER_NONE;
+    }
+    if let View::Unordered(resource, _, desc) = view
+        && list.keeps_planes()
+        && crate::descriptor::host::stencil_view(desc.as_ref())
+    {
+        let copy = match kept {
+            Some(kept) => kept.side.copy.clone(),
+            None => crate::resource::host_side(*resource as This).map(|(copy, _)| copy),
+        };
+        if let Some(copy) = copy {
+            list.plane_stored(&copy);
+        }
     }
     // A texture view's host side, asked by the uses below that read it
     // (`crate::descriptor::host::TextureSide`) unless it was kept.

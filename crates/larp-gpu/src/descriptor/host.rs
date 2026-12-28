@@ -2924,6 +2924,22 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     }
 }
 
+fn names_stencil(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
+    let plane = match desc.ViewDimension {
+        // SAFETY: active union field for this view dimension.
+        D3D12_UAV_DIMENSION_TEXTURE2D => unsafe { desc.Anonymous.Texture2D.PlaneSlice },
+        // SAFETY: active union field for this view dimension.
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => unsafe { desc.Anonymous.Texture2DArray.PlaneSlice },
+        _ => 0,
+    };
+    plane == 1 || matches!(desc.Format.0, 22 | 47)
+}
+
+/// Whether a title UAV descriptor targets the stencil plane of a depth-stencil texture.
+pub(crate) fn stencil_view(desc: Option<&[u32; 10]>) -> bool {
+    desc.is_some_and(|words| names_stencil(&uav_desc(words)))
+}
+
 /// A buffer view of title memory at `address` on its host copy: the first
 /// element moves by the copy's offset.
 /// Bytes per element of a buffer view.
@@ -4672,11 +4688,11 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::aniso::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             crate::sampler::written(at.ptr, None);

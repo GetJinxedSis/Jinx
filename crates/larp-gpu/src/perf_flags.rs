@@ -582,3 +582,11 @@ pub(crate) fn host_bounded_reap() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_HOST_BOUNDED_REAP", "bounded completion reaper")
 }
+
+/// Per-command-list stencil-plane / UAV twin equality tracking (`LARP_TWIN_SAME`,
+/// default ON) to elide redundant `CopyTextureRegion` transfers.
+#[inline]
+pub(crate) fn twin_same() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_TWIN_SAME", "elide redundant stencil-twin copies")
+}

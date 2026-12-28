@@ -622,6 +622,8 @@ pub(crate) struct Plan {
     pub(crate) structure_user: [Option<(u8, u32)>; larp_shader::emit::sites::RTAS_VIEWS as usize],
     /// The used-resource entries read through tables.
     pub(crate) table_used: Vec<larp_shader::UsedResource>,
+    /// Whether this stage may store to a texture through a view its bind does not name.
+    pub(crate) stores_unseen: bool,
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
@@ -686,7 +688,7 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
-        let tables = slots
+        let tables: Vec<TablePlan> = slots
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
@@ -754,6 +756,11 @@ impl Plan {
             biased,
             structure_user,
             table_used,
+            stores_unseen: (t.stores_images || t.replaced)
+                && (t.picks_views
+                    || tables
+                        .iter()
+                        .any(|p| p.every_slot || !crate::twins::all_named(&p.slot_bits, &p.named_bits))),
             tables,
         }
     }

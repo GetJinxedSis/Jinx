@@ -17,12 +17,16 @@
 
 mod submitahead;
 mod submitzones;
+mod twins;
+mod wcnoback;
 pub mod framewaits;
 pub mod framewarp;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+pub mod aniso;
 mod askwhy;
+mod bgidle;
 mod texheap;
 mod keptagain;
 mod ui_half;

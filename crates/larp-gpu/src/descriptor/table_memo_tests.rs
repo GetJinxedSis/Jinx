@@ -617,6 +617,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
         biased: [0; 4],
         structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
         table_used: vec![],
+        stores_unseen: false,
         tables: vec![crate::pipeline::host::TablePlan {
             slot: 0,
             used: vec![],
@@ -658,6 +659,7 @@ fn shift_only_stage_copy_reused_with_promotions() {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        picks_views: false,
         threads: None,
         replaced: true,
         packed_shifts: false,
@@ -1024,6 +1026,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
         biased: [0; 4],
         structure_user: [None; larp_shader::emit::sites::RTAS_VIEWS as usize],
         table_used: vec![],
+        stores_unseen: false,
         tables: vec![crate::pipeline::host::TablePlan {
             slot: 0,
             used: vec![],
@@ -1065,6 +1068,7 @@ fn stage_reading(named: Vec<Option<ResourceType>>, bits: Vec<u64>) -> Stage {
         stores: false,
         stores_by_address: false,
         stores_images: false,
+        picks_views: false,
         threads: None,
         replaced: true,
         packed_shifts: false,
