@@ -623,9 +623,14 @@ impl SystemCommit {
         if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
             return None;
         }
+        let page = info.PageSize as u64;
+        let used = (info.CommitTotal as u64).saturating_mul(page);
+        let limit_now = (info.CommitLimit as u64).saturating_mul(page);
+        let physical = (info.PhysicalTotal as u64).saturating_mul(page);
+        let growth = crate::commit_growth::available_growth(limit_now, physical);
         Some(Self {
-            used: (info.CommitTotal as u64).saturating_mul(info.PageSize as u64),
-            limit: (info.CommitLimit as u64).saturating_mul(info.PageSize as u64),
+            used,
+            limit: limit_now.saturating_add(growth),
         })
     }
 

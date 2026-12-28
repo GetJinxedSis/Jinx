@@ -27,6 +27,7 @@ mod allocators;
 pub mod aniso;
 mod askwhy;
 mod bgidle;
+mod commit_growth;
 mod texheap;
 mod keptagain;
 mod ui_half;
@@ -91,6 +92,7 @@ pub mod console;
 pub mod copyback;
 mod copyslab;
 mod directslab;
+mod ownedslab;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
 #[cfg(feature = "diagnostics")]
