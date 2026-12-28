@@ -16,6 +16,7 @@ import {
   Sparkles,
   Sun,
   Terminal,
+  Wrench,
   X,
   Zap,
 } from "lucide-react";
@@ -33,6 +34,7 @@ import {
   InputAudioPanel,
   PerfEnvPanel,
   StartupPanel,
+  WorldFixesPanel,
 } from "./ConfigurePanels";
 import { ControlsPanel } from "./ControlsPanel";
 import { DisplaySyncPanel, UpscalingPanel } from "./DisplayPanel";
@@ -43,6 +45,7 @@ export type ConfigSection =
   | "ingame"
   | "display"
   | "upscaling"
+  | "world"
   | "startup"
   | "input"
   | "keybinds"
@@ -98,6 +101,7 @@ const PRESET_NAV: [ConfigSection, string, typeof Sun][] = [
 const RIG_NAV: [ConfigSection, string, typeof Monitor][] = [
   ["display", "Display & HDR", Monitor],
   ["upscaling", "Upscaling & FG", Zap],
+  ["world", "World & Fixes", Wrench],
   ["startup", "Startup & DLC", Sparkles],
   ["input", "Input & Audio", Gamepad2],
   ["keybinds", "Keybinds", Keyboard],
@@ -377,6 +381,19 @@ export function ConfigureStage({
                 onInstallLatewarp={() =>
                   onDownloadComponent("dlss_latewarp", "NVIDIA Reflex 2 Frame Warp")
                 }
+              />
+            )}
+
+            {cfgSec === "world" && (
+              <WorldFixesPanel
+                settings={draftSettings}
+                baseline={baseSettings}
+                gs={draftGs}
+                baseGs={baseGs}
+                search={cfgSearch}
+                modifiedOnly={modifiedOnly}
+                updateSettings={patchDraftSettings}
+                onChangeGs={patchDraftGs}
               />
             )}
 

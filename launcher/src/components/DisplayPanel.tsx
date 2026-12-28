@@ -21,66 +21,62 @@ interface DisplayProps {
 }
 
 const RES_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Game Native)", tooltip: "Leaves the title's own output resolution untouched (console profile default)" },
-  { value: "monitor", label: "Monitor Native", tooltip: "Auto-detects the selected monitor's exact native pixel resolution at launch" },
-  { value: "1280x720", label: "720p (1280×720)" },
-  { value: "1664x936", label: "936p (1664×936)" },
-  { value: "1920x1080", label: "1080p (1920×1080)" },
-  { value: "2560x1440", label: "1440p (2560×1440)" },
-  { value: "3440x1440", label: "3440×1440 UW" },
-  { value: "3840x2160", label: "4K (3840×2160)" },
-  { value: "5120x1440", label: "5120×1440 SUW" },
+  { value: "default", label: "Game Native", tooltip: "Leaves the console profile's own output resolution untouched" },
+  { value: "monitor", label: "Monitor Native", tooltip: "Auto-detects the selected monitor's native resolution at launch" },
+  { value: "1280x720", label: "720p" },
+  { value: "1664x936", label: "936p" },
+  { value: "1920x1080", label: "1080p" },
+  { value: "2560x1440", label: "1440p" },
+  { value: "3440x1440", label: "3440×1440" },
+  { value: "3840x2160", label: "4K" },
+  { value: "5120x1440", label: "5120×1440" },
 ];
 
 const DISPLAY_MODE_OPTS: ChoiceOption[] = [
-  { value: "borderless", label: "Borderless", tooltip: "Instant Alt-Tab with full screen coverage" },
+  { value: "borderless", label: "Borderless", aliases: ["default"], tooltip: "Instant Alt-Tab with full screen coverage" },
   { value: "windowed", label: "Windowed", tooltip: "Standard resizable window" },
   { value: "fullscreen", label: "Fullscreen", tooltip: "Exclusive fullscreen" },
-  { value: "default", label: "Default (Borderless)", tooltip: "Defaults to borderless window when unset" },
 ];
 
 const FPS_CAP_OPTS: ChoiceOption[] = [
-  { value: "menu", label: "Default (In-Game)", tooltip: "Uses the title's own frame-rate target (30/60 FPS)" },
-  { value: "30", label: "30 FPS" },
-  { value: "40", label: "40 FPS" },
-  { value: "60", label: "60 FPS" },
-  { value: "120", label: "120 FPS" },
-  { value: "240", label: "240 FPS" },
-  { value: "unlimited", label: "Unlimited" },
+  { value: "menu", label: "In-Game", tooltip: "Uses the title's own frame-rate target (30/60 FPS)" },
+  { value: "30", label: "30" },
+  { value: "40", label: "40" },
+  { value: "60", label: "60" },
+  { value: "120", label: "120" },
+  { value: "240", label: "240" },
+  { value: "unlimited", label: "Unlimited", aliases: ["0"] },
 ];
 
 const VSYNC_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Off)", tooltip: "Runtime default: VSync off (sync interval 0)" },
-  { value: "off", label: "Off" },
-  { value: "on", label: "On" },
+  { value: "default", label: "Off", aliases: ["off"], tooltip: "Runtime default: VSync off (sync interval 0)" },
+  { value: "on", label: "On", tooltip: "Forces vertical sync on (LARP_VSYNC=1)" },
 ];
 
 const TEARING_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Allow)", tooltip: "Runtime default: DXGI tearing allowed for lowest latency / VRR" },
-  { value: "off", label: "Allow" },
-  { value: "on", label: "Disable" },
+  { value: "default", label: "Allow", aliases: ["off"], tooltip: "Runtime default: DXGI tearing allowed for lowest latency / VRR" },
+  { value: "on", label: "Disable", tooltip: "Disables DXGI tearing if VRR flickers or drops signal (LARP_NO_TEARING=1)" },
 ];
 
 const BG_FPS_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Uncapped)", tooltip: "Runtime default: no background FPS throttle when unfocused" },
-  { value: "off", label: "Uncapped" },
+  { value: "default", label: "Uncapped", aliases: ["off", "0"], tooltip: "No background FPS throttle when unfocused" },
   { value: "15", label: "15 FPS" },
   { value: "30", label: "30 FPS" },
   { value: "60", label: "60 FPS" },
 ];
 
 const HDR_NITS_OPTS: ChoiceOption[] = [
-  { value: "display", label: "Default (Windows Peak)", tooltip: "Uses the peak luminance reported by Windows Display Settings" },
-  { value: "400", label: "400 nits" },
-  { value: "600", label: "600 nits" },
-  { value: "800", label: "800 nits" },
-  { value: "1000", label: "1000 nits" },
-  { value: "1500", label: "1500 nits" },
-  { value: "2000", label: "2000 nits" },
+  { value: "display", label: "Windows Peak", tooltip: "Uses the peak luminance reported by Windows Display Settings" },
+  { value: "400", label: "400" },
+  { value: "600", label: "600" },
+  { value: "800", label: "800" },
+  { value: "1000", label: "1000" },
+  { value: "1500", label: "1500" },
+  { value: "2000", label: "2000" },
 ];
 
 const HDR_TONEMAP_OPTS: ChoiceOption[] = [
-  { value: "renodrt", label: "RenoDRT (Default)", tooltip: "Runtime default HDR tone mapper" },
+  { value: "renodrt", label: "RenoDRT", tooltip: "Runtime default HDR tone mapper" },
   { value: "renodx", label: "RenoDX" },
   { value: "aces", label: "ACES" },
   { value: "dice", label: "DICE" },
@@ -124,8 +120,9 @@ export function DisplaySyncPanel({
             label="Output Resolution"
             description="Game render & window target resolution."
             f10Live
+            stacked
             isModified={diff("resolution")}
-            defaultLabel={base.resolution}
+            defaultLabel="Game Native"
             onReset={() => updateSettings({ resolution: base.resolution })}
           >
             <ChoicePills
@@ -137,21 +134,39 @@ export function DisplaySyncPanel({
           </SettingRow>
         )}
 
+        {show("fpsCap", "Frame Rate Cap", "fps 30 40 60 120 unlimited") && (
+          <SettingRow
+            label="Frame Rate Cap"
+            description="Ceiling on rendered frames per second."
+            f10Live
+            stacked
+            isModified={diff("fpsCap")}
+            defaultLabel="In-Game"
+            onReset={() => updateSettings({ fpsCap: base.fpsCap })}
+          >
+            <ChoicePills
+              value={s.fpsCap}
+              defaultValue={base.fpsCap}
+              options={FPS_CAP_OPTS}
+              onChange={(v) => updateSettings({ fpsCap: v })}
+            />
+          </SettingRow>
+        )}
+
         {show("displayMode", "Display Mode", "borderless windowed fullscreen") && (
           <SettingRow
             label="Display Mode"
             description="Borderless gives instant Alt-Tab with full screen coverage."
+            stacked
             isModified={diff("displayMode")}
-            defaultLabel={base.displayMode}
-            onReset={() => updateSettings({ displayMode: base.displayMode })}
+            defaultLabel="Borderless"
+            onReset={() => updateSettings({ displayMode: base.displayMode, borderless: true })}
           >
             <ChoicePills
               value={s.displayMode}
               defaultValue={base.displayMode}
               options={DISPLAY_MODE_OPTS}
-              onChange={(v) =>
-                updateSettings({ displayMode: v, borderless: v === "borderless" })
-              }
+              onChange={(v) => updateSettings({ displayMode: v, borderless: v === "borderless" })}
             />
           </SettingRow>
         )}
@@ -174,30 +189,12 @@ export function DisplaySyncPanel({
           </SettingRow>
         )}
 
-        {show("fpsCap", "Frame Rate Cap", "fps 30 40 60 120 unlimited") && (
-          <SettingRow
-            label="Frame Rate Cap"
-            description="Ceiling on rendered frames per second."
-            f10Live
-            isModified={diff("fpsCap")}
-            defaultLabel={base.fpsCap}
-            onReset={() => updateSettings({ fpsCap: base.fpsCap })}
-          >
-            <ChoicePills
-              value={s.fpsCap}
-              defaultValue={base.fpsCap}
-              options={FPS_CAP_OPTS}
-              onChange={(v) => updateSettings({ fpsCap: v })}
-            />
-          </SettingRow>
-        )}
-
         {show("vsync", "VSync", "vertical sync tearing") && (
           <SettingRow
             label="VSync"
-            description="Keep Default/Off on G-Sync & FreeSync displays."
+            description="Keep Off on G-Sync & FreeSync displays."
             isModified={diff("vsync")}
-            defaultLabel={base.vsync}
+            defaultLabel="Off"
             onReset={() => updateSettings({ vsync: base.vsync })}
           >
             <ChoicePills
@@ -214,7 +211,7 @@ export function DisplaySyncPanel({
             label="DXGI Tearing"
             description="Disable if VRR flickers or your display drops signal."
             isModified={diff("noTearing")}
-            defaultLabel={base.noTearing}
+            defaultLabel="Allow"
             onReset={() => updateSettings({ noTearing: base.noTearing })}
           >
             <ChoicePills
@@ -230,8 +227,9 @@ export function DisplaySyncPanel({
           <SettingRow
             label="Background FPS Cap"
             description="Throttles frame rate while alt-tabbed to cut heat & fan noise."
+            stacked
             isModified={diff("backgroundFps")}
-            defaultLabel={base.backgroundFps}
+            defaultLabel="Uncapped"
             onReset={() => updateSettings({ backgroundFps: base.backgroundFps })}
           >
             <ChoicePills
@@ -287,7 +285,7 @@ export function DisplaySyncPanel({
         {show("hdrPaperWhite", "HDR Paper White", "nits brightness ui") && (
           <SliderSettingRow
             label="HDR Paper White (UI & Midtones)"
-            description="Reference diffuse white level in nits (default 150 nits)."
+            description="Reference diffuse white level in nits."
             value={s.hdrPaperWhite}
             defaultValue={base.hdrPaperWhite}
             min={80}
@@ -301,10 +299,11 @@ export function DisplaySyncPanel({
 
         {show("hdrMaxNits", "HDR Peak Luminance", "nits oled") && (
           <SettingRow
-            label="HDR Peak Luminance"
+            label="HDR Peak Luminance (nits)"
             description="Maximum highlight brightness cap for your display."
+            stacked
             isModified={diff("hdrMaxNits")}
-            defaultLabel={base.hdrMaxNits}
+            defaultLabel="Windows Peak"
             onReset={() => updateSettings({ hdrMaxNits: base.hdrMaxNits })}
             dimmed={!s.hdr}
           >
@@ -322,8 +321,9 @@ export function DisplaySyncPanel({
             label="HDR Tone Mapper"
             description="Highlight roll-off and color grading curve."
             f10Live
+            stacked
             isModified={diff("hdrTonemap")}
-            defaultLabel={base.hdrTonemap}
+            defaultLabel="RenoDRT"
             onReset={() => updateSettings({ hdrTonemap: base.hdrTonemap })}
             dimmed={!s.hdr}
           >
@@ -339,7 +339,7 @@ export function DisplaySyncPanel({
         {show("hdrBrightness", "HDR Midtone Brightness", "hdr400 lift exposure") && (
           <SliderSettingRow
             label="HDR Midtone Brightness"
-            description="Non-peak HDR brightness multiplier (1.00× neutral, live in F10) to lift midtones on HDR400 displays."
+            description="Non-peak HDR brightness multiplier (live in F10) to lift midtones on HDR400 displays."
             value={s.hdrBrightness}
             defaultValue={base.hdrBrightness}
             min={0.5}
@@ -356,35 +356,34 @@ export function DisplaySyncPanel({
 }
 
 const UPSCALER_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (DLSS else FSR)", tooltip: "Uses NVIDIA DLSS when available, otherwise falls back to AMD FSR" },
-  { value: "dlss", label: "NVIDIA DLSS" },
-  { value: "dlss-rr", label: "DLSS Ray Reconstruction" },
-  { value: "fsr", label: "AMD FSR" },
-  { value: "xess", label: "Intel XeSS" },
-  { value: "off", label: "Native (Off)" },
+  { value: "default", label: "Auto (DLSS→FSR)", tooltip: "Uses NVIDIA DLSS when available, otherwise falls back to AMD FSR" },
+  { value: "dlss", label: "DLSS" },
+  { value: "dlss-rr", label: "DLSS-RR", tooltip: "DLSS Super Resolution + AI Ray Reconstruction denoiser" },
+  { value: "fsr", label: "FSR" },
+  { value: "xess", label: "XeSS" },
+  { value: "off", label: "Native (Off)", aliases: ["native"] },
 ];
 
 const UPSCALER_MODE_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Performance 50%)", tooltip: "Runtime default render scale: Performance (50%)" },
-  { value: "native", label: "Native AA (100%)" },
-  { value: "ultra quality", label: "Ultra Quality (77%)" },
-  { value: "quality", label: "Quality (67%)" },
-  { value: "balanced", label: "Balanced (58%)" },
-  { value: "performance", label: "Performance (50%)" },
-  { value: "ultra performance", label: "Ultra Perf (33%)" },
+  { value: "default", label: "Auto (Perf 50%)", tooltip: "Runtime default render scale: Performance (50%)" },
+  { value: "native", label: "Native 100%" },
+  { value: "ultra quality", label: "Ultra 77%" },
+  { value: "quality", label: "Quality 67%" },
+  { value: "balanced", label: "Balanced 58%" },
+  { value: "performance", label: "Perf 50%" },
+  { value: "ultra performance", label: "Ultra Perf 33%" },
 ];
 
 const DLSS_PRESET_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Auto)", tooltip: "NVIDIA's per-mode default transformer preset (NGX preset 0)" },
-  { value: "m", label: "Preset M (Fast)" },
-  { value: "l", label: "Preset L (Sharp)" },
-  { value: "k", label: "Preset K (Stable)" },
-  { value: "j", label: "Preset J (Legacy)" },
+  { value: "default", label: "Auto", tooltip: "NVIDIA's per-mode default transformer preset (NGX preset 0)" },
+  { value: "m", label: "M (Fast)" },
+  { value: "l", label: "L (Sharp)" },
+  { value: "k", label: "K (Stable)" },
+  { value: "j", label: "J (Legacy)" },
 ];
 
 const SHARPEN_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Off)", tooltip: "Runtime default: post-upscale sharpening disabled" },
-  { value: "off", label: "Off" },
+  { value: "default", label: "Off", aliases: ["off"], tooltip: "Runtime default: post-upscale sharpening disabled" },
   { value: "0.1", label: "0.1" },
   { value: "0.2", label: "0.2" },
   { value: "0.3", label: "0.3" },
@@ -394,13 +393,13 @@ const SHARPEN_OPTS: ChoiceOption[] = [
 ];
 
 const SHARPEN_MODE_OPTS: ChoiceOption[] = [
-  { value: "cas", label: "FidelityFX CAS (Default)", tooltip: "AMD FidelityFX Contrast Adaptive Sharpening — crisp without ringing" },
+  { value: "cas", label: "FidelityFX CAS", tooltip: "AMD FidelityFX Contrast Adaptive Sharpening — crisp without ringing" },
   { value: "nis", label: "NVIDIA NIS", tooltip: "NVIDIA Image Scaling compute sharpen pass" },
 ];
 
 const TEX_BIAS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (NVIDIA Curve)", tooltip: "NVIDIA DLSS guide curve (runtime default) — sharp textures without moiré" },
-  { value: "nyquist", label: "Nyquist (Soft)", tooltip: "Softer Nyquist anti-shimmer auto curve (LARP_TEXTURE_BIAS=nyquist)" },
+  { value: "auto", label: "Auto (NVIDIA)", tooltip: "NVIDIA DLSS guide curve — sharp textures without moiré" },
+  { value: "nyquist", label: "Nyquist (Soft)", tooltip: "Softer Nyquist anti-shimmer auto curve" },
   { value: "0", label: "0 (Raw)" },
   { value: "0.25", label: "0.25" },
   { value: "0.5", label: "0.50" },
@@ -409,20 +408,26 @@ const TEX_BIAS_OPTS: ChoiceOption[] = [
 ];
 
 const MIP_BIAS_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Title Default)", tooltip: "Leaves sampler MipLODBias untouched (LARP_MIP_BIAS unset)" },
-  { value: "auto", label: "Auto (DLSS Formula)", tooltip: "NVIDIA DLSS formula: log2(render/display) - 1.0 on mip-filtered samplers" },
+  { value: "off", label: "Off", tooltip: "Leaves sampler MipLODBias untouched (LARP_MIP_BIAS unset)" },
+  { value: "auto", label: "Auto (DLSS)", tooltip: "NVIDIA DLSS formula: log2(render/display) - 1.0 on mip-filtered samplers" },
   { value: "auto-soft", label: "Auto-Soft (XeSS)", tooltip: "Softer flicker-free curve: log2(render/display) on mip-filtered samplers" },
-  { value: "-0.5", label: "-0.50" },
-  { value: "-1.0", label: "-1.00" },
-  { value: "-1.5", label: "-1.50" },
+  { value: "-0.5", label: "-0.5" },
+  { value: "-1.0", label: "-1.0" },
+  { value: "-1.5", label: "-1.5" },
+];
+
+const RR_BLEND_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Game Denoiser", aliases: ["off"], tooltip: "Uses the game's built-in temporal RT denoiser blend (default)" },
+  { value: "0.5", label: "Half (0.5)" },
+  { value: "0", label: "Bypass (Raw 1-Frame)" },
 ];
 
 const PAUSE_IDLE_SECS_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Default)", tooltip: "No idle throttling on pause/shop menus" },
-  { value: "30", label: "30 sec" },
-  { value: "60", label: "60 sec" },
-  { value: "120", label: "2 min" },
-  { value: "300", label: "5 min" },
+  { value: "off", label: "Off", tooltip: "No idle throttling on pause/shop menus" },
+  { value: "30", label: "30s" },
+  { value: "60", label: "60s" },
+  { value: "120", label: "2m" },
+  { value: "300", label: "5m" },
 ];
 
 const PAUSE_IDLE_FPS_OPTS: ChoiceOption[] = [
@@ -433,102 +438,99 @@ const PAUSE_IDLE_FPS_OPTS: ChoiceOption[] = [
 ];
 
 const RR_PRESET_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (F on 580+)", tooltip: "Runtime default: Preset F on NVIDIA 580+ drivers, auto-downgrades to Preset E on older drivers" },
-  { value: "d", label: "Preset D" },
-  { value: "e", label: "Preset E" },
-  { value: "f", label: "Preset F" },
+  { value: "default", label: "Auto (F on 580+)", tooltip: "Preset F on NVIDIA 580+ drivers, auto-downgrades to E on older drivers" },
+  { value: "d", label: "D" },
+  { value: "e", label: "E" },
+  { value: "f", label: "F" },
 ];
 
 const BEER_RR_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Default)", tooltip: "Standard DLSS Ray Reconstruction without raw reflection chain (LARP_RR_RAW unset)" },
-  { value: "arm", label: "Arm (Hot-Swap)", tooltip: "Arms Beer RR raw reflection pipeline at boot so it can be hot-swapped live (LARP_RR_RAW=arm)" },
-  { value: "1", label: "On (Beer RR)", tooltip: "Enables Beer RR raw reflections & surface guide chain at boot (LARP_RR_RAW=1; requires Ultra reflections)" },
+  { value: "off", label: "Off", tooltip: "Standard DLSS Ray Reconstruction without raw reflection chain" },
+  { value: "arm", label: "Arm (Hot-Swap)", tooltip: "Arms Beer RR raw reflection pipeline at boot so it can be toggled live" },
+  { value: "1", label: "On (Beer RR)", tooltip: "Enables Beer RR raw reflections & surface guide chain at boot (requires Ultra reflections)" },
 ];
 
 const RR_MASK_OPTS: ChoiceOption[] = [
-  { value: "bias", label: "Bias (Default)", tooltip: "Continuous reactive + spatial-contrast firefly mask bound as current-color bias" },
+  { value: "bias", label: "Bias", tooltip: "Continuous reactive + spatial-contrast firefly mask bound as current-color bias" },
   { value: "responsivity", label: "Responsivity", tooltip: "Binds continuous R16F mask to DLSSD.ResponsivityMask" },
   { value: "off", label: "Off", tooltip: "Disables the continuous RR reactive/firefly mask" },
 ];
 
 const FG_CAMERA_OPTS: ChoiceOption[] = [
-  { value: "projection", label: "Projection (Default)", tooltip: "Clean projection-only camera with identity reprojection; relies on title motion vectors" },
+  { value: "projection", label: "Projection", tooltip: "Clean projection-only camera with identity reprojection; relies on title motion vectors" },
   { value: "real", label: "Real CPU", tooltip: "Passes CPU-captured per-frame title camera transforms to Streamline DLSS-G" },
 ];
 
 const RR_SCALE_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Follow Upscaler)" },
-  { value: "native", label: "Native (100%)" },
-  { value: "quality", label: "Quality (67%)" },
-  { value: "balanced", label: "Balanced (58%)" },
-  { value: "performance", label: "Performance (50%)" },
-  { value: "ultra performance", label: "Ultra Perf (33%)" },
+  { value: "default", label: "Follow Upscaler" },
+  { value: "native", label: "100%" },
+  { value: "quality", label: "67%" },
+  { value: "balanced", label: "58%" },
+  { value: "performance", label: "50%" },
+  { value: "ultra performance", label: "33%" },
 ];
 
 const FG_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Off)", tooltip: "Runtime default: frame generation disabled" },
-  { value: "off", label: "Off" },
+  { value: "off", label: "Off", aliases: ["default"], tooltip: "Frame generation disabled" },
   { value: "2x", label: "2×" },
-  { value: "3x", label: "3× (MFG / XeMFG)" },
-  { value: "4x", label: "4× (MFG / XeMFG)" },
-  { value: "5x", label: "5× (MVFG / Unlocker)" },
-  { value: "6x", label: "6× (MVFG / Unlocker)" },
+  { value: "3x", label: "3×", tooltip: "Multi-Frame Gen (MFG / XeMFG)" },
+  { value: "4x", label: "4×", tooltip: "Multi-Frame Gen (MFG / XeMFG)" },
+  { value: "5x", label: "5×", tooltip: "MVFG / External MFG Unlocker" },
+  { value: "6x", label: "6×", tooltip: "MVFG / External MFG Unlocker" },
 ];
 
 const FG_GEN_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (DLSS else FSR)", tooltip: "Uses NVIDIA DLSS FG when available, otherwise falls back to AMD FSR FG" },
-  { value: "dlss", label: "NVIDIA DLSS" },
-  { value: "skodar", label: "Skodar (Streamline)" },
-  { value: "fsr", label: "AMD FSR" },
-  { value: "xess", label: "Intel XeSS FG" },
-  { value: "mvfg", label: "MVFG (Any)" },
+  { value: "default", label: "Auto (DLSS→FSR)", tooltip: "Uses NVIDIA DLSS FG when available, otherwise falls back to AMD FSR FG" },
+  { value: "dlss", label: "DLSS" },
+  { value: "skodar", label: "Skodar" },
+  { value: "fsr", label: "FSR" },
+  { value: "xess", label: "XeSS FG" },
+  { value: "mvfg", label: "MVFG" },
 ];
 
 const DLSS_DELIVERY_OPTS: ChoiceOption[] = [
-  { value: "streamline", label: "Streamline (Recommended)", tooltip: "Driver-paced proxy swap chain (bin\\streamline\\); supports built-in & external MFG Unlocker; incompatible with Frame Warp" },
+  { value: "streamline", label: "Streamline", tooltip: "Driver-paced proxy swap chain (bin\\streamline\\); supports built-in & external MFG Unlocker; incompatible with Frame Warp" },
   { value: "native", label: "Native NGX", tooltip: "Host-paced presenter (dlssfg.rs); compatible with Reflex 2 Frame Warp and built-in Ada MFG Unlocker" },
 ];
 
 const WARP_BACKEND_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (NGX → Native)" },
-  { value: "ngx", label: "NVIDIA NGX Latewarp" },
-  { value: "native", label: "Native HLSL Compute" },
+  { value: "auto", label: "Auto (NGX→Native)" },
+  { value: "ngx", label: "NGX Latewarp" },
+  { value: "native", label: "Native HLSL" },
 ];
 
 const REFLEX_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (On)", tooltip: "Runtime default: NVIDIA Reflex On" },
+  { value: "default", label: "On", aliases: ["on"], tooltip: "Runtime default: NVIDIA Reflex On" },
   { value: "off", label: "Off" },
-  { value: "on", label: "On" },
-  { value: "boost", label: "Boost" },
+  { value: "boost", label: "On + Boost" },
 ];
 
 const FG_TARGET_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Fixed / Default)" },
-  { value: "auto", label: "Auto (FPS Cap)" },
-  { value: "60", label: "60 FPS" },
-  { value: "90", label: "90 FPS" },
-  { value: "120", label: "120 FPS" },
-  { value: "144", label: "144 FPS" },
-  { value: "165", label: "165 FPS" },
-  { value: "240", label: "240 FPS" },
-  { value: "360", label: "360 FPS" },
+  { value: "off", label: "Off (Fixed)" },
+  { value: "auto", label: "Auto (Cap)" },
+  { value: "60", label: "60" },
+  { value: "90", label: "90" },
+  { value: "120", label: "120" },
+  { value: "144", label: "144" },
+  { value: "165", label: "165" },
+  { value: "240", label: "240" },
+  { value: "360", label: "360" },
 ];
 
 const FG_MIN_FPS_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Default)" },
-  { value: "30", label: "30 FPS" },
-  { value: "40", label: "40 FPS" },
-  { value: "45", label: "45 FPS" },
-  { value: "50", label: "50 FPS" },
-  { value: "60", label: "60 FPS" },
-  { value: "80", label: "80 FPS" },
-  { value: "100", label: "100 FPS" },
-  { value: "120", label: "120 FPS" },
+  { value: "off", label: "Off" },
+  { value: "30", label: "30" },
+  { value: "40", label: "40" },
+  { value: "45", label: "45" },
+  { value: "50", label: "50" },
+  { value: "60", label: "60" },
+  { value: "80", label: "80" },
+  { value: "100", label: "100" },
+  { value: "120", label: "120" },
 ];
 
 const FG_HUDLESS_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (Default On)" },
-  { value: "on", label: "On" },
+  { value: "auto", label: "On (Auto)", aliases: ["on"], tooltip: "Runtime default: HUD-less masking enabled for sharp UI" },
   { value: "off", label: "Off" },
 ];
 
@@ -586,7 +588,7 @@ export function UpscalingPanel({
     <div className="space-y-5">
       <SectionCard
         title="Super Resolution & Upscaling"
-        description="Your preferred upscaler, render scale, DLSS transformer preset, and Ray Reconstruction."
+        description="Your preferred upscaler, render scale, sharpening, and DLSS Ray Reconstruction."
         scope="rig"
         badge={s.upscaler.toUpperCase()}
         layout="grid"
@@ -596,8 +598,9 @@ export function UpscalingPanel({
             label="Upscaler"
             description="Hardware super-resolution backend."
             f10Live
+            stacked
             isModified={diff("upscaler")}
-            defaultLabel={base.upscaler}
+            defaultLabel="Auto (DLSS→FSR)"
             onReset={() => updateSettings({ upscaler: base.upscaler })}
           >
             <ChoicePills
@@ -614,8 +617,9 @@ export function UpscalingPanel({
             label="Quality Mode"
             description="Internal render resolution scale."
             f10Live
+            stacked
             isModified={diff("upscalerMode")}
-            defaultLabel={base.upscalerMode}
+            defaultLabel="Auto (Perf 50%)"
             onReset={() => updateSettings({ upscalerMode: base.upscalerMode })}
             dimmed={upscalerLc === "off"}
           >
@@ -632,8 +636,9 @@ export function UpscalingPanel({
           <SettingRow
             label="DLSS Preset"
             description="Transformer model selection for NVIDIA DLSS."
+            stacked
             isModified={diff("dlssPreset")}
-            defaultLabel={base.dlssPreset}
+            defaultLabel="Auto"
             onReset={() => updateSettings({ dlssPreset: base.dlssPreset })}
             dimmed={!isDlss}
           >
@@ -649,10 +654,11 @@ export function UpscalingPanel({
         {showWhen(upscalerLc !== "off", "upscalerSharpening", "Upscaler Sharpening", "cas nis sharpness") && (
           <SettingRow
             label="Post-Upscale Sharpening"
-            description="Sharpening strength after upscaling (uses FidelityFX CAS or NIS under DLSS)."
+            description="Sharpening strength after upscaling (CAS or NIS under DLSS)."
             f10Live
+            stacked
             isModified={diff("upscalerSharpening")}
-            defaultLabel={base.upscalerSharpening}
+            defaultLabel="Off"
             onReset={() => updateSettings({ upscalerSharpening: base.upscalerSharpening })}
           >
             <ChoicePills
@@ -667,10 +673,10 @@ export function UpscalingPanel({
         {showWhen(isDlss, "sharpenMode", "Sharpening Algorithm", "cas nis fidelityfx") && (
           <SettingRow
             label="DLSS Sharpening Mode"
-            description="Selects FidelityFX CAS (default) or NVIDIA Image Scaling for post-DLSS sharpening."
+            description="FidelityFX CAS (clean, low ringing) or NVIDIA Image Scaling compute sharpen."
             f10Live
             isModified={diff("sharpenMode")}
-            defaultLabel={base.sharpenMode}
+            defaultLabel="FidelityFX CAS"
             onReset={() => updateSettings({ sharpenMode: base.sharpenMode })}
           >
             <ChoicePills
@@ -682,13 +688,14 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {showWhen(upscalerLc !== "off", "textureBias", "Texture Mip Bias", "lod sharpness") && (
+        {showWhen(upscalerLc !== "off", "textureBias", "Upscaler Texture Bias", "lod sharpness nyquist") && (
           <SettingRow
-            label="Texture Mip Bias"
-            description="Adjusts texture mip sharpness for the active render scale."
+            label="Upscaler Texture Bias"
+            description="Built-in upscaler mip curve (Auto = NVIDIA guide, Nyquist = softer anti-shimmer)."
             f10Live
+            stacked
             isModified={diff("textureBias")}
-            defaultLabel={base.textureBias}
+            defaultLabel="Auto (NVIDIA)"
             onReset={() => updateSettings({ textureBias: base.textureBias })}
           >
             <ChoicePills
@@ -700,19 +707,19 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
-        {show("mipBias", "Sampler Mip LOD Bias", "LARP_MIP_BIAS auto-soft dlss xess texture sharpness") && (
+        {show("mipBias", "Sampler Mip LOD Bias Override", "LARP_MIP_BIAS auto-soft dlss xess texture sharpness") && (
           <SettingRow
-            label="Sampler Mip LOD Bias (LARP_MIP_BIAS)"
-            description="Applies DLSS or softer XeSS LOD bias directly to mip-filtered samplers (leaves point/flat-LOD samplers untouched)."
+            label="Sampler Mip LOD Bias Override (LARP_MIP_BIAS)"
+            description="Optional D3D12 sampler-level LOD offset (leave Off unless overriding sampler sharpness directly)."
+            stacked
             isModified={diff("mipBias")}
-            defaultLabel={base.mipBias}
+            defaultLabel="Off"
             onReset={() => updateSettings({ mipBias: base.mipBias })}
           >
             <ChoicePills
               value={s.mipBias || "off"}
               defaultValue={base.mipBias}
               options={MIP_BIAS_OPTS}
-              forceSelect
               onChange={(v) => updateSettings({ mipBias: v })}
             />
           </SettingRow>
@@ -723,8 +730,9 @@ export function UpscalingPanel({
             label="RR Render Scale"
             description="Independent render scale for DLSS Ray Reconstruction."
             f10Live
+            stacked
             isModified={diff("rrMode")}
-            defaultLabel={base.rrMode}
+            defaultLabel="Follow Upscaler"
             onReset={() => updateSettings({ rrMode: base.rrMode })}
           >
             <ChoicePills
@@ -741,8 +749,9 @@ export function UpscalingPanel({
             label="RR Model Preset"
             description="Transformer denoiser model for Ray Reconstruction."
             f10Live
+            stacked
             isModified={diff("rrPreset")}
-            defaultLabel={base.rrPreset}
+            defaultLabel="Auto (F on 580+)"
             onReset={() => updateSettings({ rrPreset: base.rrPreset })}
           >
             <ChoicePills
@@ -754,12 +763,31 @@ export function UpscalingPanel({
           </SettingRow>
         )}
 
+        {showWhen(isRr, "rrRtBlend", "RR RT Temporal Blend", "ray reconstruction denoiser") && (
+          <SettingRow
+            label="RR RT Temporal Blend"
+            description="Controls temporal RT blending when DLSS Ray Reconstruction is active."
+            stacked
+            isModified={diff("rrRtBlend")}
+            defaultLabel="Game Denoiser"
+            onReset={() => updateSettings({ rrRtBlend: base.rrRtBlend })}
+          >
+            <ChoicePills
+              value={s.rrRtBlend}
+              defaultValue={base.rrRtBlend}
+              options={RR_BLEND_OPTS}
+              onChange={(v) => updateSettings({ rrRtBlend: v })}
+            />
+          </SettingRow>
+        )}
+
         {showWhen(isRr, "dlssRrMask", "RR Reactive & Firefly Mask", "bias responsivity ghosting") && (
           <SettingRow
             label="RR Reactive / Firefly Mask"
-            description="Continuous mask combining title reactive/transparency masks with a 3×3 firefly contrast guard."
+            description="Continuous mask combining title reactive masks with a 3×3 firefly contrast guard."
+            stacked
             isModified={diff("dlssRrMask")}
-            defaultLabel={base.dlssRrMask}
+            defaultLabel="Bias"
             onReset={() => updateSettings({ dlssRrMask: base.dlssRrMask })}
           >
             <ChoicePills
@@ -774,7 +802,7 @@ export function UpscalingPanel({
         {showWhen(isRr, "rrSanitizeColor", "RR Firefly / NaN Guard", "sanitize hdr color blobs") && (
           <ToggleSettingRow
             label="RR HDR Color NaN / Firefly Guard"
-            description="Sanitizes NaN/Inf/negative HDR pixels before DLSS-RR evaluation to prevent black/pink temporal blobs."
+            description="Sanitizes NaN/Inf/negative HDR pixels before DLSS-RR evaluation to prevent temporal blobs."
             checked={s.rrSanitizeColor}
             defaultValue={base.rrSanitizeColor}
             onChange={(v) => updateSettings({ rrSanitizeColor: v })}
@@ -784,9 +812,10 @@ export function UpscalingPanel({
         {showWhen(isRr, "beerRr", "Beer RR Raw Reflections", "raw reflections rr_raw denoiser bypass") && (
           <SettingRow
             label="Beer RR Raw Reflections (LARP_RR_RAW)"
-            description="Feeds raw reflection rays + surface guides directly to DLSS Ray Reconstruction (holds Reflection Quality at Ultra when armed)."
+            description="Feeds raw reflection rays + surface guides directly to DLSS-RR (holds Reflection Quality at Ultra when armed)."
+            stacked
             isModified={diff("beerRr")}
-            defaultLabel={base.beerRr}
+            defaultLabel="Off"
             onReset={() => updateSettings({ beerRr: base.beerRr })}
           >
             <ChoicePills
@@ -801,7 +830,7 @@ export function UpscalingPanel({
         {showWhen(isRr, "sunRr", "RR Sun Shadows", "sun shadows rr_sun") && (
           <ToggleSettingRow
             label="RR Sun Shadow Latch (LARP_SUN_RR)"
-            description="Coordinates per-frame sun-shadow denoising with DLSS Ray Reconstruction (default ON)."
+            description="Coordinates per-frame sun-shadow denoising with DLSS Ray Reconstruction."
             checked={s.sunRr}
             defaultValue={base.sunRr}
             onChange={(v) => updateSettings({ sunRr: v })}
@@ -810,8 +839,8 @@ export function UpscalingPanel({
       </SectionCard>
 
       <SectionCard
-        title="Frame Generation & Latency"
-        description="DLSS / FSR / MVFG frame generation, Reflex low-latency pacing, and dynamic targets."
+        title="Frame Generation, Latency & Idle Power"
+        description="DLSS / FSR / XeSS / MVFG frame generation, Reflex pacing, and menu power saving."
         scope="rig"
         badge={fgActive ? `FG ${s.frameGen.toUpperCase()}` : "FG Off"}
         layout="grid"
@@ -821,8 +850,9 @@ export function UpscalingPanel({
             label="Frame Generation"
             description="Interpolates frames for higher smoothness (uses extra VRAM)."
             f10Live
+            stacked
             isModified={diff("frameGen")}
-            defaultLabel={base.frameGen}
+            defaultLabel="Off"
             onReset={() => updateSettings({ frameGen: base.frameGen })}
           >
             <ChoicePills
@@ -840,8 +870,9 @@ export function UpscalingPanel({
               label="Generator Backend"
               description="Which frame interpolation backend to use."
               f10Live
+              stacked
               isModified={diff("frameGenerator")}
-              defaultLabel="dlss/fsr"
+              defaultLabel="Auto (DLSS→FSR)"
               onReset={() => updateSettings({ frameGenerator: base.frameGenerator })}
               dimmed={!fgActive}
               fullWidth={showFgGenBanner}
@@ -883,7 +914,7 @@ export function UpscalingPanel({
             description="Minimizes render queue latency on NVIDIA GPUs (Streamline/Skodar force On; XeSS FG uses XeLL)."
             f10Live
             isModified={diff("reflex")}
-            defaultLabel="on"
+            defaultLabel="On"
             onReset={() => updateSettings({ reflex: base.reflex })}
           >
             <ChoicePills
@@ -902,10 +933,10 @@ export function UpscalingPanel({
               description={
                 s.frameWarp
                   ? "Locked to Native NGX while Reflex 2 Frame Warp is active."
-                  : "Streamline uses NVIDIA's proxy swap chain (supports built-in & external MFG Unlocker). Native NGX uses the host-paced presenter (supports Frame Warp)."
+                  : "Streamline uses NVIDIA's proxy swap chain. Native NGX uses the host-paced presenter (supports Frame Warp)."
               }
               isModified={diff("streamline")}
-              defaultLabel="streamline"
+              defaultLabel="Streamline"
               onReset={() => updateSettings({ streamline: base.streamline })}
               dimmed={!fgActive || s.frameWarp}
               fullWidth={showStreamlineBanner}
@@ -931,9 +962,9 @@ export function UpscalingPanel({
         {showWhen(fgActive, "fgCamera", "FG Camera Mode", "projection real streamline camera") && (
           <SettingRow
             label="FG Camera Mode"
-            description="Projection-only (default) relies cleanly on title motion vectors; Real CPU passes per-frame camera matrices."
+            description="Projection relies cleanly on title motion vectors; Real CPU passes per-frame camera matrices."
             isModified={diff("fgCamera")}
-            defaultLabel={base.fgCamera}
+            defaultLabel="Projection"
             onReset={() => updateSettings({ fgCamera: base.fgCamera })}
             dimmed={!fgActive}
           >
@@ -951,7 +982,7 @@ export function UpscalingPanel({
             label="HUD-less Masking"
             description="Keeps reticles and minimap crisp during frame generation."
             isModified={diff("fgHudless")}
-            defaultLabel={base.fgHudless}
+            defaultLabel="On (Auto)"
             onReset={() => updateSettings({ fgHudless: base.fgHudless })}
             dimmed={!fgActive}
           >
@@ -966,10 +997,11 @@ export function UpscalingPanel({
 
         {showWhen(fgActive, "fgTarget", "Dynamic FG Target FPS", "adaptive frame gen") && (
           <SettingRow
-            label="Dynamic FG Target"
+            label="Dynamic FG Target (FPS)"
             description="Auto-scales multiplier to hold a target refresh rate."
+            stacked
             isModified={diff("fgTarget")}
-            defaultLabel={base.fgTarget}
+            defaultLabel="Off (Fixed)"
             onReset={() => updateSettings({ fgTarget: base.fgTarget })}
             dimmed={!fgActive}
           >
@@ -986,8 +1018,9 @@ export function UpscalingPanel({
           <SettingRow
             label="Min Base FPS Guard"
             description="Steps down FG multiplier if real FPS dips below threshold."
+            stacked
             isModified={diff("fgMinFps")}
-            defaultLabel={base.fgMinFps}
+            defaultLabel="Off"
             onReset={() => updateSettings({ fgMinFps: base.fgMinFps })}
             dimmed={!fgActive}
           >
@@ -1003,7 +1036,7 @@ export function UpscalingPanel({
         {showWhen(fgActive, "movieGate", "Bink Movie FG Gate", "LARP_MOVIE_GATE letterbox video cutscene") && (
           <ToggleSettingRow
             label="Bink Movie FG Gate (LARP_MOVIE_GATE)"
-            description="Pauses Frame Generation during full-screen Bink movies to prevent letterbox border flicker (keeps FG on for in-world TVs)."
+            description="Pauses FG during full-screen Bink movies to prevent letterbox flicker (keeps FG on for in-world TVs)."
             checked={s.movieGate}
             defaultValue={base.movieGate}
             onChange={(v) => updateSettings({ movieGate: v })}
@@ -1014,16 +1047,16 @@ export function UpscalingPanel({
         {show("pauseIdleSecs", "Pause-Menu Idle Power Saver", "LARP_PAUSE_IDLE_SECS laptop thermals power") && (
           <SettingRow
             label="Pause-Menu Power Saver (LARP_PAUSE_IDLE_SECS)"
-            description="Throttles idle pause/shop menus and holds FG off after inactivity to cool laptop GPUs (instant input wake)."
+            description="Throttles idle pause/shop menus and holds FG off after inactivity to cool laptop GPUs (instant wake)."
+            stacked
             isModified={diff("pauseIdleSecs")}
-            defaultLabel={base.pauseIdleSecs}
+            defaultLabel="Off"
             onReset={() => updateSettings({ pauseIdleSecs: base.pauseIdleSecs })}
           >
             <ChoicePills
               value={s.pauseIdleSecs || "off"}
               defaultValue={base.pauseIdleSecs}
               options={PAUSE_IDLE_SECS_OPTS}
-              forceSelect
               onChange={(v) => updateSettings({ pauseIdleSecs: v })}
             />
           </SettingRow>
@@ -1033,8 +1066,9 @@ export function UpscalingPanel({
           <SettingRow
             label="Idle Pause FPS Cap (LARP_PAUSE_IDLE_FPS)"
             description="Target framerate while Pause-Menu Power Saver is engaged."
+            stacked
             isModified={diff("pauseIdleFps")}
-            defaultLabel={base.pauseIdleFps}
+            defaultLabel="5 FPS"
             onReset={() => updateSettings({ pauseIdleFps: base.pauseIdleFps })}
           >
             <ChoicePills
@@ -1085,7 +1119,7 @@ export function UpscalingPanel({
           <div className={frameWarpFull ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
             <ToggleSettingRow
               label="Frame Warp (Reflex 2)"
-              description="Experimental late-latched camera warp before display. Auto tries NVIDIA NGX Latewarp (nvngx_latewarp.dll) and falls back to native HLSL compute."
+              description="Experimental late-latched camera warp before display. Auto tries NVIDIA NGX Latewarp and falls back to native HLSL compute."
               checked={s.frameWarp}
               defaultValue={base.frameWarp}
               onChange={(v) => updateSettings({ frameWarp: v })}
@@ -1119,8 +1153,9 @@ export function UpscalingPanel({
           <SettingRow
             label="Frame Warp Backend"
             description="Select NVIDIA NGX Latewarp or native HLSL compute."
+            stacked
             isModified={diff("frameWarpBackend")}
-            defaultLabel={base.frameWarpBackend}
+            defaultLabel="Auto (NGX→Native)"
             onReset={() => updateSettings({ frameWarpBackend: base.frameWarpBackend })}
           >
             <ChoicePills
@@ -1148,7 +1183,7 @@ export function UpscalingPanel({
 
         {showFgHint && (
           <div className="@3xl:col-span-full px-4 py-2 bg-[#110F0D] text-[11px] text-[#8E8579]">
-            Enable Frame Generation (2×–6×) to configure generator backend, Streamline/Native delivery, dynamic targets, and MFG Unlocker.
+            Enable Frame Generation (2×–6×) to configure generator backend, Streamline/Native delivery, dynamic targets, Bink Movie Gate, and MFG Unlocker.
           </div>
         )}
       </SectionCard>

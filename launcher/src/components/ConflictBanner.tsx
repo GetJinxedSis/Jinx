@@ -61,7 +61,7 @@ export function computeSettingConflicts(s: RuntimeSettings): SettingConflict[] {
   if (s.anisoLevel && s.anisoLevel !== "default" && extraKeys.has("LARP_ANISO")) {
     out.push({
       id: "aniso-custom-shadow",
-      section: "visuals",
+      section: "world",
       title: "Custom LARP_ANISO Override Wins",
       detail: `Custom extra env LARP_ANISO=${s.extraEnv["LARP_ANISO"]} overrides the Anisotropic Filtering selector at launch.`,
     });

@@ -19,12 +19,20 @@ interface Props {
 }
 
 const QUALITY_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default" },
+  { value: "default", label: "Console", tooltip: "Uses the selected console profile's built-in tier" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
   { value: "ultra", label: "Ultra" },
 ];
+
+function labelFor(options: ChoiceOption[], rawVal: string): string {
+  const lc = rawVal.trim().toLowerCase();
+  const found = options.find(
+    (o) => o.value.toLowerCase() === lc || o.aliases?.some((a) => a.toLowerCase() === lc)
+  );
+  return found ? found.label : rawVal;
+}
 
 export function GameSettingsPanel({
   gs,
@@ -45,7 +53,17 @@ export function GameSettingsPanel({
   ) => {
     const cur = String(gs[key] ?? "default");
     const def = String(base[key] ?? "default");
-    const isMod = cur.toLowerCase() !== def.toLowerCase();
+    const curOpt = options.find(
+      (o) =>
+        o.value.toLowerCase() === cur.toLowerCase() ||
+        o.aliases?.some((a) => a.toLowerCase() === cur.toLowerCase())
+    );
+    const defOpt = options.find(
+      (o) =>
+        o.value.toLowerCase() === def.toLowerCase() ||
+        o.aliases?.some((a) => a.toLowerCase() === def.toLowerCase())
+    );
+    const isMod = (curOpt?.value ?? cur).toLowerCase() !== (defOpt?.value ?? def).toLowerCase();
     if (!matchesSettingFilter(search, modifiedOnly, isMod, label, description, key)) {
       return null;
     }
@@ -55,8 +73,9 @@ export function GameSettingsPanel({
         label={label}
         description={description}
         f10Live
+        stacked
         isModified={isMod}
-        defaultLabel={def}
+        defaultLabel={labelFor(options, def)}
         onReset={() => onChangeGs({ [key]: def })}
       >
         <ChoicePills
@@ -104,27 +123,26 @@ export function GameSettingsPanel({
       </SectionCard>
 
       <SectionCard
-        title="Post-Processing & Textures"
-        description="Motion blur, TAA, and texture mip detail — saved inside presets."
+        title="Textures, Motion Blur & Anti-Aliasing"
+        description="Streamed texture mip detail, motion blur, and TAA — saved inside presets."
         scope="preset"
         badge="F10 Live"
         layout="grid"
       >
         {row("textureDetail", "Texture Detail (VRAM Saver)", "Drops streamed textures by 1–2 mip levels (~75% VRAM cut per step).", [
-          { value: "default", label: "Default (Full)" },
-          { value: "full", label: "Full" },
+          { value: "default", label: "Full", aliases: ["full"], tooltip: "Full console texture resolution" },
           { value: "1 level down", label: "1 Level Down" },
           { value: "2 levels down", label: "2 Levels Down" },
         ])}
 
         {row("motionBlur", "Motion Blur", "Camera and per-object motion blur.", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Console", tooltip: "Uses the console profile's built-in motion blur setting" },
           { value: "off", label: "Off" },
           { value: "on", label: "On" },
         ])}
 
         {row("motionBlurScale", "Motion Blur Strength", "Multiplier on motion blur streak length.", [
-          { value: "default", label: "Default" },
+          { value: "default", label: "Console" },
           { value: "0.25", label: "0.25×" },
           { value: "0.5", label: "0.50×" },
           { value: "0.75", label: "0.75×" },
@@ -133,8 +151,8 @@ export function GameSettingsPanel({
           { value: "2", label: "2.00×" },
         ])}
 
-        {row("taa", "Temporal Anti-Aliasing (TAA)", "Leave at Default when using DLSS or FSR.", [
-          { value: "default", label: "Default" },
+        {row("taa", "Temporal Anti-Aliasing (TAA)", "Leave on Console when using DLSS or FSR.", [
+          { value: "default", label: "Console" },
           { value: "0", label: "Off (0)" },
           { value: "1", label: "Std (1)" },
           { value: "2", label: "High (2)" },
@@ -207,64 +225,6 @@ export function GameSettingsPanel({
             </div>
           )}
         </div>
-      </SectionCard>
-
-      <SectionCard
-        title="HUD, Picture & Language"
-        description="Personal UI and brightness preferences — never overwritten when switching presets."
-        scope="rig"
-        badge="F10 Live"
-        layout="grid"
-        collapsible
-      >
-        {row("hudPlacement", "Ultrawide HUD Placement", "Radar and HUD anchor positioning on 21:9 / 32:9 monitors.", [
-          { value: "default", label: "Default (Centered)" },
-          { value: "centered", label: "Centered" },
-          { value: "screen edges", label: "Edges" },
-        ])}
-
-        {row("hudScale", "HUD Scale", "Scales the radar and HUD anchored at bottom-left.", [
-          { value: "default", label: "Default (100%)" },
-          { value: "50%", label: "50%" },
-          { value: "75%", label: "75%" },
-          { value: "100%", label: "100%" },
-          { value: "125%", label: "125%" },
-          { value: "150%", label: "150%" },
-        ])}
-
-        {row("exposure", "Exposure Offset (EV)", "Live brightness offset in stops (-1.0 to +1.0 EV).", [
-          { value: "default", label: "Default (0.0 EV)" },
-          { value: "-1.0", label: "-1.0" },
-          { value: "-0.5", label: "-0.5" },
-          { value: "-0.25", label: "-0.25" },
-          { value: "0.0", label: "0.0" },
-          { value: "+0.25", label: "+0.25" },
-          { value: "+0.5", label: "+0.5" },
-          { value: "+1.0", label: "+1.0" },
-        ])}
-
-        {row("gamma", "Picture Gamma", "Display gamma curve (15 = 2.4 default; lower is brighter).", [
-          { value: "default", label: "Default (15 / 2.4)" },
-          { value: "10", label: "10 (Brighter)" },
-          { value: "12", label: "12" },
-          { value: "15", label: "15 (2.4)" },
-          { value: "18", label: "18" },
-          { value: "20", label: "20 (Darker)" },
-        ])}
-
-        {row("language", "Overlay & Menu Language", "Language for the F9/F10 overlay.", [
-          { value: "default", label: "Auto (System)" },
-          { value: "en", label: "English" },
-          { value: "de", label: "Deutsch" },
-          { value: "es", label: "Español" },
-          { value: "fr", label: "Français" },
-          { value: "pl", label: "Polski" },
-          { value: "pt-BR", label: "PT-BR" },
-          { value: "ru", label: "Русский" },
-          { value: "tr", label: "Türkçe" },
-          { value: "zh-CN", label: "简体中文" },
-          { value: "zh-TW", label: "繁體中文" },
-        ])}
       </SectionCard>
     </div>
   );

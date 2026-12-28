@@ -1218,14 +1218,15 @@ export default function App() {
       });
     }
     const secLinks: [ConfigSection, string, string][] = [
-      ["visuals", "Console & RT Settings", "series x s rt ultra probes aniso view distance weather"],
+      ["visuals", "Console & RT Settings", "series x s rt ultra probes view distance lod"],
       ["ingame", "In-Game Quality (settings.ini)", "shadows reflections gi texture detail motion blur taa"],
       ["display", "Display, Window & HDR", "resolution monitor borderless vsync hdr paper white nits"],
-      ["upscaling", "Upscaling, DLSS & Frame Generation", "dlss fsr xess fg mip bias movie gate pause idle reflex"],
-      ["startup", "Startup, Movies & DLC", "skip intro bink vise overlay dlc first person fov"],
+      ["upscaling", "Upscaling, DLSS & Frame Generation", "dlss fsr xess fg mip bias rr blend movie gate pause idle reflex"],
+      ["world", "World, Camera & Fixes", "aniso hair water weather rain dof vignette hud scale exposure gamma language"],
+      ["startup", "Startup, Movies & DLC", "skip intro bink vise overlay dlc keep awake first person fov"],
       ["input", "Input, DualSense & Audio", "mouse gamepad triggers haptics prompts stereo reverb"],
       ["keybinds", "Keybinds & Controls", "bindings rdr2 sensitivity rebind"],
-      ["memory", "Performance, VRAM Budgets & Env", "stream card budget awake dstorage tight copies extra env"],
+      ["memory", "Performance, VRAM Budgets & Env", "ui half stream card budget awake dstorage tight copies extra env"],
     ];
     for (const [sec, title, kw] of secLinks) {
       list.push({

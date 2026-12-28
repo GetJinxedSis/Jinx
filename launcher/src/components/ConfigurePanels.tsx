@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { AlertTriangle, ClipboardPaste, Copy, Plus, RotateCcw, Search, Trash2 } from "lucide-react";
-import { RuntimeSettings } from "../types";
+import { GameSettingsIni, RuntimeSettings } from "../types";
 import { isSettingDifferent } from "../presets";
 import { ADVANCED_FLAG_GROUPS } from "../advancedFlags";
 import {
@@ -34,7 +34,7 @@ const MOVIES_OPTS: ChoiceOption[] = [
 ];
 
 const RT_ULTRA_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Default)" },
+  { value: "off", label: "Off" },
   { value: "auto", label: "Auto (Crisp)" },
   { value: "crisp", label: "Crisp" },
   { value: "max", label: "Max" },
@@ -43,7 +43,7 @@ const RT_ULTRA_OPTS: ChoiceOption[] = [
 ];
 
 const RT_EXP_OPTS: ChoiceOption[] = [
-  { value: "off", label: "Off (Default)" },
+  { value: "off", label: "Off" },
   { value: "default", label: "Auto (>8GB)" },
   { value: "on", label: "Force On" },
 ];
@@ -51,26 +51,19 @@ const RT_EXP_OPTS: ChoiceOption[] = [
 const RT_PROBES_OPTS: ChoiceOption[] = [
   { value: "8", label: "8" },
   { value: "16", label: "16" },
-  { value: "32", label: "32 (Default)" },
-];
-
-const RR_BLEND_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (Game Denoiser / Default)" },
-  { value: "off", label: "Off (Game Denoiser)" },
-  { value: "0.5", label: "Half Cap (0.5)" },
-  { value: "0", label: "Bypass (Raw 1-Frame)" },
+  { value: "32", label: "32" },
 ];
 
 const WEATHER_MODE_OPTS: ChoiceOption[] = [
-  { value: "fix", label: "Fix (Default)", tooltip: "Community seasonal weather-transition fix (LARP_WEATHER=fix)" },
-  { value: "varied", label: "Varied (Beer 0.13)", tooltip: "Dynamic varied weather cycles independent of story chapter (LARP_WEATHER=varied)" },
-  { value: "off", label: "Off (Stock)", tooltip: "Uses the game's unmodified chapter-locked weather (LARP_WEATHER=off)" },
+  { value: "fix", label: "Seasonal Fix", tooltip: "Community seasonal weather-transition fix (LARP_WEATHER=fix)" },
+  { value: "varied", label: "Varied (Dynamic)", tooltip: "Dynamic varied weather cycles independent of story chapter (LARP_WEATHER=varied)" },
+  { value: "off", label: "Stock", tooltip: "Uses the game's unmodified chapter-locked weather (LARP_WEATHER=off)" },
 ];
 
 const WEATHER_VARIANCE_OPTS: ChoiceOption[] = [
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
-  { value: "high", label: "High (Default)" },
+  { value: "high", label: "High" },
   { value: "extreme", label: "Extreme" },
 ];
 
@@ -95,55 +88,61 @@ const DS_RUMBLE_OPTS: ChoiceOption[] = [
 ];
 
 const DS_LIGHTBAR_OPTS: ChoiceOption[] = [
-  { value: "game", label: "Game Controlled" },
+  { value: "game", label: "Game" },
   { value: "off", label: "Off" },
   { value: "white", label: "White" },
-  { value: "blue", label: "PlayStation Blue" },
-  { value: "amber", label: "Warm Amber" },
+  { value: "blue", label: "PS Blue" },
+  { value: "amber", label: "Amber" },
 ];
 
 const AUDIO_BUF_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Title Asked)", tooltip: "Leaves shared-mode WASAPI buffer size untouched (LARP_AUDIO_DEVICE_MS unset)" },
-  { value: "low", label: "40 ms" },
-  { value: "medium", label: "80 ms" },
-  { value: "high", label: "120 ms" },
+  { value: "default", label: "Title Asked", tooltip: "Leaves shared-mode WASAPI buffer size untouched (LARP_AUDIO_DEVICE_MS unset)" },
+  { value: "low", label: "40 ms", aliases: ["40"] },
+  { value: "medium", label: "80 ms", aliases: ["80"] },
+  { value: "high", label: "120 ms", aliases: ["120"] },
 ];
 
 const COMPILE_THREADS_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Auto RAM-Safe)" },
+  { value: "default", label: "Auto (RAM-Safe)" },
   { value: "low", label: "Low (25%)" },
-  { value: "medium", label: "Medium (50%)" },
-  { value: "6", label: "6 Threads" },
-  { value: "8", label: "8 Threads" },
+  { value: "medium", label: "Med (50%)" },
+  { value: "6", label: "6" },
+  { value: "8", label: "8" },
   { value: "high", label: "High (75%)" },
-  { value: "max", label: "Max (All)" },
+  { value: "max", label: "Max" },
 ];
 
 const CPU_CORES_OPTS: ChoiceOption[] = [
   { value: "fast", label: "Fast (Auto Hybrid)", tooltip: "Auto-selects free on 2-tier Intel hybrid CPUs (P+E cores) and fast P-core placement elsewhere" },
-  { value: "tiers", label: "Tiers (Explicit P/E)", tooltip: "Explicit 2-tier P-core / E-core affinity scheduling (LARP_CORES=tiers)" },
+  { value: "tiers", label: "Tiers (P/E)", tooltip: "Explicit 2-tier P-core / E-core affinity scheduling (LARP_CORES=tiers)" },
   { value: "free", label: "Free (OS)" },
   { value: "title", label: "Title" },
 ];
 
 const ANISO_LEVEL_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (16× Legacy)", tooltip: "Uses legacy LARP_ANISO_16 toggle (runtime default)" },
-  { value: "off", label: "Off (Title)" },
-  { value: "2", label: "2×", tooltip: "LARP_ANISO=2 — preserves point, flat-LOD, and reduction samplers" },
-  { value: "4", label: "4×", tooltip: "LARP_ANISO=4 — preserves point, flat-LOD, and reduction samplers" },
-  { value: "8", label: "8×", tooltip: "LARP_ANISO=8 — preserves point, flat-LOD, and reduction samplers" },
-  { value: "16", label: "16×", tooltip: "LARP_ANISO=16 — crispest oblique ground/road textures with safe sampler filtering" },
+  { value: "default", label: "16× (Legacy)", tooltip: "Default: legacy LARP_ANISO_16=1 toggle" },
+  { value: "off", label: "Off" },
+  { value: "2", label: "2×", tooltip: "LARP_ANISO=2 — safe sampler-filtered AF" },
+  { value: "4", label: "4×", tooltip: "LARP_ANISO=4 — safe sampler-filtered AF" },
+  { value: "8", label: "8×", tooltip: "LARP_ANISO=8 — safe sampler-filtered AF" },
+  { value: "16", label: "16× (Safe)", tooltip: "LARP_ANISO=16 — preserves point, flat-LOD, and reduction samplers" },
 ];
 
 const CARD_AWAKE_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Boost + Load)", tooltip: "Reflex boost behind menus + dark-screen micro-compute counter (eliminates 40–96 ms unpause hitches)" },
-  { value: "boost", label: "Boost Only", tooltip: "LARP_CARD_AWAKE=boost — Reflex boost lift only, no dark-screen compute counter" },
-  { value: "load", label: "Load Only", tooltip: "LARP_CARD_AWAKE=load — dark-screen compute counter only, no Reflex boost lift" },
-  { value: "off", label: "Off (0)", tooltip: "LARP_CARD_AWAKE=0 — lets GPU clocks drop freely on menus and dark screens" },
+  { value: "default", label: "Boost + Load", tooltip: "Reflex boost behind menus + dark-screen micro-compute counter (eliminates 40–96 ms unpause hitches)" },
+  { value: "boost", label: "Boost Only", tooltip: "LARP_CARD_AWAKE=boost — Reflex boost lift only" },
+  { value: "load", label: "Load Only", tooltip: "LARP_CARD_AWAKE=load — dark-screen compute counter only" },
+  { value: "off", label: "Off", aliases: ["0"], tooltip: "LARP_CARD_AWAKE=0 — lets GPU clocks drop freely on menus and dark screens" },
+];
+
+const UI_HALF_OPTS: ChoiceOption[] = [
+  { value: "default", label: "Auto", tooltip: "Leaves LARP_UI_HALF at runtime default" },
+  { value: "off", label: "Off", aliases: ["0"] },
+  { value: "on", label: "On (-46 MB)", aliases: ["1"], tooltip: "Halves 4K UI RTV/DSV targets (-46 MB gameplay / -93 MB boot)" },
 ];
 
 const FP_FOV_OPTS: ChoiceOption[] = [
-  { value: "default", label: "Default (Game)" },
+  { value: "default", label: "Game" },
   { value: "70", label: "70°" },
   { value: "80", label: "80°" },
   { value: "90", label: "90°" },
@@ -153,21 +152,21 @@ const FP_FOV_OPTS: ChoiceOption[] = [
 ];
 
 const DS_PS5_FEEL_OPTS: ChoiceOption[] = [
-  { value: "auto", label: "Auto (Sony VID)", tooltip: "Activates PS5 haptics/triggers only for Sony VID 0x054C pads ? preserves Xbox controller rumble" },
+  { value: "auto", label: "Auto (Sony VID)", tooltip: "Activates PS5 haptics/triggers only for Sony VID 0x054C pads — preserves Xbox controller rumble" },
   { value: "on", label: "Force On" },
   { value: "off", label: "Off" },
 ];
 
 const PIPE_WAIT_OPTS: ChoiceOption[] = [
-  { value: "full", label: "Full (Default)" },
+  { value: "full", label: "Full" },
   { value: "8", label: "8 ms" },
   { value: "16", label: "16 ms" },
   { value: "32", label: "32 ms" },
 ];
 
 const VRAM_LIMIT_OPTS: ChoiceOption[] = [
-  { value: "menu", label: "Default (Auto Budget)", tooltip: "Uses Jinx's automatic VRAM budget for your GPU" },
-  { value: "off", label: "Off (Unlimited)" },
+  { value: "menu", label: "Auto", aliases: ["default"], tooltip: "Uses Jinx's automatic VRAM budget for your GPU" },
+  { value: "off", label: "Off" },
   { value: "90", label: "90%" },
   { value: "85", label: "85%" },
   { value: "80", label: "80%" },
@@ -176,6 +175,14 @@ const VRAM_LIMIT_OPTS: ChoiceOption[] = [
   { value: "60", label: "60%" },
   { value: "50", label: "50%" },
 ];
+
+function labelForOpt(options: ChoiceOption[], rawVal: string): string {
+  const lc = rawVal.trim().toLowerCase();
+  const found = options.find(
+    (o) => o.value.toLowerCase() === lc || o.aliases?.some((a) => a.toLowerCase() === lc)
+  );
+  return found ? found.label : rawVal;
+}
 
 export function ConsoleRtPanel({
   settings: s,
@@ -192,7 +199,7 @@ export function ConsoleRtPanel({
     <div className="space-y-5">
       <SectionCard
         title="Console Target & Ray Tracing"
-        description="Core hardware profile passed to Jinx (--console) and ray-tracing shader overrides. Saved inside presets."
+        description="Core console hardware tier (--console), ray-tracing quality overrides, and world LOD scale. Saved inside presets."
         scope="preset"
         badge="Console & RT"
         layout="grid"
@@ -200,9 +207,9 @@ export function ConsoleRtPanel({
         {show("consoleTarget", "Console Target", "series-x series-s xbox profile") && (
           <SettingRow
             label="Console Target (--console)"
-            description="Selects the console asset/streaming tier independently of your preset name."
+            description="Selects the console asset & streaming tier independently of your preset name."
             isModified={diff("consoleTarget")}
-            defaultLabel={base.consoleTarget}
+            defaultLabel={labelForOpt(CONSOLE_TARGET_OPTS, base.consoleTarget)}
             onReset={() => updateSettings({ consoleTarget: base.consoleTarget })}
           >
             <ChoicePills
@@ -214,12 +221,30 @@ export function ConsoleRtPanel({
           </SettingRow>
         )}
 
+        {show("rtProbes", "RT GI Probes", "global illumination probes q3") && (
+          <SettingRow
+            label="RT GI Probes"
+            description="Ray-traced global illumination probes updated per cycle."
+            isModified={diff("rtProbes")}
+            defaultLabel={String(base.rtProbes)}
+            onReset={() => updateSettings({ rtProbes: base.rtProbes })}
+          >
+            <ChoicePills
+              value={String(s.rtProbes)}
+              defaultValue={String(base.rtProbes)}
+              options={RT_PROBES_OPTS}
+              onChange={(v) => updateSettings({ rtProbes: Number(v) })}
+            />
+          </SettingRow>
+        )}
+
         {show("rtUltra", "RT Ultra Mode", "ray tracing crisp max raw rr") && (
           <SettingRow
             label="RT Ultra Mode"
             description="Overrides BVH & ray-traced reflection/GI quality (heavy above Off)."
+            stacked
             isModified={diff("rtUltra")}
-            defaultLabel={base.rtUltra}
+            defaultLabel={labelForOpt(RT_ULTRA_OPTS, base.rtUltra)}
             onReset={() => updateSettings({ rtUltra: base.rtUltra })}
           >
             <ChoicePills
@@ -235,8 +260,9 @@ export function ConsoleRtPanel({
           <SettingRow
             label="Experimental RT Passes"
             description="Opt-in Q2+ / full-res Q3 ray-query lighting passes."
+            stacked
             isModified={diff("rtExperimental")}
-            defaultLabel={base.rtExperimental}
+            defaultLabel={labelForOpt(RT_EXP_OPTS, base.rtExperimental)}
             onReset={() => updateSettings({ rtExperimental: base.rtExperimental })}
           >
             <ChoicePills
@@ -270,49 +296,6 @@ export function ConsoleRtPanel({
           />
         )}
 
-        {show("rtProbes", "RT Q3 Probes", "global illumination probes") && (
-          <SettingRow
-            label="RT GI Probes"
-            description="Ray-traced global illumination probes updated per cycle."
-            isModified={diff("rtProbes")}
-            defaultLabel={String(base.rtProbes)}
-            onReset={() => updateSettings({ rtProbes: base.rtProbes })}
-          >
-            <ChoicePills
-              value={String(s.rtProbes)}
-              defaultValue={String(base.rtProbes)}
-              options={RT_PROBES_OPTS}
-              onChange={(v) => updateSettings({ rtProbes: Number(v) })}
-            />
-          </SettingRow>
-        )}
-
-        {show("rrRtBlend", "RR RT Temporal Blend", "ray reconstruction denoiser") && (
-          <SettingRow
-            label="RR RT Temporal Blend"
-            description="Controls temporal RT blending when DLSS Ray Reconstruction is active."
-            isModified={diff("rrRtBlend")}
-            defaultLabel={base.rrRtBlend}
-            onReset={() => updateSettings({ rrRtBlend: base.rrRtBlend })}
-          >
-            <ChoicePills
-              value={s.rrRtBlend}
-              defaultValue={base.rrRtBlend}
-              options={RR_BLEND_OPTS}
-              forceSelect
-              onChange={(v) => updateSettings({ rrRtBlend: v })}
-            />
-          </SettingRow>
-        )}
-      </SectionCard>
-
-      <SectionCard
-        title="World Detail & Shader Visuals"
-        description="Draw distance, texture filtering, shader accuracy fixes, and post-processing toggles."
-        scope="preset"
-        badge="Visuals"
-        layout="grid"
-      >
         {show("viewDistance", "View Distance", "lod object detail scale") && (
           <SliderSettingRow
             label="View Distance / LOD Scale"
@@ -326,20 +309,94 @@ export function ConsoleRtPanel({
             onChange={(v) => updateSettings({ viewDistance: v })}
           />
         )}
+      </SectionCard>
+    </div>
+  );
+}
 
+export function WorldFixesPanel({
+  settings: s,
+  baseline: base,
+  gs,
+  baseGs,
+  search,
+  modifiedOnly,
+  updateSettings,
+  onChangeGs,
+}: SharedProps & {
+  gs: GameSettingsIni;
+  baseGs: GameSettingsIni;
+  onChangeGs: (patch: Partial<GameSettingsIni>) => void;
+}) {
+  const diff = <K extends keyof RuntimeSettings>(k: K) => isSettingDifferent(s, base, k);
+  const show = <K extends keyof RuntimeSettings>(k: K, ...t: string[]) =>
+    matchesSettingFilter(search, modifiedOnly, diff(k), ...t);
+
+  const gsRow = (
+    key: keyof GameSettingsIni,
+    label: string,
+    description: string,
+    options: ChoiceOption[]
+  ) => {
+    const cur = String(gs[key] ?? "default");
+    const def = String(baseGs[key] ?? "default");
+    const curOpt = options.find(
+      (o) =>
+        o.value.toLowerCase() === cur.toLowerCase() ||
+        o.aliases?.some((a) => a.toLowerCase() === cur.toLowerCase())
+    );
+    const defOpt = options.find(
+      (o) =>
+        o.value.toLowerCase() === def.toLowerCase() ||
+        o.aliases?.some((a) => a.toLowerCase() === def.toLowerCase())
+    );
+    const isMod = (curOpt?.value ?? cur).toLowerCase() !== (defOpt?.value ?? def).toLowerCase();
+    if (!matchesSettingFilter(search, modifiedOnly, isMod, label, description, key)) {
+      return null;
+    }
+    return (
+      <SettingRow
+        key={key}
+        label={label}
+        description={description}
+        f10Live
+        stacked
+        isModified={isMod}
+        defaultLabel={labelForOpt(options, def)}
+        onReset={() => onChangeGs({ [key]: def })}
+      >
+        <ChoicePills
+          value={cur}
+          defaultValue={def}
+          options={options}
+          onChange={(v) => onChangeGs({ [key]: v })}
+        />
+      </SettingRow>
+    );
+  };
+
+  return (
+    <div className="space-y-5">
+      <SectionCard
+        title="Rendering Fixes & Texture Filtering"
+        description="Build 1.0.2.1 accuracy fixes and anisotropic filtering — stay locked to your PC when switching presets."
+        scope="rig"
+        badge="Fixes & AF"
+        layout="grid"
+      >
         {show("anisoLevel", "Anisotropic Filtering", "16x 8x 4x 2x aniso textures road sharp LARP_ANISO") && (
           <SettingRow
             label="Anisotropic Filtering (LARP_ANISO)"
-            description="Enforces minimum AF on mip-ranged filtering samplers while preserving point, flat-LOD, and reduction samplers."
-            isModified={diff("anisoLevel") || (s.anisoLevel === "default" && diff("aniso16"))}
-            defaultLabel={base.anisoLevel}
+            description="Sharpens oblique road & ground textures while preserving point, flat-LOD, and reduction samplers."
+            stacked
+            isModified={diff("anisoLevel")}
+            defaultLabel="16× (Legacy)"
             onReset={() => updateSettings({ anisoLevel: base.anisoLevel, aniso16: base.aniso16 })}
           >
             <ChoicePills
-              value={s.anisoLevel || "default"}
+              value={!s.anisoLevel || s.anisoLevel === "default" ? (s.aniso16 ? "default" : "off") : s.anisoLevel}
               defaultValue={base.anisoLevel}
               options={ANISO_LEVEL_OPTS}
-              forceSelect
               onChange={(v) =>
                 updateSettings({
                   anisoLevel: v,
@@ -350,9 +407,9 @@ export function ConsoleRtPanel({
           </SettingRow>
         )}
 
-        {show("hairShadows", "Hair Tile Shadows", "shader fix") && (
+        {show("hairShadows", "Hair Tile Shadows Fix", "shader fix") && (
           <ToggleSettingRow
-            label="Hair Tile Shadows"
+            label="Hair Tile Shadows Fix"
             description="D3D12 hair-shadow shader translation accuracy fix."
             checked={s.hairShadows}
             defaultValue={base.hairShadows}
@@ -360,43 +417,31 @@ export function ConsoleRtPanel({
           />
         )}
 
-        {show("waterDisturberOrder", "Water Disturber Ordering", "foam ripple LARP_WATER_DISTURBER_ORDER") && (
+        {show("waterDisturberOrder", "Water Disturber Ordering Fix", "foam ripple LARP_WATER_DISTURBER_ORDER") && (
           <ToggleSettingRow
-            label="Water Disturber Ordering"
+            label="Water Disturber Ordering Fix"
             description="Fixes per-frame water foam/ripple disturber rotation order on build 1.0.2.1 (LARP_WATER_DISTURBER_ORDER)."
             checked={s.waterDisturberOrder}
             defaultValue={base.waterDisturberOrder}
             onChange={(v) => updateSettings({ waterDisturberOrder: v })}
           />
         )}
+      </SectionCard>
 
-        {show("uiHalf", "Half-Size UI Targets", "interface memory LARP_UI_HALF") && (
-          <SettingRow
-            label="Half-Size UI Targets (LARP_UI_HALF)"
-            description="Allows half-size host copies of 1080p shared interface targets to trim memory."
-            isModified={diff("uiHalf")}
-            defaultLabel={base.uiHalf}
-            onReset={() => updateSettings({ uiHalf: base.uiHalf })}
-          >
-            <ChoicePills
-              value={s.uiHalf}
-              defaultValue={base.uiHalf}
-              options={[
-                { value: "default", label: "Default" },
-                { value: "off", label: "Off" },
-                { value: "on", label: "On" },
-              ]}
-              onChange={(v) => updateSettings({ uiHalf: v })}
-            />
-          </SettingRow>
-        )}
-
-        {show("weatherMode", "Weather Mode", "weather fix varied beer atmosphere clouds") && (
+      <SectionCard
+        title="Weather & Atmosphere"
+        description="Dynamic weather engine and free-roam rain restoration — never reset by visual presets."
+        scope="rig"
+        badge="Weather"
+        layout="grid"
+      >
+        {show("weatherMode", "Weather System", "weather fix varied beer atmosphere clouds") && (
           <SettingRow
             label="Weather System (LARP_WEATHER)"
-            description="Choose seasonal transition fixes, Beer 0.13 varied dynamic weather, or stock chapter-locked weather."
+            description="Seasonal transition fix, Beer 0.13 dynamic varied weather, or unmodified chapter-locked weather."
+            stacked
             isModified={diff("weatherMode") || diff("weatherFix")}
-            defaultLabel={base.weatherMode}
+            defaultLabel="Seasonal Fix"
             onReset={() => updateSettings({ weatherMode: base.weatherMode, weatherFix: base.weatherFix })}
           >
             <ChoicePills
@@ -408,22 +453,24 @@ export function ConsoleRtPanel({
           </SettingRow>
         )}
 
-        {(s.weatherMode === "varied") && show("weatherVariance", "Weather Variance", "storms rain frequency") && (
-          <SettingRow
-            label="Varied Weather Variance (LARP_WEATHER_VARIANCE)"
-            description="Controls how often varied weather shifts between fair spells, rain, and storms."
-            isModified={diff("weatherVariance")}
-            defaultLabel={base.weatherVariance}
-            onReset={() => updateSettings({ weatherVariance: base.weatherVariance })}
-          >
-            <ChoicePills
-              value={s.weatherVariance}
-              defaultValue={base.weatherVariance}
-              options={WEATHER_VARIANCE_OPTS}
-              onChange={(v) => updateSettings({ weatherVariance: v })}
-            />
-          </SettingRow>
-        )}
+        {s.weatherMode === "varied" &&
+          show("weatherVariance", "Weather Variance", "storms rain frequency") && (
+            <SettingRow
+              label="Varied Weather Variance (LARP_WEATHER_VARIANCE)"
+              description="How often varied weather shifts between fair spells, rain, and storms."
+              stacked
+              isModified={diff("weatherVariance")}
+              defaultLabel="High"
+              onReset={() => updateSettings({ weatherVariance: base.weatherVariance })}
+            >
+              <ChoicePills
+                value={s.weatherVariance}
+                defaultValue={base.weatherVariance}
+                options={WEATHER_VARIANCE_OPTS}
+                onChange={(v) => updateSettings({ weatherVariance: v })}
+              />
+            </SettingRow>
+          )}
 
         {show("rainFix", "Free-Roam Rain Fix", "precipitation rain storm") && (
           <ToggleSettingRow
@@ -435,7 +482,15 @@ export function ConsoleRtPanel({
             onChange={(v) => updateSettings({ rainFix: v })}
           />
         )}
+      </SectionCard>
 
+      <SectionCard
+        title="Camera & Post-FX Preferences"
+        description="Personal camera aesthetics (DoF and screen/ADS vignettes) — preserved across presets."
+        scope="rig"
+        badge="Post-FX"
+        layout="grid"
+      >
         {show("depthOfField", "Depth of Field", "dof blur") && (
           <ToggleSettingRow
             label="Depth of Field"
@@ -466,6 +521,59 @@ export function ConsoleRtPanel({
             onChange={(v) => updateSettings({ aimVignette: v })}
           />
         )}
+      </SectionCard>
+
+      <SectionCard
+        title="HUD, Picture & Language"
+        description="Personal UI scale, ultrawide HUD anchor, brightness, and overlay language — synced live with F10."
+        scope="rig"
+        badge="F10 Live"
+        layout="grid"
+      >
+        {gsRow("hudPlacement", "Ultrawide HUD Placement", "Radar and HUD anchor positioning on 21:9 / 32:9 monitors.", [
+          { value: "default", label: "Centered", aliases: ["centered"] },
+          { value: "screen edges", label: "Screen Edges" },
+        ])}
+
+        {gsRow("hudScale", "HUD Scale", "Scales the radar and HUD anchored at bottom-left.", [
+          { value: "50%", label: "50%" },
+          { value: "75%", label: "75%" },
+          { value: "default", label: "100%", aliases: ["100%"] },
+          { value: "125%", label: "125%" },
+          { value: "150%", label: "150%" },
+        ])}
+
+        {gsRow("exposure", "Exposure Offset (EV)", "Live brightness offset in stops (-1.0 to +1.0 EV).", [
+          { value: "-1.0", label: "-1.0" },
+          { value: "-0.5", label: "-0.5" },
+          { value: "-0.25", label: "-0.25" },
+          { value: "default", label: "0.0 EV", aliases: ["0.0", "0"] },
+          { value: "+0.25", label: "+0.25" },
+          { value: "+0.5", label: "+0.5" },
+          { value: "+1.0", label: "+1.0" },
+        ])}
+
+        {gsRow("gamma", "Picture Gamma", "Display gamma curve (15 = 2.4 default; lower is brighter).", [
+          { value: "10", label: "10 (Bright)" },
+          { value: "12", label: "12" },
+          { value: "default", label: "15 (2.4)", aliases: ["15"] },
+          { value: "18", label: "18" },
+          { value: "20", label: "20 (Dark)" },
+        ])}
+
+        {gsRow("language", "Overlay & Menu Language", "Language for the F9/F10 overlay.", [
+          { value: "default", label: "Auto (System)" },
+          { value: "en", label: "English" },
+          { value: "de", label: "Deutsch" },
+          { value: "es", label: "Español" },
+          { value: "fr", label: "Français" },
+          { value: "pl", label: "Polski" },
+          { value: "pt-BR", label: "PT-BR" },
+          { value: "ru", label: "Русский" },
+          { value: "tr", label: "Türkçe" },
+          { value: "zh-CN", label: "简体中文" },
+          { value: "zh-TW", label: "繁體中文" },
+        ])}
       </SectionCard>
     </div>
   );
@@ -505,8 +613,9 @@ export function StartupPanel({
           <SettingRow
             label="Startup Movies & Bink Skip"
             description="Controls whether intro and Bink cutscenes play or skip."
+            stacked
             isModified={diff("movies")}
-            defaultLabel={base.movies}
+            defaultLabel="Skip Intro"
             onReset={() => updateSettings({ movies: base.movies })}
           >
             <ChoicePills
@@ -564,8 +673,9 @@ export function StartupPanel({
             label="First-Person Base FOV (16:9)"
             description="Horizontal base field of view in first-person mode (zoom scales proportionally)."
             f10Live
+            stacked
             isModified={diff("firstPersonFov")}
-            defaultLabel={base.firstPersonFov}
+            defaultLabel="Game"
             onReset={() => updateSettings({ firstPersonFov: base.firstPersonFov })}
           >
             <ChoicePills
@@ -652,8 +762,9 @@ export function InputAudioPanel({
           <SettingRow
             label="Button Prompts"
             description="On-screen button glyphs displayed in-game."
+            stacked
             isModified={diff("prompts")}
-            defaultLabel={base.prompts}
+            defaultLabel="Auto (Live)"
             onReset={() => updateSettings({ prompts: base.prompts })}
           >
             <ChoicePills
@@ -678,7 +789,7 @@ export function InputAudioPanel({
         {show("mixedInput", "Mixed-Input Prompt Switching", "live prompts gamepad keyboard mouse switch") && (
           <ToggleSettingRow
             label="Dynamic Mixed-Input Switching (LARP_MIXED_INPUT)"
-            description="Automatically switches live button prompts and input priority between KB+M, Xbox, PlayStation, and Steam controllers."
+            description="Automatically switches live button prompts between KB+M, Xbox, PlayStation, and Steam controllers."
             checked={s.mixedInput}
             defaultValue={base.mixedInput}
             onChange={(v) => updateSettings({ mixedInput: v })}
@@ -718,8 +829,9 @@ export function InputAudioPanel({
           <SettingRow
             label="Trigger Strength"
             description="Overall stiffness of adaptive trigger resistance."
+            stacked
             isModified={diff("dsTriggerStrength")}
-            defaultLabel={base.dsTriggerStrength}
+            defaultLabel="Strong"
             onReset={() => updateSettings({ dsTriggerStrength: base.dsTriggerStrength })}
             dimmed={!s.dsTriggers}
           >
@@ -737,7 +849,7 @@ export function InputAudioPanel({
             label="Trigger Rumble Style"
             description="Continuous vibration or crisp tactile resistance wall."
             isModified={diff("dsTriggerRumble")}
-            defaultLabel={base.dsTriggerRumble}
+            defaultLabel="Vibration"
             onReset={() => updateSettings({ dsTriggerRumble: base.dsTriggerRumble })}
             dimmed={!s.dsTriggers}
           >
@@ -779,8 +891,9 @@ export function InputAudioPanel({
           <SettingRow
             label="Lightbar Color"
             description="Controller LED strip behavior."
+            stacked
             isModified={diff("dsLightbar")}
-            defaultLabel={base.dsLightbar}
+            defaultLabel="Game"
             onReset={() => updateSettings({ dsLightbar: base.dsLightbar })}
           >
             <ChoicePills
@@ -806,8 +919,9 @@ export function InputAudioPanel({
           <SettingRow
             label="PS5 DualSense Feel Mode"
             description="Auto gates PS5 haptics/triggers to Sony VID 0x054C pads so Xbox controller rumble stays intact."
+            stacked
             isModified={diff("dsPs5Feel")}
-            defaultLabel={base.dsPs5Feel}
+            defaultLabel="Auto (Sony VID)"
             onReset={() => updateSettings({ dsPs5Feel: base.dsPs5Feel })}
           >
             <ChoicePills
@@ -822,7 +936,7 @@ export function InputAudioPanel({
 
       <SectionCard
         title="Audio Engine"
-        description="WASAPI buffer sizing, thread priority, and DSP reverb."
+        description="WASAPI buffer sizing, thread priority, stereo fallback, and DSP reverb."
         scope="rig"
         badge="WASAPI"
         layout="grid"
@@ -831,8 +945,9 @@ export function InputAudioPanel({
           <SettingRow
             label="WASAPI Audio Buffer"
             description="Raise to 80–120 ms if audio crackles during shader compile."
+            stacked
             isModified={diff("audioBuffer")}
-            defaultLabel={base.audioBuffer}
+            defaultLabel="Title Asked"
             onReset={() => updateSettings({ audioBuffer: base.audioBuffer })}
           >
             <ChoicePills
@@ -877,7 +992,6 @@ export function InputAudioPanel({
     </div>
   );
 }
-
 
 function parseEnvBlock(raw: string): Record<string, string> {
   const parsed: Record<string, string> = {};
@@ -999,7 +1113,7 @@ export function PerfEnvPanel({
     <div className="space-y-5">
       <SectionCard
         title="Shader Compilation, CPU & Diagnostics"
-        description="Pipeline worker concurrency, hybrid CPU core placement, and GPU crash telemetry."
+        description="Pipeline worker concurrency, hybrid CPU core placement, storage priority, and GPU crash telemetry."
         scope="rig"
         badge="Engine Tuning"
         layout="grid"
@@ -1008,8 +1122,9 @@ export function PerfEnvPanel({
           <SettingRow
             label="Shader Compile Threads"
             description="Worker threads building D3D12 pipelines (Auto is RAM-safe)."
+            stacked
             isModified={diff("compileThreads")}
-            defaultLabel={base.compileThreads}
+            defaultLabel="Auto (RAM-Safe)"
             onReset={() => updateSettings({ compileThreads: base.compileThreads })}
           >
             <ChoicePills
@@ -1025,8 +1140,9 @@ export function PerfEnvPanel({
           <SettingRow
             label="CPU Core Policy"
             description="Places critical render threads on P-cores on hybrid CPUs."
+            stacked
             isModified={diff("cpuCores")}
-            defaultLabel={base.cpuCores}
+            defaultLabel="Fast (Auto Hybrid)"
             onReset={() => updateSettings({ cpuCores: base.cpuCores })}
           >
             <ChoicePills
@@ -1042,8 +1158,9 @@ export function PerfEnvPanel({
           <SettingRow
             label="Pipeline Wait Budget"
             description="How long a frame waits for an uncached shader before skipping."
+            stacked
             isModified={diff("pipelineWait")}
-            defaultLabel={base.pipelineWait}
+            defaultLabel="Full"
             onReset={() => updateSettings({ pipelineWait: base.pipelineWait })}
           >
             <ChoicePills
@@ -1051,6 +1168,24 @@ export function PerfEnvPanel({
               defaultValue={base.pipelineWait}
               options={PIPE_WAIT_OPTS}
               onChange={(v) => updateSettings({ pipelineWait: v })}
+            />
+          </SettingRow>
+        )}
+
+        {show("cardAwake", "GPU Keep-Awake Behind Menus", "LARP_CARD_AWAKE boost load clocks unpause hitch") && (
+          <SettingRow
+            label="GPU Keep-Awake (LARP_CARD_AWAKE)"
+            description="Prevents GPU clock ramp-down hitches behind pause menus and black loading screens."
+            stacked
+            isModified={diff("cardAwake")}
+            defaultLabel="Boost + Load"
+            onReset={() => updateSettings({ cardAwake: base.cardAwake })}
+          >
+            <ChoicePills
+              value={s.cardAwake || "default"}
+              defaultValue={base.cardAwake}
+              options={CARD_AWAKE_OPTS}
+              onChange={(v) => updateSettings({ cardAwake: v })}
             />
           </SettingRow>
         )}
@@ -1066,28 +1201,10 @@ export function PerfEnvPanel({
           />
         )}
 
-        {show("cardAwake", "GPU Keep-Awake Behind Menus", "LARP_CARD_AWAKE boost load clocks unpause hitch") && (
-          <SettingRow
-            label="GPU Keep-Awake (LARP_CARD_AWAKE)"
-            description="Prevents GPU clock ramp-down hitches behind pause menus and black loading screens."
-            isModified={diff("cardAwake")}
-            defaultLabel={base.cardAwake}
-            onReset={() => updateSettings({ cardAwake: base.cardAwake })}
-          >
-            <ChoicePills
-              value={s.cardAwake || "default"}
-              defaultValue={base.cardAwake}
-              options={CARD_AWAKE_OPTS}
-              forceSelect
-              onChange={(v) => updateSettings({ cardAwake: v })}
-            />
-          </SettingRow>
-        )}
-
         {show("dstorageLowIoPrio", "DirectStorage Low Background I/O", "LARP_DSTORAGE_LOW_IO_PRIO ssd streaming") && (
           <ToggleSettingRow
             label="DirectStorage Low Background I/O (LARP_DSTORAGE_LOW_IO_PRIO)"
-            description="Uses low-priority handles for bulk background reads while keeping texture mips and realtime lanes at normal I/O priority."
+            description="Deprioritizes bulk background reads while keeping texture mips and realtime lanes at normal I/O priority."
             checked={s.dstorageLowIoPrio}
             defaultValue={base.dstorageLowIoPrio}
             onChange={(v) => updateSettings({ dstorageLowIoPrio: v })}
@@ -1117,17 +1234,37 @@ export function PerfEnvPanel({
 
       <SectionCard
         title="VRAM & Streaming Guardrails"
-        description="6 GB GPUs must keep the auto stream floor ≥ 2,576 MB to avoid blurry textures."
+        description="Hardware VRAM-saving controls — 6 GB GPUs must keep the auto stream floor ≥ 2,576 MB."
         scope="rig"
         badge="Floor ≥ 2,576 MB"
+        layout="grid"
       >
+        {show("uiHalf", "Half-Size UI Targets", "interface memory LARP_UI_HALF 6gb vram") && (
+          <SettingRow
+            label="Half-Size UI Targets (LARP_UI_HALF)"
+            description="Halves 4K UI render/depth targets on 1080p/6 GB rigs (-46 MB gameplay / -93 MB boot)."
+            stacked
+            isModified={diff("uiHalf")}
+            defaultLabel="Auto"
+            onReset={() => updateSettings({ uiHalf: base.uiHalf })}
+          >
+            <ChoicePills
+              value={s.uiHalf}
+              defaultValue={base.uiHalf}
+              options={UI_HALF_OPTS}
+              onChange={(v) => updateSettings({ uiHalf: v })}
+            />
+          </SettingRow>
+        )}
+
         {show("vramLimit", "VRAM Cap", "card budget percent") && (
           <SettingRow
             label="VRAM Cap (%)"
             description="Holds kept textures and pools under a % of GPU VRAM."
             f10Live
+            stacked
             isModified={diff("vramLimit")}
-            defaultLabel={base.vramLimit}
+            defaultLabel="Auto"
             onReset={() => updateSettings({ vramLimit: base.vramLimit })}
           >
             <ChoicePills
@@ -1234,68 +1371,68 @@ export function PerfEnvPanel({
                 : group.flags;
               if (visibleFlags.length === 0) return null;
               return (
-              <div key={group.title} className="space-y-2">
-                <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
-                  <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
-                  <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
-                </div>
-                <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-1.5">
-                  {visibleFlags.map((flag) => {
-                    const current = (s.extraEnv ?? {})[flag.key];
-                    const isOverridden = current !== undefined;
-                    return (
-                      <div
-                        key={flag.key}
-                        className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] ${
-                          isOverridden
-                            ? "bg-[#E4B86A]/8 border-[#E4B86A]/35"
-                            : "bg-[#0E0D0B] border-[#F5E8D0]/10"
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="font-mono text-[#F5F1EB]">{flag.key}</span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F5E8D0]/8 text-[#A69C8E] font-mono">
-                              Default: {flag.defaultLabel}
-                            </span>
+                <div key={group.title} className="space-y-2">
+                  <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
+                    <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
+                    <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
+                  </div>
+                  <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-1.5">
+                    {visibleFlags.map((flag) => {
+                      const current = (s.extraEnv ?? {})[flag.key];
+                      const isOverridden = current !== undefined;
+                      return (
+                        <div
+                          key={flag.key}
+                          className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] ${
+                            isOverridden
+                              ? "bg-[#E4B86A]/8 border-[#E4B86A]/35"
+                              : "bg-[#0E0D0B] border-[#F5E8D0]/10"
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2">
+                              <span className="font-mono text-[#F5F1EB]">{flag.key}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F5E8D0]/8 text-[#A69C8E] font-mono">
+                                Default: {flag.defaultLabel}
+                              </span>
+                            </div>
+                            <div className="text-[10.5px] text-[#8E8579] truncate">{flag.desc}</div>
                           </div>
-                          <div className="text-[10.5px] text-[#8E8579] truncate">{flag.desc}</div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setEnvOverride(flag.key, null)}
+                              className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
+                                !isOverridden
+                                  ? "bg-[#E4B86A]/20 border-[#E4B86A]/50 text-[#F3D59B]"
+                                  : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#8E8579] hover:text-[#F5F1EB]"
+                              }`}
+                            >
+                              Default
+                            </button>
+                            {flag.options.map((opt) => {
+                              const active = isOverridden && current === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  onClick={() => setEnvOverride(flag.key, opt.value)}
+                                  className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
+                                    active
+                                      ? "bg-[#E4B86A]/25 border-[#E4B86A]/65 text-[#F3D59B] font-semibold"
+                                      : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#B8AEA0] hover:border-[#E4B86A]/35 hover:text-[#F5F1EB]"
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => setEnvOverride(flag.key, null)}
-                            className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
-                              !isOverridden
-                                ? "bg-[#E4B86A]/20 border-[#E4B86A]/50 text-[#F3D59B]"
-                                : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#8E8579] hover:text-[#F5F1EB]"
-                            }`}
-                          >
-                            Default
-                          </button>
-                          {flag.options.map((opt) => {
-                            const active = isOverridden && current === opt.value;
-                            return (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                onClick={() => setEnvOverride(flag.key, opt.value)}
-                                className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
-                                  active
-                                    ? "bg-[#E4B86A]/25 border-[#E4B86A]/65 text-[#F3D59B] font-semibold"
-                                    : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#B8AEA0] hover:border-[#E4B86A]/35 hover:text-[#F5F1EB]"
-                                }`}
-                              >
-                                {opt.label}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
               );
             })}
           </div>

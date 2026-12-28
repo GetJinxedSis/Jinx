@@ -154,7 +154,11 @@ export const DEFAULT_VISUAL_PAYLOAD: PresetVisualPayload = {
   gameSettings: {},
 };
 
-/** RuntimeSettings keys owned by Visual Presets (fork into Custom when edited). */
+/**
+ * RuntimeSettings keys owned by Visual Presets (fork into Custom when edited).
+ * Strictly console quality, RT tier, and LOD scale — bug fixes, weather taste,
+ * camera post-FX, AF, UI-half VRAM savings, and DLSS-RR options stay locked to PC Rig.
+ */
 export const PRESET_VISUAL_RUNTIME_KEYS: (keyof RuntimeSettings)[] = [
   "consoleTarget",
   "rtUltra",
@@ -163,14 +167,6 @@ export const PRESET_VISUAL_RUNTIME_KEYS: (keyof RuntimeSettings)[] = [
   "sunShadowsAboveMedium",
   "rtProbes",
   "viewDistance",
-  "aniso16",
-  "anisoLevel",
-  "hairShadows",
-  "waterDisturberOrder",
-  "weatherFix",
-  "depthOfField",
-  "darkEdges",
-  "rrRtBlend",
 ];
 
 /** Mapping between GameSettingsIni camelCase fields (preset-scoped) and settings.ini snake_case keys. */
@@ -199,7 +195,7 @@ export const RIG_GAME_KEYS: (keyof GameSettingsIni)[] = [
 ];
 
 export const TAB_SETTING_KEYS: Record<
-  "visuals" | "display" | "upscaling" | "startup" | "input" | "memory",
+  "visuals" | "display" | "upscaling" | "world" | "startup" | "input" | "memory",
   (keyof RuntimeSettings)[]
 > = {
   visuals: [
@@ -210,17 +206,6 @@ export const TAB_SETTING_KEYS: Record<
     "sunShadowsAboveMedium",
     "rtProbes",
     "viewDistance",
-    "aniso16",
-    "anisoLevel",
-    "hairShadows",
-    "waterDisturberOrder",
-    "uiHalf",
-    "weatherFix",
-    "weatherMode",
-    "weatherVariance",
-    "depthOfField",
-    "darkEdges",
-    "rrRtBlend",
   ],
   display: [
     "resolution",
@@ -230,26 +215,33 @@ export const TAB_SETTING_KEYS: Record<
     "vsync",
     "noTearing",
     "backgroundFps",
+    "noLetterbox",
     "hdr",
     "hdrAuto",
     "hdrPaperWhite",
     "hdrMaxNits",
     "hdrTonemap",
+    "hdrBrightness",
   ],
   upscaling: [
     "upscaler",
     "upscalerMode",
     "dlssPreset",
     "upscalerSharpening",
+    "sharpenMode",
     "textureBias",
     "mipBias",
     "rrPreset",
     "rrMode",
+    "rrRtBlend",
+    "dlssRrMask",
+    "rrSanitizeColor",
     "beerRr",
     "sunRr",
     "frameGen",
     "frameGenerator",
     "reflex",
+    "fgCamera",
     "fgTarget",
     "fgMinFps",
     "fgHudless",
@@ -262,6 +254,17 @@ export const TAB_SETTING_KEYS: Record<
     "frameWarpBackend",
     "frameWarpMaxDeg",
   ],
+  world: [
+    "anisoLevel",
+    "hairShadows",
+    "waterDisturberOrder",
+    "weatherMode",
+    "weatherVariance",
+    "rainFix",
+    "depthOfField",
+    "darkEdges",
+    "aimVignette",
+  ],
   startup: [
     "skipToIis",
     "movies",
@@ -269,6 +272,7 @@ export const TAB_SETTING_KEYS: Record<
     "vise",
     "keepAwake",
     "firstPerson",
+    "firstPersonFov",
     "dlcUltimateEdition",
     "dlcViceCityPack",
     "ownedAddons",
@@ -285,6 +289,7 @@ export const TAB_SETTING_KEYS: Record<
     "dsHaptics",
     "dsHapticsGain",
     "dsLightbar",
+    "dsPs5Feel",
     "audioBuffer",
     "audioPriority",
     "audioReverb",
@@ -297,6 +302,7 @@ export const TAB_SETTING_KEYS: Record<
     "cardAwake",
     "dstorageLowIoPrio",
     "tightCopies",
+    "uiHalf",
     "vramLimit",
     "nvapiCvv",
     "gpuDebug",
@@ -313,6 +319,71 @@ export function normVal(v: unknown): string {
   return String(v);
 }
 
+/** Canonicalizes alias values (like "default" vs "off") so UI modified dots & badges never disagree. */
+function canonicalSettingVal(key: keyof RuntimeSettings, v: unknown): string {
+  const n = normVal(v);
+  switch (key) {
+    case "displayMode":
+      return n === "default" || n === "" ? "borderless" : n;
+    case "fpsCap":
+      if (n === "0") return "unlimited";
+      if (n === "default" || n === "") return "menu";
+      return n;
+    case "vsync":
+    case "upscalerSharpening":
+    case "frameGen":
+      return n === "off" || n === "" ? "default" : n;
+    case "noTearing":
+      return n === "off" || n === "" ? "default" : n;
+    case "backgroundFps":
+      return n === "off" || n === "0" || n === "" ? "default" : n;
+    case "upscaler":
+      return n === "native" ? "off" : n;
+    case "rrRtBlend":
+      return n === "off" || n === "" ? "auto" : n;
+    case "reflex":
+      return n === "on" || n === "" ? "default" : n;
+    case "fgHudless":
+      return n === "on" || n === "" ? "auto" : n;
+    case "audioBuffer":
+      if (n === "40") return "low";
+      if (n === "80") return "medium";
+      if (n === "120") return "high";
+      return n || "default";
+    case "cardAwake":
+      return n === "0" ? "off" : n || "default";
+    case "uiHalf":
+      if (n === "0") return "off";
+      if (n === "1") return "on";
+      return n || "default";
+    case "vramLimit":
+      if (n === "default" || n === "") return "menu";
+      return n.endsWith("%") ? n.slice(0, -1) : n;
+    case "prompts":
+      return n === "kbm" ? "keys" : n || "auto";
+    default:
+      return n;
+  }
+}
+
+export function canonicalGameVal(key: keyof GameSettingsIni, v: unknown): string {
+  const n = normVal(v);
+  switch (key) {
+    case "textureDetail":
+      return n === "full" || n === "" ? "default" : n;
+    case "hudPlacement":
+      return n === "centered" || n === "" ? "default" : n;
+    case "hudScale":
+      return n === "100%" || n === "" ? "default" : n;
+    case "exposure":
+      return n === "0.0" || n === "0" || n === "+0.0" || n === "" ? "default" : n;
+    case "gamma":
+      return n === "15" || n === "" ? "default" : n;
+    default:
+      return n || "default";
+  }
+}
+
 export function isSettingDifferent<K extends keyof RuntimeSettings>(
   current: RuntimeSettings,
   baseline: RuntimeSettings,
@@ -326,7 +397,22 @@ export function isSettingDifferent<K extends keyof RuntimeSettings>(
     if (keysA.length !== keysB.length) return true;
     return keysA.some((k) => a[k] !== b[k]);
   }
-  return normVal(current[key]) !== normVal(baseline[key]);
+  if (key === "anisoLevel") {
+    const effA =
+      !current.anisoLevel || current.anisoLevel === "default"
+        ? current.aniso16
+          ? "default"
+          : "off"
+        : normVal(current.anisoLevel);
+    const effB =
+      !baseline.anisoLevel || baseline.anisoLevel === "default"
+        ? baseline.aniso16
+          ? "default"
+          : "off"
+        : normVal(baseline.anisoLevel);
+    return effA !== effB;
+  }
+  return canonicalSettingVal(key, current[key]) !== canonicalSettingVal(key, baseline[key]);
 }
 
 export function getAllPresets(cfg: JinxConfig): UnifiedPreset[] {
@@ -422,14 +508,6 @@ export function getPresetBaselineSettings(cfg: JinxConfig, profileId: string): R
     sunShadowsAboveMedium: v.sunShadowsAboveMedium,
     rtProbes: v.rtProbes,
     viewDistance: v.viewDistance,
-    aniso16: v.aniso16,
-    anisoLevel: v.anisoLevel ?? "default",
-    hairShadows: v.hairShadows,
-    waterDisturberOrder: v.waterDisturberOrder,
-    weatherFix: v.weatherFix,
-    depthOfField: v.depthOfField,
-    darkEdges: v.darkEdges,
-    rrRtBlend: v.rrRtBlend,
   };
 }
 
@@ -493,6 +571,10 @@ export function extractVisualsFromState(
   };
 }
 
+/**
+ * Applies ONLY Console Target, RT, LOD, and Engine Quality cvars from a preset.
+ * Leaves ALL PC / Rig Preferences (display, upscaler, FG, HDR, world/weather, fixes, post-FX taste, input, audio, perf, HUD) untouched!
+ */
 export function applyVisualsToState(
   currentSettings: RuntimeSettings,
   currentGs: GameSettingsIni,
@@ -511,14 +593,6 @@ export function applyVisualsToState(
     sunShadowsAboveMedium: visuals.sunShadowsAboveMedium ?? false,
     rtProbes: visuals.rtProbes ?? 32,
     viewDistance: visuals.viewDistance ?? 1.0,
-    aniso16: visuals.aniso16 ?? true,
-    anisoLevel: visuals.anisoLevel ?? "default",
-    hairShadows: visuals.hairShadows ?? true,
-    waterDisturberOrder: visuals.waterDisturberOrder ?? true,
-    weatherFix: visuals.weatherFix ?? true,
-    depthOfField: visuals.depthOfField ?? true,
-    darkEdges: visuals.darkEdges ?? true,
-    rrRtBlend: visuals.rrRtBlend ?? "auto",
   };
 
   const nextGs: GameSettingsIni = {
@@ -561,7 +635,11 @@ export function computeDirtyDiff(
   let rigCount = 0;
 
   const visualSet = new Set<keyof RuntimeSettings>(PRESET_VISUAL_RUNTIME_KEYS);
+  // Mirror booleans kept for backwards-compatible jinx.json serialization;
+  // their primary controls (displayMode, weatherMode, anisoLevel) already account for diffs.
+  const mirrorKeys = new Set<keyof RuntimeSettings>(["borderless", "weatherFix", "aniso16"]);
   for (const key of Object.keys(DEFAULT_RUNTIME_SETTINGS) as (keyof RuntimeSettings)[]) {
+    if (mirrorKeys.has(key)) continue;
     if (isSettingDifferent(draftSettings, savedSettings, key)) {
       if (visualSet.has(key)) visualCount++;
       else rigCount++;
@@ -569,7 +647,7 @@ export function computeDirtyDiff(
   }
 
   for (const [camel] of VISUAL_GAME_KEY_MAP) {
-    if (normVal(draftGs[camel]) !== normVal(savedGs[camel])) {
+    if (canonicalGameVal(camel, draftGs[camel]) !== canonicalGameVal(camel, savedGs[camel])) {
       visualCount++;
     }
   }
@@ -585,7 +663,7 @@ export function computeDirtyDiff(
   }
 
   for (const key of RIG_GAME_KEYS) {
-    if (normVal(draftGs[key]) !== normVal(savedGs[key])) {
+    if (canonicalGameVal(key, draftGs[key]) !== canonicalGameVal(key, savedGs[key])) {
       rigCount++;
     }
   }
@@ -598,6 +676,7 @@ export interface SectionModifiedCounts {
   ingame: number;
   display: number;
   upscaling: number;
+  world: number;
   startup: number;
   input: number;
   keybinds: number;
@@ -618,10 +697,7 @@ export function computeModifiedCounts(
 
   let ingame = 0;
   for (const [camel] of VISUAL_GAME_KEY_MAP) {
-    if (normVal(draftGs[camel]) !== normVal(baseGs[camel])) ingame++;
-  }
-  for (const k of RIG_GAME_KEYS) {
-    if (normVal(draftGs[k]) !== normVal(baseGs[k])) ingame++;
+    if (canonicalGameVal(camel, draftGs[camel]) !== canonicalGameVal(camel, baseGs[camel])) ingame++;
   }
   const extraKeys = new Set([
     ...Object.keys(draftGs.extraCvars ?? {}),
@@ -633,9 +709,15 @@ export function computeModifiedCounts(
     }
   }
 
+  let rigGameCount = 0;
+  for (const k of RIG_GAME_KEYS) {
+    if (canonicalGameVal(k, draftGs[k]) !== canonicalGameVal(k, baseGs[k])) rigGameCount++;
+  }
+
   const visuals = count(TAB_SETTING_KEYS.visuals);
   const display = count(TAB_SETTING_KEYS.display);
   const upscaling = count(TAB_SETTING_KEYS.upscaling);
+  const world = count(TAB_SETTING_KEYS.world) + rigGameCount;
   const startup = count(TAB_SETTING_KEYS.startup);
   const input = count(TAB_SETTING_KEYS.input);
   const memory = count(TAB_SETTING_KEYS.memory);
@@ -645,10 +727,11 @@ export function computeModifiedCounts(
     ingame,
     display,
     upscaling,
+    world,
     startup,
     input,
     keybinds: 0,
     memory,
-    total: visuals + ingame + display + upscaling + startup + input + memory,
+    total: visuals + ingame + display + upscaling + world + startup + input + memory,
   };
 }

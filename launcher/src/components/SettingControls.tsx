@@ -7,6 +7,8 @@ export interface ChoiceOption {
   value: string;
   label: string;
   tooltip?: string;
+  /** Additional stored values that should highlight this pill (e.g. legacy "default" mapped to "off"). */
+  aliases?: string[];
 }
 
 export function matchesSettingFilter(
@@ -151,51 +153,68 @@ export function SettingRow({
   return (
     <div
       title={tooltip}
-      className={`${inGrid ? "px-4 py-2.5" : "px-5 py-2.5"} transition-colors border-l-2 ${
+      className={`${inGrid ? "px-4 py-3" : "px-5 py-3"} transition-colors border-l-2 ${
         isGridSection && fullWidth ? "@3xl:col-span-full " : ""
       }${
         stacked
-          ? "flex flex-col gap-2"
+          ? "flex flex-col gap-2.5 justify-between"
           : inGrid
             ? "flex items-center justify-between gap-3"
             : "flex items-center justify-between gap-5"
       } ${surfaceClass} ${dimmed ? "opacity-50 hover:opacity-95" : ""}`}
     >
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="text-[13px] font-medium text-[#EFEAE2]">{label}</span>
-          {f10Live && (
-            <span
-              title="Two-way synced with settings.ini — live edits in-game via F10 stay in sync"
-              className="text-[9.5px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300"
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            <span className="text-[13px] font-medium text-[#EFEAE2]">{label}</span>
+            {f10Live && (
+              <span
+                title="Two-way synced with settings.ini — live edits in-game via F10 stay in sync"
+                className="text-[9.5px] font-mono px-1.5 py-0.2 rounded bg-emerald-500/12 border border-emerald-400/25 text-emerald-300"
+              >
+                F10
+              </span>
+            )}
+            {defaultLabel && (
+              <span
+                title={`Default value: ${defaultLabel}`}
+                className="text-[9.5px] font-mono px-1.5 py-0.2 rounded bg-[#F5E8D0]/[0.05] border border-[#F5E8D0]/[0.08] text-[#9E9589]"
+              >
+                Default: {defaultLabel}
+              </span>
+            )}
+            {isModified && (
+              <span
+                title={
+                  defaultLabel
+                    ? `Modified from default (${defaultLabel})`
+                    : "Modified from default"
+                }
+                className="w-1.5 h-1.5 rounded-full bg-[#E4B86A] shrink-0"
+              />
+            )}
+          </div>
+          {stacked && isModified && onReset && (
+            <button
+              type="button"
+              onClick={onReset}
+              title={defaultLabel ? `Reset to ${defaultLabel}` : "Reset to default"}
+              className="px-2 py-0.5 rounded-md bg-[#1A1714] hover:bg-[#26211C] border border-[#E4B86A]/30 text-[#F3D59B] text-[10.5px] font-mono flex items-center gap-1 cursor-pointer transition-colors shrink-0"
             >
-              F10
-            </span>
-          )}
-          {isModified && (
-            <span
-              title={
-                defaultLabel
-                  ? `Modified from default (${defaultLabel})`
-                  : "Modified from default"
-              }
-              className="w-1.5 h-1.5 rounded-full bg-[#E4B86A] shrink-0"
-            />
+              <RotateCcw className="w-2.5 h-2.5" />
+              Reset
+            </button>
           )}
         </div>
         <p className="text-[11.5px] text-[#8E8579] leading-snug mt-0.5">{description}</p>
       </div>
 
       <div className={`flex items-center gap-2 ${stacked ? "w-full" : "shrink-0"}`}>
-        {isModified && onReset && (
+        {!stacked && isModified && onReset && (
           <button
             type="button"
             onClick={onReset}
-            title={
-              defaultLabel
-                ? `Reset to ${defaultLabel}`
-                : "Reset to default"
-            }
+            title={defaultLabel ? `Reset to ${defaultLabel}` : "Reset to default"}
             className="p-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#E4B86A]/30 text-[#F3D59B] cursor-pointer transition-colors shrink-0"
           >
             <RotateCcw className="w-3 h-3" />
@@ -205,6 +224,13 @@ export function SettingRow({
       </div>
     </div>
   );
+}
+
+function optionMatches(opt: ChoiceOption, rawVal: string): boolean {
+  const target = rawVal.trim().toLowerCase();
+  if (opt.value.toLowerCase() === target) return true;
+  if (opt.aliases && opt.aliases.some((a) => a.toLowerCase() === target)) return true;
+  return false;
 }
 
 export function ChoicePills({
@@ -224,75 +250,76 @@ export function ChoicePills({
 }) {
   const layout = useContext(SectionLayoutContext);
   const isGrid = layout === "grid";
-  const cur = value.toLowerCase();
-  const def = defaultValue?.toLowerCase();
-  const selectedOpt = options.find((o) => o.value.toLowerCase() === cur);
-  const totalChars = options.reduce((acc, o) => acc + o.label.length, 0);
-  const useSegmented = isGrid
-    ? !forceSelect && options.length <= 3 && totalChars <= 24
-    : !forceSelect && options.length <= 4 && totalChars <= 36;
+  const selectedOpt = options.find((o) => optionMatches(o, value));
 
-  if (useSegmented) {
+  // Only render a dropdown when explicitly requested (e.g. dynamic OS monitor list).
+  // All normal settings render as visible, 1-click wrapped pill buttons.
+  if (forceSelect) {
     return (
-      <div className="inline-flex items-center rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
-        {options.map((opt) => {
-          const optLc = opt.value.toLowerCase();
-          const selected = cur === optLc;
-          const isDef = def !== undefined && def === optLc;
-          return (
-            <button
-              key={opt.value}
-              type="button"
-              disabled={disabled}
-              title={opt.tooltip || undefined}
-              onClick={() => onChange(opt.value)}
-              className={`px-2.5 py-1 rounded-md text-[11.5px] transition-all flex items-center gap-1 disabled:opacity-40 cursor-pointer whitespace-nowrap ${
-                selected
-                  ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
-                  : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
-              }`}
-            >
-              {isDef && !selected && (
-                <span className="w-1 h-1 rounded-full bg-[#E4B86A]/80 shrink-0" />
-              )}
-              <span>{opt.label}</span>
-            </button>
-          );
-        })}
+      <div className="relative" title={selectedOpt?.tooltip}>
+        <select
+          value={selectedOpt ? selectedOpt.value : value}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          className={`appearance-none ${
+            isGrid ? "min-w-[160px] max-w-[220px]" : "min-w-[200px] max-w-[260px]"
+          } pl-3 pr-8 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 hover:border-[#E4B86A]/45 focus:border-[#E4B86A] focus:outline-none text-[12px] font-medium text-[#F5F1EB] cursor-pointer disabled:opacity-40 transition-colors`}
+        >
+          {!selectedOpt && value && (
+            <option value={value} className="bg-[#14120F] text-[#F5F1EB]">
+              {value}
+            </option>
+          )}
+          {options.map((opt) => {
+            const isDef = defaultValue !== undefined && optionMatches(opt, defaultValue);
+            return (
+              <option
+                key={opt.value}
+                value={opt.value}
+                className="bg-[#14120F] text-[#F5F1EB]"
+              >
+                {opt.label}
+                {isDef ? " (Default)" : ""}
+              </option>
+            );
+          })}
+        </select>
+        <ChevronDown className="w-3.5 h-3.5 text-[#A39A8E] pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
       </div>
     );
   }
 
   return (
-    <div className="relative" title={selectedOpt?.tooltip}>
-      <select
-        value={selectedOpt ? selectedOpt.value : value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
-        className={`appearance-none ${
-          isGrid ? "min-w-[144px] max-w-[188px]" : "min-w-[185px] max-w-[240px]"
-        } pl-3 pr-8 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 hover:border-[#E4B86A]/45 focus:border-[#E4B86A] focus:outline-none text-[12px] font-medium text-[#F5F1EB] cursor-pointer disabled:opacity-40 transition-colors`}
-      >
-        {!selectedOpt && value && (
-          <option value={value} className="bg-[#14120F] text-[#F5F1EB]">
-            {value}
-          </option>
-        )}
-        {options.map((opt) => {
-          const isDef = def !== undefined && def === opt.value.toLowerCase();
-          return (
-            <option
-              key={opt.value}
-              value={opt.value}
-              className="bg-[#14120F] text-[#F5F1EB]"
-            >
-              {opt.label}
-              {isDef ? " •" : ""}
-            </option>
-          );
-        })}
-      </select>
-      <ChevronDown className="w-3.5 h-3.5 text-[#A39A8E] pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2" />
+    <div className="inline-flex flex-wrap items-center gap-1 rounded-lg p-1 bg-[#0C0B09] border border-[#F5E8D0]/12">
+      {options.map((opt) => {
+        const selected = optionMatches(opt, value);
+        const isDef = defaultValue !== undefined && optionMatches(opt, defaultValue);
+        const tip = [opt.tooltip, isDef ? "Default" : null].filter(Boolean).join(" · ");
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            disabled={disabled}
+            title={tip || undefined}
+            onClick={() => onChange(opt.value)}
+            className={`px-2.5 py-1 rounded-md text-[11.5px] transition-all flex items-center gap-1.5 disabled:opacity-40 cursor-pointer whitespace-nowrap ${
+              selected
+                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
+                : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.06]"
+            }`}
+          >
+            {isDef && (
+              <span
+                title="Default option"
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  selected ? "bg-[#0B0A09]/65" : "bg-[#E4B86A]/85"
+                }`}
+              />
+            )}
+            <span>{opt.label}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -331,27 +358,43 @@ export function ToggleSettingRow({
       dimmed={dimmed}
       fullWidth={fullWidth}
     >
-      <div className="inline-flex items-center rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
+      <div className="inline-flex items-center gap-0.5 rounded-lg p-1 bg-[#0C0B09] border border-[#F5E8D0]/12">
         <button
           type="button"
+          title={!defaultValue ? "Default" : undefined}
           onClick={() => onChange(false)}
-          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
             !checked
               ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
               : "text-[#A39A8E] hover:text-[#F5F1EB]"
           }`}
         >
+          {!defaultValue && (
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                !checked ? "bg-[#0B0A09]/65" : "bg-[#E4B86A]/80"
+              }`}
+            />
+          )}
           Off
         </button>
         <button
           type="button"
+          title={defaultValue ? "Default" : undefined}
           onClick={() => onChange(true)}
-          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+          className={`px-3 py-1 rounded-md text-[11.5px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
             checked
               ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
               : "text-[#A39A8E] hover:text-[#F5F1EB]"
           }`}
         >
+          {defaultValue && (
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                checked ? "bg-[#0B0A09]/65" : "bg-[#E4B86A]/80"
+              }`}
+            />
+          )}
           On
         </button>
       </div>
