@@ -4,38 +4,6 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn SetThreadExecutionState(flags: u32) -> u32;
-}
-
-#[cfg(windows)]
-const ES_CONTINUOUS: u32 = 0x8000_0000;
-
-#[cfg(windows)]
-struct KeepDisplayAwake(u32);
-
-#[cfg(windows)]
-impl KeepDisplayAwake {
-    fn begin() -> Self {
-        const ES_SYSTEM_REQUIRED: u32 = 1;
-        const ES_DISPLAY_REQUIRED: u32 = 2;
-        // SAFETY: valid Windows execution state flags on the calling thread.
-        Self(unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) })
-    }
-}
-
-#[cfg(windows)]
-impl Drop for KeepDisplayAwake {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            // SAFETY: restores the execution state of the same thread.
-            unsafe { SetThreadExecutionState(ES_CONTINUOUS | self.0) };
-        }
-    }
-}
-
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -172,8 +140,7 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
-    #[cfg(windows)]
-    let _display_awake = KeepDisplayAwake::begin();
+    let _display_awake = larp_hle::awake::hold();
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default), chosen once at start:
