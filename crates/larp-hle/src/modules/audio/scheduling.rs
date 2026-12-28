@@ -11,7 +11,7 @@ use windows_sys::Win32::System::LibraryLoader::{
     GetModuleHandleA, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThreadId, GetThreadId, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentThreadId, GetThreadId, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
 
 use super::telemetry;
@@ -42,12 +42,27 @@ pub(super) fn mixer_policy(
     });
     Some(MixerPolicy {
         priority: explicit.unwrap_or(if demote {
-            THREAD_PRIORITY_ABOVE_NORMAL
+            THREAD_PRIORITY_NORMAL
         } else {
             requested
         }),
         mmcss: !demote && explicit.is_none(),
     })
+}
+
+/// Parse `LARP_AUDIO_MIXER_RING_E` (default ON; `0`/`off`/`false`/`no` disables).
+pub(super) fn parse_mixer_ring_e(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+fn mixer_ring_e_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_mixer_ring_e(std::env::var("LARP_AUDIO_MIXER_RING_E").ok().as_deref()))
 }
 
 pub(in crate::modules) fn title_policy(rva: usize, requested: i32) -> Option<MixerPolicy> {
@@ -155,9 +170,12 @@ pub(super) fn mixer_read() {
         let mixer = mixer.get_or_insert_with(|| {
             let requested = MIXER_POLICY.get().is_some_and(|p| p.mmcss);
             let class = requested.then(AudioClass::pro_audio).flatten();
+            let ring_e = (!requested && mixer_ring_e_enabled())
+                .then(|| larp_core::thread_policy::apply_ring_e_thread("title audio mixer"));
             tracing::info!(
                 mmcss_requested = requested,
                 mmcss_active = class.is_some(),
+                ring_e = ?ring_e,
                 "title audio mixer Pro Audio"
             );
             Mixer {
@@ -198,14 +216,14 @@ mod tests {
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, None, None),
             Some(MixerPolicy {
-                priority: 1,
+                priority: 0,
                 mmcss: false
             })
         );
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, None, Some("")),
             Some(MixerPolicy {
-                priority: 1,
+                priority: 0,
                 mmcss: false
             })
         );
@@ -228,7 +246,7 @@ mod tests {
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, None, Some("1")),
             Some(MixerPolicy {
-                priority: 1,
+                priority: 0,
                 mmcss: false
             })
         );
@@ -236,6 +254,13 @@ mod tests {
             mixer_policy(TITLE_MIX_WORKER, 15, Some("0"), Some("1")),
             Some(MixerPolicy {
                 priority: 0,
+                mmcss: false
+            })
+        );
+        assert_eq!(
+            mixer_policy(TITLE_MIX_WORKER, 15, Some("1"), Some("1")),
+            Some(MixerPolicy {
+                priority: 1,
                 mmcss: false
             })
         );
@@ -249,9 +274,19 @@ mod tests {
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), None),
             Some(MixerPolicy {
-                priority: 1,
+                priority: 0,
                 mmcss: false
             })
         );
+    }
+
+    #[test]
+    fn parse_mixer_ring_e_defaults_on_and_honors_opt_out() {
+        assert!(parse_mixer_ring_e(None));
+        assert!(parse_mixer_ring_e(Some("")));
+        assert!(parse_mixer_ring_e(Some("1")));
+        for off in ["0", "off", "OFF", "false", "no", " off "] {
+            assert!(!parse_mixer_ring_e(Some(off)), "off={off:?}");
+        }
     }
 }

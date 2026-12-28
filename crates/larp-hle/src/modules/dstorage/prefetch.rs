@@ -22,6 +22,7 @@ const MAX_HINT_BYTES: usize = 64 << 20;
 
 static HINTS_OK: AtomicU64 = AtomicU64::new(0);
 static HINTS_FAIL: AtomicU64 = AtomicU64::new(0);
+static MMAP_READS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
 #[repr(C)]
@@ -161,6 +162,61 @@ impl Mapping {
             let _ = (file, file_len, offset, len);
         }
     }
+
+    /// Borrows `[offset, offset + len)` directly from the lazy read-only file
+    /// mapping (`None` if out of range, oversized, mapping fails, or non-Windows).
+    pub(super) fn slice(&self, file: &File, file_len: u64, offset: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
+        #[cfg(windows)]
+        {
+            if file_len == 0 || file_len > MAX_MAP_BYTES {
+                return None;
+            }
+            if offset.checked_add(len as u64).is_none_or(|end| end > file_len) {
+                return None;
+            }
+            let off = usize::try_from(offset).ok()?;
+            let end = off.checked_add(len)?;
+            let view = self.view.get_or_init(|| MappedView::open(file, file_len)).as_ref()?;
+            if end > view.len {
+                return None;
+            }
+            MMAP_READS.fetch_add(1, Relaxed);
+            // SAFETY: `[view.base + off, view.base + end)` lies within the live
+            // read-only mapped view owned by `&self` (which lives in `File` until
+            // all queued requests referencing it complete and drop).
+            Some(unsafe { std::slice::from_raw_parts((view.base + off) as *const u8, len) })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (file, file_len, offset);
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn mmap_reads() -> u64 {
+    MMAP_READS.load(Relaxed)
+}
+
+/// Parses `LARP_DSTORAGE_MMAP_READ` (default ON unless `0`/`off`/`false`/`no`).
+pub(super) fn parse_mmap_read_enabled(raw: Option<&str>) -> bool {
+    parse_enabled(raw)
+}
+
+pub(super) fn mmap_read_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_mmap_read_enabled(std::env::var("LARP_DSTORAGE_MMAP_READ").ok().as_deref());
+        tracing::info!(
+            on,
+            "dstorage: read-only memory-mapped archive reads (LARP_DSTORAGE_MMAP_READ)"
+        );
+        on
+    })
 }
 
 /// Parses `LARP_DSTORAGE_PREFETCH` (default ON unless `0`/`off`/`false`/`no`).
@@ -217,6 +273,43 @@ mod tests {
         let before = HINTS_OK.load(Relaxed);
         mapping.hint(&file, bytes.len() as u64, 4096, 16384);
         assert!(HINTS_OK.load(Relaxed) > before);
+        drop(mapping);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn parse_mmap_read_enabled_defaults_on_and_honors_opt_out() {
+        assert!(parse_mmap_read_enabled(None));
+        assert!(parse_mmap_read_enabled(Some("")));
+        assert!(parse_mmap_read_enabled(Some("1")));
+        for off in ["0", "off", "FALSE", "no", " off "] {
+            assert!(!parse_mmap_read_enabled(Some(off)), "{off}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mapping_slice_reads_real_temp_file_and_rejects_out_of_bounds() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-mmap-read-{}", std::process::id()));
+        let bytes: Vec<u8> = (0u32..4096).map(|i| (i.wrapping_mul(37) ^ (i >> 3)) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let mapping = Mapping::default();
+        let len = bytes.len() as u64;
+        let before = mmap_reads();
+
+        assert_eq!(mapping.slice(&file, len, 0, 0), Some(&[][..]));
+        assert_eq!(mapping.slice(&file, len, 0, 128), Some(&bytes[..128]));
+        assert_eq!(mapping.slice(&file, len, 1024, 512), Some(&bytes[1024..1536]));
+        assert_eq!(mapping.slice(&file, len, len - 64, 64), Some(&bytes[bytes.len() - 64..]));
+        assert!(mmap_reads() >= before + 3);
+
+        assert_eq!(mapping.slice(&file, len, len - 64, 65), None);
+        assert_eq!(mapping.slice(&file, len, len, 1), None);
+        assert_eq!(mapping.slice(&file, len, u64::MAX, 1), None);
+        assert_eq!(mapping.slice(&file, 0, 0, 1), None);
+
         drop(mapping);
         drop(file);
         let _ = std::fs::remove_file(&path);

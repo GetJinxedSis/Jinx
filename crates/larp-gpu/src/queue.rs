@@ -815,6 +815,11 @@ pub(crate) fn merge_order(a_order: &mut Vec<usize>, b_order: Vec<usize>, base: u
 }
 
 impl Ahead {
+    #[inline]
+    pub(crate) fn queue(&self) -> usize {
+        self.queue
+    }
+
     pub(crate) fn lists(&self) -> usize {
         self.lists_count
     }
@@ -899,6 +904,14 @@ pub(crate) enum FenceCall {
 }
 
 impl FenceCall {
+    #[inline]
+    pub(crate) fn signal_queue(&self) -> Option<usize> {
+        match self {
+            FenceCall::Signal { queue, .. } => Some(*queue),
+            FenceCall::Wait { .. } => None,
+        }
+    }
+
     pub(crate) fn run(self) {
         match self {
             FenceCall::Signal { queue: q, fence, value } => {

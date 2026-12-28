@@ -1,11 +1,10 @@
 //! SMT policy setup and SysDependency job-system spin/recheck policy
 //! (adapted from `larp-more-better` / `tequila`, GPL-3.0-or-later).
 //!
-//! - `LARP_PHASE_AWARE_SPIN` (default ON): spins `48` iterations on `<= 12` LP
-//!   or `128` iterations on `> 12` LP (or explicit `LARP_SYSDEP_SPIN`) in the
-//!   update half for zero-syscall pickup via `SYSDEP_PARKED`, and `0` while
-//!   `run_phases` executes so idle workers yield P-cores immediately to
-//!   recording threads.
+//! - `LARP_PHASE_AWARE_SPIN` (default ON): spins `192` iterations (or explicit
+//!   `LARP_SYSDEP_SPIN`) in the update half for zero-syscall pickup via
+//!   `SYSDEP_PARKED`, and `0` while `run_phases` executes so idle workers yield
+//!   P-cores immediately to recording threads.
 //! - `LARP_SYSDEP_LINKED_RECHECK` (default ON): checks the linked pool's
 //!   lock-free queues once more before parking in `WaitOnAddress`.
 
@@ -13,9 +12,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 const SYSDEP_SPIN_ITERS_DEFAULT: u32 = 16;
-const UPDATE_SPIN_ITERS_DEFAULT: u32 = 128;
-const UPDATE_SPIN_ITERS_COMPACT: u32 = 48;
-const COMPACT_LP_LIMIT: usize = 12;
+const UPDATE_SPIN_ITERS_DEFAULT: u32 = 192;
 const SYSDEP_SPIN_ITERS_MAX: u32 = 2048;
 
 const SLOT_POOL: usize = 0x08;
@@ -113,12 +110,8 @@ pub(crate) fn note_linked_recheck_hit() -> u64 {
     hits
 }
 
-fn default_update_spin_iters(logical_processors: usize) -> u32 {
-    if logical_processors <= COMPACT_LP_LIMIT {
-        UPDATE_SPIN_ITERS_COMPACT
-    } else {
-        UPDATE_SPIN_ITERS_DEFAULT
-    }
+fn default_update_spin_iters(_logical_processors: usize) -> u32 {
+    UPDATE_SPIN_ITERS_DEFAULT
 }
 
 fn detected_update_spin_iters() -> u32 {
@@ -198,19 +191,24 @@ mod tests {
     }
 
     #[test]
-    fn phase_aware_spin_scales_for_compact_and_wide_cpus() {
-        assert_eq!(default_update_spin_iters(12), UPDATE_SPIN_ITERS_COMPACT);
-        assert_eq!(default_update_spin_iters(8), UPDATE_SPIN_ITERS_COMPACT);
+    fn phase_aware_spin_uses_uniform_update_default_and_parks_in_render() {
+        assert_eq!(default_update_spin_iters(8), UPDATE_SPIN_ITERS_DEFAULT);
+        assert_eq!(default_update_spin_iters(12), UPDATE_SPIN_ITERS_DEFAULT);
         assert_eq!(default_update_spin_iters(13), UPDATE_SPIN_ITERS_DEFAULT);
         assert_eq!(default_update_spin_iters(16), UPDATE_SPIN_ITERS_DEFAULT);
+        assert_eq!(UPDATE_SPIN_ITERS_DEFAULT, 192);
 
         assert_eq!(
             spin_iters(true, false, false, None, default_update_spin_iters(12)),
-            UPDATE_SPIN_ITERS_COMPACT
+            192
         );
         assert_eq!(
             spin_iters(true, false, false, None, default_update_spin_iters(16)),
-            UPDATE_SPIN_ITERS_DEFAULT
+            192
+        );
+        assert_eq!(
+            spin_iters(true, false, true, None, default_update_spin_iters(12)),
+            0
         );
         assert_eq!(
             spin_iters(true, false, true, None, default_update_spin_iters(16)),

@@ -2001,8 +2001,8 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
+/// A compressed request's source: borrowed from memory, borrowed from the
+/// archive's read-only file mapping, or read into scratch from the file.
 fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
@@ -2011,11 +2011,31 @@ fn read_source(request: &Request) -> Result<Source, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Source::Title(bytes));
     }
+    if prefetch::mmap_read_enabled() {
+        validate_file_range(request)?;
+        let file = request.file_source().ok_or(E_INVALIDARG)?;
+        // SAFETY: the queued `Request` keeps this `File` (and its
+        // `prefetch::Mapping`) pinned until `execute()` / `Miss::decode()`
+        // drops the returned `Source`.
+        let state = &unsafe { &*file }.state;
+        if size == 0 {
+            return Ok(Source::Mapped([].as_ptr(), 0));
+        }
+        if let Ok(length) = state.length()
+            && let Some(bytes) = state.mapping.slice(&state.file, length, request.offset, size)
+        {
+            return Ok(Source::Mapped(bytes.as_ptr(), bytes.len()));
+        }
+    }
     read_file_source(request).map(Source::Read)
 }
 
 enum Source {
     Title(&'static [u8]),
+    /// Read-only view borrowed from a `prefetch::Mapping` owned by the
+    /// `Request`'s pinned `File`. Valid only until the `Request` completes
+    /// (identical lifetime invariant to `Source::Title`).
+    Mapped(*const u8, usize),
     Read(Scratch),
 }
 
@@ -2025,6 +2045,16 @@ impl std::ops::Deref for Source {
     fn deref(&self) -> &[u8] {
         match self {
             Source::Title(bytes) => bytes,
+            Source::Mapped(ptr, len) => {
+                if *len == 0 {
+                    &[]
+                } else {
+                    // SAFETY: created only from a live `prefetch::Mapping` view
+                    // owned by the `File` that the queued `Request` keeps pinned
+                    // until this `Source` is dropped.
+                    unsafe { std::slice::from_raw_parts(*ptr, *len) }
+                }
+            }
             Source::Read(scratch) => scratch,
         }
     }
@@ -2199,10 +2229,70 @@ mod scratch_tests {
     fn a_source_reads_through_to_its_bytes() {
         let title: &'static [u8] = &[1, 2, 3];
         assert_eq!(&*Source::Title(title), &[1, 2, 3]);
+        assert_eq!(&*Source::Mapped([].as_ptr(), 0), &[] as &[u8]);
+        assert_eq!(&*Source::Mapped(title.as_ptr(), title.len()), &[1, 2, 3]);
         let mut read = Scratch::take(4);
         read.copy_from_slice(&[9, 8, 7, 6]);
         read.truncate(2);
         assert_eq!(&*Source::Read(read), &[9, 8]);
+    }
+
+    #[test]
+    fn mapped_read_source_and_read_from_match_file_bytes_and_report_eof() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-mmap-src-{}", std::process::id()));
+        let bytes: Vec<u8> = (0u32..4096).map(|i| (i.wrapping_mul(29) ^ (i >> 2)) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let file = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File::new(std::fs::File::open(&path).unwrap(), None, None),
+        );
+        let req = |offset: u64, source_size: u32| Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: file.cast_const(),
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+
+        let before = prefetch::mmap_reads();
+        let src0 = read_source(&req(0, 256)).unwrap();
+        assert_eq!(&*src0, &bytes[..256]);
+        #[cfg(windows)]
+        if prefetch::mmap_read_enabled() {
+            assert!(matches!(src0, Source::Mapped(_, 256)));
+        }
+        drop(src0);
+
+        let src_mid = read_source(&req(1024, 512)).unwrap();
+        assert_eq!(&*src_mid, &bytes[1024..1536]);
+        drop(src_mid);
+
+        let src_eof = read_source(&req(bytes.len() as u64 - 32, 32)).unwrap();
+        assert_eq!(&*src_eof, &bytes[bytes.len() - 32..]);
+        drop(src_eof);
+
+        assert!(read_source(&req(u64::MAX, 0)).unwrap().is_empty());
+        assert!(matches!(read_source(&req(bytes.len() as u64 - 32, 33)), Err(END_OF_FILE)));
+        assert!(matches!(read_source(&req(u64::MAX - 1, u32::MAX)), Err(END_OF_FILE)));
+
+        let mut out = vec![0u8; 300];
+        assert_eq!(read_from(&req(500, 300), &mut out), Ok(()));
+        assert_eq!(&out[..], &bytes[500..800]);
+        assert_eq!(read_from(&req(bytes.len() as u64 - 16, 300), &mut out), Err(END_OF_FILE));
+
+        #[cfg(windows)]
+        if prefetch::mmap_read_enabled() {
+            assert!(prefetch::mmap_reads() >= before + 4);
+        }
+        let _ = before;
+
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
     }
 }
 
@@ -2245,6 +2335,10 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+    read_from_inner(request, out, prefetch::mmap_read_enabled())
+}
+
+fn read_from_inner(request: &Request, out: &mut [u8], use_mmap: bool) -> Result<(), HRESULT> {
     if out.is_empty() {
         return Ok(());
     }
@@ -2256,6 +2350,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = request.file_source().ok_or(E_INVALIDARG)?;
     // SAFETY: a file object held by this request.
     let state = &unsafe { &*file }.state;
+    if use_mmap
+        && let Ok(length) = state.length()
+        && let Some(bytes) = state.mapping.slice(&state.file, length, request.offset, out.len())
+    {
+        out.copy_from_slice(bytes);
+        return Ok(());
+    }
     let low = USE_LOW_IO_PRIO.get();
     let reader = state.reader_with_prio(low);
     let read = read_exact_at(reader.as_ref().unwrap_or(&state.file), out, request.offset);
@@ -2482,7 +2583,8 @@ mod queue_tests {
                 name: std::ptr::null(),
             };
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request, &mut out), Ok(()));
+            // Exercise the reopened-handle fallback path explicitly (mmap reads bypass `readers`).
+            assert_eq!(read_from_inner(&request, &mut out, false), Ok(()));
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.

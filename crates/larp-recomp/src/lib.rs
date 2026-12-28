@@ -373,7 +373,7 @@ pub struct Applied {
     pub spatial_replaced: usize,
     /// Core RAGE runtime helpers replaced (out of 11).
     pub core_rt_replaced: usize,
-    /// Job dependency ring / enqueue functions replaced (out of 2).
+    /// Job dependency ring, enqueue, SysDependency bit-plane dispatch, and entity partition functions replaced (out of 4).
     pub jobs_replaced: usize,
     /// Streaming slot cache & script GC handle functions replaced (out of 3).
     pub stream_gc_replaced: usize,
@@ -889,8 +889,8 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { jobs::apply(base, size, &mut pool) };
         applied.jobs_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [jobs]: {replaced} of 2 job dependency ring & lock-free enqueue functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [jobs]: active");
+            println!("surgical recomp [jobs]: {replaced} of 4 job dependency ring, enqueue, SysDependency bit-plane, & entity partition functions replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [jobs]: active (LARP_RECOMP_SYSDEP_BITPLANES=0 / LARP_RECOMP_ENTITY_PARTITION=0 opt out)");
         }
     }
     if cfg.stream_gc {
@@ -1146,6 +1146,8 @@ mod tests {
             ("RAGE_AddWeakRefNodeToObject", core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_RVA, core_rt::ADD_WEAK_REF_NODE_TO_OBJECT_PROLOGUE),
             ("JOB_AllocDependencySlotRing", jobs::ALLOC_DEPENDENCY_SLOT_RING_RVA, jobs::ALLOC_DEPENDENCY_SLOT_RING_PROLOGUE),
             ("JOB_EnqueueLockFreeNode16", jobs::ENQUEUE_LOCK_FREE_NODE16_RVA, jobs::ENQUEUE_LOCK_FREE_NODE16_PROLOGUE),
+            ("SYSDEP_BitPlaneDispatch", jobs::SYSDEP_BITPLANE_DISPATCH_RVA, jobs::SYSDEP_BITPLANE_DISPATCH_PROLOGUE),
+            ("ENTITY_BucketPartition", jobs::ENTITY_BUCKET_PARTITION_RVA, jobs::ENTITY_BUCKET_PARTITION_PROLOGUE),
             ("STREAM_FindOrCreateResourceSlot", stream_gc::STREAM_FIND_OR_CREATE_SLOT_RVA, stream_gc::STREAM_FIND_OR_CREATE_SLOT_PROLOGUE),
             ("SCR_ReleaseGcHandle", stream_gc::SCR_RELEASE_GC_HANDLE_RVA, stream_gc::SCR_RELEASE_GC_HANDLE_PROLOGUE),
             ("SCR_FlushDeferredGcHandles", stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_RVA, stream_gc::SCR_FLUSH_DEFERRED_GC_HANDLES_PROLOGUE),

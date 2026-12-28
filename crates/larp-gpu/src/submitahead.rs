@@ -48,10 +48,29 @@ type PrepSlot = Arc<Prewait<crate::queue::Ahead, (crate::queue::Ahead, crate::ho
 
 enum Work {
     Lists(crate::queue::Ahead),
-    Prepare(PrepSlot),
+    Prepare(usize, PrepSlot),
     Fence(crate::queue::FenceCall),
     #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
+}
+
+impl Work {
+    #[inline]
+    fn lists_queue(&self) -> Option<usize> {
+        match self {
+            Work::Lists(a) => Some(a.queue()),
+            Work::Prepare(q, _) => Some(*q),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn signal_queue(&self) -> Option<usize> {
+        match self {
+            Work::Fence(f) => f.signal_queue(),
+            _ => None,
+        }
+    }
 }
 
 struct Prewait<T, U> {
@@ -390,10 +409,11 @@ pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(LISTS, ahead.lists() as u64);
     if ahead.head_len() >= PREP_MIN_LISTS && prewait_enabled() {
         add(PREP_OFFERED, 1);
+        let q = ahead.queue();
         let slot = Arc::new(Prewait::new(ahead));
         { OFFERED.lock().unwrap_or_else(|e| e.into_inner()).push_back(slot.clone()); }
         OFFER.notify_one();
-        push(Work::Prepare(slot), began);
+        push(Work::Prepare(q, slot), began);
     } else {
         push(Work::Lists(ahead), began);
     }
@@ -492,16 +512,16 @@ fn try_coalesce(first: &mut Work, second: Work) -> Result<(), Work> {
             Ok(()) => Ok(()),
             Err(b) => Err(Work::Lists(b)),
         },
-        (Work::Lists(a), Work::Prepare(slot_b)) => {
+        (Work::Lists(a), Work::Prepare(q_b, slot_b)) => {
             if let Some(b) = slot_b.try_claim_for_merge_if(|b| a.can_merge(b)) {
                 let _ = a.try_merge(b);
                 Ok(())
             } else {
-                Err(Work::Prepare(slot_b))
+                Err(Work::Prepare(q_b, slot_b))
             }
         }
-        (first_slot @ Work::Prepare(_), Work::Lists(b)) => {
-            let Work::Prepare(slot_a) = &*first_slot else { unreachable!() };
+        (first_slot @ Work::Prepare(..), Work::Lists(b)) => {
+            let Work::Prepare(_, slot_a) = &*first_slot else { unreachable!() };
             if let Some(mut a) = slot_a.try_claim_for_merge_if(|a| a.can_merge(&b)) {
                 let _ = a.try_merge(b);
                 *first_slot = Work::Lists(a);
@@ -510,48 +530,99 @@ fn try_coalesce(first: &mut Work, second: Work) -> Result<(), Work> {
                 Err(Work::Lists(b))
             }
         }
-        (first_slot @ Work::Prepare(_), Work::Prepare(slot_b)) => {
-            let Work::Prepare(slot_a) = &*first_slot else { unreachable!() };
+        (first_slot @ Work::Prepare(..), Work::Prepare(q_b, slot_b)) => {
+            let Work::Prepare(_, slot_a) = &*first_slot else { unreachable!() };
             if let Some((mut a, b)) = Prewait::try_claim_pair_for_merge(slot_a, &slot_b, |a, b| a.can_merge(b)) {
                 let _ = a.try_merge(b);
                 *first_slot = Work::Lists(a);
                 Ok(())
             } else {
-                Err(Work::Prepare(slot_b))
+                Err(Work::Prepare(q_b, slot_b))
             }
         }
         (_, other) => Err(other),
     }
 }
 
-fn coalesce_group(input: &mut Vec<(Work, Instant)>, out: &mut Vec<(Work, Instant, u64)>, enabled: bool) -> u64 {
+/// Coalesces compatible `Lists`/`Prepare` entries on the same queue, including
+/// across pure same-queue `FenceCall::Signal` calls (deferred strictly behind
+/// the merged submission in original FIFO order).
+///
+/// Invariants:
+/// - Never reorders across `FenceCall::Wait` or cross-queue `Signal`.
+/// - Every `Signal` still runs strictly after every `Lists` it originally followed.
+/// - `sum(done_credit) == input.len()` always holds.
+/// - When a `Lists` hops over deferred signals, its `done_credit` attaches to
+///   the last deferred signal so mid-group `finish_early` wakes never report a
+///   deferred `Signal` as complete before it executes.
+fn coalesce_group_with<T>(
+    input: &mut Vec<(T, Instant)>,
+    out: &mut Vec<(T, Instant, u64)>,
+    deferred_signals: &mut Vec<(T, Instant, u64)>,
+    enabled: bool,
+    lists_queue: impl Fn(&T) -> Option<usize>,
+    signal_queue: impl Fn(&T) -> Option<usize>,
+    mut merge: impl FnMut(&mut T, T) -> Result<(), T>,
+) -> u64 {
     out.clear();
+    deferred_signals.clear();
     let mut coalesced = 0u64;
     for (work, at) in input.drain(..) {
         if enabled
             && let Some(prev) = out.last_mut()
+            && let Some(q) = lists_queue(&prev.0)
         {
-            match try_coalesce(&mut prev.0, work) {
-                Ok(()) => {
-                    prev.2 += 1;
-                    coalesced += 1;
-                    continue;
-                }
-                Err(work) => {
-                    out.push((work, at, 1));
-                    continue;
+            if signal_queue(&work) == Some(q) {
+                deferred_signals.push((work, at, 1));
+                continue;
+            }
+            if lists_queue(&work).is_some() {
+                match merge(&mut prev.0, work) {
+                    Ok(()) => {
+                        if let Some(last_sig) = deferred_signals.last_mut() {
+                            last_sig.2 += 1;
+                        } else {
+                            prev.2 += 1;
+                        }
+                        coalesced += 1;
+                        continue;
+                    }
+                    Err(work) => {
+                        out.append(deferred_signals);
+                        out.push((work, at, 1));
+                        continue;
+                    }
                 }
             }
         }
+        out.append(deferred_signals);
         out.push((work, at, 1));
     }
+    out.append(deferred_signals);
     coalesced
+}
+
+fn coalesce_group(
+    input: &mut Vec<(Work, Instant)>,
+    out: &mut Vec<(Work, Instant, u64)>,
+    deferred_signals: &mut Vec<(Work, Instant, u64)>,
+    enabled: bool,
+) -> u64 {
+    coalesce_group_with(
+        input,
+        out,
+        deferred_signals,
+        enabled,
+        Work::lists_queue,
+        Work::signal_queue,
+        try_coalesce,
+    )
 }
 
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(None),
-        Work::Prepare(slot) => match slot.take() {
+        Work::Prepare(_, slot) => match slot.take() {
             Turn::Made((ahead, prep)) => { add(PREP_HIT, 1); ahead.run(Some(prep)); }
             Turn::Closed(ahead) => { slot.waited(); ahead.run(None); }
         },
@@ -577,6 +648,7 @@ fn worker() {
     boost_worker();
     let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
     let mut merged: Vec<(Work, Instant, u64)> = Vec::with_capacity(CALL_GROUP_MOST);
+    let mut deferred_signals: Vec<(Work, Instant, u64)> = Vec::with_capacity(CALL_GROUP_MOST);
     let mut spin = Spin::new();
     let mut looked = false;
     let mut line = lock();
@@ -619,7 +691,7 @@ fn worker() {
                 ROOM.notify_one();
             }
         }
-        let coalesced = coalesce_group(&mut group, &mut merged, coalesce_enabled());
+        let coalesced = coalesce_group(&mut group, &mut merged, &mut deferred_signals, coalesce_enabled());
         if coalesced > 0 {
             add(COALESCED, coalesced);
         }
@@ -797,6 +869,142 @@ mod tests {
         assert_eq!(out[0].0, Fake::Lists { q: 1, ids: vec![1, 2, 3], parts_empty: true, heapahead: false });
         assert_eq!(out[0].1, 2);
         assert_eq!(out[1].0, Fake::Fence(99));
+    }
+
+    #[test]
+    fn coalesce_across_same_queue_signals_preserves_order_and_credits() {
+        use crate::queue::ahead_can_merge;
+
+        #[derive(Debug, PartialEq)]
+        enum Item {
+            Lists { q: usize, ids: Vec<usize>, parts_empty: bool, heapahead: bool },
+            Signal { q: usize, id: u64 },
+            Wait { q: usize, id: u64 },
+        }
+
+        fn run_case(items: Vec<Item>) -> (Vec<(Item, u64)>, u64) {
+            let now = Instant::now();
+            let input_len = items.len() as u64;
+            let mut input: Vec<(Item, Instant)> = items.into_iter().map(|i| (i, now)).collect();
+            let mut out = Vec::new();
+            let mut deferred = Vec::new();
+            let coalesced = coalesce_group_with(
+                &mut input,
+                &mut out,
+                &mut deferred,
+                true,
+                |it| match it {
+                    Item::Lists { q, .. } => Some(*q),
+                    _ => None,
+                },
+                |it| match it {
+                    Item::Signal { q, .. } => Some(*q),
+                    _ => None,
+                },
+                |first, second| match (first, second) {
+                    (
+                        Item::Lists { q: qa, ids: ids_a, parts_empty: pa, .. },
+                        Item::Lists { q: qb, ids: ids_b, parts_empty: pb, heapahead: hb },
+                    ) if ahead_can_merge(*qa, qb, *pa, pb, hb, ids_a.is_empty(), ids_b.is_empty()) => {
+                        ids_a.extend(ids_b);
+                        Ok(())
+                    }
+                    (_, other) => Err(other),
+                },
+            );
+            assert!(deferred.is_empty());
+            assert_eq!(out.iter().map(|(_, _, c)| *c).sum::<u64>(), input_len);
+            (out.into_iter().map(|(it, _, c)| (it, c)).collect(), coalesced)
+        }
+
+        // Case 1: [Lists(A, q1), Signal(S1, q1), Lists(B, q1), Signal(S2, q1)]
+        // -> [Lists(A+B, q1), Signal(S1, q1), Signal(S2, q1)] with exact FIFO signals
+        // and deferred credit on S1 so finish_early never reports S1 complete early.
+        let (out, coalesced) = run_case(vec![
+            Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 10 },
+            Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 20 },
+        ]);
+        assert_eq!(coalesced, 1);
+        assert_eq!(
+            out,
+            vec![
+                (Item::Lists { q: 1, ids: vec![1, 2], parts_empty: true, heapahead: false }, 1),
+                (Item::Signal { q: 1, id: 10 }, 2),
+                (Item::Signal { q: 1, id: 20 }, 1),
+            ]
+        );
+
+        // Case 1b: Three lists merged across two interleaved signals keep FIFO order and credits.
+        let (out, coalesced) = run_case(vec![
+            Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 10 },
+            Item::Signal { q: 1, id: 11 },
+            Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false },
+            Item::Lists { q: 1, ids: vec![3], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 12 },
+        ]);
+        assert_eq!(coalesced, 2);
+        assert_eq!(
+            out,
+            vec![
+                (Item::Lists { q: 1, ids: vec![1, 2, 3], parts_empty: true, heapahead: false }, 1),
+                (Item::Signal { q: 1, id: 10 }, 1),
+                (Item::Signal { q: 1, id: 11 }, 3),
+                (Item::Signal { q: 1, id: 12 }, 1),
+            ]
+        );
+
+        // Case 2: Never coalesce across Wait.
+        let (out, coalesced) = run_case(vec![
+            Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 10 },
+            Item::Wait { q: 1, id: 99 },
+            Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false },
+        ]);
+        assert_eq!(coalesced, 0);
+        assert_eq!(
+            out,
+            vec![
+                (Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false }, 1),
+                (Item::Signal { q: 1, id: 10 }, 1),
+                (Item::Wait { q: 1, id: 99 }, 1),
+                (Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false }, 1),
+            ]
+        );
+
+        // Case 3: Never coalesce across a Signal on a different queue.
+        let (out, coalesced) = run_case(vec![
+            Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false },
+            Item::Signal { q: 2, id: 10 },
+            Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false },
+        ]);
+        assert_eq!(coalesced, 0);
+        assert_eq!(
+            out,
+            vec![
+                (Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false }, 1),
+                (Item::Signal { q: 2, id: 10 }, 1),
+                (Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: false }, 1),
+            ]
+        );
+
+        // Case 4: Incompatible second Lists (heapahead=true) flushes S1 before B without reordering.
+        let (out, coalesced) = run_case(vec![
+            Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false },
+            Item::Signal { q: 1, id: 10 },
+            Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: true },
+        ]);
+        assert_eq!(coalesced, 0);
+        assert_eq!(
+            out,
+            vec![
+                (Item::Lists { q: 1, ids: vec![1], parts_empty: true, heapahead: false }, 1),
+                (Item::Signal { q: 1, id: 10 }, 1),
+                (Item::Lists { q: 1, ids: vec![2], parts_empty: true, heapahead: true }, 1),
+            ]
+        );
     }
 
     #[test]

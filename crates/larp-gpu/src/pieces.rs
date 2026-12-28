@@ -110,7 +110,7 @@
 //! Diagnostics builds count it in the frame lines ([`report`]), with the
 //! title's premises the design rests on.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -340,6 +340,125 @@ impl SystemEntry {
     }
 }
 
+/// Coalesced free unit runs indexed both by start unit and by `(len, first)`
+/// for O(log N) best-fit `take_units` and fast hint-window rejection.
+#[derive(Default)]
+struct FreeRuns {
+    /// Free runs indexed by start unit: `first -> len` (always coalesced, `len > 0`).
+    by_start: BTreeMap<u32, u32>,
+    /// Exact mirror indexed by `(len, first)` for O(log N) best-fit `take_units`.
+    by_size: BTreeSet<(u32, u32)>,
+}
+
+impl FreeRuns {
+    fn from_single(first: u32, len: u32) -> Self {
+        let mut free = Self::default();
+        free.insert_run(first, len);
+        free
+    }
+
+    #[cfg(test)]
+    fn from_runs(runs: impl IntoIterator<Item = (u32, u32)>) -> Self {
+        let mut free = Self::default();
+        for (first, len) in runs {
+            free.insert_run(first, len);
+        }
+        free
+    }
+
+    #[inline]
+    fn insert_run(&mut self, first: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        if let Some(old_len) = self.by_start.insert(first, len) {
+            self.by_size.remove(&(old_len, first));
+        }
+        self.by_size.insert((len, first));
+    }
+
+    #[inline]
+    fn remove_run(&mut self, first: u32) -> Option<u32> {
+        let len = self.by_start.remove(&first)?;
+        self.by_size.remove(&(len, first));
+        Some(len)
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn is_empty(&self) -> bool {
+        self.by_start.is_empty()
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    fn iter(&self) -> impl Iterator<Item = (&u32, &u32)> {
+        self.by_start.iter()
+    }
+
+    #[inline]
+    #[cfg(test)]
+    fn get(&self, first: &u32) -> Option<&u32> {
+        self.by_start.get(first)
+    }
+
+    #[allow(dead_code)]
+    fn total_units(&self) -> u64 {
+        self.by_start.values().map(|&len| u64::from(len)).sum()
+    }
+
+    fn take_units(&mut self, n: u32) -> Option<u32> {
+        let &(len, first) = self.by_size.range((n, 0)..).next()?;
+        self.by_size.remove(&(len, first));
+        self.by_start.remove(&first);
+        if len > n {
+            self.insert_run(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    fn take_units_near(&mut self, n: u32, hint: u32) -> Option<u32> {
+        if self.by_size.last().is_none_or(|&(max_len, _)| max_len < n) {
+            return None;
+        }
+        if let Some((&first, &len)) = self.by_start.range(..hint).next_back()
+            && first.saturating_add(len) >= hint
+            && len >= n
+        {
+            self.remove_run(first);
+            if len > n {
+                self.insert_run(first + n, len - n);
+            }
+            return Some(first);
+        }
+        let end = hint.saturating_add(HINT_WINDOW_UNITS);
+        let (&first, &len) = self.by_start.range(hint..end).find(|&(_, &len)| len >= n)?;
+        self.remove_run(first);
+        if len > n {
+            self.insert_run(first + n, len - n);
+        }
+        Some(first)
+    }
+
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if n == 0 {
+            return;
+        }
+        if let Some((&a, &len)) = self.by_start.range(..first).next_back()
+            && a + len == first
+        {
+            self.remove_run(a);
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = self.by_start.get(&(first + n)) {
+            self.remove_run(first + n);
+            n += len;
+        }
+        self.insert_run(first, n);
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
@@ -348,7 +467,7 @@ struct Buffer {
     /// Segregation bucket for a large buffer (`None` for a piece's own buffer).
     bucket: Option<Bucket>,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -490,7 +609,7 @@ impl State {
             match rest {
                 Rest::Units(slot, first, n, span) => {
                     if let Some(free) = self.buffers.get_mut(&slot).and_then(|b| b.free.as_mut()) {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     if let Some(span) = span {
                         dropped.push(SettledDrop::Span(span));
@@ -587,7 +706,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::from_single(0, UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, bucket, free, sparse });
         if large {
             self.large_made += 1;
@@ -616,7 +735,7 @@ impl State {
             && let Some(b) = self.buffers.get_mut(&hint_slot)
             && b.bucket == Some(Bucket::LargePlaced)
             && let Some(free) = b.free.as_mut()
-            && let Some(first) = take_units_near(free, n, hint_unit)
+            && let Some(first) = free.take_units_near(n, hint_unit)
         {
             found = Some((hint_slot, first));
         }
@@ -626,7 +745,7 @@ impl State {
                     continue;
                 }
                 let Some(free) = b.free.as_mut() else { continue };
-                if let Some(first) = take_units(free, n) {
+                if let Some(first) = free.take_units(n) {
                     found = Some((slot, first));
                     break;
                 }
@@ -637,13 +756,13 @@ impl State {
             None => match self.new_buffer(1, LARGE, Some(bucket)) {
                 Some(slot) => {
                     let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
-                    (slot, take_units(free, n)?)
+                    (slot, free.take_units(n)?)
                 }
                 None => {
                     let mut fallback = None;
                     for (&slot, b) in &mut self.buffers {
                         let Some(free) = b.free.as_mut() else { continue };
-                        if let Some(first) = take_units(free, n) {
+                        if let Some(first) = free.take_units(n) {
                             fallback = Some((slot, first));
                             break;
                         }
@@ -659,7 +778,7 @@ impl State {
                 Some(span) => Some(span),
                 None => {
                     if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
+                        free.give(first, n);
                     }
                     add(NO_BUFFER, 1);
                     return None;
@@ -840,52 +959,6 @@ fn upload(len: u64) -> Option<Cut> {
     drop(g);
     drop(spare);
     Some(cut)
-}
-
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
-}
-
-fn take_units_near(free: &mut BTreeMap<u32, u32>, n: u32, hint: u32) -> Option<u32> {
-    if let Some((&first, &len)) = free.range(..hint).next_back()
-        && first.saturating_add(len) >= hint
-        && len >= n
-    {
-        free.remove(&first);
-        if len > n {
-            free.insert(first + n, len - n);
-        }
-        return Some(first);
-    }
-    let end = hint.saturating_add(HINT_WINDOW_UNITS);
-    let (&first, &len) = free.range(hint..end).find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
-}
-
-/// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1983,12 +2056,95 @@ mod chunk_tests {
 
     #[test]
     fn take_units_near_prefers_region_hint_window_and_falls_back_outside() {
-        let mut free = BTreeMap::from([(0u32, 64), (500, 128), (9000, 128)]);
-        assert_eq!(super::take_units_near(&mut free, 32, 500), Some(500));
+        let mut free = super::FreeRuns::from_runs([(0u32, 64), (500, 128), (9000, 128)]);
+        assert_eq!(free.take_units_near(32, 500), Some(500));
         assert_eq!(free.get(&532), Some(&96));
-        assert_eq!(super::take_units_near(&mut free, 32, 540), Some(532));
-        // Outside HINT_WINDOW_UNITS returns None so caller falls back to first-fit.
-        assert_eq!(super::take_units_near(&mut free, 32, 2000), None);
+        assert_eq!(free.take_units_near(32, 540), Some(532));
+        // Outside HINT_WINDOW_UNITS returns None so caller falls back to best-fit.
+        assert_eq!(free.take_units_near(32, 2000), None);
+        assert_eq!(free.by_start.len(), free.by_size.len());
+    }
+
+    #[test]
+    fn free_runs_best_fit_coalescing_and_mirror_invariants() {
+        let assert_mirror = |free: &super::FreeRuns| {
+            assert_eq!(free.by_start.len(), free.by_size.len());
+            let mut prev_end: Option<u32> = None;
+            for (&first, &len) in &free.by_start {
+                assert!(len > 0);
+                assert!(free.by_size.contains(&(len, first)));
+                if let Some(end) = prev_end {
+                    assert!(first > end, "runs must stay strictly apart and coalesced: {end} vs {first}");
+                }
+                prev_end = Some(first + len);
+            }
+        };
+
+        let mut free = super::FreeRuns::from_runs([(0, 10), (20, 4), (40, 8), (60, 4)]);
+        assert_mirror(&free);
+        // Best-fit selects smallest sufficient run (length 4, lowest start 20).
+        assert_eq!(free.take_units(4), Some(20));
+        assert_mirror(&free);
+        // Next best-fit for 5 selects run of length 8 (at 40), splitting off 3 at 45.
+        assert_eq!(free.take_units(5), Some(40));
+        assert_eq!(free.get(&45), Some(&3));
+        assert_mirror(&free);
+        // Exhaustion when nothing fits.
+        assert_eq!(free.take_units(11), None);
+        assert_eq!(free.take_units_near(11, 0), None);
+        // Coalesce right neighbor (40..45 joins 45..48 -> 40..48).
+        free.give(40, 5);
+        assert_eq!(free.get(&40), Some(&8));
+        assert_mirror(&free);
+        // Coalesce left neighbor (10..20 joins 0..10 -> 0..20).
+        free.give(10, 10);
+        assert_eq!(free.get(&0), Some(&20));
+        assert_mirror(&free);
+        // Coalesce both neighbors (20..40 joins 0..20 and 40..48 -> 0..48).
+        free.give(20, 20);
+        assert_eq!(free.get(&0), Some(&48));
+        assert_eq!(free.by_start.len(), 2);
+        assert_mirror(&free);
+
+        // Randomized stress test of take_units, take_units_near, and give.
+        let total = 2048u32;
+        let mut free = super::FreeRuns::from_single(0, total);
+        let mut live: Vec<(u32, u32)> = Vec::new();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for step in 0..2000u32 {
+            let op = next_u64() % 10;
+            if op < 4 || live.is_empty() {
+                let n = 1 + (next_u64() as u32 % 48);
+                let got = if step % 3 == 0 {
+                    let hint = next_u64() as u32 % total;
+                    free.take_units_near(n, hint).or_else(|| free.take_units(n))
+                } else {
+                    free.take_units(n)
+                };
+                if let Some(first) = got {
+                    live.push((first, n));
+                }
+            } else {
+                let idx = next_u64() as usize % live.len();
+                let (first, n) = live.swap_remove(idx);
+                free.give(first, n);
+            }
+            assert_mirror(&free);
+            let live_units: u64 = live.iter().map(|&(_, n)| u64::from(n)).sum();
+            assert_eq!(free.total_units() + live_units, u64::from(total));
+        }
+        for (first, n) in live {
+            free.give(first, n);
+        }
+        assert_eq!(free.by_start.len(), 1);
+        assert_eq!(free.get(&0), Some(&total));
+        assert_mirror(&free);
     }
 
     #[test]

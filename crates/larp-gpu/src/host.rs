@@ -15030,6 +15030,7 @@ impl HostList {
         // After everything else the list records.
         self.own_back();
         self.planes_over();
+        self.compact_entries();
         if !self.untouched() {
             crate::cardzones::close(self);
         }
@@ -15392,6 +15393,14 @@ impl HostList {
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
+    }
+
+    fn compact_entries(&self) {
+        if !barrier_compact_enabled() {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        compact_layout_entries(&mut entries);
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
@@ -25577,6 +25586,65 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
     host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
 
+fn barrier_compact_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_BARRIER_COMPACT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        let on = !off;
+        tracing::info!(
+            on,
+            "perf: compact overwritten HostList barrier layout entries at list close (LARP_BARRIER_COMPACT, 0: off)"
+        );
+        on
+    })
+}
+
+fn compact_layout_entries_with<T>(
+    entries: &mut Vec<(T, [u32; 6], u32)>,
+    key: impl Fn(&T) -> usize,
+    is_whole: impl Fn(&T, [u32; 6]) -> bool,
+) {
+    if entries.len() <= 2 {
+        return;
+    }
+    let mut whole: FastSet<usize> = FastSet::default();
+    let mut single: FastSet<(usize, u32)> = FastSet::default();
+    let mut write = entries.len();
+    for read in (0..entries.len()).rev() {
+        let k = key(&entries[read].0);
+        let sub = entries[read].1;
+        let dominated = if whole.contains(&k) {
+            true
+        } else if is_whole(&entries[read].0, sub) {
+            whole.insert(k);
+            false
+        } else if sub[1] == 0 {
+            !single.insert((k, sub[0]))
+        } else {
+            false
+        };
+        if !dominated {
+            write -= 1;
+            if write != read {
+                entries.swap(write, read);
+            }
+        }
+    }
+    if write > 0 {
+        entries.drain(..write);
+    }
+}
+
+fn compact_layout_entries(entries: &mut Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>) {
+    compact_layout_entries_with(
+        entries,
+        |copy| std::sync::Arc::as_ptr(copy) as usize,
+        |copy, sub| (sub[1] == 0 && sub[0] == u32::MAX) || copy.shape() == [1, 1, 1],
+    );
+}
+
 #[cfg(test)]
 #[test]
 fn native_swap_chain_buffer_count_uses_three_buffers_for_frame_warp() {
@@ -25585,4 +25653,61 @@ fn native_swap_chain_buffer_count_uses_three_buffers_for_frame_warp() {
     assert_eq!(native_buffer_count(true, false, 2), NATIVE_FG_BUFFERS);
     assert_eq!(native_buffer_count(false, true, 2), NATIVE_FG_BUFFERS);
     assert_eq!(native_buffer_count(true, true, 2), NATIVE_FG_BUFFERS);
+}
+
+#[cfg(test)]
+#[test]
+fn compact_layout_entries_drops_overwritten_and_matches_replay() {
+    let whole = crate::barriers::WHOLE;
+    let single = |i: u32| [i, 0, 0, 0, 0, 0];
+    let range = |m0: u32, mn: u32, s0: u32, sn: u32| [m0, mn, s0, sn, 0, 1];
+    let replay = |entries: &[(usize, [u32; 6], u32)], tex: usize, shape: [u32; 3], sub: u32| {
+        let relevant = entries.iter().filter(|(t, _, _)| *t == tex).map(|(_, s, l)| (*s, *l));
+        crate::barriers::resolve_subresource_layout(shape, 99, relevant, sub)
+    };
+
+    // Texture 1: [1,1,1] single-subresource shape; Texture 2: [2,2,1] = 4 subresources.
+    let shapes = |t: usize| if t == 1 { [1, 1, 1] } else { [2, 2, 1] };
+    let original = vec![
+        (1, single(0), 1),           // dead: overwritten by whole/1x1x1 entry below
+        (2, whole, 2),               // dead: overwritten by whole entry below
+        (2, single(0), 3),           // dead: overwritten by whole entry below
+        (2, range(0, 2, 0, 1), 4),   // dead: overwritten by whole entry below
+        (1, whole, 5),               // dead: overwritten by later 1x1x1 single(0)
+        (2, whole, 6),               // KEEP: last whole for tex 2
+        (2, single(1), 7),           // dead: overwritten by later single(1)
+        (2, range(0, 1, 1, 1), 8),   // KEEP: range after whole covers sub 2
+        (2, single(1), 9),           // KEEP: last single(1)
+        (1, single(0), 10),          // KEEP: last for 1x1x1 tex 1
+    ];
+    let mut compacted = original.clone();
+    compact_layout_entries_with(
+        &mut compacted,
+        |&t| t,
+        |&t, sub| (sub[1] == 0 && sub[0] == u32::MAX) || shapes(t) == [1, 1, 1],
+    );
+
+    assert_eq!(
+        compacted,
+        vec![
+            (2, whole, 6),
+            (2, range(0, 1, 1, 1), 8),
+            (2, single(1), 9),
+            (1, single(0), 10),
+        ]
+    );
+    assert_eq!(replay(&compacted, 1, [1, 1, 1], 0), replay(&original, 1, [1, 1, 1], 0));
+    for sub in 0..4u32 {
+        assert_eq!(replay(&compacted, 2, [2, 2, 1], sub), replay(&original, 2, [2, 2, 1], sub));
+    }
+
+    // Lists with <= 2 entries are untouched.
+    let mut short = vec![(1, whole, 1), (1, whole, 2)];
+    let short_orig = short.clone();
+    compact_layout_entries_with(
+        &mut short,
+        |&t| t,
+        |_, sub| sub[1] == 0 && sub[0] == u32::MAX,
+    );
+    assert_eq!(short, short_orig);
 }

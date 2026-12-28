@@ -1652,20 +1652,51 @@ static RANGED: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 /// The same of [`PLACED_TABLE`]'s.
 static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 
+/// Entries given out for a single `place` address in [`Named::by_place`].
+/// Keeps a single entry inline (same 24-byte footprint as `Vec`) to eliminate
+/// heap allocations on the common single-view-per-address path.
+enum PlaceEntries {
+    One((u32, u64)),
+    Many(Box<Vec<(u32, u64)>>),
+}
+
+impl PlaceEntries {
+    #[inline]
+    fn push(&mut self, entry: (u32, u64)) {
+        match self {
+            PlaceEntries::One(first) => {
+                *self = PlaceEntries::Many(Box::new(vec![*first, entry]));
+            }
+            PlaceEntries::Many(entries) => entries.push(entry),
+        }
+    }
+
+    #[inline]
+    fn for_each(self, mut f: impl FnMut((u32, u64))) {
+        match self {
+            PlaceEntries::One(entry) => f(entry),
+            PlaceEntries::Many(entries) => entries.into_iter().for_each(f),
+        }
+    }
+}
+
 /// Which records name which entries of [`PLACED_TABLE`].
 #[derive(Default)]
 struct Named {
     /// By the record's words (generation above, `i` below): the entry and
-    /// the generation it was given out at.
+    /// the generation it was given out at. (`Map` uses `KeyHasher`, no SipHash.)
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
     /// one): the entries given out there, with their records' words.
-    by_place: std::collections::BTreeMap<u64, Vec<(u32, u64)>>,
+    by_place: std::collections::BTreeMap<u64, PlaceEntries>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
 }
 static NAMED: Mutex<Option<Named>> = Mutex::new(None);
+/// Live count of entries in `NAMED.by_record`, mirroring it for lock-free
+/// empty-table skips in [`left`].
+static NAMED_LIVE: AtomicUsize = AtomicUsize::new(0);
 
 /// The entry of [`PLACED_TABLE`] for the record words `key` of a view of
 /// what lies at `place` (a placed texture, a mip handle, a piece of a
@@ -1693,7 +1724,15 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
     named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    NAMED_LIVE.store(named.by_record.len(), Release);
+    match named.by_place.entry(place) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(PlaceEntries::One((i, key)));
+        }
+        std::collections::btree_map::Entry::Occupied(mut slot) => {
+            slot.get_mut().push((i, key));
+        }
+    }
     count(N::Named);
     Some((i, generation))
 }
@@ -1707,11 +1746,23 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 /// no lock a making holds: the view an entry holds goes at the next
 /// [`sweep`], or when the entry's next view is made.
 pub(crate) fn left(start: u64, end: u64) {
+    if NAMED_LIVE.load(Acquire) == 0 || start >= end {
+        return;
+    }
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
+    if named.by_place.is_empty() {
+        return;
+    }
+    let mut it = named.by_place.range(start..end);
+    let Some((&first, _)) = it.next() else { return };
+    let mut rest = Vec::new();
+    for (&place, _) in it {
+        rest.push(place);
+    }
+    for place in std::iter::once(first).chain(rest) {
+        let Some(entries) = named.by_place.remove(&place) else { continue };
+        entries.for_each(|(i, key)| {
             named.by_record.remove(&key);
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
@@ -1725,8 +1776,9 @@ pub(crate) fn left(start: u64, end: u64) {
             }
             named.free.push(i);
             count(N::NamedEnded);
-        }
+        });
     }
+    NAMED_LIVE.store(named.by_record.len(), Release);
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
@@ -3507,4 +3559,53 @@ pub(crate) fn take_or_quick(
         return TakeOrQuick::Quick(q);
     }
     TakeOrQuick::Got(take(r, live))
+}
+
+#[cfg(test)]
+mod named_tests {
+    use super::*;
+
+    #[test]
+    fn place_entries_stays_24_bytes_and_named_left_roundtrip() {
+        assert_eq!(std::mem::size_of::<PlaceEntries>(), 24);
+
+        let base = 0x7000_0000_0000u64;
+        let k1 = 0xDEAD_0001_0000_0001u64;
+        let k2 = 0xDEAD_0001_0000_0002u64;
+        let k3 = 0xDEAD_0001_0000_0003u64;
+        let k4 = 0xDEAD_0001_0000_0004u64;
+
+        // Clean any prior entries in this synthetic range and verify empty-range left is a no-op.
+        left(base, base + 0x4000);
+
+        // Single inline entry at base + 0x100.
+        let (i1, g1) = named(k1, base + 0x100).unwrap();
+        // Repeat lookup hits by_record without allocating a new entry.
+        assert_eq!(named(k1, base + 0x100), Some((i1, g1)));
+
+        // Multiple entries at the same place promote PlaceEntries::One -> Many.
+        let (i2, g2) = named(k2, base + 0x200).unwrap();
+        let (i3, g3) = named(k3, base + 0x200).unwrap();
+        assert_ne!(i2, i3);
+        assert_eq!(named(k2, base + 0x200), Some((i2, g2)));
+        assert_eq!(named(k3, base + 0x200), Some((i3, g3)));
+
+        // Neighboring place outside the partial eviction range survives.
+        let (i4, g4) = named(k4, base + 0x1000).unwrap();
+        assert!(NAMED_LIVE.load(Acquire) >= 4);
+
+        // Partial range eviction removes k1 (single) and k2/k3 (many), leaves k4.
+        left(base, base + 0x500);
+        assert_eq!(named(k4, base + 0x1000), Some((i4, g4)));
+
+        // Freed entries are reused at a bumped generation.
+        let (reused_i, reused_g) = named(k1, base + 0x100).unwrap();
+        assert!(reused_i == i1 || reused_i == i2 || reused_i == i3);
+        let old_g = if reused_i == i1 { g1 } else if reused_i == i2 { g2 } else { g3 };
+        let expected_g = if old_g >= super::super::GENERATIONS { 1 } else { old_g + 1 };
+        assert_eq!(reused_g, expected_g);
+
+        // Clean up synthetic entries.
+        left(base, base + 0x2000);
+    }
 }
