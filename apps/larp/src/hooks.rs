@@ -1483,18 +1483,21 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         }
         let pool_idx = ((pool + 0x10) as *const u32).read() as usize;
         let use_fast = job_futex_fast_enabled() && pool_idx < SYSDEP_PARKED.len() && n <= 64;
+        if count <= 0 {
+            return;
+        }
         let mut idle_mask = 0u64;
         for i in 0..n {
             let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
             let v = awake.load(Ordering::Acquire);
             if v != 0 {
                 count -= v as i32;
+                if count <= 0 {
+                    return;
+                }
             } else if i < 64 {
                 idle_mask |= 1u64 << i;
             }
-        }
-        if count <= 0 {
-            return;
         }
         if use_fast {
             // Prefer waking spinning (unparked) idle workers first for zero-syscall ~20 ns
@@ -1559,6 +1562,11 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
             }
             std::hint::spin_loop();
         }
+        let linked_recheck = crate::thread_policy::linked_recheck_enabled();
+        if linked_recheck && crate::thread_policy::linked_job_waiting_relaxed(slot) {
+            crate::thread_policy::note_linked_recheck_hit();
+            return;
+        }
         let parked = if job_futex_fast_enabled() {
             sysdep_slot_coords(slot)
         } else {
@@ -1571,14 +1579,21 @@ extern "system" fn sysdep_worker_wait(slot: usize) {
                 return;
             }
         }
-        if crate::thread_policy::linked_recheck_enabled()
-            && crate::thread_policy::linked_job_waiting(slot)
-        {
-            if let Some((pool_idx, bit)) = parked {
-                SYSDEP_PARKED[pool_idx].0.fetch_and(!bit, Ordering::Relaxed);
+        if linked_recheck {
+            // When `parked.is_some()`, `fetch_or(SeqCst)` + `awake.load(SeqCst)` already
+            // established full sequential consistency, avoiding a redundant `SeqCst` fence.
+            let linked_waiting = if parked.is_some() {
+                crate::thread_policy::linked_job_waiting_relaxed(slot)
+            } else {
+                crate::thread_policy::linked_job_waiting(slot)
+            };
+            if linked_waiting {
+                if let Some((pool_idx, bit)) = parked {
+                    SYSDEP_PARKED[pool_idx].0.fetch_and(!bit, Ordering::Relaxed);
+                }
+                crate::thread_policy::note_linked_recheck_hit();
+                return;
             }
-            crate::thread_policy::note_linked_recheck_hit();
-            return;
         }
         let zero: u32 = 0;
         let _ = WaitOnAddress(
@@ -4427,6 +4442,7 @@ mod range_allocator_tests {
             _queues: usize,
             pool_idx: u32,
             n: u32,
+            _tail: [usize; 5],
         }
         #[repr(C, align(64))]
         struct MockSlot {
@@ -4444,6 +4460,7 @@ mod range_allocator_tests {
             _queues: 0,
             pool_idx: 3, // isolated pool slot for unit test
             n: WORKERS as u32,
+            _tail: [0; 5],
         });
         let pool_ptr = (&mut *pool as *mut MockPool) as usize;
         let mut slots: Vec<MockSlot> = (0..WORKERS)

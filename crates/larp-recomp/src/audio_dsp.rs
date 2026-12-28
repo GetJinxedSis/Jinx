@@ -18,16 +18,50 @@
 //!   interleaved in parallel, with `f64` matrix precompute and automatic
 //!   scalar fallback for extreme/non-finite coefficients).
 
+//! - `AUDIO_MixSubmixBusLoop` (`+0x4dcc8f0`): inlines voice-descriptor and
+//!   bus lookups (`+0x4dccb20`, `+0x4dccaf0`), flips the 128-byte gain block
+//!   in 4 AVX2 register ops with `prefetcht0` on the next entry, and calls
+//!   guest `+0x4dccb50` / `+0x4dccc10`.
+//! - `AUDIO_FloatToPcm16Submit` (`+0x4e64b10`): 16-wide AVX2 float-to-PCM16
+//!   conversion with exact retail rounding/saturation and compact tail handling.
+
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 #[cfg(windows)]
 use super::{FunctionTarget, RecompStatus};
+
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the loaded title image base for audio DSP helpers that call back
+/// into title globals or cold sub-routines.
+pub fn init_base(base: usize) {
+    IMAGE_BASE.store(base, Relaxed);
+}
 
 /// Image RVA of `AUDIO_Biquad4WideAvx2` (`0x144dcd7d0 - 0x140000000`).
 pub const AUDIO_BIQUAD_4WIDE_RVA: usize = 0x4dc_d7d0;
 /// Image RVA of `AUDIO_BiquadCascade2Tdf2` (`0x144dccdd0 - 0x140000000`).
 pub const AUDIO_BIQUAD_CASCADE2_RVA: usize = 0x4dc_cdd0;
+/// Image RVA of `AUDIO_MixSubmixBusLoop` (`0x144dcc8f0 - 0x140000000`).
+pub const AUDIO_MIX_SUBMIX_BUS_LOOP_RVA: usize = 0x4dc_c8f0;
+/// Image RVA of `AUDIO_FloatToPcm16Submit` (`0x144e64b10 - 0x140000000`).
+pub const AUDIO_FLOAT_TO_PCM16_SUBMIT_RVA: usize = 0x4e6_4b10;
+
+// Byte-verified RVAs for `AUDIO_MixSubmixBusLoop` (`+0x4dcc8f0`).
+const SUBMIX_VOICE_TABLE_RVA: usize = 0x9ac_81c0; // 0x9ab_81c0 + 0x1_0000 in sub_144DCCB20
+const SUBMIX_BUS_TABLE_PTR_RVA: usize = 0xa92_4088; // qword ptr in sub_144DCCAF0
+const SUBMIX_SILENCE_BUF_RVA: usize = 0x9ae_ad80; // unk_149AEAD80
+const SUBMIX_BUS_SPECIAL_FN_RVA: usize = 0x4dc_cb50; // sub_144DCCB50
+const SUBMIX_MIX_VOICE_FN_RVA: usize = 0x4dc_cc10; // sub_144DCCC10
+
+// Byte-verified RVAs for `AUDIO_FloatToPcm16Submit` (`+0x4e64b10`).
+const PCM_RING_TABLE_RVA: usize = 0x9ae_8960; // lea rdx, qword_149AE8960
+const PCM_FLOAT_POOL_PTR_RVA: usize = 0x9ae_98a8; // mov r8, qword ptr [0x149AE98A8]
+const PCM_SUBMIT_FN_RVA: usize = 0x4e6_4f00; // sub_144E64F00
+const PCM_SET_STATUS_FN_RVA: usize = 0x4ea_a940; // sub_144EAA940
+const PCM_RELEASE_SLOT_FN_RVA: usize = 0x4e6_4eb0; // sub_144E64EB0
 
 /// Verified 24-byte prologue of `AUDIO_Biquad4WideAvx2` (`+0x4dcd7d0`).
 #[cfg(any(windows, test))]
@@ -41,6 +75,20 @@ pub(crate) const AUDIO_BIQUAD_4WIDE_PROLOGUE: &[u8] = &[
 pub(crate) const AUDIO_BIQUAD_CASCADE2_PROLOGUE: &[u8] = &[
     0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x5c, 0x24, 0x50, 0xc5, 0x78,
     0x29, 0x54, 0x24, 0x40, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x30, 0xc5, 0x78,
+];
+
+/// Verified 24-byte prologue of `AUDIO_MixSubmixBusLoop` (`+0x4dcc8f0`).
+#[cfg(any(windows, test))]
+pub(crate) const AUDIO_MIX_SUBMIX_BUS_LOOP_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+    0x48, 0x81, 0xec, 0xc8, 0x00, 0x00, 0x00, 0x8b, 0x81, 0x34, 0x02, 0x00,
+];
+
+/// Verified 24-byte prologue of `AUDIO_FloatToPcm16Submit` (`+0x4e64b10`).
+#[cfg(any(windows, test))]
+pub(crate) const AUDIO_FLOAT_TO_PCM16_SUBMIT_PROLOGUE: &[u8] = &[
+    0x55, 0x56, 0x57, 0x48, 0x89, 0xe5, 0x48, 0x89, 0xce, 0x8b, 0x89, 0x58,
+    0x5b, 0x00, 0x00, 0x48, 0x8d, 0x15, 0x3a, 0x3e, 0xc8, 0x04, 0x48, 0x63,
 ];
 
 // ---------------------------------------------------------------------------
@@ -101,10 +149,10 @@ unsafe fn biquad_4wide_avx2_inner(
     // if a synthetic test passes unaligned memory), `state` is 4 floats.
     unsafe {
         let st = _mm_loadu_ps(state); // [y[-1], y[-2], x[-1], x[-2]]
-        let st_x = _mm_shuffle_ps(st, st, 0xFA); // [x[-1], x[-1], x[-2], x[-2]]
-        let st_y = _mm_shuffle_ps(st, st, 0x50); // [y[-1], y[-1], y[-2], y[-2]]
-        let mut prev_y = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_castps128_ps256(st_y)), 0x50));
-        let mut prev_x = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_castps128_ps256(st_x)), 0x50));
+        let mut prev_y1 = _mm_shuffle_ps(st, st, 0x00);
+        let mut prev_y2 = _mm_shuffle_ps(st, st, 0x55);
+        let mut prev_x1 = _mm_shuffle_ps(st, st, 0xAA);
+        let mut prev_x2 = _mm_shuffle_ps(st, st, 0xFF);
 
         // Exact 4x8 matrix construction matching 0x144dcd826..0x144dcd913:
         // neg_a1 = -a1, neg_a2 = -a2 (sign bit XOR with -0.0).
@@ -129,41 +177,66 @@ unsafe fn biquad_4wide_avx2_inner(
         // Exact in-register 4x8 transpose (0 calls, 0 stack spills, 0 vzeroupper).
         let (c01, c23, c45, c67) = transpose_4x8_to_pairs(row0, row1, row2, row3);
 
-        // Exact 64-iteration FMA loop matching 0x144dcdf00..0x144dcdf52.
-        // In each iteration:
-        //   x = [x0, x1, x2, x3]
-        //   hi_x = [x3, x3, x3, x3,  x2, x2, x2, x2]  (multiplies c01 = [col0 | col1])
-        //   lo_x = [x1, x1, x1, x1,  x0, x0, x0, x0]  (multiplies c23 = [col2 | col3])
-        //   prev_x = [x[-1]x4, x[-2]x4]               (multiplies c45 = [col4 | col5])
-        //   prev_y = [y[-1]x4, y[-2]x4]               (multiplies c67 = [col6 | col7])
-        //   acc = prev_x*c45 + prev_y*c67 + hi_x*c01 + lo_x*c23
-        //   y = acc.lo128 + acc.hi128  => [y0, y1, y2, y3]
+        // Extract the 8 columns as 128-bit vectors once before the loop so the
+        // inner loop runs pure 128-bit AVX-128 FMA with zero cross-lane shuffles.
+        let col0 = _mm256_castps256_ps128(c01);
+        let col1 = _mm256_extractf128_ps(c01, 1);
+        let col2 = _mm256_castps256_ps128(c23);
+        let col3 = _mm256_extractf128_ps(c23, 1);
+        let col4 = _mm256_castps256_ps128(c45);
+        let col5 = _mm256_extractf128_ps(c45, 1);
+        let col6 = _mm256_castps256_ps128(c67);
+        let col7 = _mm256_extractf128_ps(c67, 1);
+
+        // Unrolled 2x (8 samples/iter, 32 iters for 256 samples).
+        // Two independent 128-bit FMA trees (even cols `acc_a`, odd cols `acc_b`)
+        // hide FMA latency and match the exact rounding order of `sub_144DCD7D0`.
         let mut off = 0usize;
         while off < 256 {
-            let mut acc = _mm256_fmadd_ps(c67, prev_y, _mm256_mul_ps(prev_x, c45));
-            let x = _mm_loadu_ps(buf.add(off));
-            let x_3322 = _mm_shuffle_ps(x, x, 0xAF);
-            let x_1100 = _mm_shuffle_ps(x, x, 0x05);
-            prev_x = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_castps128_ps256(x_3322)), 0x50));
-            let lo_x = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_castps128_ps256(x_1100)), 0x50));
-            acc = _mm256_fmadd_ps(prev_x, c01, acc);
-            acc = _mm256_fmadd_ps(c23, lo_x, acc);
-            let y = _mm_add_ps(_mm256_extractf128_ps(acc, 1), _mm256_castps256_ps128(acc));
-            _mm_storeu_ps(buf.add(off), y);
-            let y_3322 = _mm_shuffle_ps(y, y, 0xAF);
-            prev_y = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_castps128_ps256(y_3322)), 0x50));
-            off += 4;
+            // Block 0: samples [off .. off + 4]
+            let x_a = _mm_loadu_ps(buf.add(off));
+            let xa0 = _mm_shuffle_ps(x_a, x_a, 0x00);
+            let xa1 = _mm_shuffle_ps(x_a, x_a, 0x55);
+            let xa2 = _mm_shuffle_ps(x_a, x_a, 0xAA);
+            let xa3 = _mm_shuffle_ps(x_a, x_a, 0xFF);
+            let mut acc_a0 = _mm_fmadd_ps(col6, prev_y1, _mm_mul_ps(prev_x1, col4));
+            let mut acc_b0 = _mm_fmadd_ps(col7, prev_y2, _mm_mul_ps(prev_x2, col5));
+            acc_a0 = _mm_fmadd_ps(xa3, col0, acc_a0);
+            acc_b0 = _mm_fmadd_ps(xa2, col1, acc_b0);
+            acc_a0 = _mm_fmadd_ps(col2, xa1, acc_a0);
+            acc_b0 = _mm_fmadd_ps(col3, xa0, acc_b0);
+            let y_a = _mm_add_ps(acc_b0, acc_a0);
+            _mm_storeu_ps(buf.add(off), y_a);
+            let ya1 = _mm_shuffle_ps(y_a, y_a, 0xFF);
+            let ya2 = _mm_shuffle_ps(y_a, y_a, 0xAA);
+
+            // Block 1: samples [off + 4 .. off + 8]
+            let x_b = _mm_loadu_ps(buf.add(off + 4));
+            let xb0 = _mm_shuffle_ps(x_b, x_b, 0x00);
+            let xb1 = _mm_shuffle_ps(x_b, x_b, 0x55);
+            let xb2 = _mm_shuffle_ps(x_b, x_b, 0xAA);
+            let xb3 = _mm_shuffle_ps(x_b, x_b, 0xFF);
+            let mut acc_a1 = _mm_fmadd_ps(col6, ya1, _mm_mul_ps(xa3, col4));
+            let mut acc_b1 = _mm_fmadd_ps(col7, ya2, _mm_mul_ps(xa2, col5));
+            acc_a1 = _mm_fmadd_ps(xb3, col0, acc_a1);
+            acc_b1 = _mm_fmadd_ps(xb2, col1, acc_b1);
+            acc_a1 = _mm_fmadd_ps(col2, xb1, acc_a1);
+            acc_b1 = _mm_fmadd_ps(col3, xb0, acc_b1);
+            let y_b = _mm_add_ps(acc_b1, acc_a1);
+            _mm_storeu_ps(buf.add(off + 4), y_b);
+
+            prev_x1 = xb3;
+            prev_x2 = xb2;
+            prev_y1 = _mm_shuffle_ps(y_b, y_b, 0xFF);
+            prev_y2 = _mm_shuffle_ps(y_b, y_b, 0xAA);
+            off += 8;
         }
 
         // Write final state [y[255], y[254], x[255], x[254]] matching 0x144dcdf54..0x144dcdfac.
-        let y_hi = _mm256_extractf128_ps(prev_y, 1); // [y254, ...]
-        let y_lo = _mm256_castps256_ps128(prev_y);   // [y255, ...]
-        let x_hi = _mm256_extractf128_ps(prev_x, 1); // [x254, ...]
-        let x_lo = _mm256_castps256_ps128(prev_x);   // [x255, ...]
         let final_st = _mm_shuffle_ps(
-            _mm_unpacklo_ps(y_lo, y_hi), // [y255, y254, ...]
-            _mm_unpacklo_ps(x_lo, x_hi), // [x255, x254, ...]
-            0x44,                        // [y255, y254, x255, x254]
+            _mm_unpacklo_ps(prev_y1, prev_y2), // [y255, y254, ...]
+            _mm_unpacklo_ps(prev_x1, prev_x2), // [x255, x254, ...]
+            0x44,                              // [y255, y254, x255, x254]
         );
         _mm_storeu_ps(state, final_st);
     }
@@ -1117,10 +1190,271 @@ pub extern "win64" fn recomp_audio_env_follower_256(
 }
 
 // ---------------------------------------------------------------------------
+// 5. `AUDIO_MixSubmixBusLoop` (`+0x4dcc8f0`) — inlined voice/bus lookups +
+//    4-op AVX2 gain sign-flip + next-entry prefetch.
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_gains_128_avx2(
+    entry: *const f32,
+    negate: bool,
+    cur_gains: *mut f32,
+    prev_gains: *mut f32,
+) {
+    unsafe {
+        let mut g0 = _mm256_loadu_ps(entry);
+        let mut g1 = _mm256_loadu_ps(entry.add(8));
+        let mut g2 = _mm256_loadu_ps(entry.add(16));
+        let mut g3 = _mm256_loadu_ps(entry.add(24));
+        if negate {
+            let sign = _mm256_set1_ps(f32::from_bits(0x8000_0000));
+            g0 = _mm256_xor_ps(g0, sign);
+            g1 = _mm256_xor_ps(g1, sign);
+            g2 = _mm256_xor_ps(g2, sign);
+            g3 = _mm256_xor_ps(g3, sign);
+        }
+        _mm256_storeu_ps(cur_gains, g0);
+        _mm256_storeu_ps(cur_gains.add(8), g1);
+        _mm256_storeu_ps(prev_gains, g2);
+        _mm256_storeu_ps(prev_gains.add(8), g3);
+    }
+}
+
+#[repr(C, align(32))]
+struct AlignedGains([f32; 16]);
+
+#[repr(C, align(32))]
+struct AlignedPcm16Stack([i16; 16_384]);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mix_submix_bus_loop_avx2(base: usize, a1: usize, a2: usize, a3: u8) {
+    type SpecialFn = extern "win64" fn(u32) -> u8;
+    type MixVoiceFn = extern "win64" fn(usize, u32, usize, usize, *const f32, *const f32);
+
+    unsafe {
+        let count = *((a1 + 0x234) as *const u32) as usize;
+        if count == 0 {
+            return;
+        }
+        let arr = *((a1 + 0x240) as *const usize);
+        if arr == 0 {
+            return;
+        }
+
+        let bus_tbl = *((base + SUBMIX_BUS_TABLE_PTR_RVA) as *const usize);
+        let silence_buf = base + SUBMIX_SILENCE_BUF_RVA;
+        let special_fn: SpecialFn = std::mem::transmute(base + SUBMIX_BUS_SPECIAL_FN_RVA);
+        let mix_voice_fn: MixVoiceFn = std::mem::transmute(base + SUBMIX_MIX_VOICE_FN_RVA);
+
+        // `sub_144DCCC10` loads both gain pointers with aligned `vmovaps` (0x144dccd3e / 0x144dccd7e).
+        let mut cur_gains = AlignedGains([0.0f32; 16]);
+        let mut prev_gains = AlignedGains([0.0f32; 16]);
+
+        for i in 0..count {
+            let entry = arr + i * 0x90;
+            if i + 1 < count {
+                _mm_prefetch((entry + 0x90) as *const i8, _MM_HINT_T0);
+            }
+
+            // Inline `sub_144DCCB20(idx)`: bounds `idx <= 0xFFF`, stride 32.
+            let idx = (*((entry + 0x80) as *const u16) & 0x7FFF) as usize;
+            let voice = if idx > 0xFFF {
+                0
+            } else {
+                base + SUBMIX_VOICE_TABLE_RVA + (idx << 5)
+            };
+            if voice == 0 {
+                continue;
+            }
+
+            let flags = *((voice + 0x18) as *const u32);
+            let bus_idx = (flags >> 16) & 0xFF;
+
+            // Inline `sub_144DCCAF0(bus_idx)`: bounds `bus_idx < tbl.count`, stride 0x820.
+            let bus = if bus_tbl == 0 || bus_idx >= *((bus_tbl + 0x14) as *const u32) {
+                0
+            } else {
+                *((bus_tbl + 0x18) as *const usize) + (bus_idx as usize) * 0x820
+            };
+            if bus == 0 || *((bus + 0x7E4) as *const i32) < 0 {
+                continue;
+            }
+
+            // Load 128 B gains and conditionally flip sign in 4 AVX2 ops
+            // (retail does 8 SSE memory-roundtrips on stack).
+            load_gains_128_avx2(
+                entry as *const f32,
+                (flags & 0x4000_0000) != 0,
+                cur_gains.0.as_mut_ptr(),
+                prev_gains.0.as_mut_ptr(),
+            );
+
+            let users_ptr = (bus + 0x7DC) as *mut u32;
+            *users_ptr = (*users_ptr).wrapping_add(1);
+
+            let buf = if a3 != 0 && special_fn(*((bus + 0x7D4) as *const u32)) != 0 {
+                silence_buf
+            } else {
+                a2
+            };
+            let channels = ((*((voice + 0x1B) as *const u8) & 0x3F) + 1) as u32;
+            mix_voice_fn(a1, channels, buf, bus, cur_gains.0.as_ptr(), prev_gains.0.as_ptr());
+
+            // Copy original entry[0..64] -> entry[64..128] (matching 0x144dcca12..0x144dcca20).
+            let src = entry as *const f32;
+            let dst = (entry + 0x40) as *mut f32;
+            let c0 = _mm256_loadu_ps(src);
+            let c1 = _mm256_loadu_ps(src.add(8));
+            _mm256_storeu_ps(dst, c0);
+            _mm256_storeu_ps(dst.add(8), c1);
+        }
+    }
+}
+
+/// Win64 ABI replacement for `AUDIO_MixSubmixBusLoop` (`sub_144DCC8F0`, `+0x4dcc8f0`).
+#[cfg(target_arch = "x86_64")]
+pub extern "win64" fn recomp_audio_mix_submix_bus_loop(a1: usize, a2: usize, a3: u8) {
+    let base = IMAGE_BASE.load(Relaxed);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `apply()` installs this detour only on AVX2+FMA hosts after `init_base(base)`.
+    unsafe { mix_submix_bus_loop_avx2(base, a1, a2, a3) };
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub extern "win64" fn recomp_audio_mix_submix_bus_loop(_a1: usize, _a2: usize, _a3: u8) {}
+
+// ---------------------------------------------------------------------------
+// 6. `AUDIO_FloatToPcm16Submit` (`+0x4e64b10`) — 16-wide AVX2 float->PCM16
+//    converter matching retail rounding & saturation bit-for-bit.
+
+/// Converts `n` floats to saturated signed 16-bit PCM matching `sub_144E64B10`:
+/// - Full 8-sample blocks use round-to-nearest-even (`vcvtps2dq` + `vpackssdw`),
+///   processed 16 samples/iter with AVX2 (`_mm256_permute4x64_epi64(0xD8)`).
+/// - Remaining `1..=7` tail samples match retail's `vfmadd231ps(x, 32767.0, 0.5)`
+///   -> `vroundps(9)` (floor) -> `vcvttps2dq` -> `vpackssdw`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn float_to_pcm16_avx2(src: *const f32, dst: *mut i16, n: usize) {
+    unsafe {
+        let scale256 = _mm256_set1_ps(32767.0f32);
+        let scale128 = _mm_set1_ps(32767.0f32);
+        let mut i = 0usize;
+
+        while i + 16 <= n {
+            let v0 = _mm256_mul_ps(_mm256_loadu_ps(src.add(i)), scale256);
+            let v1 = _mm256_mul_ps(_mm256_loadu_ps(src.add(i + 8)), scale256);
+            let i0 = _mm256_cvtps_epi32(v0);
+            let i1 = _mm256_cvtps_epi32(v1);
+            let packed = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+            _mm256_storeu_si256(dst.add(i).cast(), packed);
+            i += 16;
+        }
+
+        if i + 8 <= n {
+            let v0 = _mm_mul_ps(_mm_loadu_ps(src.add(i)), scale128);
+            let v1 = _mm_mul_ps(_mm_loadu_ps(src.add(i + 4)), scale128);
+            let i0 = _mm_cvtps_epi32(v0);
+            let i1 = _mm_cvtps_epi32(v1);
+            let packed = _mm_packs_epi32(i0, i1);
+            _mm_storeu_si128(dst.add(i).cast(), packed);
+            i += 8;
+        }
+
+        let rem = n - i;
+        if rem > 0 {
+            let mut tmp_in = [0.0f32; 8];
+            std::ptr::copy_nonoverlapping(src.add(i), tmp_in.as_mut_ptr(), rem);
+            let v = _mm256_loadu_ps(tmp_in.as_ptr());
+            let half256 = _mm256_set1_ps(0.5f32);
+            let floored = _mm256_round_ps::<0x09>(_mm256_fmadd_ps(v, scale256, half256));
+            let ints = _mm256_cvttps_epi32(floored);
+            let lo = _mm256_castsi256_si128(ints);
+            let hi = _mm256_extracti128_si256(ints, 1);
+            let packed = _mm_packs_epi32(lo, hi);
+            let mut tmp_out = [0i16; 8];
+            _mm_storeu_si128(tmp_out.as_mut_ptr().cast(), packed);
+            std::ptr::copy_nonoverlapping(tmp_out.as_ptr(), dst.add(i), rem);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn float_to_pcm16_submit_avx2(base: usize, a1: usize) -> u32 {
+    type SubmitFn = extern "win64" fn(usize, *const i16, u32, u32, u8);
+    type SetStatusFn = extern "win64" fn(i32, u32);
+    type ReleaseSlotFn = extern "win64" fn(i32);
+
+    unsafe {
+        let ctx_slot = *((a1 + 0x5B58) as *const i32);
+        let tbl = base + PCM_RING_TABLE_RVA;
+        let entry = (tbl as isize + (ctx_slot as isize) * 12 + 0x330) as *const i32;
+        let src_slot = *entry.add(2); // offset +0x338
+
+        let sample_count: i32 = if src_slot < 0 {
+            0
+        } else {
+            let byte_len = *entry.add(1); // offset +0x334
+            let n = byte_len >> 2; // arithmetic shift matching `sar edi, 2`
+            if n > 0 {
+                let pool_base = *((base + PCM_FLOAT_POOL_PTR_RVA) as *const usize);
+                let src = (pool_base
+                    .wrapping_add((src_slot as u32 as usize).wrapping_mul(0x1E00))
+                    .wrapping_add(0x14000)) as *const f32;
+                let n_usize = n as usize;
+                let submit_fn: SubmitFn = std::mem::transmute(base + PCM_SUBMIT_FN_RVA);
+                let pcm_bytes = (n.wrapping_mul(2)) as u32;
+                if n_usize <= 16_384 {
+                    let mut stack_pcm = AlignedPcm16Stack([0i16; 16_384]);
+                    float_to_pcm16_avx2(src, stack_pcm.0.as_mut_ptr(), n_usize);
+                    submit_fn(a1 + 0x100, stack_pcm.0.as_ptr(), pcm_bytes, 0, 0);
+                } else {
+                    let mut heap_pcm = vec![0i16; n_usize];
+                    float_to_pcm16_avx2(src, heap_pcm.as_mut_ptr(), n_usize);
+                    submit_fn(a1 + 0x100, heap_pcm.as_ptr(), pcm_bytes, 0, 0);
+                }
+            }
+            n
+        };
+
+        let set_status_fn: SetStatusFn = std::mem::transmute(base + PCM_SET_STATUS_FN_RVA);
+        let release_slot_fn: ReleaseSlotFn = std::mem::transmute(base + PCM_RELEASE_SLOT_FN_RVA);
+        // Match retail `0x144e64bfb` / `0x144e64c13`: reload `ctx_slot` from `[a1 + 0x5B58]`.
+        let status_slot = *((a1 + 0x5B58) as *const i32);
+        set_status_fn(status_slot, 4);
+        let release_slot = *((a1 + 0x5B58) as *const i32);
+        release_slot_fn(release_slot);
+        sample_count.wrapping_mul(2) as u32
+    }
+}
+
+/// Win64 ABI replacement for `AUDIO_FloatToPcm16Submit` (`sub_144E64B10`, `+0x4e64b10`).
+#[cfg(target_arch = "x86_64")]
+pub extern "win64" fn recomp_audio_float_to_pcm16_submit(a1: usize) -> u32 {
+    let base = IMAGE_BASE.load(Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: `apply()` installs this detour only on AVX2+FMA hosts after `init_base(base)`.
+    unsafe { float_to_pcm16_submit_avx2(base, a1) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub extern "win64" fn recomp_audio_float_to_pcm16_submit(_a1: usize) -> u32 {
+    0
+}
+
+// ---------------------------------------------------------------------------
 // Installer.
 
 #[cfg(windows)]
 pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+    init_base(base);
+
     #[cfg(target_arch = "x86_64")]
     if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
         tracing::info!("surgical recomp [audio_dsp]: host lacks AVX2+FMA, skipped");
@@ -1157,6 +1491,18 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
             offset: AUDIO_ENV_FOLLOWER_256_RVA,
             prologue: AUDIO_ENV_FOLLOWER_256_PROLOGUE,
             replacement: recomp_audio_env_follower_256 as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_MixSubmixBusLoop",
+            offset: AUDIO_MIX_SUBMIX_BUS_LOOP_RVA,
+            prologue: AUDIO_MIX_SUBMIX_BUS_LOOP_PROLOGUE,
+            replacement: recomp_audio_mix_submix_bus_loop as *const () as usize,
+        },
+        FunctionTarget {
+            name: "AUDIO_FloatToPcm16Submit",
+            offset: AUDIO_FLOAT_TO_PCM16_SUBMIT_RVA,
+            prologue: AUDIO_FLOAT_TO_PCM16_SUBMIT_PROLOGUE,
+            replacement: recomp_audio_float_to_pcm16_submit as *const () as usize,
         },
     ];
 
@@ -1671,6 +2017,167 @@ mod tests {
                 }
             }
             assert!(max_err < 2e-6, "params={pi} ({atk},{rel}) max_err={max_err}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn biquad_4wide_impulses_chirps_resonant_and_denormals() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let filters = [
+            design_lpf(400.0, 48000.0, 12.0),  // sharp resonant LPF
+            design_hpf(150.0, 48000.0, 8.0),   // resonant HPF
+            design_lpf(45.0, 48000.0, 0.707),  // very low cutoff
+            design_lpf(12000.0, 48000.0, 4.0), // high cutoff
+        ];
+        let mut signals = vec![[0.0f32; 256]; 4];
+        signals[0][0] = 1.0; // unit impulse
+        for (i, s) in signals[1].iter_mut().enumerate() {
+            // logarithmic-style chirp
+            let t = i as f32 / 256.0;
+            *s = (t * t * 180.0).sin() * 0.8;
+        }
+        for (i, s) in signals[2].iter_mut().enumerate() {
+            // subnormal / denormal edge values
+            let mag = f32::from_bits(1 + (i as u32 * 97) % 0x007F_FFFF);
+            *s = if i & 1 == 0 { mag } else { -mag };
+        }
+        for (i, s) in signals[3].iter_mut().enumerate() {
+            *s = if i % 16 == 0 { 1.0 } else if i % 16 == 8 { -1.0 } else { 0.0 };
+        }
+
+        for (fi, &(b0, b1, b2, a1, a2)) in filters.iter().enumerate() {
+            for (si, sig) in signals.iter().enumerate() {
+                let mut buf_ref = *sig;
+                let mut buf_opt = *sig;
+                let mut st_ref = [0.0f32; 4];
+                let mut st_opt = [0.0f32; 4];
+                unsafe {
+                    reference_guest_4wide(buf_ref.as_mut_ptr(), b0, b1, b2, a1, a2, st_ref.as_mut_ptr());
+                    biquad_4wide_avx2_inner(buf_opt.as_mut_ptr(), b0, b1, b2, a1, a2, st_opt.as_mut_ptr());
+                }
+                for i in 0..256 {
+                    let err = (buf_opt[i] - buf_ref[i]).abs();
+                    assert!(err < 1e-6, "fi={fi} si={si} i={i} err={err}");
+                    assert_eq!(
+                        buf_opt[i].to_bits(),
+                        buf_ref[i].to_bits(),
+                        "fi={fi} si={si} i={i} bit mismatch: opt={} ref={}",
+                        buf_opt[i],
+                        buf_ref[i]
+                    );
+                }
+                for j in 0..4 {
+                    assert_eq!(st_opt[j].to_bits(), st_ref[j].to_bits(), "fi={fi} si={si} st[{j}]");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn mix_submix_gain_flip_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut entry = [0.0f32; 32];
+        for (i, slot) in entry.iter_mut().enumerate() {
+            *slot = match i {
+                0 => 0.0,
+                1 => -0.0,
+                2 => f32::from_bits(1),
+                3 => -f32::from_bits(1),
+                _ => (i as f32 - 15.5) * 0.125,
+            };
+        }
+        for negate in [false, true] {
+            let mut cur = [0.0f32; 16];
+            let mut prev = [0.0f32; 16];
+            unsafe { load_gains_128_avx2(entry.as_ptr(), negate, cur.as_mut_ptr(), prev.as_mut_ptr()) };
+            for i in 0..16 {
+                let exp_c = if negate { entry[i].to_bits() ^ 0x8000_0000 } else { entry[i].to_bits() };
+                let exp_p = if negate { entry[i + 16].to_bits() ^ 0x8000_0000 } else { entry[i + 16].to_bits() };
+                assert_eq!(cur[i].to_bits(), exp_c, "negate={negate} cur[{i}]");
+                assert_eq!(prev[i].to_bits(), exp_p, "negate={negate} prev[{i}]");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn float_to_pcm16_matches_retail_exact() {
+        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        // Exact retail reference matching sub_144E64B10:
+        // - full 8-sample blocks: vmulps(32767.0) -> vcvtps2dq -> vpackssdw
+        // - 1..=7 tail samples: vfmadd231ps(32767.0, 0.5) -> vroundps(9) -> vcvttps2dq -> vpackssdw
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn ref_retail(src: &[f32], dst: &mut [i16]) {
+            unsafe {
+                let full8 = src.len() & !7;
+                let scale = _mm_set1_ps(32767.0f32);
+                let mut i = 0usize;
+                while i < full8 {
+                    let v0 = _mm_mul_ps(_mm_loadu_ps(src.as_ptr().add(i)), scale);
+                    let v1 = _mm_mul_ps(_mm_loadu_ps(src.as_ptr().add(i + 4)), scale);
+                    let packed = _mm_packs_epi32(_mm_cvtps_epi32(v0), _mm_cvtps_epi32(v1));
+                    _mm_storeu_si128(dst.as_mut_ptr().add(i).cast(), packed);
+                    i += 8;
+                }
+                let rem = src.len() - full8;
+                if rem > 0 {
+                    let mut tmp_in = [0.0f32; 8];
+                    tmp_in[..rem].copy_from_slice(&src[full8..]);
+                    let v = _mm256_loadu_ps(tmp_in.as_ptr());
+                    let s256 = _mm256_set1_ps(32767.0f32);
+                    let h256 = _mm256_set1_ps(0.5f32);
+                    let ints = _mm256_cvttps_epi32(_mm256_round_ps::<0x09>(_mm256_fmadd_ps(v, s256, h256)));
+                    let packed = _mm_packs_epi32(_mm256_castsi256_si128(ints), _mm256_extracti128_si256(ints, 1));
+                    let mut tmp_out = [0i16; 8];
+                    _mm_storeu_si128(tmp_out.as_mut_ptr().cast(), packed);
+                    dst[full8..].copy_from_slice(&tmp_out[..rem]);
+                }
+            }
+        }
+
+        let specials: [f32; 16] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            1.5,
+            -1.5,
+            2.0,
+            -2.0,
+            0.5 / 32767.0,
+            -0.5 / 32767.0,
+            1.5 / 32767.0,
+            -1.5 / 32767.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.123456,
+        ];
+
+        for &len in &[0usize, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 1920] {
+            let mut src = Vec::with_capacity(len);
+            for i in 0..len {
+                if i < specials.len() {
+                    src.push(specials[i]);
+                } else {
+                    src.push(((i as f32) * 0.173).sin() * 1.15);
+                }
+            }
+            let mut got = vec![0x5555i16; len];
+            let mut expected = vec![0x5555i16; len];
+            unsafe {
+                float_to_pcm16_avx2(src.as_ptr(), got.as_mut_ptr(), len);
+                ref_retail(&src, &mut expected);
+            }
+            assert_eq!(got, expected, "mismatch for len={len}");
         }
     }
 }

@@ -848,19 +848,53 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+fn parse_worker_priority(raw: Option<&str>) -> i32 {
+    #[cfg(windows)]
+    const NORMAL: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+    #[cfg(not(windows))]
+    const NORMAL: i32 = 0;
+    #[cfg(windows)]
+    const BELOW_NORMAL: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL;
+    #[cfg(not(windows))]
+    const BELOW_NORMAL: i32 = -1;
+    #[cfg(windows)]
+    const LOWEST: i32 = windows_sys::Win32::System::Threading::THREAD_PRIORITY_LOWEST;
+    #[cfg(not(windows))]
+    const LOWEST: i32 = -2;
+
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("normal" | "0") => NORMAL,
+        Some("lowest" | "-2") => LOWEST,
+        Some("below_normal" | "below-normal" | "-1") => BELOW_NORMAL,
+        _ => BELOW_NORMAL,
+    }
+}
+
+fn worker_priority() -> i32 {
+    static PRIO: OnceLock<i32> = OnceLock::new();
+    *PRIO.get_or_init(|| {
+        let prio = parse_worker_priority(std::env::var("LARP_DSTORAGE_PRIO").ok().as_deref());
+        tracing::info!(prio, "dstorage: worker thread priority (LARP_DSTORAGE_PRIO)");
+        prio
+    })
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     let _ = larp_core::thread_policy::apply_ring_e_thread("DirectStorage decompression");
+    let prio = worker_priority();
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression
-    // at NORMAL on Ring-E cores (strictly below Render/Subrender +2 HIGHEST on
-    // P-cores, without starving world/collision streaming behind E-core overflow).
+    // SAFETY: pseudo-handle is valid for the current thread; default to
+    // BELOW_NORMAL (-1) so decompression does not compete head-to-head with
+    // SysDependency update workers on hybrid CPUs (override via LARP_DSTORAGE_PRIO).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            prio,
         );
     }
+    #[cfg(not(windows))]
+    let _ = prio;
     let prefetch_on = prefetch::enabled();
     let mut lanes = scheduler.lock();
     loop {
@@ -2996,5 +3030,23 @@ mod queue_tests {
         assert_eq!(submit_wakes(0, false), usize::MAX);
         assert_eq!(submit_wakes(1, true), 1);
         assert_eq!(submit_wakes(5, true), 5);
+    }
+
+    #[test]
+    fn worker_priority_parses_env_override_and_defaults_below_normal() {
+        assert_eq!(parse_worker_priority(None), -1);
+        assert_eq!(parse_worker_priority(Some("")), -1);
+        assert_eq!(parse_worker_priority(Some("   ")), -1);
+        assert_eq!(parse_worker_priority(Some("unknown")), -1);
+        assert_eq!(parse_worker_priority(Some("below_normal")), -1);
+        assert_eq!(parse_worker_priority(Some("below-normal")), -1);
+        assert_eq!(parse_worker_priority(Some("BELOW_NORMAL")), -1);
+        assert_eq!(parse_worker_priority(Some("-1")), -1);
+        assert_eq!(parse_worker_priority(Some("normal")), 0);
+        assert_eq!(parse_worker_priority(Some("NORMAL")), 0);
+        assert_eq!(parse_worker_priority(Some("0")), 0);
+        assert_eq!(parse_worker_priority(Some("lowest")), -2);
+        assert_eq!(parse_worker_priority(Some("LOWEST")), -2);
+        assert_eq!(parse_worker_priority(Some("-2")), -2);
     }
 }

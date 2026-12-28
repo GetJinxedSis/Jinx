@@ -788,6 +788,32 @@ pub(crate) struct Ahead {
 // free-threaded; Queue::release drains submitahead before freeing the Queue.
 unsafe impl Send for Ahead {}
 
+/// Whether two adjacent `Ahead` submissions are eligible to coalesce into one
+/// host submission.
+#[inline]
+pub(crate) fn ahead_can_merge(
+    a_queue: usize,
+    b_queue: usize,
+    a_parts_empty: bool,
+    b_parts_empty: bool,
+    b_has_heapahead: bool,
+    a_head_empty: bool,
+    b_head_empty: bool,
+) -> bool {
+    a_queue == b_queue
+        && a_parts_empty
+        && b_parts_empty
+        && !b_has_heapahead
+        && !a_head_empty
+        && !b_head_empty
+}
+
+/// Appends `b_order` onto `a_order`, offsetting every index by `base`.
+#[inline]
+pub(crate) fn merge_order(a_order: &mut Vec<usize>, b_order: Vec<usize>, base: usize) {
+    a_order.extend(b_order.into_iter().map(|idx| idx + base));
+}
+
 impl Ahead {
     pub(crate) fn lists(&self) -> usize {
         self.lists_count
@@ -795,6 +821,29 @@ impl Ahead {
 
     pub(crate) fn head_len(&self) -> usize {
         self.head.1.len()
+    }
+
+    pub(crate) fn can_merge(&self, other: &Ahead) -> bool {
+        ahead_can_merge(
+            self.queue,
+            other.queue,
+            self.parts.is_empty(),
+            other.parts.is_empty(),
+            other.heapahead.is_some(),
+            self.head.1.is_empty(),
+            other.head.1.is_empty(),
+        )
+    }
+
+    pub(crate) fn try_merge(&mut self, other: Ahead) -> Result<(), Ahead> {
+        if !self.can_merge(&other) {
+            return Err(other);
+        }
+        let base = self.head.0.len();
+        self.head.0.extend(other.head.0);
+        merge_order(&mut self.head.1, other.head.1, base);
+        self.lists_count += other.lists_count;
+        Ok(())
     }
 
     pub(crate) fn prepare(&self) -> crate::host::AheadPrep {

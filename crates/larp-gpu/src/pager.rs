@@ -251,18 +251,56 @@ const AUTO_FLOOR: u64 = 2880 << 20;
 ///   (avoids the 1M/min refusal knee seen at `2,624 MiB` when `Kind::Cpu` climbs
 ///   to `~900 MiB`, while keeping stock 6 GB runs under `5,152 MiB`).
 /// - When the host exposes extra DXGI budget above `5,152 MiB` (e.g. reduced
-///   WDDM reservation), passes 50% of that surplus into the stream floor, capped
-///   at `AUTO_FLOOR_TINY_6G_MAX` (`3,072 MiB`) so long sessions where `Kind::Cpu`
-///   grows to `~1,050 MiB` in system RAM do not starve mip promotion while half
-///   of the WDDM gain still stays as VRAM headroom.
+///   WDDM reservation):
+///   - `LARP_PAGER_SURPLUS_SCALE=1` (default): passes 100% of that surplus into
+///     the stream floor, capped at `AUTO_FLOOR_TINY_6G_MAX_EXPANDED` (`3,584 MiB`),
+///     bounded by `process_budget * 3 / 5` in `auto_stream_budget_with`.
+///   - `LARP_PAGER_SURPLUS_SCALE=0`: legacy 50% surplus scaling capped at
+///     `AUTO_FLOOR_TINY_6G_MAX` (`3,072 MiB`).
 const AUTO_FLOOR_TINY_6G: u64 = 2720 << 20;
 const AUTO_FLOOR_TINY_6G_REF: u64 = 5152 << 20;
 const AUTO_FLOOR_TINY_6G_MAX: u64 = 3072 << 20;
+const AUTO_FLOOR_TINY_6G_MAX_EXPANDED: u64 = 3584 << 20;
+
+fn parse_surplus_scale(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn surplus_scale_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_surplus_scale(std::env::var("LARP_PAGER_SURPLUS_SCALE").ok().as_deref()))
+}
+
+#[inline]
+fn tiny_6g_auto_floor_with(process_budget: u64, expanded: bool) -> u64 {
+    if process_budget <= AUTO_FLOOR_TINY_6G_REF {
+        return AUTO_FLOOR_TINY_6G;
+    }
+    let surplus = process_budget.saturating_sub(AUTO_FLOOR_TINY_6G_REF);
+    if expanded {
+        AUTO_FLOOR_TINY_6G.saturating_add(surplus).min(AUTO_FLOOR_TINY_6G_MAX_EXPANDED)
+    } else {
+        AUTO_FLOOR_TINY_6G.saturating_add(surplus / 2).min(AUTO_FLOOR_TINY_6G_MAX)
+    }
+}
 
 #[inline]
 fn tiny_6g_auto_floor(process_budget: u64) -> u64 {
-    let surplus = process_budget.saturating_sub(AUTO_FLOOR_TINY_6G_REF);
-    AUTO_FLOOR_TINY_6G.saturating_add(surplus / 2).min(AUTO_FLOOR_TINY_6G_MAX)
+    let expanded = surplus_scale_enabled();
+    let floor = tiny_6g_auto_floor_with(process_budget, expanded);
+    if process_budget > AUTO_FLOOR_TINY_6G_REF {
+        static LOGGED: OnceLock<()> = OnceLock::new();
+        LOGGED.get_or_init(|| {
+            tracing::info!(
+                expanded,
+                process_budget_mb = process_budget >> 20,
+                floor_mb = floor >> 20,
+                "streamed memory: tiny_card surplus scaling above 5152 MiB (LARP_PAGER_SURPLUS_SCALE)"
+            );
+        });
+    }
+    floor
 }
 /// `< 10 GiB` GPU-only stream pool bounds when `CPU_OFF_BUDGET` decouples
 /// `Kind::Cpu` virtual chunks (pure PC system RAM) from `g_mem_stream_pool_used`:
@@ -353,7 +391,12 @@ fn category_budget_for_cpu_off(index: usize, category: u64, gpu_pool: u64, own: 
 /// and the layer's own heaps; a third leaves that memory its room while
 /// targeting a 2880 MiB floor (2,720 MiB on 6 GB, 60% / ~2,020 MiB on 4 GB).
 /// [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+fn auto_stream_budget_inner(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    tiny_floor: impl FnOnce(u64) -> u64,
+) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -361,12 +404,21 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
         return 0;
     }
     let cap_floor = if crate::heaps::tiny_card(physical) && !crate::heaps::ultra_tight_card(physical) {
-        tiny_6g_auto_floor(process_budget)
+        tiny_floor(process_budget)
     } else {
         AUTO_FLOOR
     };
     let floor = cap_floor.min(process_budget * 3 / 5);
     (process_budget.min(physical) / 3).max(floor) & !0xFFFF
+}
+
+#[cfg(test)]
+fn auto_stream_budget_with(asked: u64, process_budget: u64, physical: u64, expanded: bool) -> u64 {
+    auto_stream_budget_inner(asked, process_budget, physical, |budget| tiny_6g_auto_floor_with(budget, expanded))
+}
+
+fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+    auto_stream_budget_inner(asked, process_budget, physical, tiny_6g_auto_floor)
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -1081,18 +1133,45 @@ fn round64k(bytes: u64) -> u64 {
     bytes.wrapping_add(0xFFFF) & !0xFFFF
 }
 
-/// Default bounded LRU cache of freed-but-kept-committed arena pages (`64 MiB`),
-/// mirroring `wcdemand.rs`'s `LARP_WC_KEEP` to eliminate `VirtualFree(MEM_DECOMMIT)`
-/// TLB shootdowns and `VirtualAlloc(MEM_COMMIT)` demand-zero page-fault churn on
-/// the streaming arena (`LARP_PAGER_KEEP=<MB>`, `0` disables, capped at `512` MiB).
+/// Default bounded LRU cache of freed-but-kept-committed arena pages (`64 MiB`
+/// on `< 15 GiB` RAM, `128 MiB` on `>= 15 GiB` RAM), mirroring `wcdemand.rs`'s
+/// `LARP_WC_KEEP` to eliminate `VirtualFree(MEM_DECOMMIT)` TLB shootdowns and
+/// `VirtualAlloc(MEM_COMMIT)` demand-zero page-fault churn on the streaming
+/// arena (`LARP_PAGER_KEEP=<MB>`, `0` disables, capped at `512` MiB).
 const KEEP_DEFAULT_MB: u64 = 64;
+const KEEP_DEFAULT_16G_MB: u64 = 128;
+const KEEP_16G_THRESHOLD_MIB: u64 = 15_360;
 const KEEP_MAX_MB: u64 = 512;
 
-fn parse_keep_pages(raw: Option<&str>) -> u32 {
+#[cfg(windows)]
+fn total_ram_mib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 20)
+}
+
+#[cfg(not(windows))]
+fn total_ram_mib() -> Option<u64> {
+    None
+}
+
+fn default_keep_mb(total_ram_mib: Option<u64>) -> u64 {
+    if total_ram_mib.is_some_and(|ram| ram >= KEEP_16G_THRESHOLD_MIB) {
+        KEEP_DEFAULT_16G_MB
+    } else {
+        KEEP_DEFAULT_MB
+    }
+}
+
+fn parse_keep_pages_with_default(raw: Option<&str>, default_mb: u64) -> u32 {
     let mb = match raw.map(str::trim) {
-        None | Some("") => KEEP_DEFAULT_MB,
+        None | Some("") => default_mb,
         Some(v) if matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") => 0,
-        Some(v) => v.parse::<u64>().map(|n| n.min(KEEP_MAX_MB)).unwrap_or(KEEP_DEFAULT_MB),
+        Some(v) => v.parse::<u64>().map(|n| n.min(KEEP_MAX_MB)).unwrap_or(default_mb),
     };
     ((mb << 20) / PAGE as u64) as u32
 }
@@ -1100,9 +1179,13 @@ fn parse_keep_pages(raw: Option<&str>) -> u32 {
 fn keep_budget_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
-        let pages = parse_keep_pages(std::env::var("LARP_PAGER_KEEP").ok().as_deref());
+        let ram_mib = total_ram_mib();
+        let default_mb = default_keep_mb(ram_mib);
+        let pages = parse_keep_pages_with_default(std::env::var("LARP_PAGER_KEEP").ok().as_deref(), default_mb);
         tracing::info!(
             budget_mb = (u64::from(pages) * PAGE as u64) >> 20,
+            default_mb,
+            ram_mib = ram_mib.unwrap_or(0),
             pages,
             "streamed memory: bounded LRU committed-page cache (LARP_PAGER_KEEP)"
         );
@@ -2523,14 +2606,34 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 0);
         assert_eq!(auto_stream_budget(0, 9 << 30, 9 << 30), 3 << 30);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
-        // Unified fallback: 6 GB uses 2,720 MiB at stock 5,152 MiB budget, scales
-        // smoothly (+50% of extra DXGI budget, capped at 3,072 MiB) when the host
-        // exposes more local budget; 4 GB keeps 60% (~2,020+ MiB).
+        // Unified fallback: 6 GB uses 2,720 MiB at stock 5,152 MiB budget (exact
+        // invariant under both modes). Above 5,152 MiB:
+        // - expanded (`LARP_PAGER_SURPLUS_SCALE=1`, default): +100% surplus, capped 3,584 MiB.
+        // - legacy (`LARP_PAGER_SURPLUS_SCALE=0`): +50% surplus, capped 3,072 MiB.
+        assert!(parse_surplus_scale(None));
+        assert!(parse_surplus_scale(Some("")));
+        assert!(parse_surplus_scale(Some("1")));
+        assert!(parse_surplus_scale(Some("true")));
+        assert!(!parse_surplus_scale(Some("0")));
+        assert!(!parse_surplus_scale(Some("off")));
+        assert!(!parse_surplus_scale(Some("FALSE")));
+        assert!(!parse_surplus_scale(Some("no")));
+
+        assert_eq!(auto_stream_budget_with(0, 5152 * MIB, 5920 * MIB, true), AUTO_FLOOR_TINY_6G);
+        assert_eq!(auto_stream_budget_with(0, 5352 * MIB, 5920 * MIB, true), 2920 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5564 * MIB, 5920 * MIB, true), 3132 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5742 * MIB, 5920 * MIB, true), 3310 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5860 * MIB, 5920 * MIB, true), 3428 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 6200 * MIB, 5920 * MIB, true), AUTO_FLOOR_TINY_6G_MAX_EXPANDED);
+
+        assert_eq!(auto_stream_budget_with(0, 5152 * MIB, 5920 * MIB, false), AUTO_FLOOR_TINY_6G);
+        assert_eq!(auto_stream_budget_with(0, 5352 * MIB, 5920 * MIB, false), 2820 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5564 * MIB, 5920 * MIB, false), 2926 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5742 * MIB, 5920 * MIB, false), 3015 * MIB);
+        assert_eq!(auto_stream_budget_with(0, 5860 * MIB, 5920 * MIB, false), AUTO_FLOOR_TINY_6G_MAX);
+        assert_eq!(auto_stream_budget_with(0, 6200 * MIB, 5920 * MIB, false), AUTO_FLOOR_TINY_6G_MAX);
+
         assert_eq!(auto_stream_budget(0, 5152 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G);
-        assert_eq!(auto_stream_budget(0, 5352 * MIB, 5920 * MIB), 2820 * MIB);
-        assert_eq!(auto_stream_budget(0, 5564 * MIB, 5920 * MIB), 2926 * MIB);
-        assert_eq!(auto_stream_budget(0, 5742 * MIB, 5920 * MIB), 3015 * MIB);
-        assert_eq!(auto_stream_budget(0, 5860 * MIB, 5920 * MIB), AUTO_FLOOR_TINY_6G_MAX);
         assert_eq!(auto_stream_budget(0, 3367 * MIB, 4 << 30), ((3367 * MIB) * 3 / 5) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 7100 * MIB, 8 << 30), AUTO_FLOOR);
 
@@ -3760,11 +3863,38 @@ mod tests {
     fn pager_kept_pages_reuses_committed_pages_and_evicts_lru() {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
 
-        assert_eq!(parse_keep_pages(None), ((KEEP_DEFAULT_MB << 20) / PAGE as u64) as u32);
-        assert_eq!(parse_keep_pages(Some("0")), 0);
-        assert_eq!(parse_keep_pages(Some("off")), 0);
-        assert_eq!(parse_keep_pages(Some("32")), 512);
-        assert_eq!(parse_keep_pages(Some("9999")), ((KEEP_MAX_MB << 20) / PAGE as u64) as u32);
+        assert_eq!(default_keep_mb(None), KEEP_DEFAULT_MB);
+        assert_eq!(default_keep_mb(Some(8_192)), KEEP_DEFAULT_MB);
+        assert_eq!(default_keep_mb(Some(15_359)), KEEP_DEFAULT_MB);
+        assert_eq!(default_keep_mb(Some(15_360)), KEEP_DEFAULT_16G_MB);
+        assert_eq!(default_keep_mb(Some(16_384)), KEEP_DEFAULT_16G_MB);
+        assert_eq!(default_keep_mb(Some(32_768)), KEEP_DEFAULT_16G_MB);
+
+        assert_eq!(
+            parse_keep_pages_with_default(None, KEEP_DEFAULT_MB),
+            ((KEEP_DEFAULT_MB << 20) / PAGE as u64) as u32
+        );
+        assert_eq!(
+            parse_keep_pages_with_default(None, KEEP_DEFAULT_16G_MB),
+            ((KEEP_DEFAULT_16G_MB << 20) / PAGE as u64) as u32
+        );
+        assert_eq!(
+            parse_keep_pages_with_default(Some(""), KEEP_DEFAULT_16G_MB),
+            ((KEEP_DEFAULT_16G_MB << 20) / PAGE as u64) as u32
+        );
+        assert_eq!(parse_keep_pages_with_default(Some("0"), KEEP_DEFAULT_16G_MB), 0);
+        assert_eq!(parse_keep_pages_with_default(Some("off"), KEEP_DEFAULT_16G_MB), 0);
+        assert_eq!(parse_keep_pages_with_default(Some("32"), KEEP_DEFAULT_16G_MB), 512);
+        assert_eq!(parse_keep_pages_with_default(Some("64"), KEEP_DEFAULT_16G_MB), 1024);
+        assert_eq!(parse_keep_pages_with_default(Some("256"), KEEP_DEFAULT_MB), 4096);
+        assert_eq!(
+            parse_keep_pages_with_default(Some("invalid"), KEEP_DEFAULT_16G_MB),
+            ((KEEP_DEFAULT_16G_MB << 20) / PAGE as u64) as u32
+        );
+        assert_eq!(
+            parse_keep_pages_with_default(Some("9999"), KEEP_DEFAULT_MB),
+            ((KEEP_MAX_MB << 20) / PAGE as u64) as u32
+        );
 
         // Pure KeptPages LRU & splitting behavior
         let mut kp = KeptPages::default();

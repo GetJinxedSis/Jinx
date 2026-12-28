@@ -1610,12 +1610,70 @@ pub fn apply_ring_e_thread(name: &str) -> PlacementOutcome {
     apply_hybrid_tier_thread(name, HybridTier::TierC)
 }
 
+/// Parse `LARP_HYBRID_BG_RING_E` (default ON; `0`/`off`/`false`/`no` disables).
+#[must_use]
+pub fn parse_hybrid_bg_ring_e(raw: Option<&str>) -> bool {
+    !raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    })
+}
+
+/// Active `LARP_HYBRID_BG_RING_E` setting, cached on first query.
+#[must_use]
+pub fn hybrid_bg_ring_e_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_hybrid_bg_ring_e(std::env::var("LARP_HYBRID_BG_RING_E").ok().as_deref())
+    })
+}
+
+/// Pure eligibility gate for [`apply_hybrid_tier_thread`].
+///
+/// In [`SmtPolicyMode::Prio`], only [`HybridTier::TierC`] may soft-pin to
+/// Ring-E cores when `bg_ring_e_enabled` is true, `LARP_CORES != "free"`, and
+/// the discovered topology is hybrid with at least 4 Ring-E logical processors.
+/// `TierA` and `TierB` remain completely untouched in `Prio` mode.
+#[must_use]
+pub fn should_apply_hybrid_tier(
+    mode: SmtPolicyMode,
+    tier: HybridTier,
+    bg_ring_e_enabled: bool,
+    cores_free: bool,
+    topology: Option<&HybridTopology>,
+) -> bool {
+    if cores_free {
+        return false;
+    }
+    match mode {
+        SmtPolicyMode::HybridAuto | SmtPolicyMode::Full => true,
+        SmtPolicyMode::Prio => {
+            tier == HybridTier::TierC
+                && bg_ring_e_enabled
+                && topology.is_some_and(|t| t.is_hybrid && t.ring_e_lps.len() >= 4)
+        }
+        SmtPolicyMode::Off => false,
+    }
+}
+
 /// Soft-pin the calling thread to `tier` on hybrid CPUs when affinity is
 /// enabled, under the same gating as [`apply_ring_e_thread`].
 pub fn apply_hybrid_tier_thread(name: &str, tier: HybridTier) -> PlacementOutcome {
-    if !matches!(mode(), SmtPolicyMode::HybridAuto | SmtPolicyMode::Full)
-        || std::env::var("LARP_CORES").as_deref().map(str::trim) == Ok("free")
+    let configured = mode();
+    let cores_free = std::env::var("LARP_CORES").as_deref().map(str::trim) == Ok("free");
+    let bg_ring_e = hybrid_bg_ring_e_enabled();
+    let topo = if configured == SmtPolicyMode::Prio
+        && tier == HybridTier::TierC
+        && bg_ring_e
+        && !cores_free
     {
+        hybrid_topology()
+    } else {
+        None
+    };
+    if !should_apply_hybrid_tier(configured, tier, bg_ring_e, cores_free, topo) {
         return PlacementOutcome::Unsupported;
     }
     #[cfg(windows)]
@@ -1661,11 +1719,31 @@ pub fn init() {
                 tracing::debug!("thread policy: LARP_SMT_POLICY=off");
             }
             (_, SmtPolicyMode::Prio) => {
-                tracing::info!(
-                    mode = configured.as_str(),
-                    effective = eff.as_str(),
-                    "thread policy: LARP_SMT_POLICY=prio active (priority tiering only; CPU sets untouched)"
-                );
+                let cores_free =
+                    std::env::var("LARP_CORES").as_deref().map(str::trim) == Ok("free");
+                let bg_ring_e = hybrid_bg_ring_e_enabled();
+                let ring_e_topo = if bg_ring_e && !cores_free {
+                    hybrid_topology().filter(|t| t.is_hybrid && t.ring_e_lps.len() >= 4)
+                } else {
+                    None
+                };
+                if let Some(h) = ring_e_topo {
+                    tracing::info!(
+                        mode = configured.as_str(),
+                        effective = eff.as_str(),
+                        ring_e_lps = ?h.ring_e_lps,
+                        lpe_lps = ?h.lpe_lps,
+                        "thread policy: LARP_SMT_POLICY=prio active with LARP_HYBRID_BG_RING_E=1 (Ring-E background soft-pinning enabled; frame/render CPU sets untouched; LP-E excluded)"
+                    );
+                } else {
+                    tracing::info!(
+                        mode = configured.as_str(),
+                        effective = eff.as_str(),
+                        bg_ring_e,
+                        cores_free,
+                        "thread policy: LARP_SMT_POLICY=prio active (priority tiering only; CPU sets untouched)"
+                    );
+                }
             }
             (SmtPolicyMode::HybridAuto, SmtPolicyMode::Full) => {
                 if let Some(p) = plan() {
@@ -3334,5 +3412,104 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn prio_mode_allows_tier_c_ring_e_only_when_hybrid_bg_ring_e_enabled() {
+        assert!(parse_hybrid_bg_ring_e(None));
+        assert!(parse_hybrid_bg_ring_e(Some("")));
+        assert!(parse_hybrid_bg_ring_e(Some("1")));
+        for v in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!parse_hybrid_bg_ring_e(Some(v)), "value={v:?}");
+        }
+
+        // 4P/8T + 4 Ring-E (i5-13420H class) + 2 LP-E (excluded from every tier).
+        let mut cores: Vec<_> = (0..4u8).map(|p| smt_core(p * 2, p * 2 + 1, 1, 0, 12)).collect();
+        cores.extend((8..12u8).map(|e| single_core(e, 0, 0, 12)));
+        cores.extend((12..14u8).map(|l| single_core(l, 0, 1, 0)));
+        let topo_4e = HybridTopology::from_cores(&cores, (1u64 << 14) - 1).unwrap();
+        assert_eq!(topo_4e.ring_e_lps, vec![8, 9, 10, 11]);
+        assert_eq!(topo_4e.lpe_lps, vec![12, 13]);
+        assert_eq!(topo_4e.tier_lps(HybridTier::TierC), vec![8, 9, 10, 11]);
+
+        // Prio mode: ONLY TierC is eligible, and only when enabled, not free, and >= 4 Ring-E.
+        assert!(should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierC,
+            true,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierA,
+            true,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierB,
+            true,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierC,
+            false,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierC,
+            true,
+            true,
+            Some(&topo_4e)
+        ));
+
+        // Fewer than 4 Ring-E cores or homogeneous topology: TierC stays untouched in Prio mode.
+        let topo_3e = HybridTopology::from_cores(&cores, (1u64 << 11) - 1).unwrap();
+        assert_eq!(topo_3e.ring_e_lps.len(), 3);
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierC,
+            true,
+            false,
+            Some(&topo_3e)
+        ));
+        let uniform: Vec<_> = (0..6u8).map(|p| smt_core(p * 2, p * 2 + 1, 0, 0, 32)).collect();
+        let topo_uniform = HybridTopology::from_cores(&uniform, (1u64 << 12) - 1).unwrap();
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Prio,
+            HybridTier::TierC,
+            true,
+            false,
+            Some(&topo_uniform)
+        ));
+
+        // Off mode never applies; HybridAuto/Full follow normal gating (except LARP_CORES=free).
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Off,
+            HybridTier::TierC,
+            true,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(should_apply_hybrid_tier(
+            SmtPolicyMode::HybridAuto,
+            HybridTier::TierA,
+            false,
+            false,
+            Some(&topo_4e)
+        ));
+        assert!(!should_apply_hybrid_tier(
+            SmtPolicyMode::Full,
+            HybridTier::TierC,
+            true,
+            true,
+            Some(&topo_4e)
+        ));
     }
 }

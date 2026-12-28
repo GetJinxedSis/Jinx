@@ -1,10 +1,11 @@
 //! SMT policy setup and SysDependency job-system spin/recheck policy
 //! (adapted from `larp-more-better` / `tequila`, GPL-3.0-or-later).
 //!
-//! - `LARP_PHASE_AWARE_SPIN` (default ON): spins `128` iterations (or explicit
-//!   `LARP_SYSDEP_SPIN`) in the update half for zero-syscall pickup via
-//!   `SYSDEP_PARKED`, and `0` while `run_phases` executes so idle workers
-//!   yield P-cores immediately to recording threads.
+//! - `LARP_PHASE_AWARE_SPIN` (default ON): spins `48` iterations on `<= 12` LP
+//!   or `128` iterations on `> 12` LP (or explicit `LARP_SYSDEP_SPIN`) in the
+//!   update half for zero-syscall pickup via `SYSDEP_PARKED`, and `0` while
+//!   `run_phases` executes so idle workers yield P-cores immediately to
+//!   recording threads.
 //! - `LARP_SYSDEP_LINKED_RECHECK` (default ON): checks the linked pool's
 //!   lock-free queues once more before parking in `WaitOnAddress`.
 
@@ -13,6 +14,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 const SYSDEP_SPIN_ITERS_DEFAULT: u32 = 16;
 const UPDATE_SPIN_ITERS_DEFAULT: u32 = 128;
+const UPDATE_SPIN_ITERS_COMPACT: u32 = 48;
+const COMPACT_LP_LIMIT: usize = 12;
 const SYSDEP_SPIN_ITERS_MAX: u32 = 2048;
 
 const SLOT_POOL: usize = 0x08;
@@ -83,16 +86,22 @@ pub(crate) unsafe fn pool_has_published_job(pool: usize) -> bool {
         .any(|priority| unsafe { queue_head_published(queues + priority * QUEUE_STRIDE) })
 }
 
-/// Checks whether the pool linked to `slot`'s owning pool already has a
-/// published job waiting, preventing a worker from sleeping up to 50 ms.
-pub(crate) unsafe fn linked_job_waiting(slot: usize) -> bool {
-    fence(Ordering::SeqCst);
+/// Non-fenced check of whether the pool linked to `slot`'s owning pool already
+/// has a published job waiting.
+pub(crate) unsafe fn linked_job_waiting_relaxed(slot: usize) -> bool {
     let pool = unsafe { ((slot + SLOT_POOL) as *const usize).read_volatile() };
     if pool == 0 {
         return false;
     }
     let linked = unsafe { &*((pool + POOL_LINKED) as *const AtomicUsize) }.load(Ordering::Acquire);
     unsafe { pool_has_published_job(linked) }
+}
+
+/// Checks whether the pool linked to `slot`'s owning pool already has a
+/// published job waiting, preventing a worker from sleeping up to 50 ms.
+pub(crate) unsafe fn linked_job_waiting(slot: usize) -> bool {
+    fence(Ordering::SeqCst);
+    unsafe { linked_job_waiting_relaxed(slot) }
 }
 
 pub(crate) fn note_linked_recheck_hit() -> u64 {
@@ -104,10 +113,32 @@ pub(crate) fn note_linked_recheck_hit() -> u64 {
     hits
 }
 
-fn spin_iters(phase_aware: bool, render_park: bool, in_run_phases: bool, explicit: Option<u32>) -> u32 {
+fn default_update_spin_iters(logical_processors: usize) -> u32 {
+    if logical_processors <= COMPACT_LP_LIMIT {
+        UPDATE_SPIN_ITERS_COMPACT
+    } else {
+        UPDATE_SPIN_ITERS_DEFAULT
+    }
+}
+
+fn detected_update_spin_iters() -> u32 {
+    static ITERS: OnceLock<u32> = OnceLock::new();
+    *ITERS.get_or_init(|| {
+        let lp = std::thread::available_parallelism().map_or(0, |n| n.get());
+        default_update_spin_iters(lp)
+    })
+}
+
+fn spin_iters(
+    phase_aware: bool,
+    render_park: bool,
+    in_run_phases: bool,
+    explicit: Option<u32>,
+    default_update: u32,
+) -> u32 {
     match (phase_aware, in_run_phases) {
         (true, true) => 0,
-        (true, false) => explicit.unwrap_or(UPDATE_SPIN_ITERS_DEFAULT),
+        (true, false) => explicit.unwrap_or(default_update),
         (false, true) if render_park => 0,
         _ => explicit.unwrap_or(SYSDEP_SPIN_ITERS_DEFAULT),
     }
@@ -122,6 +153,7 @@ pub(crate) fn sysdep_spin_iters() -> u32 {
         render_park,
         (phase_aware || render_park) && larp_core::phase::in_run_phases(),
         configured_spin_override(),
+        detected_update_spin_iters(),
     )
 }
 
@@ -134,7 +166,7 @@ pub(crate) fn start() {
     }
     if phase_aware {
         tracing::info!(
-            update = configured_spin_override().unwrap_or(UPDATE_SPIN_ITERS_DEFAULT),
+            update = configured_spin_override().unwrap_or_else(detected_update_spin_iters),
             render = 0,
             "LARP_PHASE_AWARE_SPIN=1: SysDependency spin before futex wait depends on run_phases"
         );
@@ -166,13 +198,40 @@ mod tests {
     }
 
     #[test]
-    fn phase_aware_spin_uses_128_in_update_and_0_in_render() {
-        assert_eq!(spin_iters(true, false, false, None), UPDATE_SPIN_ITERS_DEFAULT);
-        assert_eq!(spin_iters(true, false, true, None), 0);
-        assert_eq!(spin_iters(true, false, false, Some(64)), 64);
-        assert_eq!(spin_iters(true, false, true, Some(64)), 0);
-        assert_eq!(spin_iters(false, false, true, None), SYSDEP_SPIN_ITERS_DEFAULT);
-        assert_eq!(spin_iters(false, true, true, Some(64)), 0);
+    fn phase_aware_spin_scales_for_compact_and_wide_cpus() {
+        assert_eq!(default_update_spin_iters(12), UPDATE_SPIN_ITERS_COMPACT);
+        assert_eq!(default_update_spin_iters(8), UPDATE_SPIN_ITERS_COMPACT);
+        assert_eq!(default_update_spin_iters(13), UPDATE_SPIN_ITERS_DEFAULT);
+        assert_eq!(default_update_spin_iters(16), UPDATE_SPIN_ITERS_DEFAULT);
+
+        assert_eq!(
+            spin_iters(true, false, false, None, default_update_spin_iters(12)),
+            UPDATE_SPIN_ITERS_COMPACT
+        );
+        assert_eq!(
+            spin_iters(true, false, false, None, default_update_spin_iters(16)),
+            UPDATE_SPIN_ITERS_DEFAULT
+        );
+        assert_eq!(
+            spin_iters(true, false, true, None, default_update_spin_iters(16)),
+            0
+        );
+        assert_eq!(
+            spin_iters(true, false, false, Some(64), default_update_spin_iters(12)),
+            64
+        );
+        assert_eq!(
+            spin_iters(true, false, true, Some(64), default_update_spin_iters(16)),
+            0
+        );
+        assert_eq!(
+            spin_iters(false, false, true, None, default_update_spin_iters(16)),
+            SYSDEP_SPIN_ITERS_DEFAULT
+        );
+        assert_eq!(
+            spin_iters(false, true, true, Some(64), default_update_spin_iters(16)),
+            0
+        );
         assert_eq!(parse_spin_override(None), None);
         assert_eq!(parse_spin_override(Some("0")), Some(0));
         assert_eq!(parse_spin_override(Some("99999")), Some(SYSDEP_SPIN_ITERS_MAX));

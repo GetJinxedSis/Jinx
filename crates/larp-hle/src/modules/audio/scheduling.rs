@@ -34,7 +34,12 @@ pub(super) fn mixer_policy(
         return None;
     }
     let explicit = priority.and_then(|s| s.trim().parse().ok());
-    let demote = demote.is_some_and(|s| s.trim() == "1");
+    let demote = !demote.is_some_and(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        )
+    });
     Some(MixerPolicy {
         priority: explicit.unwrap_or(if demote {
             THREAD_PRIORITY_ABOVE_NORMAL
@@ -191,12 +196,29 @@ mod tests {
     #[test]
     fn only_the_title_mixer_keeps_time_critical_and_requests_mmcss() {
         assert_eq!(
-            mixer_policy(TITLE_MIX_WORKER, 15, None, Some("0")),
+            mixer_policy(TITLE_MIX_WORKER, 15, None, None),
             Some(MixerPolicy {
-                priority: 15,
-                mmcss: true
+                priority: 1,
+                mmcss: false
             })
         );
+        assert_eq!(
+            mixer_policy(TITLE_MIX_WORKER, 15, None, Some("")),
+            Some(MixerPolicy {
+                priority: 1,
+                mmcss: false
+            })
+        );
+        for disable in ["0", "off", "OFF", "false", "no", " off "] {
+            assert_eq!(
+                mixer_policy(TITLE_MIX_WORKER, 15, None, Some(disable)),
+                Some(MixerPolicy {
+                    priority: 15,
+                    mmcss: true
+                }),
+                "disable={disable:?}"
+            );
+        }
         assert_eq!(mixer_policy(TITLE_MIX_WORKER, 2, None, None), None);
         assert_eq!(mixer_policy(0x43c_4140, 15, None, None), None);
     }
@@ -218,10 +240,17 @@ mod tests {
             })
         );
         assert_eq!(
-            mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), None),
+            mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), Some("0")),
             Some(MixerPolicy {
                 priority: 15,
                 mmcss: true
+            })
+        );
+        assert_eq!(
+            mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), None),
+            Some(MixerPolicy {
+                priority: 1,
+                mmcss: false
             })
         );
     }

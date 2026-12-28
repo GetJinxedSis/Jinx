@@ -8998,14 +8998,29 @@ pub(crate) struct AheadPrep {
     refresh_spans: Vec<(usize, (usize, usize))>,
     gpu_writes: Vec<Declared>,
     gpu_writes_by_shadow: FastMap<usize, usize>,
+    has_setup_sync: bool,
+    any_uber_evaluated: bool,
 }
 
 pub(crate) fn prepare_ahead(lists: &[crate::list::Detached], order: &[usize]) -> AheadPrep {
     let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
     let mut gpu_writes: Vec<Declared> = Vec::new();
     let mut gpu_writes_by_shadow: FastMap<usize, usize> = FastMap::default();
+    let mut has_setup_sync = false;
+    let uber_on = crate::uber_guard::enabled();
+    let mut any_uber_evaluated = false;
     for &i in order {
         let list = lists[i].host();
+        if !has_setup_sync {
+            // `list.repeat()` is stamped in `list::taking` before detach and is immutable afterward.
+            has_setup_sync = list.repeat().syncs;
+        }
+        if uber_on && !any_uber_evaluated {
+            // `uber.evaluated` is only reset in `HostList::clear()` and only set in
+            // `Host::evaluate_uber()` (after the check in `submit_held`), so it is
+            // immutable while this detached list awaits submission.
+            any_uber_evaluated = list.uber.lock().unwrap_or_else(|e| e.into_inner()).evaluated;
+        }
         for step in &list.deferred().copies {
             match step {
                 Step::Refresh(shadow, address, len, _) if !shadow.unwatched() => {
@@ -9020,7 +9035,13 @@ pub(crate) fn prepare_ahead(lists: &[crate::list::Detached], order: &[usize]) ->
             }
         }
     }
-    AheadPrep { refresh_spans: spans.into_iter().collect(), gpu_writes, gpu_writes_by_shadow }
+    AheadPrep {
+        refresh_spans: spans.into_iter().collect(),
+        gpu_writes,
+        gpu_writes_by_shadow,
+        has_setup_sync,
+        any_uber_evaluated,
+    }
 }
 
 fn declared_writes(runs: &[&HostList], prep: Option<AheadPrep>) -> Vec<Declared> {
@@ -9039,6 +9060,9 @@ fn declared_writes(runs: &[&HostList], prep: Option<AheadPrep>) -> Vec<Declared>
                 }
             }
         }
+        // NOTE: `card_declared` cannot be pre-gathered in `prepare_ahead`: `HostList::run_deferred`
+        // clears it and `HostList::copy_on_card` appends to it during submission execution on
+        // `larp-submit-ahead`.
         for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             add(shadow, *address, *len);
         }
@@ -13407,7 +13431,10 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
+        let setup = match prep.as_ref() {
+            Some(p) => p.has_setup_sync,
+            None => runs.iter().any(|r| r.repeat().syncs),
+        };
         for r in runs {
             let repeat = r.repeat();
             if repeat.again {
@@ -13651,9 +13678,14 @@ impl Host {
         stages.to(crate::submitzones::Place::Flush);
         batch.flush();
         // An earlier execution may still sample this recording's predicate page.
-        if crate::uber_guard::enabled() && runs.iter().any(|run| {
-            run.uber.lock().unwrap_or_else(|e| e.into_inner()).evaluated
-        }) {
+        if crate::uber_guard::enabled()
+            && match prep.as_ref() {
+                Some(p) => p.any_uber_evaluated,
+                None => runs.iter().any(|run| {
+                    run.uber.lock().unwrap_or_else(|e| e.into_inner()).evaluated
+                }),
+            }
+        {
             self.settle(&mut submitted, WHY_RUN);
         }
         batch.refreshes.reuse();

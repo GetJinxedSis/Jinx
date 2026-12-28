@@ -53,6 +53,8 @@ pub mod mem;
 pub mod occlusion;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod render;
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub mod render_barriers;
 pub mod ring;
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub mod spatial;
@@ -113,6 +115,8 @@ pub struct Config {
     pub occlusion: bool,
     /// Replace audio mixer DSP biquad kernels (`audio_dsp` module, AVX2+FMA; `LARP_RECOMP_AUDIO=0` or `LARP_RECOMP=0` disables).
     pub audio_dsp: bool,
+    /// Replace `RENDER_SubmitSubresourceBarriers` (`+0x4e3b090`, `render_barriers` module; `LARP_RECOMP_RENDER_BARRIERS=0` or `LARP_RECOMP=0` disables).
+    pub render_barriers: bool,
     /// Inside recompiled table fillers, skip 32-byte stores and dirty marks
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
@@ -136,6 +140,7 @@ impl Config {
             || self.stream_gc
             || self.occlusion
             || self.audio_dsp
+            || self.render_barriers
     }
 
     /// Parse configuration from environment-style values.
@@ -180,6 +185,7 @@ impl Config {
                         cfg.stream_gc = true;
                         cfg.occlusion = true;
                         cfg.audio_dsp = true;
+                        cfg.render_barriers = true;
                     }
                     "2" => {
                         cfg.tables = true;
@@ -196,6 +202,7 @@ impl Config {
                         cfg.stream_gc = true;
                         cfg.occlusion = true;
                         cfg.audio_dsp = true;
+                        cfg.render_barriers = true;
                     }
                     "0" | "off" | "false" | "none" => {
                         cfg.tables = false;
@@ -212,6 +219,7 @@ impl Config {
                         cfg.stream_gc = false;
                         cfg.occlusion = false;
                         cfg.audio_dsp = false;
+                        cfg.render_barriers = false;
                     }
                     "tables" | "descriptors" => cfg.tables = true,
                     "ring" | "constants" => cfg.ring = true,
@@ -227,6 +235,7 @@ impl Config {
                     "stream" | "stream_gc" => cfg.stream_gc = true,
                     "occlusion" | "occ" => cfg.occlusion = true,
                     "audio" | "audio_dsp" | "dsp" => cfg.audio_dsp = true,
+                    "render_barriers" | "barriers" => cfg.render_barriers = true,
                     _ => {}
                 }
             }
@@ -308,6 +317,9 @@ impl Config {
         if let Some(v) = get("LARP_RECOMP_AUDIO").as_deref().and_then(parse_bool) {
             cfg.audio_dsp = v;
         }
+        if let Some(v) = get("LARP_RECOMP_RENDER_BARRIERS").as_deref().and_then(parse_bool) {
+            cfg.render_barriers = v;
+        }
         cfg
     }
 }
@@ -367,8 +379,10 @@ pub struct Applied {
     pub stream_gc_replaced: usize,
     /// `CPreScanGraph` software occlusion functions replaced (out of 4).
     pub occlusion_replaced: usize,
-    /// Audio mixer DSP kernels replaced (out of 5).
+    /// Audio mixer DSP kernels replaced (out of 7).
     pub audio_dsp_replaced: usize,
+    /// Render subresource barrier dispatcher replaced (out of 1).
+    pub render_barriers_replaced: usize,
 }
 
 /// A target function in the title image to replace with a compiled Rust
@@ -902,8 +916,17 @@ pub unsafe fn apply_with_config(
         let replaced = unsafe { audio_dsp::apply(base, size, &mut pool) };
         applied.audio_dsp_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [audio_dsp]: {replaced} of 5 AVX2+FMA audio DSP kernels replaced in Rust");
+            println!("surgical recomp [audio_dsp]: {replaced} of 7 AVX2+FMA audio DSP kernels replaced in Rust");
             tracing::info!(replaced, "surgical recomp [audio_dsp]: active (LARP_RECOMP_AUDIO=0 disables)");
+        }
+    }
+    if cfg.render_barriers {
+        // SAFETY: delegated to caller.
+        let replaced = unsafe { render_barriers::apply(base, size, &mut pool) };
+        applied.render_barriers_replaced = replaced;
+        if replaced > 0 {
+            println!("surgical recomp [render_barriers]: {replaced} of 1 subresource barrier dispatcher replaced in Rust");
+            tracing::info!(replaced, "surgical recomp [render_barriers]: active (LARP_RECOMP_RENDER_BARRIERS=0 disables)");
         }
     }
     applied
@@ -920,7 +943,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 0, sync: false, render: false, lookup: false,
                 alloc: false, lod: false, spatial: false, core_rt: false, jobs: false, stream_gc: false,
-                occlusion: false, audio_dsp: false, skip_same: false,
+                occlusion: false, audio_dsp: false, render_barriers: false, skip_same: false,
             }
         );
         assert_eq!(
@@ -928,7 +951,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 0, sync: true, render: false, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: true, audio_dsp: true, skip_same: false,
+                occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -936,7 +959,7 @@ mod tests {
             Config {
                 tables: true, ring: true, readback: 2, sync: true, render: true, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: true, audio_dsp: true, skip_same: false,
+                occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -944,7 +967,7 @@ mod tests {
             Config {
                 tables: true, ring: false, readback: 0, sync: true, render: false, lookup: false,
                 alloc: true, lod: false, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: false, audio_dsp: false, skip_same: true,
+                occlusion: false, audio_dsp: false, render_barriers: false, skip_same: true,
             }
         );
         assert_eq!(
@@ -952,7 +975,7 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 2, sync: true, render: false, lookup: true,
                 alloc: true, lod: false, spatial: false, core_rt: false, jobs: true, stream_gc: false,
-                occlusion: true, audio_dsp: true, skip_same: false,
+                occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
             }
         );
         assert_eq!(
@@ -960,7 +983,14 @@ mod tests {
             Config {
                 tables: false, ring: false, readback: 1, sync: false, render: false, lookup: true,
                 alloc: false, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
-                occlusion: false, audio_dsp: false, skip_same: false,
+                occlusion: false, audio_dsp: false, render_barriers: false, skip_same: false,
+            }
+        );
+        assert_eq!(
+            Config::parse(Some("render_barriers"), None, None, None, None, None, None, None, None, None, None, None, None, None),
+            Config {
+                render_barriers: true,
+                ..Config::default()
             }
         );
     }
@@ -1124,6 +1154,9 @@ mod tests {
             ("AUDIO_VbapFindTriplet", audio_dsp::AUDIO_VBAP_FIND_TRIPLET_RVA, audio_dsp::AUDIO_VBAP_FIND_TRIPLET_PROLOGUE),
             ("AUDIO_VbapAccumulateGains", audio_dsp::AUDIO_VBAP_ACCUM_GAINS_RVA, audio_dsp::AUDIO_VBAP_ACCUM_GAINS_PROLOGUE),
             ("AUDIO_EnvelopeFollower256", audio_dsp::AUDIO_ENV_FOLLOWER_256_RVA, audio_dsp::AUDIO_ENV_FOLLOWER_256_PROLOGUE),
+            ("AUDIO_MixSubmixBusLoop", audio_dsp::AUDIO_MIX_SUBMIX_BUS_LOOP_RVA, audio_dsp::AUDIO_MIX_SUBMIX_BUS_LOOP_PROLOGUE),
+            ("AUDIO_FloatToPcm16Submit", audio_dsp::AUDIO_FLOAT_TO_PCM16_SUBMIT_RVA, audio_dsp::AUDIO_FLOAT_TO_PCM16_SUBMIT_PROLOGUE),
+            ("RENDER_SubmitSubresourceBarriers", render_barriers::RENDER_SUBMIT_SUBRESOURCE_BARRIERS_RVA, render_barriers::RENDER_SUBMIT_SUBRESOURCE_BARRIERS_PROLOGUE),
         ] {
             let slice = rva_bytes(rva, expected.len());
             assert_eq!(slice, expected, "{name} prologue mismatch at {rva:#x}");

@@ -1551,6 +1551,9 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// Lock-free mirror of `layouts.all` when `layouts.each` is empty;
+    /// `u32::MAX` sentinel when `layouts.each` is non-empty.
+    uniform_layout: std::sync::atomic::AtomicU32,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// Cached `(MipLevels.max(1), DepthOrArraySize.max(1))` from the host
@@ -1743,6 +1746,66 @@ static DISCARD_RTV_ARENA: std::sync::Mutex<DiscardRtvArena> = std::sync::Mutex::
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
 /// one for all, or one each (by subresource index: mip, then slice, then
 /// plane) once the title named some apart.
+fn tex_layout_fast_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_TEX_LAYOUT_FAST")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[inline]
+fn update_stated(
+    layouts: &std::sync::Mutex<Layouts>,
+    uniform_layout: &std::sync::atomic::AtomicU32,
+    shape: [u32; 3],
+    sub: [u32; 6],
+    layout: u32,
+    fast: bool,
+) {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let [mips, slices, planes] = shape;
+    let total = (mips * slices * planes) as usize;
+    let is_whole = (sub[1] == 0 && sub[0] == u32::MAX) || total <= 1;
+    if fast && is_whole && layout != u32::MAX && uniform_layout.load(Acquire) == layout {
+        return;
+    }
+    let mut layouts = layouts.lock().unwrap_or_else(|e| e.into_inner());
+    if is_whole {
+        layouts.all = layout;
+        layouts.each.clear();
+        uniform_layout.store(layout, Release);
+        return;
+    }
+    if layouts.each.is_empty() {
+        if layouts.all == layout {
+            return;
+        }
+        let prev = layouts.all;
+        layouts.each.resize(total, prev);
+        uniform_layout.store(u32::MAX, Release);
+    }
+    if sub[1] == 0 {
+        if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+            *l = layout;
+        }
+    } else {
+        for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+            for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+                for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+                    layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                }
+            }
+        }
+    }
+    if layouts.each.iter().all(|&l| l == layout) {
+        layouts.all = layout;
+        layouts.each.clear();
+        uniform_layout.store(layout, Release);
+    }
+}
+
 struct Layouts {
     all: u32,
     each: Vec<u32>,
@@ -2783,6 +2846,7 @@ impl HostTexture {
         let format = desc.Format.0 as u32;
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            uniform_layout: std::sync::atomic::AtomicU32::new(layout),
             shape: shape_of(&texture, &desc),
             view_bounds: (u32::from(desc.MipLevels).max(1), u32::from(desc.DepthOrArraySize).max(1)),
             pooled: crate::poolheap::pooled(&texture),
@@ -3102,36 +3166,14 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        update_stated(
+            &self.layouts,
+            &self.uniform_layout,
+            self.shape,
+            sub,
+            layout,
+            tex_layout_fast_enabled(),
+        );
     }
 
     /// The layout of flattened subresource `subresource` after the lists
@@ -5702,5 +5744,113 @@ mod lazy_twin_tests {
         assert!(!is_whole_subresource([0, 0, 0, 0, 0, 0], &d32s8));
         assert!(!is_whole_subresource([0, 1, 0, 1, 0, 1], &d32s8));
         assert!(is_whole_subresource([0, 1, 0, 1, 0, 2], &d32s8));
+    }
+}
+
+#[cfg(test)]
+mod tex_layout_fast_tests {
+    use super::{Layouts, update_stated};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU32, Ordering::Acquire};
+
+    const WHOLE: [u32; 6] = [u32::MAX, 0, 0, 0, 0, 0];
+
+    fn pair(initial: u32) -> (Mutex<Layouts>, AtomicU32) {
+        (
+            Mutex::new(Layouts { all: initial, each: Vec::new() }),
+            AtomicU32::new(initial),
+        )
+    }
+
+    #[test]
+    fn whole_noop_fast_path_skips_mutex_lock() {
+        let (layouts, uniform) = pair(3);
+        let guard = layouts.lock().unwrap();
+        // Fast path must return immediately without acquiring `layouts`.
+        update_stated(&layouts, &uniform, [4, 2, 1], WHOLE, 3, true);
+        drop(guard);
+        assert_eq!(uniform.load(Acquire), 3);
+        assert!(layouts.lock().unwrap().each.is_empty());
+    }
+
+    #[test]
+    fn single_subresource_never_allocates_each() {
+        let (layouts, uniform) = pair(1);
+        update_stated(&layouts, &uniform, [1, 1, 1], [0, 0, 0, 0, 0, 0], 5, true);
+        assert_eq!(uniform.load(Acquire), 5);
+        {
+            let guard = layouts.lock().unwrap();
+            assert_eq!(guard.all, 5);
+            assert!(guard.each.is_empty());
+            assert_eq!(guard.each.capacity(), 0);
+        }
+        // No-op on 1x1x1 with non-WHOLE subresource also skips lock.
+        let guard = layouts.lock().unwrap();
+        update_stated(&layouts, &uniform, [1, 1, 1], [0, 1, 0, 1, 0, 1], 5, true);
+        drop(guard);
+        assert_eq!(uniform.load(Acquire), 5);
+    }
+
+    #[test]
+    fn partial_sets_sentinel_collapse_restores_uniform_and_reuses_capacity() {
+        let (layouts, uniform) = pair(1);
+        update_stated(&layouts, &uniform, [4, 1, 1], [1, 0, 0, 0, 0, 0], 2, true);
+        assert_eq!(uniform.load(Acquire), u32::MAX);
+        let cap = {
+            let guard = layouts.lock().unwrap();
+            assert_eq!(guard.each, vec![1, 2, 1, 1]);
+            guard.each.capacity()
+        };
+        assert!(cap >= 4);
+
+        // Collapse remaining subresources to 2 -> uniform restored, capacity retained.
+        update_stated(&layouts, &uniform, [4, 1, 1], [0, 4, 0, 1, 0, 1], 2, true);
+        assert_eq!(uniform.load(Acquire), 2);
+        {
+            let guard = layouts.lock().unwrap();
+            assert_eq!(guard.all, 2);
+            assert!(guard.each.is_empty());
+            assert_eq!(guard.each.capacity(), cap);
+        }
+
+        // Expanding again reuses the existing Vec allocation.
+        let ptr_before = layouts.lock().unwrap().each.as_ptr();
+        update_stated(&layouts, &uniform, [4, 1, 1], [2, 0, 0, 0, 0, 0], 7, true);
+        assert_eq!(uniform.load(Acquire), u32::MAX);
+        let guard = layouts.lock().unwrap();
+        assert_eq!(guard.each, vec![2, 2, 7, 2]);
+        assert_eq!(guard.each.as_ptr(), ptr_before);
+    }
+
+    #[test]
+    fn fast_off_parity_matches_fast_on_and_sentinel_never_false_hits() {
+        let (fast_l, fast_u) = pair(0);
+        let (slow_l, slow_u) = pair(0);
+        let ops = [
+            (WHOLE, 0),
+            (WHOLE, 4),
+            ([0, 2, 0, 1, 0, 1], 9),
+            ([2, 2, 0, 1, 0, 1], 9),
+            ([1, 0, 0, 0, 0, 0], 3),
+            (WHOLE, 6),
+        ];
+        for (sub, layout) in ops {
+            update_stated(&fast_l, &fast_u, [4, 2, 1], sub, layout, true);
+            update_stated(&slow_l, &slow_u, [4, 2, 1], sub, layout, false);
+            assert_eq!(fast_u.load(Acquire), slow_u.load(Acquire));
+            let fg = fast_l.lock().unwrap();
+            let sg = slow_l.lock().unwrap();
+            assert_eq!(fg.all, sg.all);
+            assert_eq!(fg.each, sg.each);
+        }
+
+        // When uniform_layout holds the u32::MAX sentinel, stated(WHOLE, u32::MAX) must NOT skip locking.
+        let (s_l, s_u) = pair(1);
+        update_stated(&s_l, &s_u, [2, 1, 1], [0, 0, 0, 0, 0, 0], 2, true);
+        assert_eq!(s_u.load(Acquire), u32::MAX);
+        update_stated(&s_l, &s_u, [2, 1, 1], WHOLE, u32::MAX, true);
+        let g = s_l.lock().unwrap();
+        assert_eq!(g.all, u32::MAX);
+        assert!(g.each.is_empty());
     }
 }

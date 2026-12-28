@@ -33,7 +33,7 @@ const MISSES_TO_PARK: u32 = 4;
 const REARM: Duration = Duration::from_millis(2);
 /// Microseconds a drain spins on lock-free `DONE` before blocking on `RAN`.
 const DRAIN_SPIN: Duration = Duration::from_micros(50);
-const PREP_MIN_LISTS: usize = 8;
+const PREP_MIN_LISTS: usize = 4;
 
 /// Why a caller drained the submit-ahead worker.
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +109,58 @@ impl<T, U> Prewait<T, U> {
             }
         }
     }
+    /// Atomically claims a `Closed` slot for coalescing without blocking.
+    /// Returns `None` if `prep_worker` has already claimed or finished it, or
+    /// if `pred` returns `false` (leaving the slot intact in all `None` cases).
+    fn try_claim_for_merge_if(&self, pred: impl FnOnce(&T) -> bool) -> Option<T> {
+        let mut stage = self.stage();
+        match &*stage {
+            Stage::Closed(closed) if pred(closed) => {
+                let Stage::Closed(closed) = std::mem::replace(&mut *stage, Stage::Gone) else {
+                    unreachable!();
+                };
+                drop(stage);
+                self.changed.notify_one();
+                Some(closed)
+            }
+            _ => None,
+        }
+    }
+
+    /// Atomically claims two distinct `Closed` slots (in FIFO queue order) for
+    /// coalescing without blocking. Leaves both slots intact on failure.
+    fn try_claim_pair_for_merge(
+        first: &Arc<Self>,
+        second: &Arc<Self>,
+        pred: impl FnOnce(&T, &T) -> bool,
+    ) -> Option<(T, T)> {
+        if Arc::ptr_eq(first, second) {
+            return None;
+        }
+        let mut s1 = first.stage();
+        let Stage::Closed(ref a) = *s1 else {
+            return None;
+        };
+        let mut s2 = second.stage();
+        let Stage::Closed(ref b) = *s2 else {
+            return None;
+        };
+        if !pred(a, b) {
+            return None;
+        }
+        let Stage::Closed(a) = std::mem::replace(&mut *s1, Stage::Gone) else {
+            unreachable!();
+        };
+        let Stage::Closed(b) = std::mem::replace(&mut *s2, Stage::Gone) else {
+            unreachable!();
+        };
+        drop(s2);
+        drop(s1);
+        first.changed.notify_one();
+        second.changed.notify_one();
+        Some((a, b))
+    }
+
     fn waited(&self) {
         *self.stage() = Stage::Gone;
         self.changed.notify_one();
@@ -131,9 +183,29 @@ fn prewait_enabled() -> bool {
     })
 }
 
+fn coalesce_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = parse_default_on(std::env::var("LARP_SUBMIT_COALESCE").ok().as_deref());
+        tracing::info!(on = enabled, "perf: adjacent same-queue submission coalescing (LARP_SUBMIT_COALESCE, 0: off)");
+        enabled
+    })
+}
+
+fn boost_prep_worker() {
+    crate::host::frame_thread();
+    // SAFETY: GetCurrentThread returns a valid pseudo-handle for this thread.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        if let Err(error) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            tracing::warn!(%error, "submit ahead: could not raise larp-submit-translate priority");
+        }
+    }
+}
+
 fn prep_worker() {
     WORKER.set(true);
-    crate::host::frame_thread();
+    boost_prep_worker();
     loop {
         let slot = {
             let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
@@ -226,7 +298,8 @@ const DRAIN_SPUN: usize = 10;
 const FULL: usize = 11;
 const PREP_OFFERED: usize = 12;
 const PREP_HIT: usize = 13;
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+const COALESCED: usize = 14;
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 
 #[inline]
 fn add(i: usize, n: u64) {
@@ -413,6 +486,68 @@ impl Spin {
     }
 }
 
+fn try_coalesce(first: &mut Work, second: Work) -> Result<(), Work> {
+    match (first, second) {
+        (Work::Lists(a), Work::Lists(b)) => match a.try_merge(b) {
+            Ok(()) => Ok(()),
+            Err(b) => Err(Work::Lists(b)),
+        },
+        (Work::Lists(a), Work::Prepare(slot_b)) => {
+            if let Some(b) = slot_b.try_claim_for_merge_if(|b| a.can_merge(b)) {
+                let _ = a.try_merge(b);
+                Ok(())
+            } else {
+                Err(Work::Prepare(slot_b))
+            }
+        }
+        (first_slot @ Work::Prepare(_), Work::Lists(b)) => {
+            let Work::Prepare(slot_a) = &*first_slot else { unreachable!() };
+            if let Some(mut a) = slot_a.try_claim_for_merge_if(|a| a.can_merge(&b)) {
+                let _ = a.try_merge(b);
+                *first_slot = Work::Lists(a);
+                Ok(())
+            } else {
+                Err(Work::Lists(b))
+            }
+        }
+        (first_slot @ Work::Prepare(_), Work::Prepare(slot_b)) => {
+            let Work::Prepare(slot_a) = &*first_slot else { unreachable!() };
+            if let Some((mut a, b)) = Prewait::try_claim_pair_for_merge(slot_a, &slot_b, |a, b| a.can_merge(b)) {
+                let _ = a.try_merge(b);
+                *first_slot = Work::Lists(a);
+                Ok(())
+            } else {
+                Err(Work::Prepare(slot_b))
+            }
+        }
+        (_, other) => Err(other),
+    }
+}
+
+fn coalesce_group(input: &mut Vec<(Work, Instant)>, out: &mut Vec<(Work, Instant, u64)>, enabled: bool) -> u64 {
+    out.clear();
+    let mut coalesced = 0u64;
+    for (work, at) in input.drain(..) {
+        if enabled
+            && let Some(prev) = out.last_mut()
+        {
+            match try_coalesce(&mut prev.0, work) {
+                Ok(()) => {
+                    prev.2 += 1;
+                    coalesced += 1;
+                    continue;
+                }
+                Err(work) => {
+                    out.push((work, at, 1));
+                    continue;
+                }
+            }
+        }
+        out.push((work, at, 1));
+    }
+    coalesced
+}
+
 fn run(work: Work) {
     match work {
         Work::Lists(ahead) => ahead.run(None),
@@ -441,6 +576,7 @@ fn worker() {
     WORKER.set(true);
     boost_worker();
     let mut group: Vec<(Work, Instant)> = Vec::with_capacity(CALL_GROUP_MOST);
+    let mut merged: Vec<(Work, Instant, u64)> = Vec::with_capacity(CALL_GROUP_MOST);
     let mut spin = Spin::new();
     let mut looked = false;
     let mut line = lock();
@@ -483,9 +619,13 @@ fn worker() {
                 ROOM.notify_one();
             }
         }
-        let total = group.len();
+        let coalesced = coalesce_group(&mut group, &mut merged, coalesce_enabled());
+        if coalesced > 0 {
+            add(COALESCED, coalesced);
+        }
+        let total = merged.len();
         let (mut run_us, mut delay_us, mut ran) = (0u64, 0u64, 0u64);
-        for (idx, (work, at)) in group.drain(..).enumerate() {
+        for (idx, (work, at, merged_count)) in merged.drain(..).enumerate() {
             let began = Instant::now();
             delay_us += began.duration_since(at).as_micros() as u64;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
@@ -493,7 +633,7 @@ fn worker() {
                 std::process::abort();
             }
             run_us += began.elapsed().as_micros() as u64;
-            ran += 1;
+            ran += merged_count;
             let left = idx + 1 < total;
             if finish_early(DRAIN_AT.load(Acquire), base, ran, left) {
                 let mut mid = lock();
@@ -538,9 +678,10 @@ pub(crate) fn line(frames: f64) {
     let full = take_count(FULL);
     let prep_offered = take_count(PREP_OFFERED);
     let prep_hit = take_count(PREP_HIT);
+    let coalesced = take_count(COALESCED);
     tracing::info!(
         "  submit ahead: {:.1} submits ({:.1} lists, {:.1} fences)/frame; detach {:.2} ms, worker {:.2} ms, \
-         drain {:.2} ms ({drains}, spun {drain_spun}); avg queue delay {delay_us} us; parks {parks}, spun {spun}, full {full}; prewait {prep_hit}/{prep_offered}",
+         drain {:.2} ms ({drains}, spun {drain_spun}); avg queue delay {delay_us} us; parks {parks}, spun {spun}, full {full}; prewait {prep_hit}/{prep_offered}; coalesced {coalesced}",
         calls as f64 / frames,
         lists as f64 / frames,
         fences as f64 / frames,
@@ -576,6 +717,86 @@ mod tests {
         assert!(matches!(s2.take(), Turn::Closed(9)));
         s2.waited();
         assert_eq!(s2.claim(), None);
+
+        // try_claim_for_merge_if leaves non-matching and already-claimed slots intact.
+        let s3: Prewait<u32, u32> = Prewait::new(11);
+        assert_eq!(s3.try_claim_for_merge_if(|&v| v == 12), None);
+        assert_eq!(s3.try_claim_for_merge_if(|&v| v == 11), Some(11));
+        assert_eq!(s3.claim(), None);
+
+        let s4: Prewait<u32, u32> = Prewait::new(21);
+        assert_eq!(s4.claim(), Some(21));
+        assert_eq!(s4.try_claim_for_merge_if(|_| true), None);
+        s4.made(210);
+        assert_eq!(s4.try_claim_for_merge_if(|_| true), None);
+        assert!(matches!(s4.take(), Turn::Made(210)));
+
+        // Pair claiming succeeds only when both are Closed and predicate passes.
+        let a: Arc<Prewait<u32, u32>> = Arc::new(Prewait::new(1));
+        let b: Arc<Prewait<u32, u32>> = Arc::new(Prewait::new(2));
+        assert_eq!(Prewait::try_claim_pair_for_merge(&a, &a, |_, _| true), None);
+        assert_eq!(Prewait::try_claim_pair_for_merge(&a, &b, |x, y| *x == *y), None);
+        assert_eq!(Prewait::try_claim_pair_for_merge(&a, &b, |x, y| *x + 1 == *y), Some((1, 2)));
+        assert_eq!(a.claim(), None);
+        assert_eq!(b.claim(), None);
+    }
+
+    #[test]
+    fn coalesce_rules_and_done_accounting() {
+        use crate::queue::{ahead_can_merge, merge_order};
+
+        // Compatible same-queue submissions merge with shifted order indices.
+        assert!(ahead_can_merge(1, 1, true, true, false, false, false));
+        let mut order = vec![0usize, 1];
+        merge_order(&mut order, vec![0, 2, 1], 2);
+        assert_eq!(order, vec![0, 1, 2, 4, 3]);
+
+        // Never merge across different queues, parts, heapahead on second, or empty heads.
+        assert!(!ahead_can_merge(1, 2, true, true, false, false, false));
+        assert!(!ahead_can_merge(1, 1, false, true, false, false, false));
+        assert!(!ahead_can_merge(1, 1, true, false, false, false, false));
+        assert!(!ahead_can_merge(1, 1, true, true, true, false, false));
+        assert!(!ahead_can_merge(1, 1, true, true, false, true, false));
+        assert!(!ahead_can_merge(1, 1, true, true, false, false, true));
+
+        // Coalescing preserves exact total `merged_count` so DONE == PUSHED and never merges across Fence.
+        #[derive(Debug, PartialEq)]
+        enum Fake {
+            Lists { q: usize, ids: Vec<usize>, parts_empty: bool, heapahead: bool },
+            Fence(u64),
+        }
+        let items = vec![
+            Fake::Lists { q: 1, ids: vec![1, 2], parts_empty: true, heapahead: false },
+            Fake::Lists { q: 1, ids: vec![3], parts_empty: true, heapahead: false },
+            Fake::Fence(99),
+            Fake::Lists { q: 1, ids: vec![4], parts_empty: true, heapahead: false },
+            Fake::Lists { q: 2, ids: vec![5], parts_empty: true, heapahead: false },
+            Fake::Lists { q: 2, ids: vec![6], parts_empty: true, heapahead: true },
+            Fake::Lists { q: 2, ids: vec![7], parts_empty: false, heapahead: false },
+            Fake::Lists { q: 2, ids: vec![8], parts_empty: true, heapahead: false },
+        ];
+        let pushed = items.len() as u64;
+        let mut out: Vec<(Fake, u64)> = Vec::new();
+        let mut coalesced = 0u64;
+        for item in items {
+            if let (Some((Fake::Lists { q: qa, ids, parts_empty: pa, .. }, count)), Fake::Lists { q: qb, ids: ids_b, parts_empty: pb, heapahead: hb }) =
+                (out.last_mut(), &item)
+            {
+                if ahead_can_merge(*qa, *qb, *pa, *pb, *hb, ids.is_empty(), ids_b.is_empty()) {
+                    ids.extend_from_slice(ids_b);
+                    *count += 1;
+                    coalesced += 1;
+                    continue;
+                }
+            }
+            out.push((item, 1));
+        }
+        assert_eq!(coalesced, 1);
+        assert_eq!(out.iter().map(|(_, c)| *c).sum::<u64>(), pushed);
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0].0, Fake::Lists { q: 1, ids: vec![1, 2, 3], parts_empty: true, heapahead: false });
+        assert_eq!(out[0].1, 2);
+        assert_eq!(out[1].0, Fake::Fence(99));
     }
 
     #[test]
