@@ -4688,11 +4688,11 @@ fn make_into(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, sink: KeepSink<'_>) -
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = crate::aniso::adjust(unsafe {
+            let desc = crate::aniso::adjust(crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            });
+            }));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             crate::sampler::written(at.ptr, None);

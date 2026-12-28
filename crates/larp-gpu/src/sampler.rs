@@ -530,7 +530,7 @@ trait PipeAniso {
 impl PipeAniso for D3D12_SAMPLER_DESC {
     #[inline]
     fn pipe_aniso(self) -> Self {
-        crate::aniso::adjust(self)
+        crate::aniso::adjust(crate::mip_bias::adjust(self))
     }
 }
 
