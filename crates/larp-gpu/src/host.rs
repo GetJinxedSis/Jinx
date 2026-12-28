@@ -8994,25 +8994,51 @@ fn push_declared_range<T>(
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
-    let mut by_shadow: FastMap<usize, usize> = FastMap::default();
-    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        push_declared_range(
-            &mut back,
-            &mut by_shadow,
-            std::sync::Arc::as_ptr(shadow) as usize,
-            || shadow.clone(),
-            (address, address + len),
-        );
-    };
-    for list in runs {
+pub(crate) struct AheadPrep {
+    refresh_spans: Vec<(usize, (usize, usize))>,
+    gpu_writes: Vec<Declared>,
+    gpu_writes_by_shadow: FastMap<usize, usize>,
+}
+
+pub(crate) fn prepare_ahead(lists: &[crate::list::Detached], order: &[usize]) -> AheadPrep {
+    let mut spans: FastMap<usize, (usize, usize)> = FastMap::default();
+    let mut gpu_writes: Vec<Declared> = Vec::new();
+    let mut gpu_writes_by_shadow: FastMap<usize, usize> = FastMap::default();
+    for &i in order {
+        let list = lists[i].host();
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+            match step {
+                Step::Refresh(shadow, address, len, _) if !shadow.unwatched() => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let span = spans.entry(key).or_insert((*address, *address + *len));
+                    *span = (span.0.min(*address), span.1.max(*address + *len));
+                }
+                Step::GpuWrite(shadow, address, len) => {
+                    push_declared_range(&mut gpu_writes, &mut gpu_writes_by_shadow, std::sync::Arc::as_ptr(shadow) as usize, || shadow.clone(), (*address, *address + *len));
+                }
+                _ => {}
             }
         }
-        // What the list's card copies write ([`copy_late`]).
+    }
+    AheadPrep { refresh_spans: spans.into_iter().collect(), gpu_writes, gpu_writes_by_shadow }
+}
+
+fn declared_writes(runs: &[&HostList], prep: Option<AheadPrep>) -> Vec<Declared> {
+    let (mut back, mut by_shadow, has_step_writes) = match prep {
+        Some(p) => (p.gpu_writes, p.gpu_writes_by_shadow, true),
+        None => (Vec::new(), FastMap::default(), false),
+    };
+    let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
+        push_declared_range(&mut back, &mut by_shadow, std::sync::Arc::as_ptr(shadow) as usize, || shadow.clone(), (address, address + len));
+    };
+    for list in runs {
+        if !has_step_writes {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    add(shadow, *address, *len);
+                }
+            }
+        }
         for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             add(shadow, *address, *len);
         }
@@ -13003,15 +13029,19 @@ impl Host {
             sendprep::execute_timed(self, lists, queue, &mut stages);
         } else {
             let (taken, order) = crate::list::detach(lists);
-            self.execute_late_held(None, Some(&mut stages), taken, order, queue, [0; 2], true);
+            self.execute_late_held(None, Some(&mut stages), taken, order, queue, [0; 2], true, None);
         }
     }
 
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        self.execute_late_with_prep(lists, order, queue, after, None);
+    }
+
+    pub(crate) fn execute_late_with_prep(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2], prep: Option<AheadPrep>) {
         let _submit_phase = SubmitPhaseGuard::enter(!order.is_empty());
         let _flight_submit = FlightSubmitGuard::enter(!order.is_empty());
         let mut stages = slow_submit::Stages::begin(true, order.len());
-        self.execute_late_held(None, Some(&mut stages), lists, order, queue, after, true);
+        self.execute_late_held(None, Some(&mut stages), lists, order, queue, after, true, prep);
     }
 
     /// Keep a split submission atomic under the caller's outer logical timing and
@@ -13041,7 +13071,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) {
-        self.execute_late_held(Some(submitted), Some(stages), lists, order, queue, after, true);
+        self.execute_late_held(Some(submitted), Some(stages), lists, order, queue, after, true, None);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13054,6 +13084,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         outer_timed: bool,
+        prep: Option<AheadPrep>,
     ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -13064,7 +13095,7 @@ impl Host {
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_held(held, held_stages.as_deref_mut(), &runs, true, false, queue, after, outer_timed)
+            self.submit_held(held, held_stages.as_deref_mut(), &runs, true, false, queue, after, outer_timed, prep)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -13272,7 +13303,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(Option<std::sync::MutexGuard<'a, [u64; 2]>>, Sent)> {
-        self.submit_held(None, None, runs, late, own, queue, after, false)
+        self.submit_held(None, None, runs, late, own, queue, after, false, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -13286,6 +13317,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
         outer_timed: bool,
+        mut prep: Option<AheadPrep>,
     ) -> Option<(Option<std::sync::MutexGuard<'a, [u64; 2]>>, Sent)> {
         let _submit_phase = SubmitPhaseGuard::enter(!outer_timed);
         let _flight_submit = FlightSubmitGuard::enter(!outer_timed);
@@ -13426,15 +13458,19 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
-                        {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                if let Some(p) = prep.as_ref() {
+                    for &(key, span) in &p.refresh_spans {
+                        spans.insert(key, span);
+                    }
+                } else {
+                    for list in runs {
+                        for step in &list.deferred().copies {
+                            if let Step::Refresh(shadow, address, len, _) = step
+                                && !shadow.unwatched()
+                            {
+                                let span = spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert((*address, *address + *len));
+                                *span = (span.0.min(*address), span.1.max(*address + *len));
+                            }
                         }
                     }
                 }
@@ -13756,7 +13792,7 @@ impl Host {
         crate::sparse::send(self);
         crate::poolheap::send(self);
         stages.to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs);
+        let back = declared_writes(runs, prep.take());
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));

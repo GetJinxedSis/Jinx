@@ -18,7 +18,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Bounded queue depth sized above heavy combat/driving submission bursts.
@@ -33,6 +33,7 @@ const MISSES_TO_PARK: u32 = 4;
 const REARM: Duration = Duration::from_millis(2);
 /// Microseconds a drain spins on lock-free `DONE` before blocking on `RAN`.
 const DRAIN_SPIN: Duration = Duration::from_micros(50);
+const PREP_MIN_LISTS: usize = 8;
 
 /// Why a caller drained the submit-ahead worker.
 #[derive(Clone, Copy, Debug)]
@@ -43,11 +44,113 @@ pub(crate) enum Drain {
     NullQueue = 3,
 }
 
+type PrepSlot = Arc<Prewait<crate::queue::Ahead, (crate::queue::Ahead, crate::host::AheadPrep)>>;
+
 enum Work {
     Lists(crate::queue::Ahead),
+    Prepare(PrepSlot),
     Fence(crate::queue::FenceCall),
     #[cfg(test)]
     Call(Box<dyn FnOnce() + Send>),
+}
+
+struct Prewait<T, U> {
+    stage: Mutex<Stage<T, U>>,
+    ready: AtomicBool,
+    changed: Condvar,
+}
+
+enum Stage<T, U> { Closed(T), Ahead, Made(U), Worker, Gone }
+enum Turn<T, U> { Made(U), Closed(T) }
+
+impl<T, U> Prewait<T, U> {
+    fn new(closed: T) -> Self {
+        Self { stage: Mutex::new(Stage::Closed(closed)), ready: AtomicBool::new(false), changed: Condvar::new() }
+    }
+    fn stage(&self) -> MutexGuard<'_, Stage<T, U>> {
+        self.stage.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn claim(&self) -> Option<T> {
+        let mut stage = self.stage();
+        loop {
+            match std::mem::replace(&mut *stage, Stage::Ahead) {
+                Stage::Closed(closed) => return Some(closed),
+                Stage::Worker => { *stage = Stage::Worker; stage = self.changed.wait(stage).unwrap_or_else(|e| e.into_inner()); }
+                other => { *stage = other; return None; }
+            }
+        }
+    }
+    fn made(&self, made: U) {
+        let mut stage = self.stage();
+        *stage = Stage::Made(made);
+        self.ready.store(true, Release);
+        drop(stage);
+        self.changed.notify_one();
+    }
+    fn take(&self) -> Turn<T, U> {
+        let mut stage = self.stage();
+        let mut spun = false;
+        loop {
+            match std::mem::replace(&mut *stage, Stage::Gone) {
+                Stage::Closed(closed) => { *stage = Stage::Worker; return Turn::Closed(closed); }
+                Stage::Made(made) => return Turn::Made(made),
+                Stage::Ahead => {
+                    *stage = Stage::Ahead;
+                    if !spun {
+                        spun = true;
+                        drop(stage);
+                        spin_until(Duration::from_micros(20), || self.ready.load(Acquire));
+                        stage = self.stage();
+                    } else {
+                        stage = self.changed.wait(stage).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                Stage::Worker | Stage::Gone => unreachable!("Prewait slot taken twice"),
+            }
+        }
+    }
+    fn waited(&self) {
+        *self.stage() = Stage::Gone;
+        self.changed.notify_one();
+    }
+}
+
+static OFFERED: Mutex<VecDeque<PrepSlot>> = Mutex::new(VecDeque::new());
+static OFFER: Condvar = Condvar::new();
+
+fn prewait_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = parse_default_on(std::env::var("LARP_SUBMIT_AHEAD_PREWAIT").ok().as_deref());
+        let started = enabled && match std::thread::Builder::new().name("larp-submit-translate".into()).spawn(prep_worker) {
+            Ok(_) => true,
+            Err(e) => { tracing::warn!(error = %e, "submit ahead: failed to spawn larp-submit-translate"); false }
+        };
+        tracing::info!(on = started, "perf: background submission pre-preparation thread (LARP_SUBMIT_AHEAD_PREWAIT, 0: off)");
+        started
+    })
+}
+
+fn prep_worker() {
+    WORKER.set(true);
+    crate::host::frame_thread();
+    loop {
+        let slot = {
+            let mut offered = OFFERED.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(slot) = offered.pop_front() { break slot; }
+                offered = OFFER.wait(offered).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(ahead) = slot.claim() else { return };
+            let prep = ahead.prepare();
+            slot.made((ahead, prep));
+        })).is_err() {
+            tracing::error!("submit ahead: larp-submit-translate panicked; aborting");
+            std::process::abort();
+        }
+    }
 }
 
 struct Line {
@@ -121,7 +224,9 @@ const DRAINS: usize = 8;
 const DRAIN_US: usize = 9;
 const DRAIN_SPUN: usize = 10;
 const FULL: usize = 11;
-static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+const PREP_OFFERED: usize = 12;
+const PREP_HIT: usize = 13;
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
 #[inline]
 fn add(i: usize, n: u64) {
@@ -210,7 +315,15 @@ fn push(work: Work, began: Instant) -> bool {
 pub(crate) fn push_lists(ahead: crate::queue::Ahead, began: Instant) {
     add(CALLS, 1);
     add(LISTS, ahead.lists() as u64);
-    push(Work::Lists(ahead), began);
+    if ahead.head_len() >= PREP_MIN_LISTS && prewait_enabled() {
+        add(PREP_OFFERED, 1);
+        let slot = Arc::new(Prewait::new(ahead));
+        { OFFERED.lock().unwrap_or_else(|e| e.into_inner()).push_back(slot.clone()); }
+        OFFER.notify_one();
+        push(Work::Prepare(slot), began);
+    } else {
+        push(Work::Lists(ahead), began);
+    }
     add(TAKE_US, began.elapsed().as_micros() as u64);
 }
 
@@ -302,7 +415,11 @@ impl Spin {
 
 fn run(work: Work) {
     match work {
-        Work::Lists(ahead) => ahead.run(),
+        Work::Lists(ahead) => ahead.run(None),
+        Work::Prepare(slot) => match slot.take() {
+            Turn::Made((ahead, prep)) => { add(PREP_HIT, 1); ahead.run(Some(prep)); }
+            Turn::Closed(ahead) => { slot.waited(); ahead.run(None); }
+        },
         Work::Fence(call) => call.run(),
         #[cfg(test)]
         Work::Call(f) => f(),
@@ -419,9 +536,11 @@ pub(crate) fn line(frames: f64) {
     let drain_ms = take_count(DRAIN_US) as f64 / 1000.0 / frames;
     let drain_spun = take_count(DRAIN_SPUN);
     let full = take_count(FULL);
+    let prep_offered = take_count(PREP_OFFERED);
+    let prep_hit = take_count(PREP_HIT);
     tracing::info!(
         "  submit ahead: {:.1} submits ({:.1} lists, {:.1} fences)/frame; detach {:.2} ms, worker {:.2} ms, \
-         drain {:.2} ms ({drains}, spun {drain_spun}); avg queue delay {delay_us} us; parks {parks}, spun {spun}, full {full}",
+         drain {:.2} ms ({drains}, spun {drain_spun}); avg queue delay {delay_us} us; parks {parks}, spun {spun}, full {full}; prewait {prep_hit}/{prep_offered}",
         calls as f64 / frames,
         lists as f64 / frames,
         fences as f64 / frames,
@@ -445,6 +564,18 @@ mod tests {
         for off in ["0", "off", "FALSE", "no", " 0 "] {
             assert!(!parse_default_on(Some(off)), "{off}");
         }
+    }
+
+    #[test]
+    fn prewait_handoff_supports_helper_first_and_worker_first_orderings() {
+        let s1: Prewait<u32, u32> = Prewait::new(7);
+        assert_eq!(s1.claim(), Some(7));
+        s1.made(70);
+        assert!(matches!(s1.take(), Turn::Made(70)));
+        let s2: Prewait<u32, u32> = Prewait::new(9);
+        assert!(matches!(s2.take(), Turn::Closed(9)));
+        s2.waited();
+        assert_eq!(s2.claim(), None);
     }
 
     #[test]

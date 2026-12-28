@@ -793,7 +793,15 @@ impl Ahead {
         self.lists_count
     }
 
-    pub(crate) fn run(self) {
+    pub(crate) fn head_len(&self) -> usize {
+        self.head.1.len()
+    }
+
+    pub(crate) fn prepare(&self) -> crate::host::AheadPrep {
+        crate::host::prepare_ahead(&self.head.0, &self.head.1)
+    }
+
+    pub(crate) fn run(self, prep: Option<crate::host::AheadPrep>) {
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -814,7 +822,7 @@ impl Ahead {
             let mut held = lock(&queue(this).held);
             if held.is_empty() {
                 drop(held);
-                host.execute_late(self.head.0, self.head.1, host_queue, [0; 2]);
+                host.execute_late_with_prep(self.head.0, self.head.1, host_queue, [0; 2], prep);
             } else {
                 held.push_back(Held::Run(self.head.0, self.head.1, [0; 2]));
                 drop(held);
