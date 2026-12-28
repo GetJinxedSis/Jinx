@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Rele
 use std::sync::{Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Bounded queue depth so runaway unpresented frames apply back-pressure.
-const MOST_QUEUED: usize = 64;
+/// Bounded queue depth sized above heavy combat/driving submission bursts.
+const MOST_QUEUED: usize = 128;
 /// Maximum consecutive calls pulled under one lock acquisition.
-const CALL_GROUP_MOST: usize = 16;
+const CALL_GROUP_MOST: usize = MOST_QUEUED;
 /// Microseconds the idle worker spins before parking on `GIVEN`.
 const IDLE_SPIN: Duration = Duration::from_micros(500);
 /// Consecutive dry spins before disabling spin until a rapid wake arrives.
@@ -54,6 +54,8 @@ struct Line {
     queue: VecDeque<(Work, Instant)>,
     pushed: u64,
     done: u64,
+    /// Sorted ascending target `pushed` counts of currently waiting drains.
+    drains: Vec<u64>,
     blocked_producers: usize,
     parked: bool,
 }
@@ -64,9 +66,30 @@ impl Line {
             queue: VecDeque::new(),
             pushed: 0,
             done: 0,
+            drains: Vec::new(),
             blocked_producers: 0,
             parked: false,
         }
+    }
+
+    fn register_drain(&mut self, target: u64) {
+        if let Err(pos) = self.drains.binary_search(&target) {
+            self.drains.insert(pos, target);
+            DRAIN_AT.store(self.drains[0], Release);
+        }
+    }
+
+    /// Removes all drain targets satisfied by `self.done`; returns `true` if any woke.
+    fn finish_drains(&mut self) -> bool {
+        let before = self.drains.len();
+        while self.drains.first().is_some_and(|&t| t <= self.done) {
+            self.drains.remove(0);
+        }
+        if self.drains.len() != before {
+            DRAIN_AT.store(self.drains.first().copied().unwrap_or(0), Release);
+            return true;
+        }
+        false
     }
 }
 
@@ -76,6 +99,8 @@ static RAN: Condvar = Condvar::new();
 static ROOM: Condvar = Condvar::new();
 static PUSHED: AtomicU64 = AtomicU64::new(0);
 static DONE: AtomicU64 = AtomicU64::new(0);
+/// Earliest waiting drain target (0 when no drain is parked).
+static DRAIN_AT: AtomicU64 = AtomicU64::new(0);
 static STARTED: Once = Once::new();
 static LIVE: AtomicBool = AtomicBool::new(false);
 
@@ -197,7 +222,7 @@ pub(crate) fn push_fence(call: crate::queue::FenceCall) {
 
 /// Waits until every call enqueued before this point has finished executing.
 pub(crate) fn drain(_why: Drain) {
-    if !busy() {
+    if !busy() || WORKER.get() {
         return;
     }
     let began = Instant::now();
@@ -210,12 +235,21 @@ pub(crate) fn drain(_why: Drain) {
     }
     let mut line = lock();
     let target = line.pushed;
-    while line.done < target {
-        line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+    if line.done < target {
+        line.register_drain(target);
+        while line.done < target {
+            line = RAN.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
     }
     drop(line);
     add(DRAINS, 1);
     add(DRAIN_US, began.elapsed().as_micros() as u64);
+}
+
+/// Whether `worker()` should publish `done` mid-group to wake a waiting drain early.
+#[inline]
+fn finish_early(drain_at: u64, base: u64, ran: u64, left: bool) -> bool {
+    left && drain_at != 0 && drain_at <= base.saturating_add(ran)
 }
 
 fn spin_until(limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
@@ -323,6 +357,7 @@ fn worker() {
         }
         looked = false;
         let needs_room = line.blocked_producers != 0;
+        let mut base = line.done;
         drop(line);
         if needs_room {
             if group.len() > 1 {
@@ -331,9 +366,9 @@ fn worker() {
                 ROOM.notify_one();
             }
         }
-        let taken = group.len() as u64;
-        let (mut run_us, mut delay_us) = (0u64, 0u64);
-        for (work, at) in group.drain(..) {
+        let total = group.len();
+        let (mut run_us, mut delay_us, mut ran) = (0u64, 0u64, 0u64);
+        for (idx, (work, at)) in group.drain(..).enumerate() {
             let began = Instant::now();
             delay_us += began.duration_since(at).as_micros() as u64;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(work))).is_err() {
@@ -341,13 +376,27 @@ fn worker() {
                 std::process::abort();
             }
             run_us += began.elapsed().as_micros() as u64;
+            ran += 1;
+            let left = idx + 1 < total;
+            if finish_early(DRAIN_AT.load(Acquire), base, ran, left) {
+                let mut mid = lock();
+                mid.done += ran;
+                DONE.store(mid.done, Release);
+                base = mid.done;
+                ran = 0;
+                if mid.finish_drains() {
+                    RAN.notify_all();
+                }
+            }
         }
         add(RUN_US, run_us);
         add(DELAY_US, delay_us);
         line = lock();
-        line.done += taken;
-        DONE.store(line.done, Release);
-        if line.queue.is_empty() {
+        if ran > 0 {
+            line.done += ran;
+            DONE.store(line.done, Release);
+        }
+        if line.finish_drains() || line.queue.is_empty() {
             RAN.notify_all();
         }
     }
@@ -396,6 +445,15 @@ mod tests {
         for off in ["0", "off", "FALSE", "no", " 0 "] {
             assert!(!parse_default_on(Some(off)), "{off}");
         }
+    }
+
+    #[test]
+    fn finish_early_wakes_mid_group_drains_only_when_target_met_with_work_remaining() {
+        assert!(!finish_early(0, 10, 2, true));
+        assert!(!finish_early(13, 10, 2, true));
+        assert!(finish_early(12, 10, 2, true));
+        assert!(finish_early(11, 10, 2, true));
+        assert!(!finish_early(12, 10, 2, false));
     }
 
     #[test]
