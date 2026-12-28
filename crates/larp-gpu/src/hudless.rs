@@ -113,6 +113,8 @@ struct PremultipliedUi {
 static UI_TEXTURES: Mutex<Option<HudlessTextures>> = Mutex::new(None);
 static UI_PRESENTED: Mutex<Option<PremultipliedUi>> = Mutex::new(None);
 static UI_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Base SDR UI capture ring size (scaled up via `hudless_pool_count` when
+/// Streamline / Skodar / Frame Warp retain tagged UI captures across presents).
 const UI_TEXTURE_COUNT: usize = 4;
 pub(crate) const UI_COPY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
 
@@ -135,7 +137,13 @@ fn ui_texture(desc: D3D12_RESOURCE_DESC, viewed: DXGI_FORMAT, size: [u32; 2]) ->
         ours.Format = viewed;
         ours.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         ours.Alignment = 0;
-        let textures = (0..UI_TEXTURE_COUNT)
+        let count = hudless_pool_count(
+            crate::framewarp::wanted(),
+            crate::dlssfg::skodar_asked() && crate::skodar::ready(),
+            crate::slfg::live(),
+        )
+        .max(UI_TEXTURE_COUNT);
+        let textures = (0..count)
             .map(|_| crate::dlssfg::texture(&ours, UI_COPY_REST).map(Arc::new))
             .collect::<Option<Vec<_>>>()?;
         *slot = Some(HudlessTextures { size, format: viewed.0, textures });
@@ -386,6 +394,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<Arc<ID3D12Resourc
         let count = hudless_pool_count(
             crate::framewarp::wanted(),
             crate::dlssfg::skodar_asked() && crate::skodar::ready(),
+            crate::slfg::live(),
         );
         let textures = (0..count)
             .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST).map(Arc::new))
@@ -473,12 +482,13 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<Arc<ID3D12Resource>> {
     first.map(|c| c.texture)
 }
 
-/// Capture ring size for `HUD_TEXTURES`: 8 slots when Skodar directly retains
-/// tagged captures across async presents (`SKODAR_KEEP = 6` plus up to 2
-/// in-flight recording/submitted frames), 6 for Frame Warp, else 4.
+/// Capture ring size for `HUD_TEXTURES` / `UI_TEXTURES`: 8 slots when Skodar
+/// (`SKODAR_KEEP = 6`) or Streamline `slfg` (`KEPT_PRESENTS = 4`) retain tagged
+/// captures across async presents (leaving headroom for in-flight frames),
+/// 6 for Frame Warp, else 4.
 #[inline]
-fn hudless_pool_count(framewarp: bool, skodar: bool) -> usize {
-    if skodar {
+fn hudless_pool_count(framewarp: bool, skodar: bool, slfg: bool) -> usize {
+    if skodar || slfg {
         8
     } else if framewarp {
         6
@@ -529,8 +539,9 @@ mod tests {
         assert!(hudless_needed(false, 0, false, false, 0, true));
         // Explicit LARP_FG_HUDLESS=0 override always disables capture.
         assert!(!hudless_needed(true, 2, true, true, 2, true));
-        assert_eq!(hudless_pool_count(false, false), 4);
-        assert_eq!(hudless_pool_count(true, false), 6);
-        assert_eq!(hudless_pool_count(false, true), 8);
+        assert_eq!(hudless_pool_count(false, false, false), 4);
+        assert_eq!(hudless_pool_count(true, false, false), 6);
+        assert_eq!(hudless_pool_count(false, true, false), 8);
+        assert_eq!(hudless_pool_count(false, false, true), 8);
     }
 }

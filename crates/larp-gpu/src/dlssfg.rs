@@ -991,6 +991,14 @@ const MAX_COPIES: usize = 4;
 static SKODAR_COPIES: Mutex<VecDeque<Arc<InputCopies>>> = Mutex::new(VecDeque::new());
 const MAX_SKODAR_COPIES: usize = 10;
 
+/// Both `slfg` (`KEPT_PRESENTS = 4`) and Skodar (`SKODAR_KEEP = 6`) retain
+/// tagged depth/mvec copies across async Streamline presents. Routing them
+/// through `SKODAR_COPIES` (limit 10) avoids starving `MAX_COPIES = 4`.
+#[inline]
+const fn use_streamline_copy_pool(slfg_live: bool, skodar_live: bool) -> bool {
+    slfg_live || skodar_live
+}
+
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
 static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
@@ -1056,8 +1064,8 @@ pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) 
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let for_skodar = skodar_asked() && crate::skodar::ready();
-    let (pool, limit) = if for_skodar { (&SKODAR_COPIES, MAX_SKODAR_COPIES) } else { (&COPIES, MAX_COPIES) };
+    let for_streamline = use_streamline_copy_pool(crate::slfg::live(), skodar_asked() && crate::skodar::ready());
+    let (pool, limit) = if for_streamline { (&SKODAR_COPIES, MAX_SKODAR_COPIES) } else { (&COPIES, MAX_COPIES) };
     let mut set = held(pool);
     let keys = [depth_key, vectors_key];
     set.retain(|c| c.made_for == keys || Arc::strong_count(c) > 1);
@@ -4383,4 +4391,14 @@ fn streamline_mvec_scale_returns_one_when_vectors_scale_is_zero() {
     assert_eq!(streamline_mvec_scale([0.0, -720.0], [1920, 1080]), [1.0, -720.0 / 1080.0]);
     assert_eq!(streamline_mvec_scale([1920.0, 1080.0], [1920, 1080]), [1.0, 1.0]);
     assert_eq!(streamline_mvec_scale([0.0, 0.0], [0, 0]), [1.0, 1.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn slfg_and_skodar_both_use_expanded_streamline_copy_pool() {
+    assert!(!use_streamline_copy_pool(false, false));
+    assert!(use_streamline_copy_pool(true, false));
+    assert!(use_streamline_copy_pool(false, true));
+    assert!(use_streamline_copy_pool(true, true));
+    assert!(MAX_SKODAR_COPIES > MAX_COPIES);
 }

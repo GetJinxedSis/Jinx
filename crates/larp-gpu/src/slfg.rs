@@ -23,7 +23,7 @@
 //! `<exe>\streamline` and `<exe>\dlss` that
 //! holds `sl.interposer.dll`. `LARP_STREAMLINE_VERIFY=0` skips the
 //! signature check of the interposer and the Ada DLSS-G preload. `LARP_STREAMLINE_LOG=<folder>`:
-//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 4):
+//! Streamline's own verbose log there. `LARP_SL_BUFFERS` (2..8, default 2):
 //! back buffers of the swap chain while Streamline owns it.
 //!
 //! How many frames are generated follows the layer's frame generation
@@ -206,7 +206,7 @@ pub(crate) fn vsync_supported() -> bool {
     VSYNC_SUPPORTED.load(Relaxed)
 }
 
-const DEFAULT_SL_BUFFERS: u32 = 4;
+const DEFAULT_SL_BUFFERS: u32 = 2;
 const DEFAULT_WARMUP_FRAMES: u32 = 4;
 const KEPT_PRESENTS: usize = 4;
 
@@ -216,7 +216,7 @@ fn parse_sl_buffers(raw: Option<&str>) -> u32 {
         .unwrap_or(DEFAULT_SL_BUFFERS)
 }
 
-/// The back buffers of a swap chain Streamline owns (`LARP_SL_BUFFERS`, 2..=8, default 4).
+/// The back buffers of a swap chain Streamline owns (`LARP_SL_BUFFERS`, 2..=8, default 2).
 pub(crate) fn buffers() -> u32 {
     static N: OnceLock<u32> = OnceLock::new();
     *N.get_or_init(|| parse_sl_buffers(std::env::var("LARP_SL_BUFFERS").ok().as_deref()))
@@ -1565,13 +1565,13 @@ mod tests {
 
     #[test]
     fn sl_buffers_and_tag_drop_grace_parse_safely_with_conservative_defaults() {
-        assert_eq!(parse_sl_buffers(None), 4);
-        assert_eq!(parse_sl_buffers(Some("")), 4);
-        assert_eq!(parse_sl_buffers(Some("1")), 4);
+        assert_eq!(parse_sl_buffers(None), 2);
+        assert_eq!(parse_sl_buffers(Some("")), 2);
+        assert_eq!(parse_sl_buffers(Some("1")), 2);
         assert_eq!(parse_sl_buffers(Some("2")), 2);
         assert_eq!(parse_sl_buffers(Some("3")), 3);
         assert_eq!(parse_sl_buffers(Some("8")), 8);
-        assert_eq!(parse_sl_buffers(Some("9")), 4);
+        assert_eq!(parse_sl_buffers(Some("9")), 2);
 
         assert_eq!(parse_warmup_frames(None), 4);
         assert_eq!(parse_warmup_frames(Some("0")), 0);

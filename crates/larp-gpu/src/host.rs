@@ -18433,7 +18433,7 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 /// Native FG (`dlssfg` / `mvfg` / `fsr` + `framewarp`) uses 3 swap-chain buffers
-/// (matching AMER v5.2.5); Streamline uses `slfg::buffers()` (default 4).
+/// (matching AMER v5.2.5); Streamline uses `slfg::buffers()` (default 2).
 const NATIVE_FG_BUFFERS: u32 = 3;
 
 fn native_buffer_count(frame_generation: bool, frame_warp: bool, asked: u32) -> u32 {
@@ -21029,12 +21029,6 @@ impl Host {
                     } else {
                         tracing::warn!("presents: skipping Present after failed staging->backbuffer copy on PresentQueue");
                     }
-                } else if streamline || crate::skodar::ready() {
-                    // Streamline proxy swap chain manages its own internal DLSS-G/OFA
-                    // presentation threads; never hold `graphics_queue_lock` across `Present()`.
-                    larp_core::flight::note_present_call();
-                    let hr = p.swap_chain.Present(sync_interval, flags);
-                    presented(hr);
                 } else {
                     larp_core::flight::note_present_call();
                     let hr = self.with_graphics_queue(|| p.swap_chain.Present(sync_interval, flags));
