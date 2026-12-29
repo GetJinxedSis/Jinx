@@ -81,14 +81,14 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "perf_overlay",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "Off"), ("pill", "Pill"), ("bar", "Bar"), ("deck", "Deck"), ("pro", "Pro")],
         first: Some("LARP_PERF_OVERLAY"),
     },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_ADVISOR") },
     Start {
         key: "panel_shown",
         store: Store::Menu,
-        values: &[("0", "menu.choice.off"), ("mini", "look.perf.small"), ("1", "look.perf.medium")],
+        values: &[("0", "Off"), ("pill", "Pill"), ("bar", "Bar"), ("deck", "Deck"), ("pro", "Pro")],
         first: None,
     },
     Start {
@@ -115,12 +115,6 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PANEL_OPACITY"),
     },
     Start {
-        key: "panel_color",
-        store: Store::Menu,
-        values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
-        first: Some("LARP_PANEL_COLOR"),
-    },
-    Start {
         key: "ui_theme",
         store: Store::Menu,
         values: &[
@@ -130,6 +124,10 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: Some("LARP_UI_THEME"),
     },
+    Start { key: "panel_graph", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_GRAPH") },
+    Start { key: "panel_sensors", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SENSORS") },
+    Start { key: "panel_vram_pools", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_VRAM_POOLS") },
+    Start { key: "panel_engine_stats", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_ENGINE_STATS") },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start {
         key: "display_mode",
@@ -435,6 +433,18 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
     std::fs::write(path, out.join("\r\n") + "\r\n")
 }
 
+/// Maps saved `perf_overlay` values (including legacy aliases) onto the 5 HUD tiers.
+fn canonical_perf_overlay(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Some("0"),
+        "mini" | "small" | "pill" => Some("pill"),
+        "bar" | "strip" | "horizontal" => Some("bar"),
+        "1" | "medium" | "deck" => Some("deck"),
+        "2" | "pro" | "full" | "diag" | "diagnostics" => Some("pro"),
+        _ => None,
+    }
+}
+
 /// The index of a start option's value as kept (0, the default, when not kept).
 pub(super) fn current(s: &State, i: usize) -> usize {
     if STARTS[i].key == "graphics_preset" {
@@ -449,7 +459,15 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         Store::Menu => menu::value(s, o.key),
         Store::Controls => controls_value(o.key),
     };
-    kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
+    kept.and_then(|k| {
+        let lookup = if o.key == "perf_overlay" {
+            canonical_perf_overlay(&k).unwrap_or(k.as_str())
+        } else {
+            k.as_str()
+        };
+        o.values.iter().position(|(v, _)| *v == lookup)
+    })
+    .unwrap_or_else(|| default_of(o))
 }
 
 /// The value an option has when the file has none: the first, but for the panels' size, whose
@@ -894,6 +912,70 @@ mod tests {
                 assert!(!seen.contains(v), "{}: {v} twice", o.key);
                 seen.push(v);
             }
+        }
+    }
+
+    #[test]
+    fn perf_overlay_and_panel_shown_use_five_hud_tiers_and_legacy_aliases() {
+        let expected = &[("0", "Off"), ("pill", "Pill"), ("bar", "Bar"), ("deck", "Deck"), ("pro", "Pro")];
+        let perf_i = start("perf_overlay").expect("perf_overlay");
+        let shown_i = start("panel_shown").expect("panel_shown");
+        assert_eq!(STARTS[perf_i].values, expected);
+        assert_eq!(STARTS[shown_i].values, expected);
+
+        let dir = std::env::temp_dir().join(format!("larp-extra-perf-tiers-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        for (raw, want) in [
+            ("0", 0),
+            ("off", 0),
+            ("mini", 1),
+            ("small", 1),
+            ("pill", 1),
+            ("bar", 2),
+            ("strip", 2),
+            ("horizontal", 2),
+            ("1", 3),
+            ("medium", 3),
+            ("deck", 3),
+            ("2", 4),
+            ("pro", 4),
+            ("full", 4),
+            ("diag", 4),
+            ("diagnostics", 4),
+            ("  MINI ", 1),
+            ("Horizontal", 2),
+            ("UNKNOWN", 0),
+        ] {
+            menu::set_value(&mut s, "perf_overlay", Some(raw));
+            assert_eq!(current(&s, perf_i), want, "legacy perf_overlay={raw:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn modular_panel_toggles_registered_and_panel_color_removed() {
+        assert!(start("panel_color").is_none(), "dead panel_color should be removed from STARTS");
+        for (key, env) in [
+            ("panel_graph", "LARP_PANEL_GRAPH"),
+            ("panel_sensors", "LARP_PANEL_SENSORS"),
+            ("panel_vram_pools", "LARP_PANEL_VRAM_POOLS"),
+            ("panel_engine_stats", "LARP_PANEL_ENGINE_STATS"),
+            ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL"),
+        ] {
+            let idx = start(key).unwrap_or_else(|| panic!("{key} missing"));
+            let opt = &STARTS[idx];
+            assert_eq!(opt.store, Store::Menu);
+            assert_eq!(opt.values, ON_OFF);
+            assert_eq!(opt.first, Some(env));
         }
     }
 }

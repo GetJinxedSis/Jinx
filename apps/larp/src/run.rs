@@ -829,7 +829,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 48] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 51] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1041,8 +1041,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| match v {
-            "mini" => Some("mini"),
-            "1" | "medium" => Some("medium"),
+            "mini" | "small" | "pill" => Some("pill"),
+            "bar" | "strip" | "horizontal" => Some("bar"),
+            "1" | "medium" | "deck" => Some("deck"),
+            "2" | "pro" | "full" | "diag" | "diagnostics" => Some("pro"),
             _ => None,
         }),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
@@ -1061,6 +1063,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "100" => Some("100"),
             _ => None,
         }),
+        ("panel_graph", "LARP_PANEL_GRAPH", |v| (v == "0").then_some("0")),
+        ("panel_sensors", "LARP_PANEL_SENSORS", |v| (v == "0").then_some("0")),
+        ("panel_vram_pools", "LARP_PANEL_VRAM_POOLS", |v| (v == "0").then_some("0")),
+        ("panel_engine_stats", "LARP_PANEL_ENGINE_STATS", |v| (v == "0").then_some("0")),
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
         ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
@@ -1073,18 +1079,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "130" => Some("130"),
             "140" => Some("140"),
             "150" => Some("150"),
-            _ => None,
-        }),
-        ("panel_color", "LARP_PANEL_COLOR", |v| match v {
-            "plum" => Some("plum"),
-            "graphite" => Some("graphite"),
-            "navy" => Some("navy"),
-            "petrol" => Some("petrol"),
-            "forest" => Some("forest"),
-            "wine" => Some("wine"),
-            "violet" => Some("violet"),
-            "brown" => Some("brown"),
-            "midnight" => Some("midnight"),
             _ => None,
         }),
         ("ui_theme", "LARP_UI_THEME", |v| match v {

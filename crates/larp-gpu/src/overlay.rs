@@ -225,12 +225,27 @@ fn anim_now_ms() -> u64 {
     ANIM_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
 }
 
+/// Restarts the short fade/slide entrance animation for the F9 corner HUD.
+pub(crate) fn trigger_corner_anim() {
+    SHOW_STARTED_MS[Place::Corner as usize].store(anim_now_ms(), Ordering::Release);
+}
+
+/// Whether the currently uploaded `Place::Corner` bitmap is the centered horizontal `Bar` mode.
+/// Updated right when a newly painted bitmap is handed to `record()`, preventing 1-frame
+/// teleport flashes when cycling `Pill -> Bar -> Deck` before the off-thread repaint finishes.
+static CORNER_IS_BAR: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_corner_is_bar(is_bar: bool) {
+    CORNER_IS_BAR.store(is_bar, Ordering::Release);
+}
+
 /// Returns `(fade_alpha, dx, dy)` for smooth GPU-driven show transitions.
 fn slot_motion(place: Place) -> (f32, i32, i32) {
     let duration_ms = match place {
         Place::Middle => 150.0f32,
         Place::Toast => 120.0f32,
-        Place::Corner | Place::Top => return (1.0, 0, 0),
+        Place::Corner => 110.0f32,
+        Place::Top => return (1.0, 0, 0),
     };
     let started = SHOW_STARTED_MS[place as usize].load(Ordering::Acquire);
     if started == 0 {
@@ -250,7 +265,11 @@ fn slot_motion(place: Place) -> (f32, i32, i32) {
             DrawerAnchor::Center => (ease, 0, (inv * 16.0).round() as i32),
         },
         Place::Toast => (ease, 0, (inv * 14.0).round() as i32),
-        Place::Corner | Place::Top => (1.0, 0, 0),
+        Place::Corner => {
+            let dy = (inv * if panels::sides().1 { 8.0 } else { -8.0 }).round() as i32;
+            (ease, 0, dy)
+        }
+        Place::Top => (1.0, 0, 0),
     }
 }
 
@@ -1079,7 +1098,8 @@ mod copy {
         }
     }
 
-    /// Last rendered corner (F9 HUD) height in pixels, so toasts can stack cleanly below it.
+    /// Last rendered corner (F9 HUD) size in pixels, so toasts avoid colliding with it.
+    static CORNER_WIDTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     static CORNER_HEIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -1198,6 +1218,7 @@ mod copy {
                     },
                 };
                 if place == Place::Corner {
+                    CORNER_WIDTH.store(picture.width, std::sync::atomic::Ordering::Relaxed);
                     CORNER_HEIGHT.store(picture.height, std::sync::atomic::Ordering::Relaxed);
                 }
                 d.buffer = Some((resource, footprint));
@@ -1239,7 +1260,7 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => super::panels::place_for_size(super::perf::size(), (f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Toast => (width.saturating_sub(f.Width + inset), inset),
         };
@@ -1281,7 +1302,16 @@ mod copy {
         }
         let margin = (18 * height).div_ceil(1080);
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => super::panels::place_for_size(
+                if super::CORNER_IS_BAR.load(std::sync::atomic::Ordering::Acquire) {
+                    super::perf::Size::Bar
+                } else {
+                    super::perf::Size::Deck
+                },
+                (f.Width, f.Height),
+                (width, height),
+                (14 * height).div_ceil(941),
+            ),
             Place::Top => ((width - f.Width) / 2, margin),
             Place::Toast => {
                 let drawer_open = SLOTS[Place::Middle as usize].shown.load(std::sync::atomic::Ordering::Acquire);
@@ -1295,9 +1325,24 @@ mod copy {
                 } else {
                     margin
                 };
-                // Avoid colliding with the F9 HUD when both occupy the same top corner:
-                // stack below the F9 HUD, or move to the bottom of the same side if tall.
-                let y = if corner_open && !corner_bottom && corner_right == toast_right {
+                // Avoid colliding with the F9 HUD when both occupy the top edge:
+                // for centered Bar mode, only stack when viewport is narrow or horizontal spans overlap.
+                let bar_mode = super::CORNER_IS_BAR.load(std::sync::atomic::Ordering::Acquire);
+                let collides_horizontally = if bar_mode {
+                    if width < 1280 {
+                        true
+                    } else {
+                        let cw = CORNER_WIDTH.load(std::sync::atomic::Ordering::Relaxed);
+                        if toast_right {
+                            (width + cw) / 2 > x
+                        } else {
+                            width.saturating_sub(cw) / 2 < x + f.Width
+                        }
+                    }
+                } else {
+                    corner_right == toast_right
+                };
+                let y = if corner_open && !corner_bottom && collides_horizontally {
                     let ch = CORNER_HEIGHT.load(std::sync::atomic::Ordering::Relaxed);
                     let stacked = margin + ch + (12 * height).div_ceil(1080);
                     if stacked + f.Height + margin <= height {

@@ -1,19 +1,33 @@
 //! How the performance panels look, from the settings menu (live) or the
 //! start (`LARP_PANEL_*`, set by `larp run` from the menu's file): the corner
-//! the small and medium panels sit in, how dark the shade behind the panels
-//! is, and which of their parts show.
+//! (or top/bottom center for the horizontal bar), how dark the shade behind
+//! the panels is, and which of their modular sections show.
 
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-/// A part of the panels that can be hidden.
+/// A modular section of the F9 HUD that can be toggled independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
-    /// The frame time and the 1 % low after the rate (small).
+    /// The frame time and 1% low after the rate (pill).
     SmallDetail = 0,
+    /// The inline / card frametime sparkline graph (bar, deck, pro).
+    Graph = 1,
+    /// GPU sensors and commit RAM strip (bar, deck, pro).
+    Sensors = 2,
+    /// VRAM pool breakdown legend (deck, pro).
+    VramPools = 3,
+    /// Engine diagnostics section (pro).
+    EngineStats = 4,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+pub const PARTS: [(Part, &str); 5] = [
+    (Part::SmallDetail, "panel_small_detail"),
+    (Part::Graph, "panel_graph"),
+    (Part::Sensors, "panel_sensors"),
+    (Part::VramPools, "panel_vram_pools"),
+    (Part::EngineStats, "panel_engine_stats"),
+];
 
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
@@ -22,35 +36,13 @@ static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
 static CORNER: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The shade's strength in percent (`u8::MAX` unread).
 static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
-/// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
-static COLOUR: AtomicU8 = AtomicU8::new(u8::MAX);
+/// Monotonic counter incremented whenever any panel setting changes via [`set`].
+static EPOCH: AtomicU64 = AtomicU64::new(1);
 
-/// The background's colours by their keys in the menu's file, black first (the default); each at
-/// its corners (top left, top right, bottom left, bottom right): a little lighter at the top right.
-pub const COLOURS: [(&str, [[f32; 3]; 4]); 10] = [
-    ("black", [[0.0, 0.0, 0.0], [22.0, 22.0, 26.0], [0.0, 0.0, 0.0], [8.0, 8.0, 10.0]]),
-    ("plum", [[90.0, 46.0, 99.0], [146.0, 77.0, 138.0], [69.0, 36.0, 86.0], [91.0, 37.0, 101.0]]),
-    ("graphite", [[38.0, 40.0, 44.0], [62.0, 65.0, 70.0], [30.0, 32.0, 35.0], [44.0, 46.0, 50.0]]),
-    ("navy", [[14.0, 24.0, 58.0], [32.0, 52.0, 104.0], [10.0, 18.0, 44.0], [18.0, 30.0, 70.0]]),
-    ("petrol", [[8.0, 50.0, 60.0], [18.0, 88.0, 100.0], [6.0, 38.0, 46.0], [10.0, 58.0, 68.0]]),
-    ("forest", [[16.0, 52.0, 30.0], [34.0, 90.0, 52.0], [12.0, 40.0, 22.0], [20.0, 58.0, 34.0]]),
-    ("wine", [[76.0, 14.0, 30.0], [124.0, 30.0, 52.0], [58.0, 10.0, 22.0], [86.0, 18.0, 34.0]]),
-    ("violet", [[52.0, 26.0, 96.0], [90.0, 52.0, 150.0], [40.0, 18.0, 76.0], [60.0, 30.0, 106.0]]),
-    ("brown", [[64.0, 40.0, 22.0], [104.0, 70.0, 42.0], [50.0, 30.0, 16.0], [72.0, 46.0, 26.0]]),
-    ("midnight", [[10.0, 12.0, 30.0], [26.0, 30.0, 64.0], [6.0, 8.0, 22.0], [14.0, 16.0, 38.0]]),
-];
-
-/// The background's colour at its corners.
-pub fn background() -> [[f32; 3]; 4] {
-    let mut i = COLOUR.load(Ordering::Relaxed);
-    if i == u8::MAX {
-        let wanted = var("panel_color").unwrap_or_default();
-        i = COLOURS.iter().position(|c| c.0 == wanted.trim()).unwrap_or(0) as u8;
-        COLOUR.store(i, Ordering::Relaxed);
-    }
-    COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
+/// Monotonic change counter so background HUD painters repaint immediately on live F10 tweaks.
+pub fn epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire)
 }
-
 
 fn var(key: &str) -> Option<String> {
     std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
@@ -135,15 +127,21 @@ pub fn set(key: &str, value: &str) -> bool {
         "panel_corner" => CORNER.store(corner_of(value), Ordering::Relaxed),
         "panel_opacity" => OPACITY.store(opacity_of(value), Ordering::Relaxed),
         "panel_scale" => SCALE.store(value.trim().parse::<u32>().map_or(100, |v| v.clamp(50, 200)) as u8, Ordering::Relaxed),
-        "panel_color" => COLOUR.store(COLOURS.iter().position(|c| c.0 == value.trim()).unwrap_or(0) as u8, Ordering::Relaxed),
+        // Legacy key retired in F9 HUD v2; accept silently so old settings.ini files never error.
+        "panel_color" => return true,
         "ui_theme" => return super::theme::set_by_name(value),
         _ => {
             let Some(&(part, _)) = PARTS.iter().find(|(_, k)| *k == key) else { return false };
             let bit = 1 << part as u32;
-            let now = hidden();
-            let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
+            let _ = hidden();
+            if off(value) {
+                HIDDEN.fetch_or(bit, Ordering::AcqRel);
+            } else {
+                HIDDEN.fetch_and(!bit, Ordering::AcqRel);
+            }
         }
     }
+    EPOCH.fetch_add(1, Ordering::AcqRel);
     true
 }
 
@@ -155,4 +153,100 @@ pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32
     let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
     let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+/// Where a box `(w, h)` goes for `mode`: [`super::perf::Size::Bar`] centers
+/// horizontally along the top or bottom edge; all other modes use [`place`].
+pub(crate) fn place_for_size(
+    mode: super::perf::Size,
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    margin: u32,
+) -> (u32, u32) {
+    if mode == super::perf::Size::Bar {
+        let (_, bottom) = sides();
+        let room_y = height.saturating_sub(h);
+        let x = width.saturating_sub(w) / 2;
+        let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
+        return (x, y);
+    }
+    place((w, h), (width, height), margin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn part_defaults_toggle_and_epoch_bump() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (part, key) in PARTS {
+            assert!(set(key, "1"));
+            assert!(shows(part), "{key} should default ON");
+        }
+        let e0 = epoch();
+        assert!(set("panel_graph", "0"));
+        assert!(!shows(Part::Graph));
+        let e1 = epoch();
+        assert!(e1 > e0);
+        assert!(set("panel_graph", "1"));
+        assert!(shows(Part::Graph));
+        assert!(epoch() > e1);
+
+        let e2 = epoch();
+        assert!(set("panel_engine_stats", "off"));
+        assert!(!shows(Part::EngineStats));
+        assert!(epoch() > e2);
+        assert!(set("panel_engine_stats", "1"));
+
+        let e3 = epoch();
+        assert!(set("panel_corner", "bottom-right"));
+        assert!(epoch() > e3);
+        let e4 = epoch();
+        assert!(set("panel_opacity", "75"));
+        assert!(epoch() > e4);
+        let e5 = epoch();
+        assert!(set("panel_scale", "125"));
+        assert!(epoch() > e5);
+        // Retired key stays a silent no-op.
+        let e6 = epoch();
+        assert!(set("panel_color", "plum"));
+        assert_eq!(epoch(), e6);
+        assert!(!set("panel_unknown", "1"));
+
+        // Restore defaults.
+        assert!(set("panel_corner", "top-left"));
+        assert!(set("panel_opacity", "50"));
+        assert!(set("panel_scale", "100"));
+    }
+
+    #[test]
+    fn place_for_size_centers_bar_top_and_bottom() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(set("panel_corner", "top-right"));
+        assert_eq!(
+            place_for_size(super::super::perf::Size::Bar, (400, 34), (1920, 1080), 16),
+            (760, 16)
+        );
+        assert_eq!(
+            place_for_size(super::super::perf::Size::Deck, (336, 320), (1920, 1080), 16),
+            place((336, 320), (1920, 1080), 16)
+        );
+
+        assert!(set("panel_corner", "bottom-left"));
+        assert_eq!(
+            place_for_size(super::super::perf::Size::Bar, (400, 34), (1920, 1080), 16),
+            (760, 1080 - 34 - 16)
+        );
+        assert_eq!(
+            place_for_size(super::super::perf::Size::Pill, (220, 34), (1920, 1080), 16),
+            (16, 1080 - 34 - 16)
+        );
+
+        // Restore default.
+        assert!(set("panel_corner", "top-left"));
+    }
 }

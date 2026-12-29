@@ -19283,7 +19283,7 @@ impl Meter {
                 tracing::info!("{stages_line} | copies(inline={inline_c}, queue={queue_delta}) | fast_bind(hit={fb_hit}, miss={fb_miss}, inelig={fb_inelig}) | {rec_str}");
             }
         }
-        crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::second(busy, copy_mb, draws, cpu, gpu);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
         copy_line(frames);
@@ -25713,6 +25713,21 @@ impl VrsCaps {
         additional_rates: false,
         mode: VrsMode::Off,
     };
+}
+
+/// Returns a short human-readable badge for the active Variable-Rate Shading
+/// mode, or `None` when VRS is unsupported or disabled.
+pub(crate) fn vrs_badge() -> Option<&'static str> {
+    let caps = host_if_initialized()?.vrs_caps();
+    if caps.tier == 0 {
+        return None;
+    }
+    match caps.mode {
+        VrsMode::Off => None,
+        VrsMode::Safe => Some("VRS Safe"),
+        VrsMode::Steady2x1 => Some("VRS 2x1"),
+        VrsMode::Full => Some("VRS Full"),
+    }
 }
 
 fn parse_vrs_mode(raw: Option<&str>) -> VrsMode {

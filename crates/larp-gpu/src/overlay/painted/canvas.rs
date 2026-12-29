@@ -130,6 +130,15 @@ impl Canvas {
         }
     }
 
+    /// Glowing live indicator dot: soft 2.2x outer halo at 0.24 * alpha plus crisp core circle.
+    pub fn glow_dot(&mut self, cx: f32, cy: f32, r: f32, col: [u8; 3], alpha: f32) {
+        if r <= 0.0 || alpha <= 0.0 {
+            return;
+        }
+        self.fill_circle(cx, cy, r * 2.2, col, alpha * 0.24);
+        self.fill_circle(cx, cy, r, col, alpha);
+    }
+
     /// Crisp 1-pixel horizontal hairline divider.
     pub fn hline(&mut self, x: f32, y: f32, w: f32, col: [u8; 3], alpha: f32) {
         if w <= 0.0 || alpha <= 0.0 {
@@ -244,11 +253,17 @@ impl Canvas {
     }
 
     pub(crate) fn measure_face(&self, face: Face, size: f32, weight: i32, text: &str) -> f32 {
+        self.measure_metrics(face, size, weight, text).0
+    }
+
+    /// Measures `(width, height, ascent)` in pixels for `text` rendered with `(face, size, weight)`.
+    pub(crate) fn measure_metrics(&self, face: Face, size: f32, weight: i32, text: &str) -> (f32, f32, f32) {
         GDI.with(|g| {
             let mut g = g.borrow_mut();
             let g = g.get_or_insert_with(Gdi::new);
             g.choose(face);
-            g.cached(size, weight, text).map_or(0.0, |f| f.0 as f32)
+            g.cached(size, weight, text)
+                .map_or((0.0, 0.0, 0.0), |f| (f.0 as f32, f.1 as f32, f.2 as f32))
         })
     }
 
@@ -267,7 +282,7 @@ impl Canvas {
         text: &str,
     ) -> f32 {
         let face = if weight >= 600 { Face::Names } else { self.face };
-        self.text_face(face, x, y, size, weight, color, alpha, align, text, true)
+        self.text_face(face, x, y, YAlign::Top, size, weight, color, alpha, align, text, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -283,7 +298,7 @@ impl Canvas {
         text: &str,
     ) -> f32 {
         let face = if weight >= 600 { Face::Names } else { self.face };
-        self.text_face(face, x, y, size, weight, color, alpha, align, text, false)
+        self.text_face(face, x, y, YAlign::Top, size, weight, color, alpha, align, text, false)
     }
 
     /// Draws crisp tabular monospace text (`Cascadia Mono`, fallback `Consolas`).
@@ -299,7 +314,73 @@ impl Canvas {
         align: Align,
         text: &str,
     ) -> f32 {
-        self.text_face(Face::Mono, x, y, size, weight, color, alpha, align, text, false)
+        self.text_face(Face::Mono, x, y, YAlign::Top, size, weight, color, alpha, align, text, false)
+    }
+
+    /// Draws UI text aligned by its GDI typographic baseline (`baseline_y - tmAscent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_baseline(
+        &mut self,
+        x: f32,
+        baseline_y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        let face = if weight >= 600 { Face::Names } else { self.face };
+        self.text_face(face, x, baseline_y, YAlign::Baseline, size, weight, color, alpha, align, text, false)
+    }
+
+    /// Draws monospace text aligned by its GDI typographic baseline (`baseline_y - tmAscent`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mono_baseline(
+        &mut self,
+        x: f32,
+        baseline_y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        self.text_face(Face::Mono, x, baseline_y, YAlign::Baseline, size, weight, color, alpha, align, text, false)
+    }
+
+    /// Draws UI text vertically centered around `mid_y` (`mid_y - h * 0.5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_mid(
+        &mut self,
+        x: f32,
+        mid_y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        let face = if weight >= 600 { Face::Names } else { self.face };
+        self.text_face(face, x, mid_y, YAlign::Middle, size, weight, color, alpha, align, text, false)
+    }
+
+    /// Draws monospace text vertically centered around `mid_y` (`mid_y - h * 0.5`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mono_mid(
+        &mut self,
+        x: f32,
+        mid_y: f32,
+        size: f32,
+        weight: i32,
+        color: [u8; 3],
+        alpha: f32,
+        align: Align,
+        text: &str,
+    ) -> f32 {
+        self.text_face(Face::Mono, x, mid_y, YAlign::Middle, size, weight, color, alpha, align, text, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -308,6 +389,7 @@ impl Canvas {
         face: Face,
         x: f32,
         y: f32,
+        y_align: YAlign,
         size: f32,
         weight: i32,
         color: [u8; 3],
@@ -324,14 +406,19 @@ impl Canvas {
         }) else {
             return 0.0;
         };
-        let (w, h, mask) = (found.0, found.1, &found.2);
+        let (w, h, ascent, mask) = (found.0, found.1, found.2, &found.3);
         let x0 = match align {
             Align::Left => x,
             Align::Right => x - w as f32,
             Align::Center => x - (w as f32) * 0.5,
         }
         .round() as i32;
-        let y0 = y.round() as i32;
+        let y0 = match y_align {
+            YAlign::Top => y,
+            YAlign::Baseline => y - ascent as f32,
+            YAlign::Middle => y - h as f32 * 0.5,
+        }
+        .round() as i32;
         if halo {
             let off = (size / 16.0).round().max(1.0) as i32;
             for (dx, dy, a) in [(off, off, 0.55 * alpha), (0, off, 0.35 * alpha)] {
@@ -375,6 +462,13 @@ impl Canvas {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YAlign {
+    Top,
+    Baseline,
+    Middle,
+}
+
 #[inline]
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
     (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
@@ -401,7 +495,7 @@ struct Gdi {
     fonts: Vec<((Face, &'static str, u32, i32), windows_sys::Win32::Graphics::Gdi::HFONT)>,
     face: Face,
     resolved: std::collections::HashMap<Face, &'static str>,
-    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, Vec<u8>)>>,
+    cache: std::collections::HashMap<(Face, u32, i32, String), std::rc::Rc<(u32, u32, u32, Vec<u8>)>>,
 }
 
 impl Drop for Gdi {
@@ -529,7 +623,7 @@ impl Gdi {
         (places, x.max(0) as u32)
     }
 
-    fn cached(&mut self, size: f32, weight: i32, text: &str) -> Option<std::rc::Rc<(u32, u32, Vec<u8>)>> {
+    fn cached(&mut self, size: f32, weight: i32, text: &str) -> Option<std::rc::Rc<(u32, u32, u32, Vec<u8>)>> {
         let key = (self.face, (size * 4.0).round() as u32, weight, text.to_owned());
         if let Some(found) = self.cache.get(&key) {
             return Some(found.clone());
@@ -542,7 +636,7 @@ impl Gdi {
         Some(made)
     }
 
-    fn draw(&mut self, size: f32, weight: i32, text: &str) -> Option<(u32, u32, Vec<u8>)> {
+    fn draw(&mut self, size: f32, weight: i32, text: &str) -> Option<(u32, u32, u32, Vec<u8>)> {
         use windows_sys::Win32::Graphics::Gdi::*;
         if self.dc.is_null() || self.bits.is_null() || text.is_empty() {
             return None;
@@ -551,8 +645,10 @@ impl Gdi {
         self.font(size.round() * times as f32, weight);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut sz = windows_sys::Win32::Foundation::SIZE::default();
+        let mut tm: TEXTMETRICW = unsafe { std::mem::zeroed() };
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            let ok_tm = GetTextMetricsW(self.dc, &mut tm);
             let places = (self.face != Face::Mono && tabular(weight, &wide)).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
@@ -561,6 +657,11 @@ impl Gdi {
                 ((sz.cx.max(1) as u32).div_ceil(times) + 4).min(self.bw / times),
                 ((sz.cy.max(1) as u32).div_ceil(times) + 2).min(self.bh / times),
             );
+            let ascent = if ok_tm != 0 {
+                (tm.tmAscent.max(1) as u32).div_ceil(times).min(h)
+            } else {
+                h.saturating_sub(1)
+            };
             let (lw, lh) = (w * times, h * times);
             for row in 0..lh {
                 std::ptr::write_bytes(self.bits.add((row * self.bw * 4) as usize), 0, (lw * 4) as usize);
@@ -586,7 +687,7 @@ impl Gdi {
                 .iter()
                 .map(|&v| ((v as f32 / whole).powf(0.8) * 255.0).round() as u8)
                 .collect();
-            Some((w, h, mask))
+            Some((w, h, ascent, mask))
         }
     }
 }

@@ -289,7 +289,7 @@ const BASIC_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "HUD & TOOLS",
         &[
-            ("Perf HUD & Drawer", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+ui_theme", "*drawer_side", "*overlay_mode", "*text"]),
+            ("Perf HUD & Drawer", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+ui_theme", "+panel_graph", "+panel_sensors", "+panel_vram_pools", "+panel_engine_stats", "+panel_small_detail", "*drawer_side", "*overlay_mode", "*text"]),
             ("Controls & Camera", &["+sensitivity", "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "+controls", "+prompts", "+mixed_input", "+ds_triggers", "+ds_touchpad_map", "+ds_ps5_feel"]),
             ("Quick Tools", &["*vram_trim", "*benchmark", "*export", "*import", "*restart"]),
         ],
@@ -1470,9 +1470,12 @@ fn start_label(key: &str) -> &'static str {
         "panel_corner" => "HUD Corner",
         "panel_scale" => "HUD Scale",
         "panel_opacity" => "HUD Opacity",
-        "panel_color" => "HUD Tint",
         "ui_theme" => "Overlay Theme",
-        "panel_small_detail" => "Pill Detail",
+        "panel_graph" => "HUD Frametime Graph",
+        "panel_sensors" => "HUD GPU Sensors",
+        "panel_vram_pools" => "HUD VRAM Pools",
+        "panel_engine_stats" => "HUD Engine Stats",
+        "panel_small_detail" => "Pill Extra Detail",
         "advisor" => "Advisor Hints",
         "sensitivity" => "Mouse Sensitivity",
         "invert_y" => "Invert Mouse Y",
@@ -3933,5 +3936,43 @@ mod tests {
             assert!(px.iter().any(|p| p[0] == acc[0] && p[1] == acc[1] && p[2] == acc[2]));
         }
         theme::set(prev);
+    }
+
+    #[test]
+    fn hud_controls_layout_includes_modular_toggles_without_panel_color() {
+        let hud_keys = BASIC_LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "HUD & TOOLS")
+            .and_then(|(_, secs)| secs.iter().find(|(sec, _)| *sec == "Perf HUD & Drawer"))
+            .map(|(_, keys)| *keys)
+            .expect("Perf HUD & Drawer section");
+        for expected in [
+            "+panel_shown",
+            "+perf_overlay",
+            "+panel_corner",
+            "+panel_scale",
+            "+panel_opacity",
+            "+ui_theme",
+            "+panel_graph",
+            "+panel_sensors",
+            "+panel_vram_pools",
+            "+panel_engine_stats",
+            "+panel_small_detail",
+            "*drawer_side",
+            "*overlay_mode",
+            "*text",
+        ] {
+            assert!(hud_keys.contains(&expected), "missing {expected}");
+            if let Some(k) = expected.strip_prefix('+') {
+                assert!(super::super::extra::start(k).is_some(), "unregistered start key {k}");
+            }
+        }
+        assert!(!hud_keys.contains(&"+panel_color"));
+        assert_eq!(start_label("panel_graph"), "HUD Frametime Graph");
+        assert_eq!(start_label("panel_sensors"), "HUD GPU Sensors");
+        assert_eq!(start_label("panel_vram_pools"), "HUD VRAM Pools");
+        assert_eq!(start_label("panel_engine_stats"), "HUD Engine Stats");
+        assert_eq!(start_label("panel_small_detail"), "Pill Extra Detail");
+        assert_eq!(start_label("panel_color"), "Setting");
     }
 }

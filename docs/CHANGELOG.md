@@ -16,6 +16,12 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### Unreleased — F9 Telemetry HUD v2 (5-Tier Overlay, Horizontal Bar, Engine Diagnostics & Modular Controls) (`Cache: NONE`)
+*Shader cache impact: **NONE** (zero game shaders retranslated).*
+
+- **5-Tier `F9` Telemetry HUD (`crates/larp-gpu/src/overlay/{overlay.rs, panels.rs, perf.rs, painted.rs, painted/{bar.rs, canvas.rs, deck.rs, paint.rs, small.rs}}`, `crates/larp-gpu/src/host.rs`):** Expanded `F9` cycling to five tiers (`Off` → `Pill` → `Bar` → `Deck` → `Pro`, backed by `LARP_PERF_OVERLAY` with full legacy alias support). Added a new Top-/Bottom-Center auto-adapting horizontal telemetry strip (`bar.rs`), upgraded `Pill` and `Deck`/`Pro` with GDI `tmAscent` typographic baseline alignment and exact auto-measured layout heights, added glowing-tip 10 Hz off-thread sparklines (with 1 s smoothed FPS digits) and `110 ms` GPU fade/micro-slide transitions on `F9` cycles, introduced live Jinx engine telemetry (`Draws/f`, `CPU Prep ms`, `GPU Wait ms`, active `VRS` mode badge, NVML `Mem Clock MHz`, deterministic `BoundState` bottleneck badge), and replaced legacy rainbow VRAM pool colors with a muted-Carbon palette anchored to the active `UiTheme`.
+- **Modular `F9` HUD Toggles & `F10` / Boot Sync (`crates/larp-hle/src/settings/{extra.rs, look.rs}`, `apps/larp/src/run.rs`):** Added live-synced `panel_graph`, `panel_sensors`, `panel_vram_pools`, `panel_engine_stats`, and `panel_small_detail` toggles under `F10 → HUD & TOOLS` (triggering immediate HUD repaints via `panels::epoch()`) and retired the unwired `panel_color` option while keeping legacy `settings.ini` files silently compatible.
+
 ### v0.8.0 — Jinx Carbon Unified UI Overhaul, GPU Frosted-Glass D3D12 Overlay & VISE/Modmee Compatibility (`Cache: NONE`)
 *Shader cache impact: **NONE** (zero game shaders retranslated; all `v0.7.0`/`v0.7.1` caches stay 100% warm).*
 
