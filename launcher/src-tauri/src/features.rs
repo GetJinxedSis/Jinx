@@ -408,15 +408,47 @@ fn validate_backup_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
-pub fn restore_save_backup(cfg: JinxConfig, name: String) -> Result<Vec<SaveBackup>, String> {
-    validate_backup_name(&name)?;
-    let root = Path::new(&cfg.runtime_dir);
-    let src = root.join("backups").join(&name);
+/// Preserves user graphics/overlay settings files inside `data/` across a
+/// save-backup restore so restoring an older save snapshot never silently
+/// reverts `settings.ini`, `menu_style.ini`, or `jinx-user-presets.ini`.
+fn collect_preserved_data_configs(data_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut kept = Vec::new();
+    let presets = data_dir.join("jinx-user-presets.ini");
+    if let Ok(bytes) = fs::read(&presets) {
+        kept.push((PathBuf::from("jinx-user-presets.ini"), bytes));
+    }
+    if let Ok(entries) = fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(folder) = p.file_name() else {
+                continue;
+            };
+            for fname in ["settings.ini", "menu_style.ini"] {
+                let candidate = p.join(fname);
+                if let Ok(bytes) = fs::read(&candidate) {
+                    kept.push((PathBuf::from(folder).join(fname), bytes));
+                }
+            }
+        }
+    }
+    kept
+}
+
+fn restore_save_backup_in_dir(root: &Path, name: &str) -> Result<(), String> {
+    validate_backup_name(name)?;
+    let src = root.join("backups").join(name);
     if !src.is_dir() {
         return Err(format!("Backup '{name}' not found."));
     }
     let data_dir = root.join("data");
+    let preserved = if data_dir.is_dir() {
+        collect_preserved_data_configs(&data_dir)
+    } else {
+        Vec::new()
+    };
     if data_dir.is_dir() {
         let safety_name = Local::now().format("pre-restore-%Y%m%d-%H%M%S").to_string();
         let safety_dst = root.join("backups").join(safety_name);
@@ -424,6 +456,20 @@ pub fn restore_save_backup(cfg: JinxConfig, name: String) -> Result<Vec<SaveBack
         fs::remove_dir_all(&data_dir).map_err(|e| format!("clear current data/: {e}"))?;
     }
     copy_dir_recursive(&src, &data_dir)?;
+    for (rel, bytes) in preserved {
+        let dst = data_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&dst, bytes).map_err(|e| format!("preserve {}: {e}", rel.display()))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn restore_save_backup(cfg: JinxConfig, name: String) -> Result<Vec<SaveBackup>, String> {
+    let root = Path::new(&cfg.runtime_dir);
+    restore_save_backup_in_dir(root, &name)?;
     Ok(list_save_backups_inner(&cfg))
 }
 
@@ -2028,5 +2074,44 @@ mod wddm_vram_tests {
         assert!(evaluate_driver_warning("nvidia", "621.15").is_some());
         assert!(evaluate_driver_warning("nvidia", "617.42").is_none());
         assert!(evaluate_driver_warning("amd", "621.00").is_none());
+    }
+
+    #[test]
+    fn restore_save_backup_preserves_settings_and_presets() {
+        use super::restore_save_backup_in_dir;
+        let root = std::env::temp_dir().join(format!("jinx_restore_preserve_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cur_title = root.join("data").join("7952987A");
+        let cur_saves = cur_title.join("saves");
+        let bak_title = root.join("backups").join("save-test").join("7952987A");
+        let bak_saves = bak_title.join("saves");
+        std::fs::create_dir_all(&cur_saves).unwrap();
+        std::fs::create_dir_all(&bak_saves).unwrap();
+
+        std::fs::write(cur_saves.join("slot0.sav"), b"current-save").unwrap();
+        std::fs::write(cur_title.join("settings.ini"), b"vrs_enabled = on
+").unwrap();
+        std::fs::write(cur_title.join("menu_style.ini"), b"theme = noir
+").unwrap();
+        std::fs::write(root.join("data").join("jinx-user-presets.ini"), b"[MyPreset]
+").unwrap();
+
+        std::fs::write(bak_saves.join("slot0.sav"), b"backup-save").unwrap();
+        std::fs::write(bak_title.join("settings.ini"), b"vrs_enabled = default
+").unwrap();
+        std::fs::write(root.join("backups").join("save-test").join("jinx-user-presets.ini"), b"[OldPreset]
+").unwrap();
+
+        restore_save_backup_in_dir(&root, "save-test").unwrap();
+
+        assert_eq!(std::fs::read(cur_saves.join("slot0.sav")).unwrap(), b"backup-save");
+        assert_eq!(std::fs::read(cur_title.join("settings.ini")).unwrap(), b"vrs_enabled = on
+");
+        assert_eq!(std::fs::read(cur_title.join("menu_style.ini")).unwrap(), b"theme = noir
+");
+        assert_eq!(std::fs::read(root.join("data").join("jinx-user-presets.ini")).unwrap(), b"[MyPreset]
+");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

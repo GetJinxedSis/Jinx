@@ -366,6 +366,48 @@
     "ff2afa5e9a460ff0": {
       "byte_loop": true,
       "early_counts": true
+    },
+    "674e860f9713b8ce": {
+      "byte_loop": true,
+      "early_counts": true
+    },
+    "dbbc6ccc56963935": {
+      "byte_loop": true,
+      "early_counts": true
+    },
+    "d9fcb8a4425fc59b": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "43fc2af1f70920f1": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "fb93cb23cbe58dc0": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "6539386abadf88c7": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "64ea0f3428db6a24": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "59b1ba494f18c894": {
+      "demand_sink": "ExitLoadsOnly"
+    },
+    "a53a7977fe762268": {
+      "demand_sink": "ExitLoadsOnly",
+      "pressure_hoist": false
+    },
+    "2fe078146e7045ff": {
+      "demand_sink": "ExitLoadsOnly",
+      "pressure_hoist": false
+    },
+    "2dc364df5d3278b8": {
+      "demand_sink": "ExitLoadsOnly",
+      "pressure_hoist": false
+    },
+    "940c2635dc1312f4": {
+      "demand_sink": "ExitLoadsOnly",
+      "pressure_hoist": false
     }
   }
 }

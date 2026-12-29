@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/jinx-hero.svg" alt="JINX v0.6.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
+<img src="docs/assets/jinx-hero.svg" alt="JINX v0.7.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
 
-*Low-overhead CPU submission · Lossless 4–6 GB VRAM residency · Zero multi-second freezes · Warm Noir overlay & desktop launcher*
+*Hardware VRS · In-place UAV alias clears · Async GPU submission & DirectStorage prefetch · Lossless 4–6 GB VRAM residency · Warm Noir 2.0 launcher & telemetry suite*
 
 [Quick Start](docs/setup-and-quickstart.md) · [Performance Findings](docs/frametime-and-cpu-optimization-findings.md) · [VRAM Architecture](docs/vram-and-streaming-findings.md) · [PS5 Pro 6 GB VRAM](docs/ps5-pro-6gb-vram-optimization.md) · [Changelog](docs/CHANGELOG.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
 
@@ -10,46 +10,44 @@
 
 ---
 
-## Verified Hardware Results at a Glance
+## Verified Hardware Results at a Glance (`v0.7.0`)
 
-Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` DXGI local ceiling) + **Intel Core i5-13420H** (4P + 4E, 16 GB RAM) running **Xbox Series X** at 1080p DLSS-RR Balanced, Frame Generation OFF, with **zero visual downgrades**:
+Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` stock / `5,860 MB` WDDM DXGI local ceiling) + **Intel Core i5-13420H** (4P + 4E, 16 GB RAM) running **Xbox Series X** at 1080p DLSS-RR Quality, Frame Generation OFF, with **zero texture downgrades** and **`Cache: PARTIAL`** (only 12 tuned shader hashes retranslate on upgrade — zero full cache rebuild):
 
-| Metric | Unoptimized Baseline | **Jinx `v0.5.0`** | Improvement |
+| Metric | Pre-`v0.7.0` Baseline | **Jinx `v0.7.0`** | Improvement |
 | --- | ---: | ---: | --- |
-| **Peak Draw-Spike Frame Time (`6k–12k` draws/f)** | `59.5 ms` (`p95 71.3 ms`) | **`41.3 ms` (`p95 47.3 ms`)** | **`-18.2 ms` avg · `-24.0 ms` p95** |
-| **Dense Urban Frame Time (`4.5k–6k` draws/f)** | `50.1 ms` (`p95 65.2 ms`) | **`45.9 ms` (`p95 55.2 ms`)** | **`-4.2 ms` avg · `-10.0 ms` p95** |
-| **Overall Series X Throughput & GPU Utilization** | `20.82 FPS` (`92%` busy) | **`22.82–22.88 FPS` (`96%` busy)** | **`+10%` FPS · `-40%` CPU prep (`9.0 → 5.4 ms`)** |
-| **Steady-State Series X VRAM (6 GB GPU)** | `5,267 MB` (`100%` over budget) | **`4,580 med / 4,659 peak MB`** | **`-608 MB` · `0%` over budget (`493 MB` headroom)** |
-| **Multi-Second Mission Freezes (`> 1,000 ms`)** | `13.6% – 15.8%` (`2.4–5.8 s` worst) | **`0.0%` (`0` freezes across 24 min)** | **Eliminated · `0` softlocks** |
-| **Native Flat Descriptor Table Adoption** | `0.0%` (`0 / 18.87M` stages) | **`99.52%` (`20.95M / 21.05M`)** | **`rec.stand` `-91%` (`9.59 → 0.88 ms`)** |
+| **Overall Steady GPU Time (`real_gfx`)** | `41.22 ms` (`40.16` med) | **`34.33 ms` (`33.59` med)** | **`-6.89 ms` (`-16.7%`)** |
+| **City Street Driving GPU Time (`real_gfx`)** | `38.41 ms` | **`29.25 ms` (`29.02` med)** | **`-9.16 ms` (`34+` FPS GPU headroom)** |
+| **Draw-Matched `6k–8k` Draws (`real_gfx` / FPS)** | `42.46 ms` / `13.51 FPS` | **`33.46 ms` / `17.99 FPS`** | **`-9.00 ms` · `+33.2%` FPS** |
+| **Overall Steady Throughput (FG OFF)** | `14.31 FPS` | **`17.77 FPS` (`20.2` street / `25.4` peak)** | **`+24.2%` raw base FPS** |
+| **Alias-Pool Discard Zeroing (`list start`)** | `1.48 ms` (`72 GB` copy loop) | **`0.87 ms` (in-place UAV clear)** | **`-41%` GPU (`-54%` microbench) · 100% intact lighting** |
+| **CPU Frame-Start Gap (`flight to_phases`)** | `29.3 ms` (pre-async submit) | **`13.4 ms` avg (`8.9 ms` street)** | **`-54%` to `-70%` CPU wait** |
+| **Submit-Thread Prep (`preparing`)** | `8.0 – 9.0 ms` | **`3.6 – 4.7 ms`** | **`-48%` submit CPU** |
+| **DirectStorage Streaming & Load Time** | Slow-read spikes under load | **`0` slow reads · `~26 s` Continue → play** | **Prefetch + priority & zero-copy mip reads** |
+| **Steady 6 GB VRAM Residency (Series X + FG)** | `5,267 MB` (`100%` over budget) | **`4,621 med / 4,837 peak MB`** | **`0%` over budget · `-230 MB` driver slab** |
 
-### PS5 Pro Preset on 6 GB VRAM (`1080p`, DLSS-RR Balanced + Skodar 2x FG, Zero Downgrades)
+### PS5 Pro Preset on 6 GB VRAM (`1080p`, DLSS-RR Balanced + 2x FG, Zero Downgrades)
 
-Measured on the same **RTX 4050 Laptop 6 GB** (`5,152 MB` DXGI local ceiling, `LARP_UI_HALF=1`, `Cache: NONE`):
-
-| Metric | Baseline (Run 1) | **Optimized (`main`)** | Improvement |
+| Metric | Baseline (Run 1) | **Jinx `v0.7.0`** | Improvement |
 | --- | ---: | ---: | --- |
 | **Median `dxgi_local` VRAM** | `5,161 MB` | **`4,749 MB`** (`4,806` census med) | **`-412 MB`** (under `4,830 MB` target) |
-| **`OVER_BUDGET` Census (`> 5,152 MB`)** | `51.9%` (`14/27`) | **`5.9%` (`2/34`, `0/28` above `4.5k` draws)** | **`~9×` reduction** |
-| **GPU Utilization** | `88%` | **`98%`** (`96–98%` across all buckets) | **`+10 pp`** (pinned at 75 W ceiling) |
-| **Gameplay Frame Time (`draws >= 2,500`)** | `17.2 FPS` (`p50 55.1 / p95 68.8 ms`)* | **`21.3 FPS` (`p50 45.5 / p95 53.3 ms`)** | **`+4.1 FPS` · `-9.6 ms` p50 · `-15.5 ms` p95** |
-| **`geometry pieces` Peak / `texheap` Peak Frag** | `757 MB` / `281 MB` | **`493 MB` / `178 MB`** (`62 MB` at peak) | **`-264 MB` peak geom · `~2.6×` less churn** |
-| **Streaming Pager Storms & Blurry Mips** | `677k–1.17M` refusals/min | **`0` refusal storms · crisp textures** | **Eliminated** |
-
-*Matched `draws >= 2,500` baseline from first optimized capture (`play-2.log`); see [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) for all five hardware runs and audit breakdowns.*
+| **`OVER_BUDGET` Census (`> 5,152 MB`)** | `51.9%` (`14/27`) | **`5.9%` (`0/28` above `4.5k` draws)** | **`~9×` reduction** |
+| **GPU Utilization** | `88%` | **`98%`** (`96–98%` across all buckets) | **`+10 pp`** |
+| **Gameplay Frame Time (`draws >= 2,500`)** | `17.2 FPS` (`p50 55.1 / p95 68.8 ms`) | **`21.3 FPS` (`p50 45.5 / p95 53.3 ms`)** | **`+4.1 FPS` · `-9.6 ms` p50 · `-15.5 ms` p95** |
+| **`geometry pieces` Peak / Pager Storms** | `757 MB` / `1.17M` refusals/min | **`493 MB` / `0` refusal storms** | **`-264 MB` peak geom · crisp mips** |
 
 ---
 
 ## Performance & VRAM Charts
 
-### 1. Frame Time Across Scene Draw-Call Density
+### 1. Xbox Series X GPU & CPU Frame Pipeline (`v0.7.0`)
 <p align="center">
-  <img src="docs/assets/series-x-frametime-by-density.svg" alt="Series X Frame Time by Scene Draw Density" width="100%" />
+  <img src="docs/assets/series-x-frametime-by-density.svg" alt="v0.7.0 Series X GPU and Frame Pipeline Improvements" width="100%" />
 </p>
 
-### 2. Profile-Driven CPU Hot-Path Engineering
+### 2. Core Engine Upgrades Across GPU, CPU & Streaming
 <p align="center">
-  <img src="docs/assets/cpu-hotspots-impact.svg" alt="v0.5.0 CPU Hot-Path Engineering Summary" width="100%" />
+  <img src="docs/assets/cpu-hotspots-impact.svg" alt="v0.7.0 Core Engine Upgrades Summary" width="100%" />
 </p>
 
 ### 3. Lossless 6 GB VRAM Residency vs. DXGI Ceiling
@@ -61,29 +59,34 @@ Measured on the same **RTX 4050 Laptop 6 GB** (`5,152 MB` DXGI local ceiling, `L
 
 ## Key Capabilities
 
-### 1. CPU Frame-Time & Command-Stream Architecture
-- **Native Flat Descriptor Tables (`99.52%` Adoption):** Stages bind flat per-frame word tables natively with per-list memoization and unpacked-slot fast paths, slashing stage recording overhead (`rec.stand` `9.59 → 0.88 ms`, `rec.tbl` `12.07 → 7.03 ms`).
-- **64-Sharded `O(1)` Descriptor Reverse Index:** Replaces global-mutex linear scans (`1.05 billion` iterations per 90 s in profiling) with 64 cache-line-aligned shards that auto-promote hot buckets from compact `Small(Vec)` to `O(1)` `FastSet`.
-- **Zero-TLS Fast Paths & Lock-Free Shadow Claims:** Eliminates `~676M` hot-path TLS swaps and counter increments per 90 s, replaces global shadow locks with lock-free per-shadow CAS claims, coalesces independent `ExecuteCommandLists` preludes, and moves 5-second telemetry off `Present`.
-- **Native Render-Layer Remake & Async SIMD Audio:** Direct draw/flush state bridging, precomputed per-PSO bind plans, render-target deduplication, AVX2+FMA software occlusion culling, Intel `insertq` SSE2 acceleration, and an off-thread 8-wide SIMD FFT audio convolver.
+### 1. GPU Shader Pipeline, Hardware VRS & In-Place Alias Clears
+- **In-Place Alias-Pool UAV Zero Clears (`LARP_DISCARD_ZERO_UAV`, default ON):** Replaces `80k+` `CopyTextureRegion` chunk loops (`~72 GB` VRAM copy traffic per 30 s) with persistent paired CPU+GPU `ClearUnorderedAccessView{Uint,Float}` clears folded directly into the title's barrier batch, cutting `list start` overhead by **`-41%`** with 100% lossless lighting and minimal heap-only state invalidation.
+- **Native Hardware Variable-Rate Shading (`LARP_VRS`, default ON):** Queries D3D12 `OPTIONS6` (Tier 1 & Tier 2) and forwards Xbox Series X `RSSetShadingRate` (`0x3F0`) and `RSSetShadingRateImage` (`0x3F8`) through direct, remake, and deferred command-list paths with depth-plane copy protection. Enable `vrs_enabled = on` in `settings.ini` to engage RAGE's native per-draw shading rates on RTX / RDNA hardware.
+- **104-Entry Per-Hash Shader Tune Table (`Cache: PARTIAL`):** Extends the verified shader tune table (`92 → 104` entries) with Ada (`sm_89`) hot-shader tuning (`byte_loop` + `early_counts` on untuned hot mesh stages, `demand_sink: ExitLoadsOnly` on top pixel shaders, and `pressure_hoist: false` on high-register RT/GI compute passes) plus drop-in `shader_overrides/*.json` support — zero global cache invalidation.
+- **Per-List Stencil-Twin Copy Elision & Dispatch Safety:** Tracks per-list depth-twin equality (`LARP_TWIN_SAME`) to skip redundant copies, keeps large write-combined shader outputs on GPU (`LARP_WC_NO_BACK`, preventing skinned cloth/mesh stretching), and clamps runaway direct compute dispatches past D3D12's `65,535`-group axis limit.
 
-### 2. Lossless 4–6 GB VRAM Management & Zero-Freeze Stability
-- **Lazy-on-UAV Depth Twins & Disjoint Aliasing:** Defers depth UAV twin creation until a real UAV write occurs and aliases disjoint twins in `TwinHeap`, saving **`~194 MB`** at `100%` activation precision.
-- **Fine Sparse Packing & Off-Thread WDDM Heap Reaper:** Packs `128 KiB` geometry/RT sparse chunks into `512 KiB` heaps on `< 7 GiB` GPUs with `<= 16 KiB` small-piece isolation, VRAM-tiered ReBAR-safe upload pools (`< 5 GiB` and `< 7 GiB` tiers), and asynchronous `larp-heap-reaper` + bounded COM completion reaping to eliminate submit-thread release stalls.
-- **Tuned Streaming Pager & Dynamic Kept-Mip Policy:** Preserves console-invariant streaming categories (`80 / 100 / 8 / 1 MiB`) on a `2,720 MiB` 6 GB unified floor with non-blocking yields, dynamic `192 / 128 / 48 MiB` kept-mip pressure stepping, and `O(N)` eviction that protects the hot working set.
-- **Smart Frame Generation & RT Memory Savings:** NVAPI op98 native RT vertex fetch with positions-pool elision (**`-42%` RT pool VRAM**), immediate cutscene `DLSSG_OFF` switching (`~0.1 ms`), direct HUDLess buffer reuse (`-72 MB`), idle XeFG allocation gating (`-120–180 MiB`), and undispatched compute PSO skip on `< 10 GiB` cards.
-- **PS5 Pro 6 GB Alias-Pool, Proactive Compaction & 1080p UI Sizing:** Narrows and disables Beer RR (`rrraw`) guide exemptions while `cardmem::share_pool()` is active (`rt_ds` `637 → 512 MB`, `639` members / `2,032 MB` packed into `603 MB`), caps `dlss/mask_combine` rings to 1 barrier-ordered slot on `<= 12 GiB` (`-6 MB`), fixes `LARP_UI_HALF=1` 4K UI DSV halving + viewport/clear-rect scaling (`-46 MB` gameplay), triggers proactive `< 7 GiB` `texheap` compaction (`used > target && frag >= 64 MiB` or `frag >= 160 MiB`, `30 s` cooldown), and accelerates sparse geometry/RT chunk idle unmap (`2.0 s → 0.5 s`) once `used >= target()`.
+### 2. Async CPU Submission, DirectStorage & Native x86-64 Recompilation
+- **Async Submission & Background Pre-Preparation (`LARP_SUBMIT_AHEAD` + `LARP_SUBMIT_AHEAD_PREWAIT`):** Dedicated `larp-submit-ahead` and `larp-submit-translate` threads offload `~10–13 ms/frame` of `ExecuteCommandLists` prep, queue `Signal`/`Wait` calls, and `>= 8`-list refresh spans off the title render thread, with early-drain wakeups, `O(log N)` BTree retirement queues, and 128-entry burst depth.
+- **Direct BAR1 Buffer Writes & Zero-Syscall Heap Reads:** `LARP_OBJECT_DIRECT` writes mapped buffer-object closes straight into BAR1 VRAM without staging DMAs, `LARP_SAFECOPY_PRIVATE` caches committed private graphics-heap pages via lock-free seqlocks, and `LARP_PC_HEAPS_QUICK` skips OS zeroing with whole-heap cover maps.
+- **DirectStorage Streaming Overhaul:** Sequential `PrefetchVirtualMemory` read-ahead (`LARP_DSTORAGE_PREFETCH`), mmap archive reads, inverted priority tie-break fix, polled realtime barrier promotion, zero-copy plain mip reads, lock-free empty probes, and opt-in background I/O priority (`LARP_DSTORAGE_LOW_IO_PRIO=1`) deliver **`0` slow reads** and `~26 s` world loads.
+- **Native Flat Descriptor Tables (`99.52%` Adoption) & AVX2+FMA Recompilation:** 64-sharded `O(1)` descriptor reverse index, zero-TLS fast paths, phase-aware SysDependency spin with linked-pool recheck (`32,768+` stranded-job saves), Windows 11 EcoQoS opt-out (`LARP_DISABLE_ECOQOS`), D3D12 background compile guard (`LARP_D3D_BG_IDLE`), adaptive GPU keep-awake (`LARP_CARD_AWAKE`), and native AVX2+FMA audio DSP (Ring-E mixer, VBAP, envelope follower, 8-wide SIMD FFT convolver).
 
-### 3. Visual Fidelity, Weather & Input
-- **Raw Ray-Traced Reflections & Sun-Shadow Coordination:** Opt-in raw reflection ray + surface/glass/water guide pipeline feeding DLSS Ray Reconstruction directly, paired with sun-shadow denoising coordination, continuous firefly/NaN HDR sanitization, and AMD FidelityFX CAS sharpening.
-- **`VSH4` Shader Cache & `VICCERT2` Incremental Migration:** Content-addressed BLAKE3 migration (`jinx.exe shader-cert`) keeps unchanged translated shaders warm across updates, backed by native GFX10 → DXIL optimizations (foliage flicker fix, distant `TextureCubeArray` lamps, 5K/ultrawide tiles, `D16_S8` depth-bias fix, water disturber ordering).
-- **Dynamic Varied Weather & QoL:** Built-in varied weather system (`off | fix | varied` + configurable variance), free-roam rain fix, native pause **Exit Game**, borderless cutscene mode (`LARP_NO_LETTERBOX`), runtime aim-vignette toggle, and 60–120° first-person FOV.
-- **Live Mixed-Input Prompts & DualSense Support:** 400 ms debounced live button-prompt switching across Xbox, PlayStation, Steam, and KB+M, Sony VID-gated PS5 DualSense haptics/triggers, touchpad map pan + two-finger pinch zoom, **native per-action `bindings.ini` mapping** (`LARP_NATIVE_KEYS`, RDR2-adapted preset), mouse auto-capture (`F6` toggle), and persistent virtual-stick minigame controls (`INPUT_LOCKPICK_*` auto, hold `Alt`, `F4` cycle, `MMB` recenter).
+### 3. Lossless 4–6 GB VRAM Management & Streamline Stability
+- **Shared Zeroed Owned-Buffer Slabs (`LARP_OWNED_SLAB`):** Places `<= 1 MiB` owned GPU buffers into shared `DEFAULT` heaps (`-230 MB` driver `unnamed_card` overhead, eliminating `1–3 ms` kernel `CreateCommittedResource3` stalls).
+- **WDDM Residency Reclaim & Pagefile-Aware Commit (`LARP_RESIDENCY_RECLAIM` + `LARP_COMMIT_GROWTH`):** Safely re-asserts `SetResidencyPriority` when local headroom returns after spills, and accounts for growable Windows pagefiles so 16 GB RAM rigs never falsely throttle under `DRAWN_COMMIT_LOW`.
+- **Lazy Depth Twins, Fine Sparse Packing & PS5 Pro 6 GB Residency:** Disjoint `TwinHeap` aliasing (`-194 MB`), `512 KiB` sparse tile heaps, off-thread `larp-heap-reaper`, NVAPI op98 native RT vertex fetch (`-42%` RT pool VRAM), `LARP_UI_HALF=1` 4K UI DSV halving (`-46 MB`), proactive `< 7 GiB` `texheap` compaction, and per-frame mip upload pacing (`48 MB/frame` optional-upgrade budget).
+- **Rock-Solid Streamline DLSS FG & Multi-FG Support:** Expanded input/HUD-less/UI capture pools (`MAX_SKODAR_COPIES = 10`, `HUD`/`UI_TEXTURES = 8`), scaled premultiplied UI planes for non-4K FG, foreground `FocusGate`, 4-frame warmup, and synchronized queue `Present()` (`0` loading hangs, `0` Event 153 TDR crashes), plus opt-in `LARP_MOVIE_GATE` and pause-menu idle power saver (`LARP_PAUSE_IDLE_SECS`).
 
-### 4. Jinx Launcher & Warm Noir In-Game Overlay
-- **Native Desktop Launcher (`launcher/`):** Built in Tauri v2, React 19, TypeScript, and Tailwind CSS v4 with dedicated `LibraryStage`, `SettingsStage`, and `TelemetryStage` views, `CommandPalette`, `ConflictBanner`, `BenchmarkCompare`, live DXGI GPU detection, incremental `play.log` streaming, Focus/Stop session lifecycle, F10 preset export, 1-click GPU auto-tuner, Series S / Series X / PS5 Pro presets, **Smart Save Finder**, and SHA-256 verified runtime DLL installs.
-- **Pre-Flight System Health Suite:** Live checks for VRAM headroom, Windows Pagefile/Commit limit, HAGS, VBS/HVCI Memory Integrity, Power Plan, 2 MiB Large Pages, and GPU-tiered NVIDIA DRS shader heap sizing, with one-click elevated setup helpers.
-- **Warm Noir `F10` Drawer & `F9` Telemetry Deck:** Docked in-game `F10` settings drawer with live bidirectional `settings.ini` sync, live DLSS preset switching, native **XeSS FG 2x/3x/4x** & **DLSS/FSR FG**, `F9` compact FPS pill + 120-frame rolling sparkline & stacked VRAM gauge, `F12` timed benchmark capture (JSON + CSV with Champagne Gold summary toast), `F10` **Emergency VRAM Trim**, and a zero-allocation `flight.mmap` crash bundler.
+### 4. Visual Fidelity, Weather, Audio & Input
+- **Upscaling & Sharpening:** Native DLSS Super Resolution, DLSS Ray Reconstruction (raw guide pipeline, continuous firefly/NaN HDR guard, sun-shadow coordination), FSR 3.1/4, XeSS 2/3, FidelityFX CAS sharpening, opt-in `LARP_ANISO` (`2x–16x`), and `LARP_MIP_BIAS`.
+- **Dynamic Weather, Audio & QoL:** Built-in varied weather engine (`off | fix | varied`), free-roam rain fix, native pause **Exit Game**, borderless cutscenes (`LARP_NO_LETTERBOX`), 60–120° first-person FOV, process-wide `LARP_KEEP_AWAKE` for gamepad sessions, and opt-in stereo fallback (`LARP_STEREO_AUDIO=1`) for Realtek/Nahimic/Equalizer APO setups.
+- **Live Mixed-Input Prompts & Native Per-Action `bindings.ini`:** Instant prompt switching across Xbox, PlayStation, Steam, and KB+M, PS5 DualSense haptics/triggers & touchpad map gestures, direct RAGE 9 `INPUT_*` key mapping (`LARP_NATIVE_KEYS`, RDR2-adapted preset), `F6` mouse capture, and virtual-stick minigame controls.
+
+### 5. Jinx Launcher `v0.7.0` (Warm Noir 2.0) & In-Game Overlay
+- **Warm Noir 2.0 Desktop Launcher (`launcher/`):** Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 app with modular `PlayStage`, `ConfigureStage`, `LibraryStage`, `SettingsStage`, and `TelemetryStage` views; instant-pill settings with explicit defaults; searchable `advancedFlags` registry covering every `LARP_*` switch; **Unified Launch Preview** (Normal / Safe Mode + Copy PowerShell/Markdown); **VISE mod & update manager**; **Smart Save Finder**; and **non-destructive Save Restore** (preserves `settings.ini`, `menu_style.ini`, and `jinx-user-presets.ini`).
+- **Native Telemetry Analyzer & A/B Session Diff:** Built-in `frame-report`-grade `play*.log` parser (`p50`/`p95`/`p99`/jitter, `flight breakdown`, `submit ahead`, DirectStorage waits, VRAM residency, 4 draw-density buckets) with side-by-side A/B comparison and 1-click Markdown export.
+- **Pre-Flight System Health & Cache Inspector:** Checks DXGI VRAM headroom, growable pagefile commit, HAGS, VBS/HVCI, Power Plan, Large Pages, NVIDIA DRS shader heap, and `621.xx` driver advisories, plus a read-only `VICCERT2` shader-cache inspector.
+- **Warm Noir `F10` Drawer & `F9` / `F12` Tools:** Live bidirectional `settings.ini` sync, live DLSS preset & FG switching (DLSS / FSR / XeSS 2x–4x / MVFG / Skodar), `F9` sparkline & VRAM gauge, `F12` timed benchmark capture (JSON + CSV), `F10` Emergency VRAM Trim, and zero-allocation `flight.mmap` + Windows Event Log crash bundler.
 
 ---
 
@@ -96,7 +99,7 @@ Measured on the same **RTX 4050 Laptop 6 GB** (`5,152 MB` DXGI local ceiling, `L
    ```powershell
    Get-FileHash .\jinx-win64.zip -Algorithm SHA256
    ```
-3. Extract and launch **`jinx-launcher.exe`**, point it to `game_scarlett_master.exe`, run the **Pre-Flight System Health** check, pick a preset (**Series S** for 4 GB GPUs, **Series X** for 6 GB+ GPUs), and click **Play**.
+3. Extract and launch **`jinx-launcher.exe`**, point it to `game_scarlett_master.exe`, run **Pre-Flight System Health**, pick a preset (**Series S** for 4 GB GPUs, **Series X** for 6 GB+ GPUs), optionally enable **`vrs_enabled = on`** in `settings.ini` for hardware VRS, and click **Play**.
 
 Full first-run instructions and recommended 4–6 GB settings are in [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md).
 
@@ -126,7 +129,7 @@ npm install
 npm run tauri build
 
 # Package release zip + SHA256SUMS.txt
-.\scripts\package-release.ps1 -Version "v0.6.0"
+.\scripts\package-release.ps1 -Version "v0.7.0"
 ```
 
 ---
@@ -135,7 +138,7 @@ npm run tauri build
 
 | Guide | Contents |
 | --- | --- |
-| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.6.0` down to `v0.1.0`) and verified telemetry |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.7.0` down to `v0.1.0`) and verified telemetry |
 | [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
 | [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
 | [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) | PS5 Pro 6 GB VRAM residency audit, alias-pool/compaction/UI-half fixes, 5-run telemetry, and saved next steps |

@@ -950,10 +950,10 @@ mod tests {
     fn clean_101_table_loads_all_exact_overrides() {
         let table = parse_tune_json(include_str!("../../../shader_tune_table_w4.json")).unwrap();
         assert!(table.prefix32.is_empty());
-        assert_eq!(table.exact.len(), 92);
+        assert_eq!(table.exact.len(), 104);
         let meshes = table.exact.values().filter(|t| t.byte_loop == Some(true) && t.early_counts == Some(true));
-        assert_eq!(meshes.count(), 78);
-        assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 10);
+        assert_eq!(meshes.count(), 80);
+        assert_eq!(table.exact.values().filter(|t| t.pressure_hoist == Some(false)).count(), 14);
         assert_eq!(table.lookup(0x9938c251a313fe28).unwrap().demand_sink, Some(DemandSinkMode::ExitLoadsOnly));
     }
 
@@ -1272,7 +1272,7 @@ mod tests {
 
         let parsed = parse_tune_json(packaging_raw).expect("packaging shader_tune_table.json must parse");
         assert!(parsed.prefix32.is_empty());
-        assert_eq!(STATIC_TUNE_TABLE.len(), 92);
+        assert_eq!(STATIC_TUNE_TABLE.len(), 104);
         assert_eq!(parsed.exact.len(), STATIC_TUNE_TABLE.len());
 
         let mut seen = HashMap::default();
@@ -1353,7 +1353,8 @@ mod tests {
         assert_eq!(legacy_yielded.lookup(0x9938_c251_a313_fe28), Some(expected_9938_yielded));
         for &(hash, expected) in STATIC_TUNE_TABLE {
             let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
-            assert_eq!(legacy_yielded.lookup(hash), Some(want), "yielded hash {hash:016x}");
+            let want = (!want.is_empty()).then_some(want);
+            assert_eq!(legacy_yielded.lookup(hash), want, "yielded hash {hash:016x}");
         }
 
         // Next-to-exe JSON override beats static for its hash while still yielding to env switches.
@@ -1409,7 +1410,9 @@ mod tests {
             if hash == 0x9938_c251_a313_fe28 {
                 continue;
             }
-            assert_eq!(tbl.lookup(hash), Some(expected), "hash {hash:016x}");
+            let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
+            let want = (!want.is_empty()).then_some(want);
+            assert_eq!(tbl.lookup(hash), want, "hash {hash:016x}");
         }
 
         // Missing or corrupt named file falls back to all 92 static entries (yielded).
@@ -1420,7 +1423,8 @@ mod tests {
             let fallback = load_table(Some(bad_path.as_os_str()), None, |var| var == "LARP_E3_DEMAND_SINK");
             for &(hash, expected) in STATIC_TUNE_TABLE {
                 let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
-                assert_eq!(fallback.lookup(hash), Some(want), "bad_path={bad_path:?} hash {hash:016x}");
+                let want = (!want.is_empty()).then_some(want);
+                assert_eq!(fallback.lookup(hash), want, "bad_path={bad_path:?} hash {hash:016x}");
             }
         }
     }
@@ -1461,7 +1465,8 @@ mod tests {
                 "demand_sink_off" => {
                     for &(hash, expected) in STATIC_TUNE_TABLE {
                         let want = expected.yielding_to(|var| var == "LARP_E3_DEMAND_SINK");
-                        assert_eq!(tune_for(hash), Some(want), "expected yielded static for {hash:016x}");
+                        let want = (!want.is_empty()).then_some(want);
+                        assert_eq!(tune_for(hash), want, "expected yielded static for {hash:016x}");
                     }
                 }
                 other => panic!("unexpected mode {other}"),
