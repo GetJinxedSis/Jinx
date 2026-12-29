@@ -386,6 +386,7 @@ pub struct RuntimeSettings {
     pub aniso_level: String,
     pub hair_shadows: bool,
     pub water_disturber_order: bool,
+    pub vrs_mode: String,
     pub ui_half: String,
     pub weather_fix: bool,
     pub weather_mode: String,
@@ -497,6 +498,7 @@ impl Default for RuntimeSettings {
             aniso_level: "default".into(),
             hair_shadows: true,
             water_disturber_order: true,
+            vrs_mode: "safe".into(),
             ui_half: "default".into(),
             weather_fix: true,
             weather_mode: "fix".into(),
@@ -940,6 +942,18 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
         "jinx",
         "water_disturber_order",
         if s.water_disturber_order { "1".into() } else { "0".into() },
+    ));
+    let vrs_norm = match s.vrs_mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "no" => "off",
+        "2x1" | "steady" => "2x1",
+        "full" | "raw" | "all" => "full",
+        _ => "safe",
+    };
+    f10_ini.push(("jinx", "vrs_mode", vrs_norm.to_owned()));
+    f10_ini.push((
+        "untested",
+        "vrs_enabled",
+        if vrs_norm == "off" { "off".into() } else { "on".into() },
     ));
     if matches!(s.ui_half.as_str(), "on" | "off" | "1" | "0") {
         let on = matches!(s.ui_half.as_str(), "on" | "1");
@@ -1519,6 +1533,12 @@ fn build_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bool) -> 
     set_env("LARP_HAIR_TILE_SHADOWS", if s.hair_shadows { "1".into() } else { "0".into() }, "setting");
     if !s.water_disturber_order {
         set_env("LARP_WATER_DISTURBER_ORDER", "0".into(), "setting");
+    }
+    match s.vrs_mode.trim().to_ascii_lowercase().as_str() {
+        "off" | "0" | "false" | "no" => set_env("LARP_VRS", "0".into(), "setting"),
+        "2x1" | "steady" => set_env("LARP_VRS", "2x1".into(), "setting"),
+        "full" | "raw" | "all" => set_env("LARP_VRS", "full".into(), "setting"),
+        _ => set_env("LARP_VRS", "safe".into(), "setting"),
     }
     match s.ui_half.trim().to_ascii_lowercase().as_str() {
         "on" | "1" => set_env("LARP_UI_HALF", "1".into(), "setting"),
@@ -2399,5 +2419,26 @@ mod launch_plan_tests {
         let plan = build_launch_plan(&cfg, false, false).expect("launch plan");
         assert!(plan.env.iter().any(|e| e.key == "LARP_ANISO_16" && e.value == "1"));
         assert!(!plan.env.iter().any(|e| e.key == "LARP_ANISO"));
+    }
+
+    #[test]
+    fn vrs_mode_defaults_to_safe_and_syncs_env_and_ini() {
+        let mut cfg = JinxConfig::default();
+        let plan_default = build_launch_plan(&cfg, false, false).expect("default plan");
+        assert!(plan_default.env.iter().any(|e| e.key == "LARP_VRS" && e.value == "safe"));
+        let ini_default = super::collect_f10_ini_updates(&cfg);
+        assert!(ini_default.iter().any(|(s, k, v)| *s == "jinx" && *k == "vrs_mode" && v == "safe"));
+        assert!(ini_default.iter().any(|(s, k, v)| *s == "untested" && *k == "vrs_enabled" && v == "on"));
+
+        cfg.settings.vrs_mode = "off".into();
+        let plan_off = build_launch_plan(&cfg, false, false).expect("off plan");
+        assert!(plan_off.env.iter().any(|e| e.key == "LARP_VRS" && e.value == "0"));
+        let ini_off = super::collect_f10_ini_updates(&cfg);
+        assert!(ini_off.iter().any(|(s, k, v)| *s == "jinx" && *k == "vrs_mode" && v == "off"));
+        assert!(ini_off.iter().any(|(s, k, v)| *s == "untested" && *k == "vrs_enabled" && v == "off"));
+
+        cfg.settings.vrs_mode = "2x1".into();
+        let plan_2x1 = build_launch_plan(&cfg, false, false).expect("2x1 plan");
+        assert!(plan_2x1.env.iter().any(|e| e.key == "LARP_VRS" && e.value == "2x1"));
     }
 }

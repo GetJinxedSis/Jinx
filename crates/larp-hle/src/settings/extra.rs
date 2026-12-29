@@ -228,6 +228,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_WATER_DISTURBER_ORDER"),
     },
     Start {
+        key: "vrs_mode",
+        store: Store::Menu,
+        values: &[("safe", "Safe"), ("2x1", "Steady 2x1"), ("full", "Full"), ("off", "Off")],
+        first: Some("LARP_VRS"),
+    },
+    Start {
         key: "ui_half",
         store: Store::Menu,
         values: &[("default", "Default"), ("off", "Off"), ("on", "On")],

@@ -498,7 +498,13 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// Whether the currently bound render targets are the title's G-buffer
+    /// (full 6-RT bind, 6-RGBA8 deferred decals, or partial G-buffer bind).
+    is_gbuffer: bool,
+    /// Title-requested shading rate (independent of host `LARP_VRS` policy).
     shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    /// Effective shading rate currently live on the host D3D12 command list.
+    host_shading_rate: Option<(u32, Option<[u32; 2]>)>,
     shading_rate_image: Option<usize>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
@@ -3901,7 +3907,9 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            is_gbuffer,
             shading_rate,
+            host_shading_rate,
             shading_rate_image,
             quad_mask,
             quad_classed,
@@ -3995,7 +4003,9 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *is_gbuffer = false;
         *shading_rate = None;
+        *host_shading_rate = None;
         *shading_rate_image = None;
         *quad_mask = None;
         *quad_classed = None;
@@ -4588,6 +4598,11 @@ impl State {
         let mut rtv_halves: [usize; 2] = [0, 0];
         let mut depth_att = crate::ui_half::DepthAttachment::None;
         let watch_gbuffer = crate::gbuffer::watching();
+        let vrs_tracks_gbuffer = crate::host::host().is_some_and(|h| {
+            let c = h.vrs_caps();
+            c.tier > 0 && matches!(c.mode, crate::host::VrsMode::Safe | crate::host::VrsMode::Steady2x1)
+        });
+        let collect_gbuffer = watch_gbuffer || vrs_tracks_gbuffer;
         let mut gbuffer = ([0u32; 9], [0usize; 8]);
         for record in &self.target_views {
             let Some((texture, bounds)) = crate::resource::host_resource_with_bounds(record.resource) else {
@@ -4609,7 +4624,7 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            if watch_gbuffer && let Some(slot) = gbuffer.0.get_mut(rtvs.len()) {
+            if collect_gbuffer && let Some(slot) = gbuffer.0.get_mut(rtvs.len()) {
                 *slot = record
                     .desc()
                     .map(|d| d.Format)
@@ -4645,9 +4660,14 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(handle)
         });
-        if watch_gbuffer {
+        if collect_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
-            crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+            self.is_gbuffer = crate::gbuffer::note_gbuffer_targets(&gbuffer.0, &gbuffer.1);
+            if watch_gbuffer {
+                crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
+            }
+        } else {
+            self.is_gbuffer = false;
         }
         self.half_target = crate::ui_half::rescales_targets(rtv_halves, depth_att);
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
@@ -4661,6 +4681,9 @@ impl State {
             )
         };
         self.scratch.rtvs = rtvs;
+        if self.shading_rate.is_some() {
+            self.sync_shading_rate(list);
+        }
     }
 
     /// The bound targets for a zone's name (`crate::cardzones`): the size
@@ -4759,11 +4782,39 @@ impl State {
         }
     }
 
+    fn sync_shading_rate(&mut self, list: &HostList) {
+        let Some(req) = self.shading_rate else {
+            return;
+        };
+        let Some(caps) = crate::host::host().map(|h| h.vrs_caps()) else {
+            return;
+        };
+        if caps.tier == 0 {
+            return;
+        }
+        let has_image = self.shading_rate_image.is_some_and(|r| r != 0);
+        let eff = effective_shading_rate(req, self.is_gbuffer, has_image, caps.mode);
+        if req.0 != 0 && eff.0 == 0 {
+            static CLAMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !CLAMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    requested_rate = req.0,
+                    mode = caps.mode.as_str(),
+                    "vrs: clamped G-buffer pass to 1x1 to prevent sunlit surface & DLSS-RR noise (LARP_VRS=safe; LARP_VRS=2x1 or full overrides)"
+                );
+            }
+        }
+        if self.host_shading_rate != Some(eff) {
+            self.host_shading_rate = Some(eff);
+            crate::draw::shading_rate(list, eff.0, eff.1);
+        }
+    }
+
     pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
         let next = (base_rate, combiners);
         if self.shading_rate != Some(next) {
             self.shading_rate = Some(next);
-            crate::draw::shading_rate(list, base_rate, combiners);
+            self.sync_shading_rate(list);
         }
     }
 
@@ -4772,6 +4823,9 @@ impl State {
         if self.shading_rate_image != Some(raw) {
             self.shading_rate_image = Some(raw);
             crate::draw::shading_rate_image(list, resource);
+            if self.shading_rate.is_some() {
+                self.sync_shading_rate(list);
+            }
         }
     }
 
@@ -4844,6 +4898,7 @@ impl State {
         if self.targets_set {
             self.targets_viewed(list);
         } else {
+            self.is_gbuffer = false;
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
@@ -4864,12 +4919,11 @@ impl State {
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
         }
-        if let Some((rate, combiners)) = self.shading_rate {
-            crate::draw::shading_rate(list, rate, combiners);
-        }
         if let Some(raw) = self.shading_rate_image {
             crate::draw::shading_rate_image(list, raw as This);
         }
+        self.host_shading_rate = None;
+        self.sync_shading_rate(list);
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -13157,6 +13211,32 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+fn effective_shading_rate(
+    requested: (u32, Option<[u32; 2]>),
+    is_gbuffer: bool,
+    has_image: bool,
+    mode: crate::host::VrsMode,
+) -> (u32, Option<[u32; 2]>) {
+    match mode {
+        crate::host::VrsMode::Off => (0, None),
+        crate::host::VrsMode::Full => requested,
+        crate::host::VrsMode::Safe => {
+            if is_gbuffer && !has_image && requested.0 != 0 {
+                (0, requested.1)
+            } else {
+                requested
+            }
+        }
+        crate::host::VrsMode::Steady2x1 => {
+            if is_gbuffer && !has_image && matches!(requested.0, 1 | 5 | 6 | 9 | 10) {
+                (4, requested.1)
+            } else {
+                requested
+            }
+        }
+    }
+}
+
 fn sanitize_shading_rate(
     base_rate: u32,
     combiners: Option<[u32; 2]>,
@@ -13401,9 +13481,9 @@ mod heap_pass_tests {
     #[test]
     fn sanitize_shading_rate_enforces_tier_and_additional_rates() {
         let off = crate::host::VrsCaps::DISABLED;
-        let t1 = crate::host::VrsCaps { tier: 1, tile_size: 0, additional_rates: false };
-        let t2_basic = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: false };
-        let t2_full = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: true };
+        let t1 = crate::host::VrsCaps { tier: 1, tile_size: 0, additional_rates: false, mode: crate::host::VrsMode::Safe };
+        let t2_basic = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: false, mode: crate::host::VrsMode::Safe };
+        let t2_full = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: true, mode: crate::host::VrsMode::Full };
 
         assert_eq!(sanitize_shading_rate(5, Some([1, 2]), off), None);
         // Tier 1 strips combiners and clamps 4x4 (10) -> 2x2 (5) when additional_rates=false.
@@ -13426,6 +13506,18 @@ mod heap_pass_tests {
         );
         // Unknown shading rate value falls back safely to 1x1.
         assert_eq!(sanitize_shading_rate(99, None, t2_full), Some((D3D12_SHADING_RATE_1X1, None)));
+
+        // Policy gating: Safe protects G-buffer at 1x1 (without VRSImage) while preserving non-G-buffer VRS.
+        assert_eq!(effective_shading_rate((5, Some([0, 0])), true, false, crate::host::VrsMode::Safe), (0, Some([0, 0])));
+        assert_eq!(effective_shading_rate((4, Some([0, 0])), true, false, crate::host::VrsMode::Safe), (0, Some([0, 0])));
+        assert_eq!(effective_shading_rate((5, Some([0, 0])), false, false, crate::host::VrsMode::Safe), (5, Some([0, 0])));
+        assert_eq!(effective_shading_rate((5, Some([0, 1])), true, true, crate::host::VrsMode::Safe), (5, Some([0, 1])));
+        // Steady2x1 normalizes alternating 1x2 (1) and coarse 2x2 (5) on G-buffer to steady 2x1 (4).
+        assert_eq!(effective_shading_rate((1, Some([0, 0])), true, false, crate::host::VrsMode::Steady2x1), (4, Some([0, 0])));
+        assert_eq!(effective_shading_rate((5, Some([0, 0])), true, false, crate::host::VrsMode::Steady2x1), (4, Some([0, 0])));
+        assert_eq!(effective_shading_rate((5, Some([0, 0])), false, false, crate::host::VrsMode::Steady2x1), (5, Some([0, 0])));
+        // Full forwards unmodified.
+        assert_eq!(effective_shading_rate((5, Some([0, 0])), true, false, crate::host::VrsMode::Full), (5, Some([0, 0])));
     }
 
     #[test]

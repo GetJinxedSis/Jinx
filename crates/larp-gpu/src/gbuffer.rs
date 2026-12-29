@@ -101,6 +101,47 @@ struct Seen {
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 
+/// Lock-free title resource pointers of the latest full 6-target G-buffer
+/// (`slots[0..6]`), updated regardless of whether DLSS Ray Reconstruction is
+/// watching so `LARP_VRS=safe` can identify both full G-buffer passes and
+/// partial G-buffer binds (e.g. road/foliage decals targeting RT0..RT2).
+static KNOWN_TARGETS: [std::sync::atomic::AtomicUsize; COLOUR_TARGETS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; COLOUR_TARGETS];
+
+/// Whether a render target set is the title's 6-RGBA8 deferred decal G-buffer
+/// bind (`[RGBA8 x 6]` with depth, slots 6..8 empty).
+fn is_gbuffer_decals(formats: &[u32; 9]) -> bool {
+    let rgba8 = |f: u32| f == RGBA8_UNORM || f == RGBA8_UNORM_SRGB;
+    (0..COLOUR_TARGETS).all(|s| rgba8(formats[s]))
+        && formats[COLOUR_TARGETS..8].iter().all(|&f| f == 0)
+        && formats[8] != 0
+}
+
+/// Notes `formats` / `slots` from `OMSetRenderTargets` and returns `true` when
+/// the bind is the full 6-target G-buffer, a 6-RGBA8 deferred decal G-buffer
+/// bind, or a partial render-target subset targeting any live G-buffer color
+/// resource.
+pub(crate) fn note_gbuffer_targets(formats: &[u32; 9], slots: &[usize; 8]) -> bool {
+    if is_gbuffer(formats) {
+        for (dst, &res) in KNOWN_TARGETS.iter().zip(&slots[..COLOUR_TARGETS]) {
+            dst.store(res, Relaxed);
+        }
+        return true;
+    }
+    if is_gbuffer_decals(formats) {
+        return true;
+    }
+    for &res in slots {
+        if res == 0 {
+            continue;
+        }
+        if KNOWN_TARGETS.iter().any(|k| k.load(Relaxed) == res) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Render targets were bound (`crate::draw`): `formats` as [`is_gbuffer`]
 /// takes them, `slots` the title's resources in the colour slots (0 where
 /// none). Kept if they are the G-buffer.
@@ -144,6 +185,9 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
 /// targets are made again (sov87's larp-rt-ultra guide: a stale one kept ray reconstruction off).
 pub(crate) fn clear() {
     *SEEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    for k in &KNOWN_TARGETS {
+        k.store(0, Relaxed);
+    }
 }
 
 /// Frames the largest G-buffer seen is kept over smaller ones ([`targets_bound`]).
@@ -180,6 +224,32 @@ pub(crate) fn guides(render: [u32; 2]) -> Result<Guides, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_gbuffer_targets_tracks_full_and_partial_gbuffer_binds() {
+        clear();
+        let gbuf_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RG16_FLOAT, RGBA8_UNORM, 0, 0, 1];
+        let gbuf_slots = [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0, 0];
+        assert!(note_gbuffer_targets(&gbuf_fmts, &gbuf_slots));
+
+        // 6-RGBA8 deferred decal pass (even before/without pointer match).
+        let decal6_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, 0, 0, 1];
+        let decal6_slots = [0x7001, 0x7002, 0x7003, 0x7004, 0x7005, 0x7006, 0, 0];
+        assert!(note_gbuffer_targets(&decal6_fmts, &decal6_slots));
+
+        // Partial G-buffer decal pass targeting albedo + normal + roughness only (3 RTs).
+        let decal_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, 0, 0, 0, 0, 0, 1];
+        let decal_slots = [0x1000, 0x2000, 0x3000, 0, 0, 0, 0, 0];
+        assert!(note_gbuffer_targets(&decal_fmts, &decal_slots));
+
+        // Non-G-buffer forward / HDR / transparent pass (single RGBA16F target).
+        let hdr_fmts = [10, 0, 0, 0, 0, 0, 0, 0, 1];
+        let hdr_slots = [0x9000, 0, 0, 0, 0, 0, 0, 0];
+        assert!(!note_gbuffer_targets(&hdr_fmts, &hdr_slots));
+
+        clear();
+        assert!(!note_gbuffer_targets(&decal_fmts, &decal_slots));
+    }
 
     #[test]
     fn every_guide_must_cover_both_render_dimensions() {

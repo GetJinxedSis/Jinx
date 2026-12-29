@@ -73,6 +73,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   anisoLevel: "default",
   hairShadows: true,
   waterDisturberOrder: true,
+  vrsMode: "safe",
   uiHalf: "default",
   weatherFix: true,
   weatherMode: "fix",
@@ -255,6 +256,7 @@ export const TAB_SETTING_KEYS: Record<
     "frameWarpMaxDeg",
   ],
   world: [
+    "vrsMode",
     "anisoLevel",
     "hairShadows",
     "waterDisturberOrder",
@@ -352,6 +354,11 @@ function canonicalSettingVal(key: keyof RuntimeSettings, v: unknown): string {
       return n || "default";
     case "cardAwake":
       return n === "0" ? "off" : n || "default";
+    case "vrsMode":
+      if (n === "0" || n === "false" || n === "no") return "off";
+      if (n === "steady") return "2x1";
+      if (n === "1" || n === "on" || n === "default" || n === "") return "safe";
+      return n;
     case "uiHalf":
       if (n === "0") return "off";
       if (n === "1") return "on";

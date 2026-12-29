@@ -829,7 +829,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 46] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 47] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -931,6 +931,13 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("water_disturber_order", "LARP_WATER_DISTURBER_ORDER", |v| match v {
             "0" | "off" => Some("0"),
             "1" | "on" => Some("1"),
+            _ => None,
+        }),
+        ("vrs_mode", "LARP_VRS", |v| match v {
+            "safe" | "1" | "on" => Some("safe"),
+            "2x1" | "steady" => Some("2x1"),
+            "full" | "raw" | "all" => Some("full"),
+            "off" | "0" => Some("0"),
             _ => None,
         }),
         ("ui_half", "LARP_UI_HALF", |v| match v {

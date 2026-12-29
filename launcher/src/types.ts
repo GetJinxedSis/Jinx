@@ -68,6 +68,7 @@ export interface RuntimeSettings {
   anisoLevel: string;
   hairShadows: boolean;
   waterDisturberOrder: boolean;
+  vrsMode: string;
   uiHalf: string;
   weatherFix: boolean;
   weatherMode: string;

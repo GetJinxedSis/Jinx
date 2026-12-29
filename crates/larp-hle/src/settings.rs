@@ -387,6 +387,26 @@ fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Option<f64> {
     clamp_ultra_setting(key, written, title, sun_free, soft_free, trees_free, thin_free, local_free, gi_ultra_free)
 }
 
+/// Whether `LARP_VRS` is explicitly disabled (`0`/`off`/`false`/`no`).
+fn vrs_env_disabled(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn vrs_disabled_by_env() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| vrs_env_disabled(std::env::var("LARP_VRS").ok().as_deref()))
+}
+
+fn effective_vrs_value(explicit: Option<f64>, vrs_off: bool) -> Option<f64> {
+    if vrs_off {
+        return Some(0.0);
+    }
+    // When `LARP_VRS` is active (default `safe`), arm the title's VRS switch
+    // automatically unless the user explicitly wrote `vrs_enabled = off` in INI.
+    Some(explicit.unwrap_or(1.0))
+}
+
 fn effective_block_value(
     key: &str,
     explicit: Option<f64>,
@@ -394,6 +414,9 @@ fn effective_block_value(
     keep_taa: bool,
     title: Option<f64>,
 ) -> Option<f64> {
+    if key == "vrs_enabled" {
+        return effective_vrs_value(explicit, vrs_disabled_by_env());
+    }
     if explicit.is_some() {
         return floor(key, explicit, title);
     }

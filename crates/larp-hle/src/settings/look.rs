@@ -269,7 +269,7 @@ const BASIC_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "VISUALS",
         &[
-            ("Core Quality", &["texture_detail", "taa", "+graphics_preset", "vignette", "rain_fix", "motion_blur", "motion_blur_scale"]),
+            ("Core Quality", &["texture_detail", "taa", "+graphics_preset", "+vrs_mode", "vignette", "rain_fix", "motion_blur", "motion_blur_scale"]),
         ],
     ),
     (
@@ -1364,6 +1364,7 @@ fn start_label(key: &str) -> &'static str {
         "aniso_16" => "Anisotropic 16x",
         "hair_shadows" => "Hair Tile Shadows",
         "water_disturber_order" => "Water Disturber",
+        "vrs_mode" => "Hardware VRS",
         "ui_half" => "Half-Size UI Targets",
         "weather_fix" => "Weather Fix",
         "weather_mode" => "Weather Mode",

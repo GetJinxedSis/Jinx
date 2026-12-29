@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/jinx-hero.svg" alt="JINX v0.7.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
+<img src="docs/assets/jinx-hero.svg?v=0.7.1" alt="JINX v0.7.1 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
 
 *Hardware VRS · In-place UAV alias clears · Async GPU submission & DirectStorage prefetch · Lossless 4–6 GB VRAM residency · Warm Noir 2.0 launcher & telemetry suite*
 
@@ -42,17 +42,17 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` stock / `5,860 MB` WDD
 
 ### 1. Xbox Series X GPU & CPU Frame Pipeline (`v0.7.0`)
 <p align="center">
-  <img src="docs/assets/series-x-frametime-by-density.svg" alt="v0.7.0 Series X GPU and Frame Pipeline Improvements" width="100%" />
+  <img src="docs/assets/series-x-frametime-by-density.svg?v=0.7.1" alt="v0.7.0 Series X GPU and Frame Pipeline Improvements" width="100%" />
 </p>
 
 ### 2. Core Engine Upgrades Across GPU, CPU & Streaming
 <p align="center">
-  <img src="docs/assets/cpu-hotspots-impact.svg" alt="v0.7.0 Core Engine Upgrades Summary" width="100%" />
+  <img src="docs/assets/cpu-hotspots-impact.svg?v=0.7.1" alt="v0.7.0 Core Engine Upgrades Summary" width="100%" />
 </p>
 
 ### 3. Lossless 6 GB VRAM Residency vs. DXGI Ceiling
 <p align="center">
-  <img src="docs/assets/series-x-vram-budget.svg" alt="6 GB GPU VRAM Residency vs DXGI Local Budget" width="100%" />
+  <img src="docs/assets/series-x-vram-budget.svg?v=0.7.1" alt="6 GB GPU VRAM Residency vs DXGI Local Budget" width="100%" />
 </p>
 
 ---
@@ -61,7 +61,7 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` stock / `5,860 MB` WDD
 
 ### 1. GPU Shader Pipeline, Hardware VRS & In-Place Alias Clears
 - **In-Place Alias-Pool UAV Zero Clears (`LARP_DISCARD_ZERO_UAV`, default ON):** Replaces `80k+` `CopyTextureRegion` chunk loops (`~72 GB` VRAM copy traffic per 30 s) with persistent paired CPU+GPU `ClearUnorderedAccessView{Uint,Float}` clears folded directly into the title's barrier batch, cutting `list start` overhead by **`-41%`** with 100% lossless lighting and minimal heap-only state invalidation.
-- **Native Hardware Variable-Rate Shading (`LARP_VRS`, default ON):** Queries D3D12 `OPTIONS6` (Tier 1 & Tier 2) and forwards Xbox Series X `RSSetShadingRate` (`0x3F0`) and `RSSetShadingRateImage` (`0x3F8`) through direct, remake, and deferred command-list paths with depth-plane copy protection. Enable `vrs_enabled = on` in `settings.ini` to engage RAGE's native per-draw shading rates on RTX / RDNA hardware.
+- **G-Buffer-Safe Hardware Variable-Rate Shading (`LARP_VRS=safe`, default ON):** Queries D3D12 `OPTIONS6` (Tier 1 & Tier 2), auto-arms hardware VRS cleanly at boot, and clamps G-buffer & deferred-decal passes to `1×1` in default **`Safe`** mode (eliminating sunlit asphalt/foliage grain under 1080p DLSS-RR) while keeping hardware VRS on non-G-buffer passes. Configurable directly via **Jinx Launcher → Configure → World & Fixes (PC Rig)** or the **`F10` Overlay → VISUALS** (`Safe`, `Steady 2×1`, `Full`, `Off`) — no `settings.ini` editing needed.
 - **104-Entry Per-Hash Shader Tune Table (`Cache: PARTIAL`):** Extends the verified shader tune table (`92 → 104` entries) with Ada (`sm_89`) hot-shader tuning (`byte_loop` + `early_counts` on untuned hot mesh stages, `demand_sink: ExitLoadsOnly` on top pixel shaders, and `pressure_hoist: false` on high-register RT/GI compute passes) plus drop-in `shader_overrides/*.json` support — zero global cache invalidation.
 - **Per-List Stencil-Twin Copy Elision & Dispatch Safety:** Tracks per-list depth-twin equality (`LARP_TWIN_SAME`) to skip redundant copies, keeps large write-combined shader outputs on GPU (`LARP_WC_NO_BACK`, preventing skinned cloth/mesh stretching), and clamps runaway direct compute dispatches past D3D12's `65,535`-group axis limit.
 
@@ -99,7 +99,7 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` stock / `5,860 MB` WDD
    ```powershell
    Get-FileHash .\jinx-win64.zip -Algorithm SHA256
    ```
-3. Extract and launch **`jinx-launcher.exe`**, point it to `game_scarlett_master.exe`, run **Pre-Flight System Health**, pick a preset (**Series S** for 4 GB GPUs, **Series X** for 6 GB+ GPUs), optionally enable **`vrs_enabled = on`** in `settings.ini` for hardware VRS, and click **Play**.
+3. Extract and launch **`jinx-launcher.exe`**, point it to `game_scarlett_master.exe`, run **Pre-Flight System Health**, pick a preset (**Series S** for 4 GB GPUs, **Series X** for 6 GB+ GPUs), adjust **Hardware VRS** (`Safe` by default) in **Configure → World & Fixes (PC Rig)** or the **`F10` overlay**, and click **Play**.
 
 Full first-run instructions and recommended 4–6 GB settings are in [`docs/setup-and-quickstart.md`](docs/setup-and-quickstart.md).
 
@@ -129,7 +129,7 @@ npm install
 npm run tauri build
 
 # Package release zip + SHA256SUMS.txt
-.\scripts\package-release.ps1 -Version "v0.7.0"
+.\scripts\package-release.ps1 -Version "v0.7.1"
 ```
 
 ---
@@ -138,7 +138,7 @@ npm run tauri build
 
 | Guide | Contents |
 | --- | --- |
-| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.7.0` down to `v0.1.0`) and verified telemetry |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.7.1` down to `v0.1.0`) and verified telemetry |
 | [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
 | [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
 | [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) | PS5 Pro 6 GB VRAM residency audit, alias-pool/compaction/UI-half fixes, 5-run telemetry, and saved next steps |

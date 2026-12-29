@@ -16,6 +16,12 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+### v0.7.1 — G-Buffer-Safe Hardware VRS Default, Launcher PC Rig & F10 Overlay VRS Controls (`Cache: NONE`)
+*Shader cache impact: **NONE** (zero shaders retranslated; all `v0.7.0` caches stay 100% warm).*
+
+- **G-Buffer-Safe Hardware VRS Default (`crates/larp-gpu/src/{host.rs, gbuffer.rs, draw.rs}`):** Upgraded `LARP_VRS` to a four-mode policy (`safe` default | `2x1` | `full` | `0`). Tracks full 6-RT G-buffer binds, 6-RGBA8 deferred-decal G-buffer binds, and partial G-buffer target subsets lock-free in `gbuffer::note_gbuffer_targets()` (even when DLSS-RR is not active) and dynamically syncs the host D3D12 shading rate on both `OMSetRenderTargets` and `RSSetShadingRate` / `RSSetShadingRateImage`. Default **`safe`** mode clamps Tier-1 VRS on G-buffer passes to `1×1` — completely eliminating the animated sunlit-asphalt shimmer (caused by RAGE slot 7's frame-alternating `1×2` ↔ `2×1` flip) and foliage grain under 1080p DLSS-RR — while keeping hardware VRS active on non-G-buffer passes. Opt-in **`2x1`** normalizes G-buffer VRS to steady non-alternating `2×1` (`~3.7–5.3 ms` extra GPU savings on heavy `6k–11k` scenes), and **`full`** forwards raw console rates for `1440p+`/`4K`.
+- **First-Class Hardware VRS Controls in Jinx Launcher (PC Rig) & `F10` Overlay (`crates/larp-hle/src/settings{,.rs,/extra.rs,/look.rs}`, `crates/larp-game/src/settings.rs`, `apps/larp/src/run.rs`, `launcher/`):** Added **Hardware Variable-Rate Shading (`vrs_mode`)** directly to **Jinx Launcher → Configure → World & Fixes → Rendering Fixes & Texture Filtering** (`scope="rig"`, locked to PC Rig and never reset by visual presets) and to the **`F10` Overlay → VISUALS → Core Quality** (`Safe`, `Steady 2×1`, `Full`, `Off`) with full two-way `settings.ini` sync, automatic `vrs_enabled` (`0x619`) boot synchronization, and Launch Preview / Advanced Flags registry parity (`LARP_VRS`, `LARP_DISCARD_ZERO_UAV`). Users no longer need to edit `settings.ini` manually.
+
 ### v0.7.0 — Hardware VRS, In-Place UAV Alias Clears, Ada Shader Tuning, Async Submission Pipeline & Launcher v0.7.0 Overhaul (`Cache: PARTIAL`)
 *Shader cache impact: **PARTIAL** (only 12 newly tuned Ada shader hashes retranslate on upgrade; all remaining ~6,300 cached shaders stay bit-identical and warm).*
 

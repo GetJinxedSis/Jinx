@@ -88,6 +88,8 @@ fn is_rig_game_key(key: &str) -> bool {
             | "rt_gi_ultra"
             | "sun_shadows_above_medium"
             | "water_disturber_order"
+            | "vrs_mode"
+            | "vrs_enabled"
             | "ui_half"
             | "mip_bias"
             | "movie_gate"
@@ -384,6 +386,20 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "water_disturber_order" => {
                 if let Some(b) = parse_bool_str(&val_lc) {
                     runtime_patch.insert("waterDisturberOrder".into(), serde_json::Value::Bool(b));
+                }
+            }
+            "vrs_mode" => {
+                let mapped = match val_lc.as_str() {
+                    "0" | "off" | "false" | "no" => "off",
+                    "2x1" | "steady" => "2x1",
+                    "full" | "raw" | "all" => "full",
+                    _ => "safe",
+                };
+                runtime_patch.insert("vrsMode".into(), serde_json::Value::String(mapped.into()));
+            }
+            "vrs_enabled" => {
+                if !runtime_patch.contains_key("vrsMode") && matches!(val_lc.as_str(), "0" | "off" | "false") {
+                    runtime_patch.insert("vrsMode".into(), serde_json::Value::String("off".into()));
                 }
             }
             "ui_half" => {
@@ -858,6 +874,15 @@ fn parse_toml_preset_str(raw: &str, file_path: &str, fallback_name: String) -> P
                     if let Some(b) = parse_bool_str(&v_lc) {
                         rig_settings.insert("rainFix".into(), serde_json::Value::Bool(b));
                     }
+                }
+                "vrs_mode" => {
+                    let mapped = match v_lc.as_str() {
+                        "0" | "off" | "false" | "no" => "off",
+                        "2x1" | "steady" => "2x1",
+                        "full" | "raw" | "all" => "full",
+                        _ => "safe",
+                    };
+                    rig_settings.insert("vrsMode".into(), serde_json::Value::String(mapped.into()));
                 }
                 "ui_half" => {
                     let mapped = match v_lc.as_str() {

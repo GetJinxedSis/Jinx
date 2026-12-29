@@ -9271,14 +9271,17 @@ impl Host {
         })
     }
 
-    /// Hardware Variable-Rate Shading capabilities of the host GPU, gated by
-    /// `LARP_VRS` (default ON; `0`/`off`/`false`/`no` disables); logged once.
+    /// Hardware Variable-Rate Shading capabilities & policy of the host GPU,
+    /// gated by `LARP_VRS` (`safe` default: protects G-buffer passes at 1x1 so
+    /// sunlit asphalt/foliage and DLSS-RR stay grain-free while forwarding VRS
+    /// on non-G-buffer passes; `2x1` clamps G-buffer to steady 2x1; `full`
+    /// forwards all title VRS; `0`/`off` disables); logged once.
     pub(crate) fn vrs_caps(&self) -> VrsCaps {
         static CAPS: OnceLock<VrsCaps> = OnceLock::new();
         *CAPS.get_or_init(|| {
-            let enabled = parse_vrs_enabled(std::env::var("LARP_VRS").ok().as_deref());
-            if !enabled {
-                tracing::info!(enabled = false, "host device: variable-rate shading disabled (LARP_VRS=0)");
+            let mode = parse_vrs_mode(std::env::var("LARP_VRS").ok().as_deref());
+            if mode == VrsMode::Off {
+                tracing::info!(enabled = false, mode = "off", "host device: variable-rate shading disabled (LARP_VRS=0)");
                 return VrsCaps::DISABLED;
             }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
@@ -9298,20 +9301,26 @@ impl Host {
                     D3D12_VARIABLE_SHADING_RATE_TIER_2 => 2,
                     _ => 0,
                 };
-                VrsCaps {
-                    tier,
-                    tile_size: options.ShadingRateImageTileSize,
-                    additional_rates: options.AdditionalShadingRatesSupported.as_bool(),
+                if tier == 0 {
+                    VrsCaps::DISABLED
+                } else {
+                    VrsCaps {
+                        tier,
+                        tile_size: options.ShadingRateImageTileSize,
+                        additional_rates: options.AdditionalShadingRatesSupported.as_bool(),
+                        mode,
+                    }
                 }
             } else {
                 VrsCaps::DISABLED
             };
             tracing::info!(
-                enabled = true,
+                enabled = caps.tier > 0,
+                mode = caps.mode.as_str(),
                 tier = caps.tier,
                 tile_size = caps.tile_size,
                 additional_rates = caps.additional_rates,
-                "host device: variable-rate shading (LARP_VRS)"
+                "host device: variable-rate shading (LARP_VRS=safe|2x1|full|0)"
             );
             caps
         })
@@ -25662,12 +25671,39 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
     host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
 
+/// Variable-Rate Shading policy controlled by `LARP_VRS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VrsMode {
+    Off,
+    /// Clamps Tier-1 VRS on G-buffer passes (and partial G-buffer decal binds)
+    /// to 1x1 while forwarding hardware VRS on non-G-buffer passes and any
+    /// Tier-2 `VRSImage` pass.
+    Safe,
+    /// Keeps VRS active on G-buffer passes but replaces alternating 1x2 and
+    /// coarse 2x2 with steady 2x1 to eliminate frame-flipping shimmer.
+    Steady2x1,
+    /// Forwards all title VRS calls unmodified (best suited to 1440p/4K).
+    Full,
+}
+
+impl VrsMode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Safe => "safe",
+            Self::Steady2x1 => "2x1",
+            Self::Full => "full",
+        }
+    }
+}
+
 /// Hardware Variable-Rate Shading capabilities exposed by `Host::vrs_caps()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct VrsCaps {
     pub(crate) tier: u32,
     pub(crate) tile_size: u32,
     pub(crate) additional_rates: bool,
+    pub(crate) mode: VrsMode,
 }
 
 impl VrsCaps {
@@ -25675,12 +25711,17 @@ impl VrsCaps {
         tier: 0,
         tile_size: 0,
         additional_rates: false,
+        mode: VrsMode::Off,
     };
 }
 
-fn parse_vrs_enabled(raw: Option<&str>) -> bool {
-    !raw.map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+fn parse_vrs_mode(raw: Option<&str>) -> VrsMode {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => VrsMode::Off,
+        Some("full" | "raw" | "all") => VrsMode::Full,
+        Some("2x1" | "steady" | "no-2x2" | "no_2x2") => VrsMode::Steady2x1,
+        _ => VrsMode::Safe,
+    }
 }
 
 fn barrier_compact_enabled() -> bool {
@@ -25812,12 +25853,16 @@ fn compact_layout_entries_drops_overwritten_and_matches_replay() {
 #[cfg(test)]
 #[test]
 fn heaps_only_left_state_upgrades_and_vrs_flag_parsing() {
-    assert!(parse_vrs_enabled(None));
-    assert!(parse_vrs_enabled(Some("")));
-    assert!(parse_vrs_enabled(Some("1")));
-    assert!(parse_vrs_enabled(Some("on")));
+    assert_eq!(parse_vrs_mode(None), VrsMode::Safe);
+    assert_eq!(parse_vrs_mode(Some("")), VrsMode::Safe);
+    assert_eq!(parse_vrs_mode(Some("1")), VrsMode::Safe);
+    assert_eq!(parse_vrs_mode(Some("on")), VrsMode::Safe);
+    assert_eq!(parse_vrs_mode(Some("safe")), VrsMode::Safe);
+    assert_eq!(parse_vrs_mode(Some("2x1")), VrsMode::Steady2x1);
+    assert_eq!(parse_vrs_mode(Some("steady")), VrsMode::Steady2x1);
+    assert_eq!(parse_vrs_mode(Some("full")), VrsMode::Full);
     for off in ["0", "off", "OFF", "false", "no", " 0 "] {
-        assert!(!parse_vrs_enabled(Some(off)), "{off}");
+        assert_eq!(parse_vrs_mode(Some(off)), VrsMode::Off, "{off}");
     }
 
     let Some(host) = host() else {

@@ -119,6 +119,13 @@ const CPU_CORES_OPTS: ChoiceOption[] = [
   { value: "title", label: "Title" },
 ];
 
+const VRS_MODE_OPTS: ChoiceOption[] = [
+  { value: "safe", label: "Safe (Default)", tooltip: "Hardware VRS on secondary/forward passes while keeping G-buffer passes at 1×1 (zero asphalt/foliage grain under 1080p DLSS-RR)" },
+  { value: "2x1", label: "Steady 2×1", tooltip: "Adds non-alternating 2×1 G-buffer VRS for extra GPU savings (~3–5 ms on heavy scenes); slight leaf grain possible at 1080p Balanced" },
+  { value: "full", label: "Full (1440p+)", tooltip: "Forwards all title Tier-1/2 VRS rates unmodified (best suited to 1440p/4K)" },
+  { value: "off", label: "Off", tooltip: "Disables hardware Variable-Rate Shading completely (LARP_VRS=0)" },
+];
+
 const ANISO_LEVEL_OPTS: ChoiceOption[] = [
   { value: "default", label: "16× (Legacy)", tooltip: "Default: legacy LARP_ANISO_16=1 toggle" },
   { value: "off", label: "Off" },
@@ -384,6 +391,24 @@ export function WorldFixesPanel({
         badge="Fixes & AF"
         layout="grid"
       >
+        {show("vrsMode", "Hardware Variable-Rate Shading", "vrs shading rate gpu safe 2x1 full grain asphalt foliage LARP_VRS") && (
+          <SettingRow
+            label="Hardware Variable-Rate Shading (LARP_VRS)"
+            description="Safe mode protects G-buffer passes at 1×1 (eliminating sunlit asphalt & foliage noise under DLSS-RR) while keeping hardware VRS on non-G-buffer passes. Syncs with F10 overlay."
+            stacked
+            isModified={diff("vrsMode")}
+            defaultLabel="Safe (Default)"
+            onReset={() => updateSettings({ vrsMode: base.vrsMode })}
+          >
+            <ChoicePills
+              value={s.vrsMode || "safe"}
+              defaultValue={base.vrsMode}
+              options={VRS_MODE_OPTS}
+              onChange={(v) => updateSettings({ vrsMode: v })}
+            />
+          </SettingRow>
+        )}
+
         {show("anisoLevel", "Anisotropic Filtering", "16x 8x 4x 2x aniso textures road sharp LARP_ANISO") && (
           <SettingRow
             label="Anisotropic Filtering (LARP_ANISO)"

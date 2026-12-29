@@ -96,6 +96,8 @@ export const ADVANCED_FLAG_GROUPS: AdvancedFlagGroup[] = [
     title: "Ray Tracing, Shaders & Visual Fixes",
     subtitle: "Default ON / Auto — NVAPI RT VRAM savings, AVX2 occlusion & shader optimizer passes",
     flags: [
+      { key: "LARP_VRS", desc: "Hardware VRS policy (safe protects G-buffer at 1x1; 2x1 steady; full raw; 0 off)", defaultLabel: "safe", options: [{ value: "safe", label: "safe" }, { value: "2x1", label: "2x1" }, { value: "full", label: "full" }, { value: "0", label: "0" }] },
+      { key: "LARP_DISCARD_ZERO_UAV", desc: "In-place ClearUnorderedAccessView alias-pool zeroing (-41% list start)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_RT_NVAPI_NATIVE", desc: "Native NVAPI op98 RT triangle-vertex fetch (NVIDIA)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_RT_NVAPI_ELIDE_COPIES", desc: "Elide BLAS positions pool copies under NVAPI op98 (-42% RT VRAM)", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "0", label: "0" }] },
       { key: "LARP_RECOMP_OCCLUSION", desc: "AVX2+FMA / AVX-512 CPreScanGraph software occlusion", defaultLabel: "ON", options: [{ value: "1", label: "1" }, { value: "check", label: "check" }, { value: "0", label: "0" }] },
