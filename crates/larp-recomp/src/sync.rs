@@ -984,7 +984,7 @@ pub(crate) fn init_base(base: usize) {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool, mod_compat: super::ModCompat) -> usize {
     init_base(base);
 
     let targets = [
@@ -1087,6 +1087,15 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
     let tls_verified = larp_loader::title_tls_index().is_some();
     let mut replaced = 0usize;
     for t in &targets {
+        if mod_compat.skips_rva(t.offset) {
+            tracing::info!(
+                func = t.name,
+                offset = format_args!("{:#x}", t.offset),
+                ?mod_compat,
+                "surgical recomp [sync]: skipped for VISE/Modmee compatibility (LARP_RECOMP_MOD_COMPAT=0 overrides)"
+            );
+            continue;
+        }
         if matches!(t.offset, CRIT_SECTION_LOCK_RVA | CRIT_SECTION_LOCK_FAST_RVA) && !tls_verified {
             tracing::warn!(
                 func = t.name,

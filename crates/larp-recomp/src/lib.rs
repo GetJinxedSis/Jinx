@@ -80,6 +80,64 @@ pub enum RecompStatus {
     Failed(&'static str),
 }
 
+/// Compatibility tier controlling which hot-function detours are skipped so
+/// external VISE plugins (such as Modmee Character Editor) and VISE native
+/// shims observe stock title prologues where required.
+///
+/// Controlled by `LARP_RECOMP_MOD_COMPAT`:
+/// - `1` / `standard` / `on` / `true` / unset (default): skips
+///   `SYNC_UnlockCriticalSection` (`+0x4d9dab0`),
+///   `HASH_FindKeyInChainedTables` (`+0x746e0`), and
+///   `SCR_ReleaseGcHandle` (`+0xc18c80`).
+/// - `2` / `strict` / `full`: also skips `vic_CriticalSectionLock` (`+0x4b40`)
+///   so VISE's lock-probed helper natives verify cleanly.
+/// - `0` / `off` / `false` / `none`: patches every target without exclusions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ModCompat {
+    Off,
+    #[default]
+    Standard,
+    Strict,
+}
+
+impl ModCompat {
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(v) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Standard;
+        };
+        match v.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" | "none" => Self::Off,
+            "2" | "strict" | "full" | "vise" => Self::Strict,
+            "1" | "on" | "true" | "yes" | "standard" | "default" => Self::Standard,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(std::env::var("LARP_RECOMP_MOD_COMPAT").ok().as_deref())
+    }
+
+    /// Whether the target at `rva` must remain unpatched under this tier.
+    pub const fn skips_rva(self, rva: usize) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Standard => matches!(
+                rva,
+                sync::CRIT_SECTION_UNLOCK_RVA
+                    | lookup::FIND_KEY_IN_CHAINED_TABLES_RVA
+                    | stream_gc::SCR_RELEASE_GC_HANDLE_RVA
+            ),
+            Self::Strict => matches!(
+                rva,
+                sync::CRIT_SECTION_UNLOCK_RVA
+                    | sync::CRIT_SECTION_LOCK_RVA
+                    | lookup::FIND_KEY_IN_CHAINED_TABLES_RVA
+                    | stream_gc::SCR_RELEASE_GC_HANDLE_RVA
+            ),
+        }
+    }
+}
+
 /// Which surgical recompilation subsystems are requested by environment
 /// switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -121,6 +179,8 @@ pub struct Config {
     /// when a previously-seen slot already holds identical bytes (default off:
     /// live telemetry measured ~0.5% elision on advancing ring tables).
     pub skip_same: bool,
+    /// VISE / Modmee compatibility exclusion tier (`LARP_RECOMP_MOD_COMPAT`, default `Standard`).
+    pub mod_compat: ModCompat,
 }
 
 impl Config {
@@ -320,6 +380,7 @@ impl Config {
         if let Some(v) = get("LARP_RECOMP_RENDER_BARRIERS").as_deref().and_then(parse_bool) {
             cfg.render_barriers = v;
         }
+        cfg.mod_compat = ModCompat::parse(get("LARP_RECOMP_MOD_COMPAT").as_deref());
         cfg
     }
 }
@@ -823,11 +884,11 @@ pub unsafe fn apply_with_config(
     }
     if cfg.sync {
         // SAFETY: delegated to caller.
-        let replaced = unsafe { sync::apply(base, size, &mut pool) };
+        let replaced = unsafe { sync::apply(base, size, &mut pool, cfg.mod_compat) };
         applied.sync_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [sync]: {replaced} of 15 lock/MPMC/RWLock/streaming-bit functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [sync]: active");
+            println!("surgical recomp [sync]: {replaced} of 15 lock/MPMC/RWLock/streaming-bit functions replaced in Rust (mod_compat={:?})", cfg.mod_compat);
+            tracing::info!(replaced, mod_compat = ?cfg.mod_compat, "surgical recomp [sync]: active");
         }
     }
     if cfg.render {
@@ -841,11 +902,11 @@ pub unsafe fn apply_with_config(
     }
     if cfg.lookup {
         // SAFETY: delegated to caller.
-        let replaced = unsafe { lookup::apply(base, size, &mut pool) };
+        let replaced = unsafe { lookup::apply(base, size, &mut pool, cfg.mod_compat) };
         applied.lookup_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [lookup]: {replaced} of 8 hot lookup functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [lookup]: active");
+            println!("surgical recomp [lookup]: {replaced} of 8 hot lookup functions replaced in Rust (mod_compat={:?})", cfg.mod_compat);
+            tracing::info!(replaced, mod_compat = ?cfg.mod_compat, "surgical recomp [lookup]: active");
         }
     }
     if cfg.alloc {
@@ -895,11 +956,11 @@ pub unsafe fn apply_with_config(
     }
     if cfg.stream_gc {
         // SAFETY: delegated to caller.
-        let replaced = unsafe { stream_gc::apply(base, size, &mut pool) };
+        let replaced = unsafe { stream_gc::apply(base, size, &mut pool, cfg.mod_compat) };
         applied.stream_gc_replaced = replaced;
         if replaced > 0 {
-            println!("surgical recomp [stream_gc]: {replaced} of 3 streaming slot & script-GC functions replaced in Rust");
-            tracing::info!(replaced, "surgical recomp [stream_gc]: active");
+            println!("surgical recomp [stream_gc]: {replaced} of 3 streaming slot & script-GC functions replaced in Rust (mod_compat={:?})", cfg.mod_compat);
+            tracing::info!(replaced, mod_compat = ?cfg.mod_compat, "surgical recomp [stream_gc]: active");
         }
     }
     if cfg.occlusion {
@@ -944,6 +1005,7 @@ mod tests {
                 tables: false, ring: false, readback: 0, sync: false, render: false, lookup: false,
                 alloc: false, lod: false, spatial: false, core_rt: false, jobs: false, stream_gc: false,
                 occlusion: false, audio_dsp: false, render_barriers: false, skip_same: false,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -952,6 +1014,7 @@ mod tests {
                 tables: false, ring: false, readback: 0, sync: true, render: false, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
                 occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -960,6 +1023,7 @@ mod tests {
                 tables: true, ring: true, readback: 2, sync: true, render: true, lookup: true,
                 alloc: true, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
                 occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -968,6 +1032,7 @@ mod tests {
                 tables: true, ring: false, readback: 0, sync: true, render: false, lookup: false,
                 alloc: true, lod: false, spatial: true, core_rt: true, jobs: true, stream_gc: true,
                 occlusion: false, audio_dsp: false, render_barriers: false, skip_same: true,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -976,6 +1041,7 @@ mod tests {
                 tables: false, ring: false, readback: 2, sync: true, render: false, lookup: true,
                 alloc: true, lod: false, spatial: false, core_rt: false, jobs: true, stream_gc: false,
                 occlusion: true, audio_dsp: true, render_barriers: true, skip_same: false,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -984,6 +1050,7 @@ mod tests {
                 tables: false, ring: false, readback: 1, sync: false, render: false, lookup: true,
                 alloc: false, lod: true, spatial: true, core_rt: true, jobs: true, stream_gc: true,
                 occlusion: false, audio_dsp: false, render_barriers: false, skip_same: false,
+                mod_compat: ModCompat::Standard,
             }
         );
         assert_eq!(
@@ -993,6 +1060,40 @@ mod tests {
                 ..Config::default()
             }
         );
+    }
+
+    #[test]
+    fn mod_compat_parsing_and_rva_gating() {
+        assert_eq!(ModCompat::parse(None), ModCompat::Standard);
+        assert_eq!(ModCompat::parse(Some("")), ModCompat::Standard);
+        assert_eq!(ModCompat::parse(Some("1")), ModCompat::Standard);
+        assert_eq!(ModCompat::parse(Some("standard")), ModCompat::Standard);
+        assert_eq!(ModCompat::parse(Some("0")), ModCompat::Off);
+        assert_eq!(ModCompat::parse(Some("off")), ModCompat::Off);
+        assert_eq!(ModCompat::parse(Some("2")), ModCompat::Strict);
+        assert_eq!(ModCompat::parse(Some("strict")), ModCompat::Strict);
+        assert_eq!(ModCompat::parse(Some("FULL")), ModCompat::Strict);
+        assert_eq!(ModCompat::parse(Some("unknown")), ModCompat::Standard);
+
+        // Off skips nothing.
+        assert!(!ModCompat::Off.skips_rva(sync::CRIT_SECTION_UNLOCK_RVA));
+        assert!(!ModCompat::Off.skips_rva(sync::CRIT_SECTION_LOCK_RVA));
+        assert!(!ModCompat::Off.skips_rva(lookup::FIND_KEY_IN_CHAINED_TABLES_RVA));
+        assert!(!ModCompat::Off.skips_rva(stream_gc::SCR_RELEASE_GC_HANDLE_RVA));
+
+        // Standard skips unlock, bone lookup, and GC handle release, while keeping 0x4b40 lock.
+        assert!(ModCompat::Standard.skips_rva(sync::CRIT_SECTION_UNLOCK_RVA));
+        assert!(ModCompat::Standard.skips_rva(lookup::FIND_KEY_IN_CHAINED_TABLES_RVA));
+        assert!(ModCompat::Standard.skips_rva(stream_gc::SCR_RELEASE_GC_HANDLE_RVA));
+        assert!(!ModCompat::Standard.skips_rva(sync::CRIT_SECTION_LOCK_RVA));
+        assert!(!ModCompat::Standard.skips_rva(sync::MPMC_PRIORITY_POP_RVA));
+
+        // Strict additionally skips 0x4b40 lock for VISE lock-probed helpers.
+        assert!(ModCompat::Strict.skips_rva(sync::CRIT_SECTION_UNLOCK_RVA));
+        assert!(ModCompat::Strict.skips_rva(sync::CRIT_SECTION_LOCK_RVA));
+        assert!(ModCompat::Strict.skips_rva(lookup::FIND_KEY_IN_CHAINED_TABLES_RVA));
+        assert!(ModCompat::Strict.skips_rva(stream_gc::SCR_RELEASE_GC_HANDLE_RVA));
+        assert!(!ModCompat::Strict.skips_rva(sync::MPMC_PRIORITY_POP_RVA));
     }
 
     #[test]

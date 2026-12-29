@@ -345,7 +345,7 @@ pub extern "win64" fn recomp_scr_flush_deferred_gc_handles(mgr: *mut u8) {
 }
 
 #[cfg(windows)]
-pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool) -> usize {
+pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPool, mod_compat: super::ModCompat) -> usize {
     IMAGE_BASE.store(base, Relaxed);
 
     let targets = [
@@ -371,6 +371,15 @@ pub(crate) unsafe fn apply(base: usize, size: usize, pool: &mut super::DetourPoo
 
     let mut replaced = 0usize;
     for t in &targets {
+        if mod_compat.skips_rva(t.offset) {
+            tracing::info!(
+                func = t.name,
+                offset = format_args!("{:#x}", t.offset),
+                ?mod_compat,
+                "surgical recomp [stream_gc]: skipped for VISE/Modmee compatibility (LARP_RECOMP_MOD_COMPAT=0 overrides)"
+            );
+            continue;
+        }
         let status = unsafe { super::install_detour(base, size, pool, t) };
         match status {
             RecompStatus::Done => {

@@ -742,6 +742,47 @@ fn pager_windows() -> larp_hle::streamed::Windows {
     larp_hle::streamed::Windows { cpu: read(0), size: read(1), gpu: read(2) }
 }
 
+/// Renderer range-refresh contract version exported for external mods (such as
+/// Modmee Character Editor `face_display.inc`). Returning `1` advertises
+/// [`larp_refresh`].
+#[unsafe(no_mangle)]
+pub extern "system" fn larp_refresh_version() -> u32 {
+    1
+}
+
+/// Uploads a CPU-modified streamed vertex/mesh range (`[memory, memory + len)`)
+/// to its host GPU copy via [`larp_hle::streamed::filled`].
+///
+/// Returns `1` when submitted, or `0` if the range is invalid or the title's
+/// pager windows are not initialized yet (callers retry on `0`).
+#[unsafe(no_mangle)]
+pub extern "system" fn larp_refresh(memory: usize, len: usize) -> u32 {
+    const MAX_REFRESH_BYTES: usize = 256 << 20;
+    if memory == 0 || len == 0 || len > MAX_REFRESH_BYTES || memory.checked_add(len).is_none() {
+        return 0;
+    }
+    let a = WINDOW_GLOBALS[0].load(Ordering::Acquire);
+    let sz = WINDOW_GLOBALS[1].load(Ordering::Acquire);
+    let b = WINDOW_GLOBALS[2].load(Ordering::Acquire);
+    if a == 0 || sz == 0 || b == 0 {
+        return 0;
+    }
+    // SAFETY: `WINDOW_GLOBALS` holds mapped title global addresses initialized
+    // once by `streamed_final` before title threads run.
+    let windows = unsafe {
+        larp_hle::streamed::Windows {
+            cpu: (a as *const usize).read_volatile(),
+            size: (sz as *const usize).read_volatile(),
+            gpu: (b as *const usize).read_volatile(),
+        }
+    };
+    if windows.size == 0 {
+        return 0;
+    }
+    larp_hle::streamed::filled(windows, memory, len);
+    1
+}
+
 /// The physical chunks of a resource map as the title lays it out: counts
 /// of virtual and physical chunks at +0 and +1, chunks of 24 bytes
 /// `{source, destination, size}` from +16, the physical ones after the
@@ -866,7 +907,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
         return;
     };
     for (slot, rva) in WINDOW_GLOBALS.iter().zip([chunks.window_a, chunks.window_size, chunks.window_b]) {
-        slot.store(base + rva, Ordering::Relaxed);
+        slot.store(base + rva, Ordering::Release);
     }
     // The vertex copies' fills: without them a vertex copy's piece keeps
     // the bytes it had when it was made (`larp_gpu::pieces::filled`).
@@ -3990,6 +4031,12 @@ extern "system" fn frameheap_alloc_hook(
 /// with zero double-hook collisions.
 pub fn spin_fixes(blake3_hex: &str, base: usize) {
     if !ttas_spinfix_enabled() {
+        return;
+    }
+    if larp_recomp::ModCompat::from_env() == larp_recomp::ModCompat::Strict {
+        tracing::info!(
+            "hook: {TTAS_SPINFIX_OPT} skipped under LARP_RECOMP_MOD_COMPAT=strict to preserve stock 0x4b40 prologue"
+        );
         return;
     }
     let Some(fixes) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spin_fixes) else {
