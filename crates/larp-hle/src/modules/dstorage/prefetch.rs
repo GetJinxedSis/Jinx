@@ -202,9 +202,15 @@ pub(super) fn mmap_reads() -> u64 {
     MMAP_READS.load(Relaxed)
 }
 
-/// Parses `LARP_DSTORAGE_MMAP_READ` (default ON unless `0`/`off`/`false`/`no`).
+/// Parses `LARP_DSTORAGE_MMAP_READ` (default OFF on 16 GiB RAM to prevent
+/// +1.7 GB working-set bloat & hard page-fault streaming pauses; `1`/`on`/`true`/`yes` opts in).
 pub(super) fn parse_mmap_read_enabled(raw: Option<&str>) -> bool {
-    parse_enabled(raw)
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
 }
 
 pub(super) fn mmap_read_enabled() -> bool {
@@ -279,12 +285,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_mmap_read_enabled_defaults_on_and_honors_opt_out() {
-        assert!(parse_mmap_read_enabled(None));
-        assert!(parse_mmap_read_enabled(Some("")));
-        assert!(parse_mmap_read_enabled(Some("1")));
-        for off in ["0", "off", "FALSE", "no", " off "] {
-            assert!(!parse_mmap_read_enabled(Some(off)), "{off}");
+    fn parse_mmap_read_enabled_defaults_off_and_honors_opt_in() {
+        assert!(!parse_mmap_read_enabled(None));
+        assert!(!parse_mmap_read_enabled(Some("")));
+        assert!(!parse_mmap_read_enabled(Some("0")));
+        assert!(!parse_mmap_read_enabled(Some("off")));
+        for on in ["1", "on", "TRUE", "yes", " 1 "] {
+            assert!(parse_mmap_read_enabled(Some(on)), "{on}");
         }
     }
 

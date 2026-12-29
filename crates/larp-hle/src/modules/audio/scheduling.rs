@@ -34,10 +34,13 @@ pub(super) fn mixer_policy(
         return None;
     }
     let explicit = priority.and_then(|s| s.trim().parse().ok());
-    let demote = !demote.is_some_and(|s| {
+    // Default OFF: hardware testing on 12-LP hybrid CPUs showed demoting the
+    // mixer below TIME_CRITICAL / MMCSS drops `pacer_hr` from ~5,200 to ~2,000
+    // (0.4x speed, stretched/slow audio). Keep `LARP_AUDIO_MIXER_DEMOTE=1` opt-in.
+    let demote = demote.is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     });
     Some(MixerPolicy {
@@ -50,12 +53,14 @@ pub(super) fn mixer_policy(
     })
 }
 
-/// Parse `LARP_AUDIO_MIXER_RING_E` (default ON; `0`/`off`/`false`/`no` disables).
+/// Parse `LARP_AUDIO_MIXER_RING_E` (default OFF; `1`/`on`/`true`/`yes` opts in).
+/// Keeping the real-time audio mixer off Ring-E avoids E-core contention with
+/// DirectStorage workers that slowed audio playback to ~0.4-0.5x speed.
 pub(super) fn parse_mixer_ring_e(raw: Option<&str>) -> bool {
-    !raw.is_some_and(|s| {
+    raw.is_some_and(|s| {
         matches!(
             s.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
+            "1" | "on" | "true" | "yes"
         )
     })
 }
@@ -213,28 +218,24 @@ mod tests {
 
     #[test]
     fn only_the_title_mixer_keeps_time_critical_and_requests_mmcss() {
-        assert_eq!(
-            mixer_policy(TITLE_MIX_WORKER, 15, None, None),
-            Some(MixerPolicy {
-                priority: 0,
-                mmcss: false
-            })
-        );
-        assert_eq!(
-            mixer_policy(TITLE_MIX_WORKER, 15, None, Some("")),
-            Some(MixerPolicy {
-                priority: 0,
-                mmcss: false
-            })
-        );
-        for disable in ["0", "off", "OFF", "false", "no", " off "] {
+        for default_or_off in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no")] {
             assert_eq!(
-                mixer_policy(TITLE_MIX_WORKER, 15, None, Some(disable)),
+                mixer_policy(TITLE_MIX_WORKER, 15, None, default_or_off),
                 Some(MixerPolicy {
                     priority: 15,
                     mmcss: true
                 }),
-                "disable={disable:?}"
+                "demote={default_or_off:?}"
+            );
+        }
+        for enable in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert_eq!(
+                mixer_policy(TITLE_MIX_WORKER, 15, None, Some(enable)),
+                Some(MixerPolicy {
+                    priority: 0,
+                    mmcss: false
+                }),
+                "enable={enable:?}"
             );
         }
         assert_eq!(mixer_policy(TITLE_MIX_WORKER, 2, None, None), None);
@@ -274,19 +275,20 @@ mod tests {
         assert_eq!(
             mixer_policy(TITLE_MIX_WORKER, 15, Some("invalid"), None),
             Some(MixerPolicy {
-                priority: 0,
-                mmcss: false
+                priority: 15,
+                mmcss: true
             })
         );
     }
 
     #[test]
-    fn parse_mixer_ring_e_defaults_on_and_honors_opt_out() {
-        assert!(parse_mixer_ring_e(None));
-        assert!(parse_mixer_ring_e(Some("")));
-        assert!(parse_mixer_ring_e(Some("1")));
-        for off in ["0", "off", "OFF", "false", "no", " off "] {
-            assert!(!parse_mixer_ring_e(Some(off)), "off={off:?}");
+    fn parse_mixer_ring_e_defaults_off_and_honors_opt_in() {
+        assert!(!parse_mixer_ring_e(None));
+        assert!(!parse_mixer_ring_e(Some("")));
+        assert!(!parse_mixer_ring_e(Some("0")));
+        assert!(!parse_mixer_ring_e(Some("off")));
+        for on in ["1", "on", "ON", "true", "yes", " 1 "] {
+            assert!(parse_mixer_ring_e(Some(on)), "on={on:?}");
         }
     }
 }

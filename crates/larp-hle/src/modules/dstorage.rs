@@ -866,7 +866,7 @@ fn parse_worker_priority(raw: Option<&str>) -> i32 {
         Some("normal" | "0") => NORMAL,
         Some("lowest" | "-2") => LOWEST,
         Some("below_normal" | "below-normal" | "-1") => BELOW_NORMAL,
-        _ => BELOW_NORMAL,
+        _ => NORMAL,
     }
 }
 
@@ -885,8 +885,9 @@ fn work(scheduler: &'static Scheduler) {
     let prio = worker_priority();
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; default to
-    // BELOW_NORMAL (-1) so decompression does not compete head-to-head with
-    // SysDependency update workers on hybrid CPUs (override via LARP_DSTORAGE_PRIO).
+    // NORMAL (0) on Ring-E cores so decompression stays strictly below
+    // Render/Subrender (+2) without starving world streaming behind E-core
+    // overflow (override via LARP_DSTORAGE_PRIO).
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
@@ -3135,11 +3136,11 @@ mod queue_tests {
     }
 
     #[test]
-    fn worker_priority_parses_env_override_and_defaults_below_normal() {
-        assert_eq!(parse_worker_priority(None), -1);
-        assert_eq!(parse_worker_priority(Some("")), -1);
-        assert_eq!(parse_worker_priority(Some("   ")), -1);
-        assert_eq!(parse_worker_priority(Some("unknown")), -1);
+    fn worker_priority_parses_env_override_and_defaults_normal() {
+        assert_eq!(parse_worker_priority(None), 0);
+        assert_eq!(parse_worker_priority(Some("")), 0);
+        assert_eq!(parse_worker_priority(Some("   ")), 0);
+        assert_eq!(parse_worker_priority(Some("unknown")), 0);
         assert_eq!(parse_worker_priority(Some("below_normal")), -1);
         assert_eq!(parse_worker_priority(Some("below-normal")), -1);
         assert_eq!(parse_worker_priority(Some("BELOW_NORMAL")), -1);

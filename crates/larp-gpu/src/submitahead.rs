@@ -205,8 +205,11 @@ fn prewait_enabled() -> bool {
 fn coalesce_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let enabled = parse_default_on(std::env::var("LARP_SUBMIT_COALESCE").ok().as_deref());
-        tracing::info!(on = enabled, "perf: adjacent same-queue submission coalescing (LARP_SUBMIT_COALESCE, 0: off)");
+        // Default OFF: `Host::submit_held` enforces a per-submission deferred-refresh /
+        // snapshot / copyback boundary, so merging across same-queue `Signal` breaks
+        // lighting whenever `coalesced > 0`. Opt-in via `LARP_SUBMIT_COALESCE=1`.
+        let enabled = parse_default_off(std::env::var("LARP_SUBMIT_COALESCE").ok().as_deref());
+        tracing::info!(on = enabled, "perf: adjacent same-queue submission coalescing (LARP_SUBMIT_COALESCE, 1: on)");
         enabled
     })
 }
@@ -336,6 +339,10 @@ fn lock() -> MutexGuard<'static, Line> {
 
 fn parse_default_on(raw: Option<&str>) -> bool {
     !raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn parse_default_off(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 /// Whether `LARP_SUBMIT_AHEAD` is enabled for this run.
@@ -776,6 +783,13 @@ mod tests {
         assert!(parse_default_on(Some("on")));
         for off in ["0", "off", "FALSE", "no", " 0 "] {
             assert!(!parse_default_on(Some(off)), "{off}");
+        }
+        assert!(!parse_default_off(None));
+        assert!(!parse_default_off(Some("")));
+        assert!(!parse_default_off(Some("0")));
+        assert!(!parse_default_off(Some("off")));
+        for on in ["1", "on", "TRUE", "yes", " 1 "] {
+            assert!(parse_default_off(Some(on)), "{on}");
         }
     }
 

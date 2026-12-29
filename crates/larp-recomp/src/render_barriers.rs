@@ -120,21 +120,25 @@ type SubmitBarrierFn = extern "win64" fn(usize, u8, usize, *const [u16; 3], u16,
 type FlushBarriersFn = extern "win64" fn(usize);
 
 #[inline(always)]
-fn dispatch_barrier(
+unsafe fn dispatch_barrier(
     v3: usize,
-    flag_single: u8,
+    flag_single_ptr: *const u8,
     flag_bit: u8,
     v1: usize,
     range: &[u16; 3],
     state: u16,
     submit_fn: SubmitBarrierFn,
-    flush_fn: FlushBarriersFn,
+    open_list_fn: FlushBarriersFn,
 ) {
     let bit = flag_bit & 1;
-    if flag_single == 1 {
+    // Retail re-reads `byte ptr [0x1475DEFF0]` on EVERY subresource (`0x144e3b1f6`):
+    // `sub_140036BC0` lazily opens the barrier command list and sets this byte to `1`.
+    // Caching it before the loop caused subsequent subresources to re-call `sub_140036BC0`
+    // and wipe/re-open the command list mid-texture, breaking multi-slice lighting & mip barriers.
+    if unsafe { flag_single_ptr.read_volatile() } == 1 {
         let _ = submit_fn(v3, bit, v1, range, state, 0);
     } else if submit_fn(v3, bit, v1, range, state, 1) != 0 {
-        flush_fn(v3);
+        open_list_fn(v3);
         let _ = submit_fn(v3, bit, v1, range, state, 0);
     }
 }
@@ -150,7 +154,7 @@ pub extern "win64" fn recomp_render_submit_subresource_barriers(a1: usize) {
         let v1 = *((a1 + 8) as *const usize);
         let tex_tbl = *((base + TEX_TBL_PTR_RVA) as *const usize);
         let v3 = *((base + CTX_PTR_RVA) as *const usize);
-        let flag_single = *((base + FLAG_SINGLE_RVA) as *const u8);
+        let flag_single_ptr = (base + FLAG_SINGLE_RVA) as *const u8;
         let submit_fn: SubmitBarrierFn = std::mem::transmute(base + SUBMIT_BARRIER_FN_RVA);
         let flush_fn: FlushBarriersFn = std::mem::transmute(base + FLUSH_BARRIERS_FN_RVA);
 
@@ -160,7 +164,7 @@ pub extern "win64" fn recomp_render_submit_subresource_barriers(a1: usize) {
         if *((tex_entry + 0x80) as *const u16) == 1 {
             let (state, flag_bit) = unpack_10bit(a1, 0);
             let all_range = [0xFFFFu16, 0xFFFFu16, 0xFFFFu16];
-            dispatch_barrier(v3, flag_single, flag_bit, v1, &all_range, state, submit_fn, flush_fn);
+            dispatch_barrier(v3, flag_single_ptr, flag_bit, v1, &all_range, state, submit_fn, flush_fn);
             return;
         }
 
@@ -201,7 +205,7 @@ pub extern "win64" fn recomp_render_submit_subresource_barriers(a1: usize) {
                     mips_per_slice,
                     slices_per_plane,
                 );
-                dispatch_barrier(v3, flag_single, flag_bit, v1, &sub_range, state, submit_fn, flush_fn);
+                dispatch_barrier(v3, flag_single_ptr, flag_bit, v1, &sub_range, state, submit_fn, flush_fn);
             }
         }
     }
@@ -354,5 +358,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dispatch_barrier_rereads_flag_single_after_lazy_list_open() {
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
+        static FLAG: AtomicU8 = AtomicU8::new(0);
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+        static SUBMITS_REAL: AtomicUsize = AtomicUsize::new(0);
+        static SUBMITS_PROBE: AtomicUsize = AtomicUsize::new(0);
+
+        extern "win64" fn mock_submit(
+            _v3: usize,
+            _bit: u8,
+            _v1: usize,
+            _range: *const [u16; 3],
+            _state: u16,
+            probe: u8,
+        ) -> u8 {
+            if probe != 0 {
+                SUBMITS_PROBE.fetch_add(1, SeqCst);
+                1
+            } else {
+                SUBMITS_REAL.fetch_add(1, SeqCst);
+                0
+            }
+        }
+        extern "win64" fn mock_open(_v3: usize) {
+            OPENS.fetch_add(1, SeqCst);
+            FLAG.store(1, SeqCst);
+        }
+
+        FLAG.store(0, SeqCst);
+        OPENS.store(0, SeqCst);
+        SUBMITS_REAL.store(0, SeqCst);
+        SUBMITS_PROBE.store(0, SeqCst);
+
+        let range = [0u16, 0x21, 0x1001];
+        let flag_ptr = (&FLAG as *const AtomicU8).cast::<u8>();
+        for i in 0..16u16 {
+            unsafe {
+                dispatch_barrier(0x1234, flag_ptr, 0, 0x5678, &range, i + 1, mock_submit, mock_open);
+            }
+        }
+        assert_eq!(OPENS.load(SeqCst), 1, "lazy list open must run at most once across subresources");
+        assert_eq!(SUBMITS_PROBE.load(SeqCst), 1);
+        assert_eq!(SUBMITS_REAL.load(SeqCst), 16);
     }
 }

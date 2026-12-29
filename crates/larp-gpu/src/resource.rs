@@ -1767,7 +1767,10 @@ fn update_stated(
     use std::sync::atomic::Ordering::{Acquire, Release};
     let [mips, slices, planes] = shape;
     let total = (mips * slices * planes) as usize;
-    let is_whole = (sub[1] == 0 && sub[0] == u32::MAX) || total <= 1;
+    let is_whole = (sub[1] == 0 && sub[0] == u32::MAX)
+        || (total == 1
+            && ((sub[1] == 0 && sub[0] == 0)
+                || (sub[1] > 0 && sub[0] == 0 && sub[2] == 0 && sub[3] > 0 && sub[4] == 0 && sub[5] > 0)));
     if fast && is_whole && layout != u32::MAX && uniform_layout.load(Acquire) == layout {
         return;
     }

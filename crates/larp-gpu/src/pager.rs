@@ -263,8 +263,10 @@ const AUTO_FLOOR_TINY_6G_MAX: u64 = 3072 << 20;
 const AUTO_FLOOR_TINY_6G_MAX_EXPANDED: u64 = 3584 << 20;
 
 fn parse_surplus_scale(raw: Option<&str>) -> bool {
-    !raw.map(str::trim)
-        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    // Default OFF (proven 3,072 MiB cap on 6 GB cards avoids mid-game streaming
+    // pauses and keeps ~900 MiB VRAM headroom); opt-in via LARP_PAGER_SURPLUS_SCALE=1.
+    raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 fn surplus_scale_enabled() -> bool {
@@ -2610,14 +2612,16 @@ mod tests {
         // invariant under both modes). Above 5,152 MiB:
         // - expanded (`LARP_PAGER_SURPLUS_SCALE=1`, default): +100% surplus, capped 3,584 MiB.
         // - legacy (`LARP_PAGER_SURPLUS_SCALE=0`): +50% surplus, capped 3,072 MiB.
-        assert!(parse_surplus_scale(None));
-        assert!(parse_surplus_scale(Some("")));
-        assert!(parse_surplus_scale(Some("1")));
-        assert!(parse_surplus_scale(Some("true")));
+        assert!(!parse_surplus_scale(None));
+        assert!(!parse_surplus_scale(Some("")));
         assert!(!parse_surplus_scale(Some("0")));
         assert!(!parse_surplus_scale(Some("off")));
         assert!(!parse_surplus_scale(Some("FALSE")));
         assert!(!parse_surplus_scale(Some("no")));
+        assert!(parse_surplus_scale(Some("1")));
+        assert!(parse_surplus_scale(Some("true")));
+        assert!(parse_surplus_scale(Some("on")));
+        assert!(parse_surplus_scale(Some("YES")));
 
         assert_eq!(auto_stream_budget_with(0, 5152 * MIB, 5920 * MIB, true), AUTO_FLOOR_TINY_6G);
         assert_eq!(auto_stream_budget_with(0, 5352 * MIB, 5920 * MIB, true), 2920 * MIB);
