@@ -865,7 +865,7 @@ export function UpscalingPanel({
         )}
 
         {showWhen(fgActive, "frameGenerator", "Frame Generator Backend", "dlss fsr mvfg skodar xess") && (
-          <div className={showFgGenBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
+          <div className={showFgGenBanner ? "@3xl:col-span-full bg-[#101014]" : "contents"}>
             <SettingRow
               label="Generator Backend"
               description="Which frame interpolation backend to use."
@@ -927,7 +927,7 @@ export function UpscalingPanel({
         )}
 
         {showWhen(fgActive && isDlssOrAutoFg, "streamline", "DLSS Delivery Mode Streamline Native NGX", "sl interposer") && (
-          <div className={showStreamlineBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
+          <div className={showStreamlineBanner ? "@3xl:col-span-full bg-[#101014]" : "contents"}>
             <SettingRow
               label="DLSS Delivery Mode"
               description={
@@ -1081,7 +1081,7 @@ export function UpscalingPanel({
         )}
 
         {showWhen(fgActive, "mfgUnlocker", "Multi-Frame Gen Unlocker", "3x 4x rtx 40") && (
-          <div className={showMfgBanner ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
+          <div className={showMfgBanner ? "@3xl:col-span-full bg-[#101014]" : "contents"}>
             <ToggleSettingRow
               label="Multi-Frame Gen Unlocker"
               description="Unlocks 3×–6× Multi-Frame Gen via dashdogy/MFG-Unlocker (bin\\version.dll)."
@@ -1104,7 +1104,7 @@ export function UpscalingPanel({
                     type="button"
                     disabled={mfgInstalling}
                     onClick={onInstallMfg}
-                    className="shrink-0 px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--cta-ink)] text-[11.5px] font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     {mfgInstalling ? "Installing..." : "Download MFG Unlocker"}
@@ -1116,7 +1116,7 @@ export function UpscalingPanel({
         )}
 
         {show("frameWarp", "Reflex 2 Frame Warp", "experimental latency latewarp") && (
-          <div className={frameWarpFull ? "@3xl:col-span-full bg-[#141210]" : "contents"}>
+          <div className={frameWarpFull ? "@3xl:col-span-full bg-[#101014]" : "contents"}>
             <ToggleSettingRow
               label="Frame Warp (Reflex 2)"
               description="Experimental late-latched camera warp before display. Auto tries NVIDIA NGX Latewarp and falls back to native HLSL compute."
@@ -1138,7 +1138,7 @@ export function UpscalingPanel({
                     type="button"
                     disabled={latewarpInstalling}
                     onClick={onInstallLatewarp}
-                    className="shrink-0 px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+                    className="shrink-0 px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--cta-ink)] text-[11.5px] font-semibold flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     {latewarpInstalling ? "Installing..." : "Download Reflex 2 DLL"}
@@ -1182,7 +1182,7 @@ export function UpscalingPanel({
         )}
 
         {showFgHint && (
-          <div className="@3xl:col-span-full px-4 py-2 bg-[#110F0D] text-[11px] text-[#8E8579]">
+          <div className="@3xl:col-span-full px-4 py-2 bg-[#101014] text-[11px] text-[#71717A]">
             Enable Frame Generation (2×–6×) to configure generator backend, Streamline/Native delivery, dynamic targets, Bink Movie Gate, and MFG Unlocker.
           </div>
         )}

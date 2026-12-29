@@ -285,15 +285,15 @@ export function ModsPanel({
   return (
     <div className="h-full overflow-y-auto space-y-4">
       {/* VISE Status & Updater Card */}
-      <div className="noir-panel rounded-xl overflow-hidden">
-        <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex flex-wrap items-center justify-between gap-3">
+      <div className="carbon-panel rounded-xl overflow-hidden">
+        <div className="px-5 py-3 border-b border-white/[0.12] border-l-[3px] border-l-[var(--accent)] bg-gradient-to-r from-[#1D1D24] via-[#16161C] to-[#101014] flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+              <h2 className="text-[14.5px] font-semibold text-[#F4F4F6]">
                 VISE Script &amp; Plugin Framework
               </h2>
               {viseStatus?.installed ? (
-                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[#E4B86A]/15 border border-[#E4B86A]/35 text-[#E4B86A]">
+                <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
                   v{viseStatus.version ?? "?"} · ABI {viseStatus.abi ?? "?"}
                 </span>
               ) : (
@@ -307,7 +307,7 @@ export function ModsPanel({
                 </span>
               )}
             </div>
-            <p className="text-[11px] text-[#9E9589] mt-0.5">
+            <p className="text-[11px] text-[#A1A1AA] mt-0.5">
               Source: letilav0/VISE · Target build {viseStatus?.targetBuild ?? "1.0.2.1"} · Skips xinput1_4.dll automatically while Jinx&apos;s loader is active.
             </p>
           </div>
@@ -316,7 +316,7 @@ export function ModsPanel({
             <button
               onClick={handleCheckUpdate}
               disabled={checkingUpdate || updatingVise}
-              className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#E4B86A] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[var(--accent)] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
               {checkingUpdate ? "Checking..." : "Check VISE Update"}
@@ -325,7 +325,7 @@ export function ModsPanel({
               <button
                 onClick={handleUpdateVise}
                 disabled={updatingVise}
-                className="px-3 py-1.5 rounded-lg bg-[#E4B86A] hover:bg-[#ECC57C] text-[#0B0A09] font-semibold text-[11.5px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-3 py-1.5 rounded-lg bg-[var(--accent)] hover:brightness-110 text-[var(--cta-ink)] font-semibold text-[11.5px] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
                 {updatingVise ? "Updating..." : `Update to ${updateInfo.latestVersion}`}
@@ -336,18 +336,18 @@ export function ModsPanel({
                 onClick={handleRollback}
                 disabled={rollingBack || updatingVise}
                 title={`Restore ${viseStatus.latestBackup}`}
-                className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
-                <RotateCcw className="w-3.5 h-3.5 text-[#E4B86A]" />
+                <RotateCcw className="w-3.5 h-3.5 text-[var(--accent)]" />
                 {rollingBack ? "Rolling back..." : `Rollback (${viseStatus.backupCount})`}
               </button>
             )}
             <button
               onClick={handlePickAndPreviewZip}
               disabled={previewingZip || installingZip}
-              className="px-3 py-1.5 rounded-lg bg-[#1C1814] hover:bg-[#28221C] border border-[#E4B86A]/35 text-[11.5px] text-[#FBF7F0] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-[var(--accent-border)] text-[11.5px] text-[#F4F4F6] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <PackagePlus className="w-3.5 h-3.5 text-[#E4B86A]" />
+              <PackagePlus className="w-3.5 h-3.5 text-[var(--accent)]" />
               {previewingZip ? "Scanning..." : "Install Mod Zip"}
             </button>
           </div>
@@ -375,16 +375,16 @@ export function ModsPanel({
         )}
 
         {updateInfo && (
-          <div className="px-5 py-2.5 text-[11.5px] text-[#B8AFA3] flex flex-wrap items-center justify-between gap-2">
+          <div className="px-5 py-2.5 text-[11.5px] text-[#A1A1AA] flex flex-wrap items-center justify-between gap-2">
             <span>
-              Latest release: <span className="font-mono text-[#F5F1EB]">{updateInfo.latestVersion}</span>
+              Latest release: <span className="font-mono text-[#F4F4F6]">{updateInfo.latestVersion}</span>
               {updateInfo.assetName && (
                 <> · <span className="font-mono">{updateInfo.assetName}</span></>
               )}
               {updateInfo.assetSize ? ` (${(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB)` : ""}
               {updateInfo.checksumsUrl ? " · SHA256SUMS.txt available" : " · No checksums file"}
             </span>
-            <span className="text-[#8E8579]">
+            <span className="text-[#71717A]">
               {updateInfo.updateAvailable ? "Update ready" : "Already up to date"}
             </span>
           </div>
@@ -393,20 +393,20 @@ export function ModsPanel({
 
       {/* Mod Zip Preview Confirmation Card */}
       {preview && (
-        <div className="noir-panel rounded-xl overflow-hidden border border-[#E4B86A]/40">
-          <div className="px-5 py-3 border-b border-[#F5E8D0]/10 bg-[#201A14] flex items-center justify-between">
+        <div className="carbon-panel rounded-xl overflow-hidden border border-[var(--accent-border)]">
+          <div className="px-5 py-3 border-b border-white/10 bg-[#1D1D24] flex items-center justify-between">
             <div>
-              <h3 className="text-[13.5px] font-semibold text-[#FBF7F0]">
+              <h3 className="text-[13.5px] font-semibold text-[#F4F4F6]">
                 Preview Mod Install: {preview.modName}
               </h3>
-              <p className="text-[11px] text-[#9E9589]">
+              <p className="text-[11px] text-[#A1A1AA]">
                 {preview.totalFiles} files · {preview.totalMb.toFixed(1)} MB
                 {preview.strippedWrapper ? ` · Stripped wrapper dir: ${preview.strippedWrapper}\\` : ""}
               </p>
             </div>
             <button
               onClick={() => setPreview(null)}
-              className="p-1 rounded hover:bg-[#F5E8D0]/10 text-[#9E9589] cursor-pointer"
+              className="p-1 rounded hover:bg-white/10 text-[#A1A1AA] cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -435,10 +435,10 @@ export function ModsPanel({
               {preview.routes.map((r) => (
                 <div
                   key={r.target}
-                  className="px-3 py-2 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/[0.08] flex items-center justify-between text-[11.5px]"
+                  className="px-3 py-2 rounded-lg bg-[#0C0C10] border border-white/[0.08] flex items-center justify-between text-[11.5px]"
                 >
-                  <span className="font-mono text-[#E4B86A] truncate">{r.target}</span>
-                  <span className="text-[#9E9589] shrink-0 ml-2">
+                  <span className="font-mono text-[var(--accent)] truncate">{r.target}</span>
+                  <span className="text-[#A1A1AA] shrink-0 ml-2">
                     {r.count} files · {r.totalMb.toFixed(1)} MB
                   </span>
                 </div>
@@ -446,20 +446,20 @@ export function ModsPanel({
             </div>
 
             {preview.blockedFiles.length > 0 && (
-              <div className="text-[11px] text-[#B8AFA3]">
+              <div className="text-[11px] text-[#A1A1AA]">
                 Blocked core/proxy files:{" "}
                 <span className="font-mono text-amber-300">{preview.blockedFiles.join(", ")}</span>
               </div>
             )}
 
-            <div className="flex flex-wrap items-center gap-4 pt-1 text-[11.5px] text-[#D7CFC4]">
+            <div className="flex flex-wrap items-center gap-4 pt-1 text-[11.5px] text-[#D4D4D8]">
               {preview.duplicateFiles.length > 0 && (
                 <label className="flex items-center gap-2 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={skipDuplicates}
                     onChange={(e) => setSkipDuplicates(e.target.checked)}
-                    className="accent-[#E4B86A]"
+                    className="accent-[var(--accent)]"
                   />
                   Skip {preview.duplicateFiles.length} duplicate file(s) outside scripts\
                 </label>
@@ -469,7 +469,7 @@ export function ModsPanel({
                   type="checkbox"
                   checked={installDisabled}
                   onChange={(e) => setInstallDisabled(e.target.checked)}
-                  className="accent-[#E4B86A]"
+                  className="accent-[var(--accent)]"
                 />
                 Stage plugins/scripts disabled (.disabled)
               </label>
@@ -478,14 +478,14 @@ export function ModsPanel({
             <div className="flex items-center justify-end gap-2 pt-1">
               <button
                 onClick={() => setPreview(null)}
-                className="px-3 py-1.5 rounded-lg bg-[#161411] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#B8AFA3] cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-[#131318] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[#A1A1AA] cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 onClick={handleConfirmInstallZip}
                 disabled={installingZip}
-                className="px-3.5 py-1.5 rounded-lg bg-[#E4B86A] hover:bg-[#ECC57C] text-[#0B0A09] font-semibold text-[11.5px] cursor-pointer disabled:opacity-50"
+                className="px-3.5 py-1.5 rounded-lg bg-[var(--accent)] hover:brightness-110 text-[var(--cta-ink)] font-semibold text-[11.5px] cursor-pointer disabled:opacity-50"
               >
                 {installingZip
                   ? "Installing..."
@@ -501,24 +501,24 @@ export function ModsPanel({
       {/* 2-Column Responsive Layout: Installed Mods | Native Loaders + VISE Items */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
         {/* Installed Mod Packages (.jinx-mods manifests) */}
-        <div className="noir-panel rounded-xl overflow-hidden min-w-0">
-        <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
+        <div className="carbon-panel rounded-xl overflow-hidden min-w-0">
+        <div className="px-5 py-2.5 border-b border-white/[0.1] bg-[#121217] flex items-center justify-between">
           <div>
-            <span className="text-[13px] font-semibold text-[#F5F1EB]">
+            <span className="text-[13px] font-semibold text-[#F4F4F6]">
               Installed Mods ({installedMods.length})
             </span>
-            <p className="text-[10.5px] text-[#8E8579]">
+            <p className="text-[10.5px] text-[#71717A]">
               Managed packages with whole-mod enable/disable and clean uninstall.
             </p>
           </div>
-          <span className="text-[10.5px] font-mono text-[#8E8579]">bin\vise\.jinx-mods\</span>
+          <span className="text-[10.5px] font-mono text-[#71717A]">bin\vise\.jinx-mods\</span>
         </div>
         {installedMods.length === 0 ? (
-          <div className="px-5 py-4 text-[12px] text-[#8E8579]">
+          <div className="px-5 py-4 text-[12px] text-[#71717A]">
             No manifest-tracked mods installed yet. Use &quot;Install Mod Zip&quot; above to add a package.
           </div>
         ) : (
-          <div className="divide-y divide-[#F5E8D0]/[0.06]">
+          <div className="divide-y divide-white/[0.06]">
             {installedMods.map((mod) => {
               const isBusy = busyModId === mod.modId;
               const confirming = confirmUninstallId === mod.modId;
@@ -532,7 +532,7 @@ export function ModsPanel({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="text-[12.5px] font-mono text-[#FBF7F0] font-medium truncate">
+                        <span className="text-[12.5px] font-mono text-[#F4F4F6] font-medium truncate">
                           {mod.modId}
                         </span>
                         <span
@@ -541,18 +541,18 @@ export function ModsPanel({
                               ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
                               : isPartial
                                 ? "bg-amber-500/15 border border-amber-400/30 text-amber-300"
-                                : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#9E9589]"
+                                : "bg-[#16161C] border border-white/10 text-[#A1A1AA]"
                           }`}
                         >
                           {mod.state}
                         </span>
                         {mod.requiredVise && (
-                          <span className="text-[10px] font-mono text-[#E4B86A]">
+                          <span className="text-[10px] font-mono text-[var(--accent)]">
                             req VISE {mod.requiredVise}+
                           </span>
                         )}
                       </div>
-                      <div className="text-[10.5px] text-[#8E8579] mt-0.5">
+                      <div className="text-[10.5px] text-[#71717A] mt-0.5">
                         {mod.sourceZip} · {mod.fileCount} files · {mod.totalMb.toFixed(1)} MB
                         {mod.entrypointCount > 0 && (
                           <> · {mod.enabledCount}/{mod.entrypointCount} entrypoints enabled</>
@@ -591,7 +591,7 @@ export function ModsPanel({
                           className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer disabled:opacity-50 ${
                             isEnabled
                               ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                              : "bg-[#1A1714] border border-[#F5E8D0]/12 text-[#D7CFC4] hover:border-[#E4B86A]/40"
+                              : "bg-[#16161C] border border-white/[0.12] text-[#D4D4D8] hover:border-[var(--accent-border)]"
                           }`}
                         >
                           {isEnabled ? "Disable" : "Enable"}
@@ -601,7 +601,7 @@ export function ModsPanel({
                         <button
                           disabled={isBusy}
                           onClick={() => setConfirmUninstallId(mod.modId)}
-                          className="px-2.5 py-1 rounded-lg bg-[#1A1714] hover:bg-red-500/15 border border-[#F5E8D0]/10 hover:border-red-400/35 text-[11px] text-[#B8AFA3] hover:text-red-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                          className="px-2.5 py-1 rounded-lg bg-[#16161C] hover:bg-red-500/15 border border-white/10 hover:border-red-400/35 text-[11px] text-[#A1A1AA] hover:text-red-200 flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         >
                           <Trash2 className="w-3 h-3" /> Uninstall
                         </button>
@@ -619,7 +619,7 @@ export function ModsPanel({
                         <button
                           disabled={isBusy}
                           onClick={() => setConfirmUninstallId(null)}
-                          className="px-2.5 py-1 rounded bg-[#161411] border border-[#F5E8D0]/12 text-[#D7CFC4] cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-[#131318] border border-white/[0.12] text-[#D4D4D8] cursor-pointer"
                         >
                           Cancel
                         </button>
@@ -663,26 +663,26 @@ export function ModsPanel({
         {/* Right Column: Native Loaders + VISE Plugins & Scripts */}
         <div className="space-y-4 min-w-0">
           {/* bin\mods\ Native Loaders */}
-          <div className="noir-panel rounded-xl overflow-hidden flex flex-col">
-        <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between shrink-0">
+          <div className="carbon-panel rounded-xl overflow-hidden flex flex-col">
+        <div className="px-5 py-3 border-b border-white/[0.1] bg-[#121217] flex items-center justify-between shrink-0">
           <div>
-            <h3 className="text-[13.5px] font-semibold text-[#FBF7F0]">
+            <h3 className="text-[13.5px] font-semibold text-[#F4F4F6]">
               Native Loaders &amp; bin\mods\ ({mods.length})
             </h3>
-            <p className="text-[11px] text-[#9E9589]">
+            <p className="text-[11px] text-[#A1A1AA]">
               Toggle DLL/ASI plugins inside bin\mods\ without deleting files.
             </p>
           </div>
           <button
             onClick={() => invoke("open_folder", { cfg, kind: "runtime" })}
-            className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#E4B86A] flex items-center gap-1.5 cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[var(--accent)] flex items-center gap-1.5 cursor-pointer"
           >
             <FolderOpen className="w-3.5 h-3.5" /> Open Runtime Folder
           </button>
         </div>
         <div className="p-4">
           {mods.length === 0 ? (
-            <div className="py-4 text-center text-[12px] text-[#8E8579]">
+            <div className="py-4 text-center text-[12px] text-[#71717A]">
               No mods detected in bin\mods\.
             </div>
           ) : (
@@ -692,19 +692,19 @@ export function ModsPanel({
                 return (
                   <div
                     key={m.name}
-                    className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]"
+                    className="flex items-center justify-between px-4 py-2.5 rounded-xl bg-[#0C0C10] border border-white/[0.08]"
                   >
                     <div className="truncate pr-2 flex items-center gap-2">
                       <div className="truncate">
-                        <div className="text-[12.5px] font-mono text-[#F5F1EB] truncate flex items-center gap-2">
+                        <div className="text-[12.5px] font-mono text-[#F4F4F6] truncate flex items-center gap-2">
                           <span>{m.name}</span>
                           {core && (
-                            <span className="px-1.5 py-0.5 rounded text-[9.5px] font-sans font-semibold uppercase tracking-wide bg-[#E4B86A]/15 border border-[#E4B86A]/35 text-[#E4B86A]">
+                            <span className="px-1.5 py-0.5 rounded text-[9.5px] font-sans font-semibold uppercase tracking-wide bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
                               Core Loader
                             </span>
                           )}
                         </div>
-                        <div className="text-[11px] text-[#8E8579]">{m.sizeKb} KB</div>
+                        <div className="text-[11px] text-[#71717A]">{m.sizeKb} KB</div>
                       </div>
                     </div>
                     <button
@@ -732,7 +732,7 @@ export function ModsPanel({
                       className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
                         m.enabled
                           ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                          : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
+                          : "bg-[#16161C] border border-white/10 text-[#71717A]"
                       }`}
                     >
                       {m.enabled ? "Enabled" : "Disabled"}
@@ -747,29 +747,29 @@ export function ModsPanel({
 
       {/* VISE Plugins & Scripts */}
       {viseItems.length > 0 && (
-        <div className="noir-panel rounded-xl overflow-hidden">
-          <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
-            <span className="text-[13px] font-semibold text-[#F5F1EB]">
+        <div className="carbon-panel rounded-xl overflow-hidden">
+          <div className="px-5 py-2.5 border-b border-white/[0.1] bg-[#121217] flex items-center justify-between">
+            <span className="text-[13px] font-semibold text-[#F4F4F6]">
               VISE Plugins, Scripts &amp; Packages ({viseItems.length})
             </span>
-            <span className="text-[10.5px] font-mono text-[#8E8579]">bin\vise\</span>
+            <span className="text-[10.5px] font-mono text-[#71717A]">bin\vise\</span>
           </div>
-          <div className="divide-y divide-[#F5E8D0]/[0.05]">
+          <div className="divide-y divide-white/[0.05]">
             {viseItems.map((v) => (
               <div
                 key={`${v.kind}-${v.name}`}
                 className="flex items-center justify-between px-5 py-2"
               >
                 <div className="min-w-0">
-                  <div className="text-[12px] font-mono text-[#F5F1EB] truncate flex items-center gap-2">
+                  <div className="text-[12px] font-mono text-[#F4F4F6] truncate flex items-center gap-2">
                     <span className="truncate">{v.displayName ?? v.name}</span>
                     {v.version && (
-                      <span className="px-1.5 py-0.5 rounded text-[9.5px] font-sans bg-[#E4B86A]/15 border border-[#E4B86A]/30 text-[#E4B86A]">
+                      <span className="px-1.5 py-0.5 rounded text-[9.5px] font-sans bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
                         v{v.version}
                       </span>
                     )}
                   </div>
-                  <div className="text-[10.5px] text-[#8E8579]">
+                  <div className="text-[10.5px] text-[#71717A]">
                     {v.kind}{v.displayName ? ` (${v.name})` : ""} · {v.sizeKb} KB
                   </div>
                 </div>
@@ -789,7 +789,7 @@ export function ModsPanel({
                   className={`px-3 py-1 rounded-lg text-[11px] font-medium cursor-pointer ${
                     v.enabled
                       ? "bg-emerald-500/15 border border-emerald-400/30 text-emerald-300"
-                      : "bg-[#1A1714] border border-[#F5E8D0]/10 text-[#8E8579]"
+                      : "bg-[#16161C] border border-white/10 text-[#71717A]"
                   }`}
                 >
                   {v.enabled ? "Enabled" : "Disabled"}

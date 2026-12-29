@@ -754,7 +754,7 @@ export function StartupPanel({
               placeholder="e.g. 9PN4LLBR8RCH"
               value={s.ownedAddons}
               onChange={(e) => updateSettings({ ownedAddons: e.target.value })}
-              className="w-[240px] px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[12px] font-mono text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
+              className="w-[240px] px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/15 text-[12px] font-mono text-[#F4F4F6] focus:border-[var(--accent)] focus:outline-none"
             />
           </SettingRow>
         )}
@@ -1319,7 +1319,7 @@ export function PerfEnvPanel({
                     streamBudgetMb: e.target.value ? Number(e.target.value) : null,
                   })
                 }
-                className="w-[140px] px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[12.5px] font-mono text-[#F5F1EB] text-right focus:border-[#E4B86A] focus:outline-none"
+                className="w-[140px] px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/15 text-[12.5px] font-mono text-[#F4F4F6] text-right focus:border-[var(--accent)] focus:outline-none"
               />
               {s.streamBudgetMb !== null && s.streamBudgetMb < 2576 && (
                 <div className="flex items-center gap-1 text-[11px] text-amber-300">
@@ -1348,7 +1348,7 @@ export function PerfEnvPanel({
                   cardBudgetMb: e.target.value ? Number(e.target.value) : null,
                 })
               }
-              className="w-[140px] px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[12.5px] font-mono text-[#F5F1EB] text-right focus:border-[#E4B86A] focus:outline-none"
+              className="w-[140px] px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/15 text-[12.5px] font-mono text-[#F4F4F6] text-right focus:border-[var(--accent)] focus:outline-none"
             />
           </SettingRow>
         )}
@@ -1366,20 +1366,20 @@ export function PerfEnvPanel({
           <div className="p-4 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
               <div className="relative flex-1 min-w-[180px] max-w-xs">
-                <Search className="w-3 h-3 text-[#8E8579] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <Search className="w-3 h-3 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={advSearch}
                   onChange={(e) => setAdvSearch(e.target.value)}
                   placeholder="Search LARP_* flag or subsystem..."
-                  className="w-full pl-7 pr-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[11px] font-mono text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
+                  className="w-full pl-7 pr-2.5 py-1 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[11px] font-mono text-[#F4F4F6] focus:border-[var(--accent)] focus:outline-none"
                 />
               </div>
               <button
                 type="button"
                 disabled={advOverrideCount === 0}
                 onClick={resetAdvancedFlagsToDefaults}
-                className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/35 text-[#F3D59B] hover:bg-[#E4B86A]/15 disabled:opacity-35 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-[var(--accent-border)] text-[var(--accent-hi)] hover:bg-[var(--accent-soft)] disabled:opacity-35 text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
               >
                 <RotateCcw className="w-3 h-3" /> Reset Flags to Defaults
               </button>
@@ -1397,9 +1397,9 @@ export function PerfEnvPanel({
               if (visibleFlags.length === 0) return null;
               return (
                 <div key={group.title} className="space-y-2">
-                  <div className="flex items-baseline justify-between border-b border-[#F5E8D0]/10 pb-1">
-                    <span className="text-[12px] font-semibold tracking-wide text-[#F3D59B]">{group.title}</span>
-                    <span className="text-[10.5px] text-[#8E8579]">{group.subtitle}</span>
+                  <div className="flex items-baseline justify-between border-b border-white/10 pb-1">
+                    <span className="text-[12px] font-semibold tracking-wide text-[var(--accent-hi)]">{group.title}</span>
+                    <span className="text-[10.5px] text-[#71717A]">{group.subtitle}</span>
                   </div>
                   <div className="grid grid-cols-1 @3xl:grid-cols-2 gap-1.5">
                     {visibleFlags.map((flag) => {
@@ -1410,18 +1410,18 @@ export function PerfEnvPanel({
                           key={flag.key}
                           className={`flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] ${
                             isOverridden
-                              ? "bg-[#E4B86A]/8 border-[#E4B86A]/35"
-                              : "bg-[#0E0D0B] border-[#F5E8D0]/10"
+                              ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                              : "bg-[#0C0C10] border-white/10"
                           }`}
                         >
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
-                              <span className="font-mono text-[#F5F1EB]">{flag.key}</span>
-                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#F5E8D0]/8 text-[#A69C8E] font-mono">
+                              <span className="font-mono text-[#F4F4F6]">{flag.key}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.08] text-[#A1A1AA] font-mono">
                                 Default: {flag.defaultLabel}
                               </span>
                             </div>
-                            <div className="text-[10.5px] text-[#8E8579] truncate">{flag.desc}</div>
+                            <div className="text-[10.5px] text-[#71717A] truncate">{flag.desc}</div>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
                             <button
@@ -1429,8 +1429,8 @@ export function PerfEnvPanel({
                               onClick={() => setEnvOverride(flag.key, null)}
                               className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
                                 !isOverridden
-                                  ? "bg-[#E4B86A]/20 border-[#E4B86A]/50 text-[#F3D59B]"
-                                  : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#8E8579] hover:text-[#F5F1EB]"
+                                  ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)]"
+                                  : "bg-[#0C0C10] border-white/[0.12] text-[#71717A] hover:text-[#F4F4F6]"
                               }`}
                             >
                               Default
@@ -1444,8 +1444,8 @@ export function PerfEnvPanel({
                                   onClick={() => setEnvOverride(flag.key, opt.value)}
                                   className={`px-2 py-0.5 rounded text-[11px] font-mono border cursor-pointer transition ${
                                     active
-                                      ? "bg-[#E4B86A]/25 border-[#E4B86A]/65 text-[#F3D59B] font-semibold"
-                                      : "bg-[#0E0D0B] border-[#F5E8D0]/12 text-[#B8AEA0] hover:border-[#E4B86A]/35 hover:text-[#F5F1EB]"
+                                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)] font-semibold"
+                                      : "bg-[#0C0C10] border-white/[0.12] text-[#A1A1AA] hover:border-[var(--accent-border)] hover:text-[#F4F4F6]"
                                   }`}
                                 >
                                   {opt.label}
@@ -1486,7 +1486,7 @@ export function PerfEnvPanel({
                     applyBulkText(text);
                   }
                 }}
-                className="flex-1 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono"
+                className="flex-1 px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[12px] font-mono"
               />
               <input
                 placeholder="Value"
@@ -1499,7 +1499,7 @@ export function PerfEnvPanel({
                     setEnvVal("");
                   }
                 }}
-                className="w-40 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono"
+                className="w-40 px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[12px] font-mono"
               />
               <button
                 type="button"
@@ -1515,7 +1515,7 @@ export function PerfEnvPanel({
                   setEnvKey("");
                   setEnvVal("");
                 }}
-                className="px-3.5 py-1.5 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 text-[12px] font-medium flex items-center gap-1 cursor-pointer"
+                className="px-3.5 py-1.5 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)] hover:bg-[var(--accent-soft)] text-[12px] font-medium flex items-center gap-1 cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" /> Add
               </button>
@@ -1527,7 +1527,7 @@ export function PerfEnvPanel({
                 placeholder={"Bulk paste KEY=VALUE lines (one per line):\nLARP_BIND_PLAN=check\nLARP_REMAKE_WORDS=check\nLARP_DEFER=1"}
                 value={bulkText}
                 onChange={(e) => setBulkText(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[11.5px] font-mono text-[#F5F1EB] placeholder:text-[#8E8579]/70 focus:border-[#E4B86A] focus:outline-none resize-y"
+                className="w-full px-3 py-2 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[11.5px] font-mono text-[#F4F4F6] placeholder:text-[#71717A]/70 focus:border-[var(--accent)] focus:outline-none resize-y"
               />
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
@@ -1535,11 +1535,11 @@ export function PerfEnvPanel({
                     type="button"
                     disabled={!bulkText.trim()}
                     onClick={() => applyBulkText(bulkText)}
-                    className="px-3 py-1 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 disabled:opacity-40 text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    className="px-3 py-1 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)] hover:bg-[var(--accent-soft)] disabled:opacity-40 text-[11.5px] font-medium flex items-center gap-1.5 cursor-pointer"
                   >
                     <ClipboardPaste className="w-3.5 h-3.5" /> Apply Pasted Flags
                   </button>
-                  {bulkNote && <span className="text-[11px] text-[#E4B86A] font-mono">{bulkNote}</span>}
+                  {bulkNote && <span className="text-[11px] text-[var(--accent)] font-mono">{bulkNote}</span>}
                 </div>
                 {allEnvEntries.length > 0 && (
                   <div className="flex items-center gap-2">
@@ -1553,14 +1553,14 @@ export function PerfEnvPanel({
                         setCopiedEnv(true);
                         window.setTimeout(() => setCopiedEnv(false), 1800);
                       }}
-                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[#B8AEA0] hover:text-[#F5F1EB] text-[11px] flex items-center gap-1 cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-white/15 text-[#A1A1AA] hover:text-[#F4F4F6] text-[11px] flex items-center gap-1 cursor-pointer"
                     >
                       <Copy className="w-3 h-3" /> {copiedEnv ? "Copied" : "Copy Active"}
                     </button>
                     <button
                       type="button"
                       onClick={() => updateSettings({ extraEnv: { ...(base.extraEnv ?? {}) }, disabledExtraEnv: {} })}
-                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-rose-400/25 text-rose-300/80 hover:text-rose-200 hover:border-rose-400/45 text-[11px] flex items-center gap-1 cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-rose-400/25 text-rose-300/80 hover:text-rose-200 hover:border-rose-400/45 text-[11px] flex items-center gap-1 cursor-pointer"
                     >
                       <RotateCcw className="w-3 h-3" /> Reset to Default
                     </button>
@@ -1576,8 +1576,8 @@ export function PerfEnvPanel({
                     key={k}
                     className={`flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg border text-[11.5px] font-mono transition ${
                       enabled
-                        ? "bg-[#0E0D0B] border-[#E4B86A]/25"
-                        : "bg-[#0E0D0B]/60 border-[#F5E8D0]/8 opacity-65"
+                        ? "bg-[#0C0C10] border-[var(--accent-border)]"
+                        : "bg-[#0C0C10]/60 border-white/[0.08] opacity-65"
                     }`}
                   >
                     <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -1589,32 +1589,32 @@ export function PerfEnvPanel({
                         onClick={() => toggleEnvEnabled(k, v, enabled)}
                         className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition cursor-pointer ${
                           enabled
-                            ? "bg-[#E4B86A]/35 border-[#E4B86A]/65"
-                            : "bg-[#1B1916] border-[#F5E8D0]/15"
+                            ? "bg-[var(--accent-soft)] border-[var(--accent-border)]"
+                            : "bg-[#16161C] border-white/15"
                         }`}
                       >
                         <span
                           className={`inline-block h-2.5 w-2.5 rounded-full transition-transform ${
-                            enabled ? "translate-x-3.5 bg-[#F3D59B]" : "translate-x-0.5 bg-[#8E8579]"
+                            enabled ? "translate-x-3.5 bg-[var(--accent-hi)]" : "translate-x-0.5 bg-[#71717A]"
                           }`}
                         />
                       </button>
-                      <span className={`truncate ${enabled ? "text-[#F3D59B]" : "text-[#8E8579] line-through"}`}>
+                      <span className={`truncate ${enabled ? "text-[var(--accent-hi)]" : "text-[#71717A] line-through"}`}>
                         {k}
                       </span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-[#8E8579]">=</span>
+                      <span className="text-[#71717A]">=</span>
                       <input
                         value={v}
                         onChange={(e) => setEnvValueKeepState(k, e.target.value, enabled)}
-                        className="w-36 px-2 py-0.5 rounded bg-[#161411] border border-[#F5E8D0]/15 text-[#F5F1EB] text-[11.5px] font-mono focus:border-[#E4B86A] focus:outline-none"
+                        className="w-36 px-2 py-0.5 rounded bg-[#131318] border border-white/15 text-[#F4F4F6] text-[11.5px] font-mono focus:border-[var(--accent)] focus:outline-none"
                       />
                       <button
                         type="button"
                         onClick={() => setEnvOverride(k, null)}
                         title={`Delete ${k}`}
-                        className="text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                        className="text-[#71717A] hover:text-rose-300 cursor-pointer"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>

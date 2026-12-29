@@ -61,24 +61,24 @@ export function CommandPalette({ open, items, onClose }: Props) {
 
   const iconFor = (cat: CommandItem["category"], id: string) => {
     if (id.includes("stop")) return <Square className="w-3.5 h-3.5 text-rose-400" />;
-    if (id.includes("launch") || id.includes("focus")) return <Play className="w-3.5 h-3.5 text-[#E4B86A]" />;
-    if (id.includes("recommend")) return <Sparkles className="w-3.5 h-3.5 text-[#E4B86A]" />;
-    if (id.includes("folder")) return <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />;
+    if (id.includes("launch") || id.includes("focus")) return <Play className="w-3.5 h-3.5 text-[var(--accent)]" />;
+    if (id.includes("recommend")) return <Sparkles className="w-3.5 h-3.5 text-[var(--accent)]" />;
+    if (id.includes("folder")) return <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />;
     switch (cat) {
       case "Preset":
-        return <Zap className="w-3.5 h-3.5 text-[#E4B86A]" />;
+        return <Zap className="w-3.5 h-3.5 text-[var(--accent)]" />;
       case "Setting":
         return <SlidersHorizontal className="w-3.5 h-3.5 text-emerald-300" />;
       case "Navigate":
         return id.includes("telemetry") ? (
-          <Activity className="w-3.5 h-3.5 text-[#E4B86A]" />
+          <Activity className="w-3.5 h-3.5 text-[var(--accent)]" />
         ) : id.includes("settings") ? (
-          <Settings className="w-3.5 h-3.5 text-[#E4B86A]" />
+          <Settings className="w-3.5 h-3.5 text-[var(--accent)]" />
         ) : (
-          <Gamepad2 className="w-3.5 h-3.5 text-[#E4B86A]" />
+          <Gamepad2 className="w-3.5 h-3.5 text-[var(--accent)]" />
         );
       default:
-        return <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" />;
+        return <Wrench className="w-3.5 h-3.5 text-[var(--accent)]" />;
     }
   };
 
@@ -89,9 +89,9 @@ export function CommandPalette({ open, items, onClose }: Props) {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="noir-panel w-full max-w-xl rounded-2xl overflow-hidden border border-[#E4B86A]/40 shadow-2xl">
-        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-[#F5E8D0]/10 bg-[#151210]">
-          <Search className="w-4 h-4 text-[#E4B86A] shrink-0" />
+      <div className="carbon-panel w-full max-w-xl rounded-2xl overflow-hidden border border-[var(--accent-border)] shadow-2xl">
+        <div className="flex items-center gap-2.5 px-4 py-3 border-b border-white/10 bg-[#101014]">
+          <Search className="w-4 h-4 text-[var(--accent)] shrink-0" />
           <input
             ref={inputRef}
             type="text"
@@ -114,23 +114,23 @@ export function CommandPalette({ open, items, onClose }: Props) {
               }
             }}
             placeholder="Jump to setting, switch preset, launch game, open logs…"
-            className="flex-1 bg-transparent text-[13.5px] text-[#F5F1EB] placeholder-[#7C7368] focus:outline-none"
+            className="flex-1 bg-transparent text-[13.5px] text-[#F4F4F6] placeholder-[#71717A] focus:outline-none"
           />
-          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0C0B09] border border-[#F5E8D0]/15 text-[#8E8579]">
+          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#0C0C10] border border-white/15 text-[#71717A]">
             ESC
           </kbd>
           <button
             type="button"
             onClick={onClose}
-            className="text-[#8E8579] hover:text-[#F5F1EB] p-1 cursor-pointer"
+            className="text-[#71717A] hover:text-[#F4F4F6] p-1 cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
-        <div className="max-h-[380px] overflow-y-auto py-1.5 bg-[#0F0E0D]">
+        <div className="max-h-[380px] overflow-y-auto py-1.5 bg-[#0C0C10]">
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center text-[12.5px] text-[#8E8579]">
+            <div className="px-4 py-8 text-center text-[12.5px] text-[#71717A]">
               No matching commands or settings for &ldquo;{query}&rdquo;.
             </div>
           ) : (
@@ -147,24 +147,24 @@ export function CommandPalette({ open, items, onClose }: Props) {
                   }}
                   className={`w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left cursor-pointer transition-colors ${
                     active
-                      ? "bg-[#E4B86A]/16 border-l-2 border-l-[#E4B86A]"
-                      : "border-l-2 border-l-transparent hover:bg-[#F5E8D0]/[0.04]"
+                      ? "bg-[var(--accent-soft)] border-l-2 border-l-[var(--accent)]"
+                      : "border-l-2 border-l-transparent hover:bg-white/[0.04]"
                   }`}
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <span className="shrink-0">{iconFor(item.category, item.id)}</span>
                     <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-[#F5F1EB] truncate">
+                      <div className="text-[13px] font-medium text-[#F4F4F6] truncate">
                         {item.label}
                       </div>
                       {item.subtitle && (
-                        <div className="text-[11px] text-[#8E8579] truncate">
+                        <div className="text-[11px] text-[#71717A] truncate">
                           {item.subtitle}
                         </div>
                       )}
                     </div>
                   </div>
-                  <span className="text-[9.5px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#1A1714] border border-[#F5E8D0]/10 text-[#A39A8E] shrink-0">
+                  <span className="text-[9.5px] font-mono uppercase tracking-wider px-2 py-0.5 rounded bg-[#16161C] border border-white/10 text-[#A1A1AA] shrink-0">
                     {item.category}
                   </span>
                 </button>
@@ -173,7 +173,7 @@ export function CommandPalette({ open, items, onClose }: Props) {
           )}
         </div>
 
-        <div className="px-4 py-2 border-t border-[#F5E8D0]/[0.08] bg-[#12100E] flex items-center justify-between text-[10.5px] font-mono text-[#7C7368]">
+        <div className="px-4 py-2 border-t border-white/[0.08] bg-[#101014] flex items-center justify-between text-[10.5px] font-mono text-[#71717A]">
           <span>↑↓ Navigate · Enter Execute · Esc Close</span>
           <span>Ctrl+K anywhere</span>
         </div>

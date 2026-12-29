@@ -152,12 +152,12 @@ export function ConfigureStage({
   return (
     <div className="h-full flex overflow-hidden">
       {/* Left Sidebar Navigation */}
-      <aside className="w-[204px] shrink-0 border-r border-[#F5E8D0]/[0.085] bg-[#110F0D]/88 flex flex-col justify-between p-3 overflow-y-auto">
+      <aside className="w-[204px] shrink-0 border-r border-white/[0.085] bg-[#101014]/88 flex flex-col justify-between p-3 overflow-y-auto">
         <div className="space-y-5">
           {/* Active Preset Mini Card */}
-          <div className="rounded-xl p-3 bg-[#181511] border border-[#E4B86A]/25 space-y-2">
+          <div className="rounded-xl p-3 bg-[#15151A] border border-[var(--accent-border)] space-y-2">
             <div className="flex items-center justify-between gap-1">
-              <span className="text-[9.5px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+              <span className="text-[9.5px] font-mono uppercase tracking-[0.16em] text-[var(--accent)]">
                 Active Preset
               </span>
               {activePresetObj?.isBuiltin && activePresetObj.isEdited && (
@@ -165,35 +165,35 @@ export function ConfigureStage({
                   type="button"
                   onClick={() => onRestoreBuiltinFactory(activePresetObj.id)}
                   title="Restore factory defaults"
-                  className="text-[10px] text-[#E4B86A] hover:underline flex items-center gap-0.5 cursor-pointer"
+                  className="text-[10px] text-[var(--accent)] hover:underline flex items-center gap-0.5 cursor-pointer"
                 >
                   <RotateCcw className="w-2.5 h-2.5" /> Factory
                 </button>
               )}
             </div>
-            <div className="text-[13.5px] font-semibold text-[#FBF7F0] truncate">{activeTitle}</div>
+            <div className="text-[13.5px] font-semibold text-[#F4F4F6] truncate">{activeTitle}</div>
             <div className="flex items-center gap-1.5 pt-0.5">
               <button
                 type="button"
                 onClick={onStartImportIni}
-                className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
+                className="flex-1 px-2 py-1 rounded-md bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11px] text-[#D4D4D8] flex items-center justify-center gap-1 cursor-pointer"
               >
-                <FileUp className="w-3 h-3 text-[#E4B86A]" /> Import
+                <FileUp className="w-3 h-3 text-[var(--accent)]" /> Import
               </button>
               <button
                 type="button"
                 onClick={onExportIni}
-                className="flex-1 px-2 py-1 rounded-md bg-[#0E0D0B] hover:bg-[#231E18] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center justify-center gap-1 cursor-pointer"
+                className="flex-1 px-2 py-1 rounded-md bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11px] text-[#D4D4D8] flex items-center justify-center gap-1 cursor-pointer"
               >
-                <FileDown className="w-3 h-3 text-[#E4B86A]" /> Export
+                <FileDown className="w-3 h-3 text-[var(--accent)]" /> Export
               </button>
             </div>
           </div>
 
           {/* Group 1: Visual Preset Sections */}
           <div className="space-y-1">
-            <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#E4B86A]" />
+            <div className="px-2.5 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-[0.16em] text-[var(--accent)]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]" />
               Visual Preset
             </div>
             {PRESET_NAV.map(([sec, label, Icon]) => {
@@ -206,8 +206,8 @@ export function ConfigureStage({
                   onClick={() => setCfgSec(sec)}
                   className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
                     active
-                      ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                      : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                      ? "bg-[#F4F4F6] text-[#09090B] font-semibold"
+                      : "text-[#A1A1AA] hover:text-[#F4F4F6] hover:bg-white/[0.05]"
                   }`}
                 >
                   <span className="flex items-center gap-2 truncate">
@@ -217,7 +217,7 @@ export function ConfigureStage({
                   {count > 0 && (
                     <span
                       className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                        active ? "bg-[#0B0A09]/20 text-[#0B0A09]" : "bg-[#E4B86A]/20 text-[#F3D59B]"
+                        active ? "bg-[#09090B]/15 text-[#09090B]" : "bg-[var(--accent-soft)] text-[var(--accent-hi)]"
                       }`}
                     >
                       {count}
@@ -244,8 +244,8 @@ export function ConfigureStage({
                   onClick={() => setCfgSec(sec)}
                   className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[12.5px] font-medium transition-colors cursor-pointer ${
                     active
-                      ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                      : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                      ? "bg-[#F4F4F6] text-[#09090B] font-semibold"
+                      : "text-[#A1A1AA] hover:text-[#F4F4F6] hover:bg-white/[0.05]"
                   }`}
                 >
                   <span className="flex items-center gap-2 truncate">
@@ -255,7 +255,7 @@ export function ConfigureStage({
                   {count > 0 && (
                     <span
                       className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                        active ? "bg-[#0B0A09]/20 text-[#0B0A09]" : "bg-emerald-500/15 text-emerald-300"
+                        active ? "bg-[#09090B]/15 text-[#09090B]" : "bg-emerald-500/15 text-emerald-300"
                       }`}
                     >
                       {count}
@@ -267,30 +267,30 @@ export function ConfigureStage({
           </div>
         </div>
 
-        <div className="pt-3 border-t border-[#F5E8D0]/[0.07] text-[10.5px] text-[#7D756A] leading-snug px-1">
-          <span className="text-[#E4B86A]">Gold</span> sections switch with presets.{" "}
+        <div className="pt-3 border-t border-white/[0.07] text-[10.5px] text-[#71717A] leading-snug px-1">
+          <span className="text-[var(--accent-hi)]">Accent</span> sections switch with presets.{" "}
           <span className="text-emerald-300">Green</span> sections stay locked to your PC.
         </div>
       </aside>
 
       {/* Right Pane: Sticky Filter Bar + Scrollable Settings + Floating Dirty Bar */}
       <div className="relative flex-1 flex flex-col overflow-hidden">
-        <div className="px-6 py-3 border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/82 backdrop-blur-md shrink-0">
+        <div className="px-6 py-3 border-b border-white/[0.08] bg-[#101014]/82 backdrop-blur-md shrink-0">
           <div className="max-w-[1280px] mx-auto w-full flex flex-wrap items-center justify-between gap-3">
             <div className="relative flex-1 min-w-[200px] max-w-sm">
-              <Search className="w-3.5 h-3.5 text-[#8E8579] absolute left-3 top-1/2 -translate-y-1/2" />
+              <Search className="w-3.5 h-3.5 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
               <input
                 type="text"
                 placeholder="Filter settings (dlss, aniso, mip, idle, stereo)..."
                 value={cfgSearch}
                 onChange={(e) => setCfgSearch(e.target.value)}
-                className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0C0B09] border border-[#F5E8D0]/12 text-[12px] text-[#F5F1EB] focus:border-[#E4B86A] focus:outline-none"
+                className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[12px] text-[#F4F4F6] focus:border-[var(--accent)] focus:outline-none"
               />
               {cfgSearch && (
                 <button
                   type="button"
                   onClick={() => setCfgSearch("")}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#71717A] hover:text-[#F4F4F6] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -303,8 +303,8 @@ export function ConfigureStage({
                 onClick={() => setModifiedOnly((v) => !v)}
                 className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
                   modifiedOnly
-                    ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] font-semibold"
-                    : "bg-[#0C0B09] text-[#C8BFB3] border-[#F5E8D0]/12 hover:border-[#E4B86A]/40"
+                    ? "bg-[#F4F4F6] text-[#09090B] border-[#F4F4F6] font-semibold"
+                    : "bg-[#0C0C10] text-[#A1A1AA] border-white/[0.12] hover:border-[var(--accent-border)] hover:text-[#F4F4F6]"
                 }`}
               >
                 <Filter className="w-3 h-3" />
@@ -314,7 +314,7 @@ export function ConfigureStage({
                 type="button"
                 onClick={onSyncFromIni}
                 title="Pull live in-game F10 changes from settings.ini"
-                className="px-2.5 py-1.5 rounded-lg bg-[#0C0B09] hover:bg-[#1C1814] border border-[#F5E8D0]/12 text-[11.5px] text-[#C8BFB3] flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#16161C] border border-white/[0.12] text-[11.5px] text-[#A1A1AA] flex items-center gap-1.5 cursor-pointer"
               >
                 <RefreshCw className="w-3 h-3 text-emerald-300" /> Sync F10
               </button>
@@ -322,9 +322,9 @@ export function ConfigureStage({
                 type="button"
                 onClick={onOpenLaunchPreview}
                 title="Preview exact CLI args, LARP_* env variables, and settings.ini sync"
-                className="px-2.5 py-1.5 rounded-lg bg-[#0C0B09] hover:bg-[#1C1814] border border-[#E4B86A]/30 text-[11.5px] text-[#F3D59B] flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#16161C] border border-[var(--accent-border)] text-[11.5px] text-[var(--accent-hi)] flex items-center gap-1.5 cursor-pointer"
               >
-                <Terminal className="w-3 h-3 text-[#E4B86A]" /> Launch Preview
+                <Terminal className="w-3 h-3 text-[var(--accent)]" /> Launch Preview
               </button>
             </div>
           </div>
@@ -438,13 +438,13 @@ export function ConfigureStage({
         {/* Floating Staged Dirty Bar */}
         {dirtyDiff.total > 0 && (
           <div className="absolute bottom-4 left-6 right-6 z-30">
-            <div className="max-w-[1280px] mx-auto rounded-xl px-4 py-3 bg-[#1B1611]/95 backdrop-blur-xl border border-[#E4B86A]/55 shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
+            <div className="max-w-[1280px] mx-auto rounded-xl px-4 py-3 bg-[#16161C]/95 backdrop-blur-xl border border-[var(--accent-border)] shadow-[0_14px_36px_-8px_rgba(0,0,0,0.85)] flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 text-[12.5px]">
-                <span className="w-2 h-2 rounded-full bg-[#E4B86A] animate-pulse" />
-                <span className="font-medium text-[#F5F1EB]">
+                <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+                <span className="font-medium text-[#F4F4F6]">
                   {dirtyDiff.total} unsaved change{dirtyDiff.total > 1 ? "s" : ""}
                 </span>
-                <span className="text-[11px] font-mono text-[#A39A8E]">
+                <span className="text-[11px] font-mono text-[#A1A1AA]">
                   {[
                     dirtyDiff.visualCount > 0 ? `${dirtyDiff.visualCount} preset` : "",
                     dirtyDiff.rigCount > 0 ? `${dirtyDiff.rigCount} rig` : "",
@@ -469,20 +469,20 @@ export function ConfigureStage({
                         setShowSaveAs(false);
                       }
                     }}
-                    className="w-44 px-2.5 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/45 text-[12px] text-[#F5F1EB] focus:outline-none"
+                    className="w-44 px-2.5 py-1.5 rounded-lg bg-[#0C0C10] border border-[var(--accent-border)] text-[12px] text-[#F4F4F6] focus:outline-none"
                   />
                   <button
                     type="button"
                     disabled={!saveAsName.trim()}
                     onClick={() => onApplyStaged("save-new", saveAsName)}
-                    className="gold-cta disabled:opacity-40 px-3.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
+                    className="carbon-cta disabled:opacity-40 px-3.5 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
                   >
                     Save
                   </button>
                   <button
                     type="button"
                     onClick={() => setShowSaveAs(false)}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#14120F] border border-[#F5E8D0]/12 text-[12px] text-[#A39A8E] cursor-pointer"
+                    className="px-2.5 py-1.5 rounded-lg bg-[#101014] border border-white/[0.12] text-[12px] text-[#A1A1AA] cursor-pointer"
                   >
                     Cancel
                   </button>
@@ -492,7 +492,7 @@ export function ConfigureStage({
                   <button
                     type="button"
                     onClick={onDiscardStaged}
-                    className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[12px] text-[#C8BFB3] cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#101014] hover:bg-[#1D1D24] border border-white/[0.12] text-[12px] text-[#A1A1AA] cursor-pointer"
                   >
                     Discard
                   </button>
@@ -505,7 +505,7 @@ export function ConfigureStage({
                           setSaveAsName("");
                           setShowSaveAs(true);
                         }}
-                        className="px-3 py-1.5 rounded-lg bg-[#14120F] hover:bg-[#24201B] border border-[#E4B86A]/35 text-[12px] text-[#F3D59B] flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1.5 rounded-lg bg-[#101014] hover:bg-[#1D1D24] border border-[var(--accent-border)] text-[12px] text-[var(--accent-hi)] flex items-center gap-1 cursor-pointer"
                       >
                         <Plus className="w-3.5 h-3.5" /> Save as New
                       </button>
@@ -513,7 +513,7 @@ export function ConfigureStage({
                         <button
                           type="button"
                           onClick={() => onApplyStaged("overwrite-active")}
-                          className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/20 hover:bg-[#E4B86A]/30 border border-[#E4B86A]/50 text-[12px] text-[#F3D59B] font-medium flex items-center gap-1 cursor-pointer"
+                          className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[12px] text-[var(--accent-hi)] font-medium flex items-center gap-1 cursor-pointer"
                         >
                           <Save className="w-3.5 h-3.5" /> Update &ldquo;{activeTitle}&rdquo;
                         </button>
@@ -521,7 +521,7 @@ export function ConfigureStage({
                       <button
                         type="button"
                         onClick={() => onApplyStaged("fork-or-rig")}
-                        className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                        className="carbon-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
                       >
                         <GitFork className="w-3.5 h-3.5" />
                         {cfg.activeProfile === "custom" ? "Apply" : "Apply as Custom"}
@@ -531,7 +531,7 @@ export function ConfigureStage({
                     <button
                       type="button"
                       onClick={() => onApplyStaged("fork-or-rig")}
-                      className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                      className="carbon-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
                     >
                       <Save className="w-3.5 h-3.5" /> Apply Rig Changes
                     </button>

@@ -107,30 +107,30 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
       onClick={onClose}
     >
       <div
-        className="noir-panel rounded-2xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden border border-[#E4B86A]/30"
+        className="carbon-panel rounded-2xl w-full max-w-4xl max-h-[86vh] flex flex-col overflow-hidden border border-[var(--accent-border)]"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-[#F5E8D0]/[0.1] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex flex-wrap items-center justify-between gap-3">
+        <div className="px-5 py-3.5 border-b border-white/[0.1] bg-gradient-to-r from-[#1D1D24] via-[#16161C] to-[#101014] flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Terminal className="w-4 h-4 text-[#E4B86A]" />
+            <Terminal className="w-4 h-4 text-[var(--accent)]" />
             <div>
-              <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+              <h2 className="text-[14.5px] font-semibold text-[#F4F4F6]">
                 Effective Launch Preview
               </h2>
-              <p className="text-[11.5px] text-[#9E9589]">
+              <p className="text-[11.5px] text-[#A1A1AA]">
                 Exact CLI args, resolved LARP_* env variables, and settings.ini sync from your current draft.
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="inline-flex rounded-lg p-0.5 bg-[#0C0B09] border border-[#F5E8D0]/12">
+            <div className="inline-flex rounded-lg p-0.5 bg-[#0C0C10] border border-white/[0.12]">
               <button
                 type="button"
                 onClick={() => setSafeMode(false)}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer ${
-                  !safeMode ? "bg-[#E4B86A] text-[#0B0A09] font-semibold" : "text-[#A39A8E] hover:text-[#F5F1EB]"
+                  !safeMode ? "bg-[#F4F4F6] text-[#09090B] font-semibold" : "text-[#A1A1AA] hover:text-[#F4F4F6]"
                 }`}
               >
                 Normal
@@ -139,7 +139,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                 type="button"
                 onClick={() => setSafeMode(true)}
                 className={`px-2.5 py-1 rounded-md text-[11px] font-medium flex items-center gap-1 cursor-pointer ${
-                  safeMode ? "bg-amber-400 text-[#0B0A09] font-semibold" : "text-[#A39A8E] hover:text-[#F5F1EB]"
+                  safeMode ? "bg-amber-400 text-[#09090B] font-semibold" : "text-[#A1A1AA] hover:text-[#F4F4F6]"
                 }`}
               >
                 <ShieldAlert className="w-3 h-3" /> Safe Mode
@@ -148,7 +148,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
             <button
               type="button"
               onClick={onClose}
-              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A39A8E] hover:text-white hover:bg-[#F5E8D0]/10 cursor-pointer"
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[#A1A1AA] hover:text-white hover:bg-white/10 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -158,7 +158,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
           {loading ? (
-            <div className="text-center py-12 text-[12.5px] text-[#A39A8E]">
+            <div className="text-center py-12 text-[12.5px] text-[#A1A1AA]">
               Resolving effective launch plan...
             </div>
           ) : error ? (
@@ -168,9 +168,9 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
           ) : plan ? (
             <>
               {/* 1. Command Line */}
-              <div className="noir-surface-1 rounded-xl p-3.5 space-y-2">
+              <div className="carbon-surface-1 rounded-xl p-3.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[10.5px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                  <span className="text-[10.5px] font-mono uppercase tracking-[0.16em] text-[var(--accent)]">
                     Command Line
                   </span>
                   <button
@@ -178,30 +178,30 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                     onClick={() =>
                       copyText("cli", `"${plan.runtimeExe}" ${plan.args.join(" ")}`, "CLI arguments")
                     }
-                    className="px-2 py-1 rounded-md bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center gap-1 cursor-pointer"
+                    className="px-2 py-1 rounded-md bg-[#16161C] hover:bg-[#24242E] border border-white/[0.12] text-[11px] text-[#D4D4D8] flex items-center gap-1 cursor-pointer"
                   >
-                    {copiedKey === "cli" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3 text-[#E4B86A]" />}
+                    {copiedKey === "cli" ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3 text-[var(--accent)]" />}
                     Copy CLI
                   </button>
                 </div>
-                <pre className="text-[11.5px] font-mono text-[#EFEAE2] bg-[#0A0908] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all border border-[#F5E8D0]/[0.06]">
+                <pre className="text-[11.5px] font-mono text-[#E4E4E7] bg-[#08080A] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all border border-white/[0.06]">
                   {plan.runtimeExe} {plan.args.join(" ")}
                 </pre>
                 {plan.workingDir && (
-                  <div className="text-[10.5px] font-mono text-[#8E8579]">
-                    Working Dir: <span className="text-[#C8BFB3]">{plan.workingDir}</span>
+                  <div className="text-[10.5px] font-mono text-[#71717A]">
+                    Working Dir: <span className="text-[#A1A1AA]">{plan.workingDir}</span>
                   </div>
                 )}
               </div>
 
               {/* 2. Effective Environment */}
-              <div className="noir-surface-1 rounded-xl p-3.5 space-y-2.5">
+              <div className="carbon-surface-1 rounded-xl p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[10.5px] font-mono uppercase tracking-[0.16em] text-[#E4B86A]">
+                  <span className="text-[10.5px] font-mono uppercase tracking-[0.16em] text-[var(--accent)]">
                     Effective Environment ({filteredEnv.length} / {plan.env.length})
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <div className="inline-flex rounded-lg p-0.5 bg-[#0A0908] border border-[#F5E8D0]/10 text-[10.5px] font-mono">
+                    <div className="inline-flex rounded-lg p-0.5 bg-[#08080A] border border-white/10 text-[10.5px] font-mono">
                       {(["all", "custom", "setting", "core"] as const).map((lf) => (
                         <button
                           key={lf}
@@ -209,8 +209,8 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                           onClick={() => setLayerFilter(lf)}
                           className={`px-2 py-0.5 rounded cursor-pointer capitalize ${
                             layerFilter === lf
-                              ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                              : "text-[#A39A8E] hover:text-[#F5F1EB]"
+                              ? "bg-[#F4F4F6] text-[#09090B] font-semibold"
+                              : "text-[#A1A1AA] hover:text-[#F4F4F6]"
                           }`}
                         >
                           {lf} ({layerCounts[lf]})
@@ -218,26 +218,26 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                       ))}
                     </div>
                     <div className="relative">
-                      <Search className="w-3 h-3 text-[#8E8579] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <Search className="w-3 h-3 text-[#71717A] absolute left-2.5 top-1/2 -translate-y-1/2" />
                       <input
                         type="text"
                         value={envFilter}
                         onChange={(e) => setEnvFilter(e.target.value)}
                         placeholder="Filter LARP_..."
-                        className="pl-7 pr-2.5 py-1 rounded-lg bg-[#0A0908] border border-[#F5E8D0]/12 text-[11px] font-mono text-[#F5F1EB] w-44 focus:outline-none focus:border-[#E4B86A]"
+                        className="pl-7 pr-2.5 py-1 rounded-lg bg-[#08080A] border border-white/[0.12] text-[11px] font-mono text-[#F4F4F6] w-44 focus:outline-none focus:border-[var(--accent)]"
                       />
                     </div>
                   </div>
                 </div>
 
-                <div className="max-h-56 overflow-y-auto rounded-lg bg-[#0A0908] border border-[#F5E8D0]/[0.06] divide-y divide-[#F5E8D0]/[0.04]">
+                <div className="max-h-56 overflow-y-auto rounded-lg bg-[#08080A] border border-white/[0.06] divide-y divide-white/[0.04]">
                   {filteredEnv.map((entry) => {
                     const badgeClass =
                       entry.layer === "custom"
-                        ? "bg-[#E4B86A]/20 text-[#F3D59B] border-[#E4B86A]/40"
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-hi)] border-[var(--accent-border)]"
                         : entry.layer === "setting"
                           ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
-                          : "bg-[#F5E8D0]/[0.06] text-[#8E8579] border-[#F5E8D0]/10";
+                          : "bg-white/[0.06] text-[#71717A] border-white/10";
                     return (
                       <div
                         key={entry.key}
@@ -247,16 +247,16 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                           <span className={`text-[9.5px] uppercase px-1.5 py-0.2 rounded border shrink-0 ${badgeClass}`}>
                             {entry.layer}
                           </span>
-                          <span className="text-[#F3D59B] truncate">{entry.key}</span>
+                          <span className="text-[var(--accent-hi)] truncate">{entry.key}</span>
                         </div>
-                        <span className="text-[#D7CFC4] truncate max-w-[55%]" title={entry.value}>
+                        <span className="text-[#D4D4D8] truncate max-w-[55%]" title={entry.value}>
                           {entry.value}
                         </span>
                       </div>
                     );
                   })}
                   {filteredEnv.length === 0 && (
-                    <div className="px-3 py-4 text-center text-[11.5px] text-[#787066]">
+                    <div className="px-3 py-4 text-center text-[11.5px] text-[#71717A]">
                       No environment entries match this filter.
                     </div>
                   )}
@@ -264,7 +264,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
               </div>
 
               {/* 3. settings.ini Sync Delta */}
-              <div className="noir-surface-1 rounded-xl p-3.5 space-y-2">
+              <div className="carbon-surface-1 rounded-xl p-3.5 space-y-2">
                 <span className="text-[10.5px] font-mono uppercase tracking-[0.16em] text-emerald-300">
                   F10 / settings.ini Sync Keys ({plan.iniUpdates.length})
                 </span>
@@ -272,12 +272,12 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                   {plan.iniUpdates.map((item) => (
                     <div
                       key={`${item.section}.${item.key}`}
-                      className="px-2.5 py-1 rounded-md bg-[#0A0908] border border-[#F5E8D0]/[0.06] text-[11px] font-mono flex items-center justify-between gap-2 min-w-0"
+                      className="px-2.5 py-1 rounded-md bg-[#08080A] border border-white/[0.06] text-[11px] font-mono flex items-center justify-between gap-2 min-w-0"
                     >
-                      <span className="text-[#9E9589] truncate">
-                        <span className="text-[#6E675D]">[{item.section}]</span> {item.key}
+                      <span className="text-[#A1A1AA] truncate">
+                        <span className="text-[#71717A]">[{item.section}]</span> {item.key}
                       </span>
-                      <span className="text-[#EFEAE2] shrink-0">{item.value}</span>
+                      <span className="text-[#E4E4E7] shrink-0">{item.value}</span>
                     </div>
                   ))}
                 </div>
@@ -287,8 +287,8 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3 border-t border-[#F5E8D0]/[0.08] bg-[#110F0D] flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[11px] text-[#8E8579]">
+        <div className="px-5 py-3 border-t border-white/[0.08] bg-[#101014] flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[11px] text-[#71717A]">
             Preview reflects your active draft — custom overrides always take highest priority.
           </span>
           <div className="flex items-center gap-2">
@@ -297,17 +297,17 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                 <button
                   type="button"
                   onClick={() => copyText("ps", plan.powershellSnippet, "PowerShell launch script")}
-                  className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#EFEAE2] flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#E4E4E7] flex items-center gap-1.5 cursor-pointer"
                 >
-                  {copiedKey === "ps" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[#E4B86A]" />}
+                  {copiedKey === "ps" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[var(--accent)]" />}
                   Copy PowerShell
                 </button>
                 <button
                   type="button"
                   onClick={() => copyText("md", buildMarkdown(), "Markdown launch summary")}
-                  className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#EFEAE2] flex items-center gap-1.5 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#E4E4E7] flex items-center gap-1.5 cursor-pointer"
                 >
-                  {copiedKey === "md" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[#E4B86A]" />}
+                  {copiedKey === "md" ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5 text-[var(--accent)]" />}
                   Copy Markdown
                 </button>
               </>
@@ -315,7 +315,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
             <button
               type="button"
               onClick={onClose}
-              className="gold-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
+              className="carbon-cta px-4 py-1.5 rounded-lg text-[12px] font-semibold cursor-pointer"
             >
               Done
             </button>

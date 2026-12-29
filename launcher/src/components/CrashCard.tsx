@@ -12,8 +12,8 @@ export function CrashCard({ diagnosis, onCopyDiagnostics, onRefresh, copying }: 
   if (!diagnosis || !diagnosis.detected) return null;
 
   return (
-    <div className="noir-panel rounded-xl border border-rose-400/35 overflow-hidden">
-      <div className="px-5 py-3 border-b border-rose-400/20 bg-gradient-to-r from-[#2B1414] via-[#1C1212] to-[#14120F] flex items-center justify-between gap-3">
+    <div className="carbon-panel rounded-xl border border-rose-400/35 overflow-hidden">
+      <div className="px-5 py-3 border-b border-rose-400/20 bg-gradient-to-r from-[#1E1214] via-[#171012] to-[#101014] flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
           <AlertOctagon className="w-4 h-4 text-rose-400 shrink-0" />
           <div className="min-w-0">
@@ -42,7 +42,7 @@ export function CrashCard({ diagnosis, onCopyDiagnostics, onRefresh, copying }: 
           <button
             type="button"
             onClick={onRefresh}
-            className="px-2.5 py-1.5 rounded-lg bg-[#1A1414] hover:bg-[#261B1B] border border-rose-400/25 text-[11px] text-rose-200 flex items-center gap-1 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-lg bg-[#1D1416] hover:bg-[#281A1D] border border-rose-400/25 text-[11px] text-rose-200 flex items-center gap-1 cursor-pointer"
           >
             <RefreshCw className="w-3 h-3" /> Re-Scan
           </button>
@@ -59,14 +59,14 @@ export function CrashCard({ diagnosis, onCopyDiagnostics, onRefresh, copying }: 
 
       <div className="p-4 space-y-3">
         {diagnosis.nextSteps.length > 0 && (
-          <ul className="space-y-1 text-[12px] text-[#E7DFD3] list-disc list-inside">
+          <ul className="space-y-1 text-[12px] text-[#E4E4E7] list-disc list-inside">
             {diagnosis.nextSteps.map((step, i) => (
               <li key={i}>{step}</li>
             ))}
           </ul>
         )}
         {diagnosis.logExcerpt.length > 0 && (
-          <pre className="rounded-lg bg-[#090807] border border-[#F5E8D0]/10 p-3 text-[10.5px] font-mono text-[#C8BFB3] overflow-x-auto max-h-36">
+          <pre className="rounded-lg bg-[#08080A] border border-white/10 p-3 text-[10.5px] font-mono text-[#A1A1AA] overflow-x-auto max-h-36">
             {diagnosis.logExcerpt.join("\n")}
           </pre>
         )}

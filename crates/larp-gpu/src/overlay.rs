@@ -16,9 +16,11 @@
 
 pub mod bench;
 mod font;
+mod glass;
 pub mod perf;
 mod painted;
 pub mod panels;
+pub mod theme;
 pub mod toasts;
 
 use std::sync::Mutex;
@@ -216,6 +218,41 @@ static SHOWN: AtomicBool = AtomicBool::new(false);
 /// place hiding does not clear [`SHOWN`] while the other is being shown.
 static CHANGING: Mutex<()> = Mutex::new(());
 static NUMBER: AtomicU64 = AtomicU64::new(0);
+static ANIM_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static SHOW_STARTED_MS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn anim_now_ms() -> u64 {
+    ANIM_START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Returns `(fade_alpha, dx, dy)` for smooth GPU-driven show transitions.
+fn slot_motion(place: Place) -> (f32, i32, i32) {
+    let duration_ms = match place {
+        Place::Middle => 150.0f32,
+        Place::Toast => 120.0f32,
+        Place::Corner | Place::Top => return (1.0, 0, 0),
+    };
+    let started = SHOW_STARTED_MS[place as usize].load(Ordering::Acquire);
+    if started == 0 {
+        return (1.0, 0, 0);
+    }
+    let elapsed = anim_now_ms().saturating_sub(started) as f32;
+    let p = (elapsed / duration_ms).clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return (1.0, 0, 0);
+    }
+    let ease = 1.0 - (1.0 - p).powi(3);
+    let inv = 1.0 - ease;
+    match place {
+        Place::Middle => match drawer_anchor() {
+            DrawerAnchor::Right => (ease, (inv * 32.0).round() as i32, 0),
+            DrawerAnchor::Left => (ease, -((inv * 32.0).round() as i32), 0),
+            DrawerAnchor::Center => (ease, 0, (inv * 16.0).round() as i32),
+        },
+        Place::Toast => (ease, 0, (inv * 14.0).round() as i32),
+        Place::Corner | Place::Top => (1.0, 0, 0),
+    }
+}
 
 fn put(place: Place, panel: Panel) {
     put_content(place, Content::Panel(panel));
@@ -226,12 +263,16 @@ fn put_content(place: Place, panel: Content) {
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    if !slot.shown.load(Ordering::Acquire) {
+        SHOW_STARTED_MS[place as usize].store(anim_now_ms(), Ordering::Release);
+    }
     slot.shown.store(true, Ordering::Release);
     SHOWN.store(true, Ordering::Release);
 }
 
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    SHOW_STARTED_MS[place as usize].store(0, Ordering::Release);
     SLOTS[place as usize].shown.store(false, Ordering::Release);
     SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
 }
@@ -302,10 +343,14 @@ pub(crate) fn hide_toast() {
     take_away(Place::Toast);
 }
 
-/// Whether a panel is to be drawn (also cheaply ticks toast auto-expiry).
+/// Whether a panel is to be drawn (also cheaply ticks toast auto-expiry and idle glass release).
 pub(crate) fn shown() -> bool {
     toasts::tick();
-    SHOWN.load(Ordering::Acquire)
+    let any = SHOWN.load(Ordering::Acquire);
+    if !any {
+        glass::release_if_idle();
+    }
+    any
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -1086,6 +1131,7 @@ mod copy {
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .flatten()
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1101,7 +1147,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
@@ -1213,10 +1259,11 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(vec![buffer.clone()])
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, composited over a frosted backdrop blur when available
+    /// (falling back to alpha blending otherwise).
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1226,7 +1273,7 @@ mod copy {
         height: u32,
         d: &Drawn,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Vec<ID3D12Resource>> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
@@ -1269,8 +1316,30 @@ mod copy {
                 super::DrawerAnchor::Center => ((width - f.Width) / 2, (height - f.Height) / 2),
             },
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        let (fade_alpha, dx, dy) = super::slot_motion(place);
+        let anim_x = at.0 as i32 + dx;
+        let anim_y = at.1.saturating_add_signed(dy);
+        let glass_base_alpha = if place == Place::Middle { 0.80 } else { 0.78 };
+        if let Some(mut keep) = super::glass::draw(
+            host,
+            list,
+            back,
+            format,
+            (width, height),
+            buffer,
+            f.RowPitch,
+            (anim_x, anim_y),
+            (f.Width, f.Height),
+            place as usize,
+            fade_alpha,
+            glass_base_alpha,
+        ) {
+            keep.push(buffer.clone());
+            return Some(keep);
+        }
+        let fallback_at = (anim_x.clamp(0, width.saturating_sub(1) as i32) as u32, anim_y);
+        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, fallback_at, (f.Width, f.Height))
+            .then(|| vec![buffer.clone()])
     }
 
 }

@@ -140,6 +140,8 @@ export interface UserPreset {
   settings?: RuntimeSettings;
 }
 
+export type UiThemeId = "obsidian-ice" | "vice-crimson" | "tactical-amber";
+
 export interface JinxConfig {
   gameDir: string;
   runtimeDir: string;
@@ -147,6 +149,7 @@ export interface JinxConfig {
   customBaseProfile?: string | null;
   autoExitOnLaunch: boolean;
   heroImagePath: string;
+  uiTheme?: UiThemeId;
   settings: RuntimeSettings;
   userPresets: UserPreset[];
   presetOverrides: Record<string, PresetVisualPayload>;
@@ -352,6 +355,7 @@ export interface SyncFromIniResult {
   filePath: string;
   runtimePatch: Record<string, string | boolean | number>;
   gameSettings: GameSettingsIni;
+  uiTheme?: UiThemeId | null;
 }
 
 export interface ParsedIniPreset {

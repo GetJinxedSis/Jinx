@@ -26,7 +26,7 @@ function fmt(val: number | null, decimals: number, unit = ""): string {
 }
 
 function deltaTone(delta: number | null, higherBetter: boolean): string {
-  if (delta === null || Math.abs(delta) < 1e-4) return "text-[#9E9589]";
+  if (delta === null || Math.abs(delta) < 1e-4) return "text-[#A1A1AA]";
   return (higherBetter ? delta > 0 : delta < 0) ? "text-emerald-300" : "text-rose-300";
 }
 
@@ -42,12 +42,12 @@ export function RunCompareView({
 
   if (runs.length < 2) {
     return (
-      <div className="noir-panel rounded-xl p-6 text-center space-y-1.5">
-        <div className="text-[14px] font-semibold text-[#F5F1EB]">A/B Session Comparison</div>
-        <p className="text-[12px] text-[#8E8579]">
-          Play at least two sessions so <span className="font-mono text-[#C8BFB3]">play.log</span> and{" "}
-          <span className="font-mono text-[#C8BFB3]">play-1.log</span> are available in{" "}
-          <span className="font-mono text-[#C8BFB3]">runtime\logs\</span>.
+      <div className="carbon-panel rounded-xl p-6 text-center space-y-1.5">
+        <div className="text-[14px] font-semibold text-[#F4F4F6]">A/B Session Comparison</div>
+        <p className="text-[12px] text-[#71717A]">
+          Play at least two sessions so <span className="font-mono text-[#A1A1AA]">play.log</span> and{" "}
+          <span className="font-mono text-[#A1A1AA]">play-1.log</span> are available in{" "}
+          <span className="font-mono text-[#A1A1AA]">runtime\logs\</span>.
         </p>
       </div>
     );
@@ -175,22 +175,22 @@ export function RunCompareView({
 
   return (
     <div className="space-y-4">
-      <div className="noir-panel rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[#E4B86A]">
+      <div className="carbon-panel rounded-xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[var(--accent)]">
         <div>
-          <h3 className="text-[14px] font-semibold text-[#FBF7F0]">A/B Session Diff Analyzer</h3>
-          <p className="text-[11.5px] text-[#9E9589]">
-            Delta shows Candidate (<span className="font-mono text-[#F3D59B]">{selA.fileName}</span>) minus Baseline (
-            <span className="font-mono text-[#C8BFB3]">{selB.fileName}</span>).
+          <h3 className="text-[14px] font-semibold text-[#F4F4F6]">A/B Session Diff Analyzer</h3>
+          <p className="text-[11.5px] text-[#A1A1AA]">
+            Delta shows Candidate (<span className="font-mono text-[var(--accent-hi)]">{selA.fileName}</span>) minus Baseline (
+            <span className="font-mono text-[#A1A1AA]">{selB.fileName}</span>).
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-[11.5px] font-mono">
-          <label className="flex items-center gap-1.5 text-[#A39A8E]">
+          <label className="flex items-center gap-1.5 text-[#A1A1AA]">
             <span>Base:</span>
             <select
               value={selB.fileName}
               onChange={(e) => setRunB(e.target.value)}
-              className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/15 text-[#F5F1EB] cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-white/15 text-[#F4F4F6] cursor-pointer"
             >
               {runs.map((r) => (
                 <option key={`b-${r.fileName}`} value={r.fileName}>
@@ -207,17 +207,17 @@ export function RunCompareView({
               setRunA(selB.fileName);
               setRunB(selA.fileName);
             }}
-            className="p-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/12 text-[#E4B86A] cursor-pointer"
+            className="p-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/[0.12] text-[var(--accent)] cursor-pointer"
           >
             <ArrowLeftRight className="w-3.5 h-3.5" />
           </button>
 
-          <label className="flex items-center gap-1.5 text-[#F3D59B]">
+          <label className="flex items-center gap-1.5 text-[var(--accent-hi)]">
             <span>New:</span>
             <select
               value={selA.fileName}
               onChange={(e) => setRunA(e.target.value)}
-              className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/45 text-[#F3D59B] cursor-pointer"
+              className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-[var(--accent-border)] text-[var(--accent-hi)] cursor-pointer"
             >
               {runs.map((r) => (
                 <option key={`a-${r.fileName}`} value={r.fileName}>
@@ -230,7 +230,7 @@ export function RunCompareView({
           <button
             type="button"
             onClick={copyMarkdownDiff}
-            className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/45 text-[#F3D59B] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
+            className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)] font-sans font-medium flex items-center gap-1.5 cursor-pointer"
           >
             {copiedMd ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
             {copiedMd ? "Copied Markdown!" : "Copy Markdown Diff"}
@@ -243,11 +243,11 @@ export function RunCompareView({
           const d = r.a !== null && r.b !== null ? r.a - r.b : null;
           const pct = d !== null && r.b && Math.abs(r.b) > 0.01 ? (d / r.b) * 100 : null;
           return (
-            <div key={r.label} className="noir-kpi rounded-xl px-3.5 py-2.5 space-y-0.5">
-              <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579] truncate">
+            <div key={r.label} className="carbon-kpi rounded-xl px-3.5 py-2.5 space-y-0.5">
+              <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A] truncate">
                 {r.label}
               </div>
-              <div className="text-[16px] font-mono font-semibold text-[#F5F1EB]">
+              <div className="text-[16px] font-mono font-semibold text-[#F4F4F6]">
                 {fmt(r.a, r.decimals, r.unit)}
               </div>
               <div className={`text-[11px] font-mono ${deltaTone(d, r.higherBetter)}`}>
@@ -263,19 +263,19 @@ export function RunCompareView({
       </div>
 
       {bucketRows.length > 0 && (
-        <div className="noir-panel rounded-xl overflow-hidden">
-          <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
-            <span className="text-[12.5px] font-semibold text-[#FBF7F0]">
+        <div className="carbon-panel rounded-xl overflow-hidden">
+          <div className="px-5 py-2.5 border-b border-white/[0.1] bg-[#121217] flex items-center justify-between">
+            <span className="text-[12.5px] font-semibold text-[#F4F4F6]">
               Draw-Density Bucket Comparison
             </span>
-            <span className="text-[10.5px] font-mono text-[#8E8579]">
+            <span className="text-[10.5px] font-mono text-[#71717A]">
               Apples-to-apples performance by scene complexity
             </span>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-[11.5px] font-mono tabular-nums">
               <thead>
-                <tr className="border-b border-[#F5E8D0]/[0.08] text-[#8E8579] text-left">
+                <tr className="border-b border-white/[0.08] text-[#71717A] text-left">
                   <th className="px-5 py-2">Draws/Frame</th>
                   <th className="px-3 py-2">Base FPS (n)</th>
                   <th className="px-3 py-2">New FPS (n)</th>
@@ -285,7 +285,7 @@ export function RunCompareView({
                   <th className="px-5 py-2 text-right">GPU% Δ</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#F5E8D0]/[0.05]">
+              <tbody className="divide-y divide-white/[0.05]">
                 {bucketRows.map((br) => {
                   const dFps = br.a && br.b ? br.a.fpsMed - br.b.fpsMed : null;
                   const dMs = br.a && br.b ? br.a.msMed - br.b.msMed : null;
@@ -295,12 +295,12 @@ export function RunCompareView({
                       ? br.a.gpuBusyMedPct - br.b.gpuBusyMedPct
                       : null;
                   return (
-                    <tr key={br.id} className="hover:bg-[#F5E8D0]/[0.02]">
-                      <td className="px-5 py-1.5 text-[#F3D59B] font-semibold">{br.label}</td>
-                      <td className="px-3 py-1.5 text-[#B8AFA3]">
+                    <tr key={br.id} className="hover:bg-white/[0.02]">
+                      <td className="px-5 py-1.5 text-[var(--accent-hi)] font-semibold">{br.label}</td>
+                      <td className="px-3 py-1.5 text-[#A1A1AA]">
                         {br.b ? `${br.b.fpsMed.toFixed(1)} (${br.b.windows})` : "—"}
                       </td>
-                      <td className="px-3 py-1.5 text-[#F5F1EB]">
+                      <td className="px-3 py-1.5 text-[#F4F4F6]">
                         {br.a ? `${br.a.fpsMed.toFixed(1)} (${br.a.windows})` : "—"}
                       </td>
                       <td className={`px-3 py-1.5 text-right ${deltaTone(dFps, true)}`}>
@@ -324,28 +324,28 @@ export function RunCompareView({
         </div>
       )}
 
-      <div className="noir-panel rounded-xl overflow-hidden">
-        <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] text-[12.5px] font-semibold text-[#FBF7F0]">
+      <div className="carbon-panel rounded-xl overflow-hidden">
+        <div className="px-5 py-2.5 border-b border-white/[0.1] bg-[#121217] text-[12.5px] font-semibold text-[#F4F4F6]">
           Full Telemetry Diff
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-[11.5px] font-mono tabular-nums">
             <thead>
-              <tr className="border-b border-[#F5E8D0]/[0.08] text-[#8E8579] text-left">
+              <tr className="border-b border-white/[0.08] text-[#71717A] text-left">
                 <th className="px-5 py-2">Metric</th>
                 <th className="px-3 py-2">{selB.fileName} (Base)</th>
                 <th className="px-3 py-2">{selA.fileName} (New)</th>
                 <th className="px-5 py-2 text-right">Delta (New − Base)</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#F5E8D0]/[0.05]">
+            <tbody className="divide-y divide-white/[0.05]">
               {rows.map((row) => {
                 const delta = row.a !== null && row.b !== null ? row.a - row.b : null;
                 return (
-                  <tr key={row.label} className="hover:bg-[#F5E8D0]/[0.02]">
-                    <td className="px-5 py-1.5 text-[#D7CFC4] font-sans">{row.label}</td>
-                    <td className="px-3 py-1.5 text-[#B8AFA3]">{fmt(row.b, row.decimals, row.unit)}</td>
-                    <td className="px-3 py-1.5 text-[#F5F1EB]">{fmt(row.a, row.decimals, row.unit)}</td>
+                  <tr key={row.label} className="hover:bg-white/[0.02]">
+                    <td className="px-5 py-1.5 text-[#D4D4D8] font-sans">{row.label}</td>
+                    <td className="px-3 py-1.5 text-[#A1A1AA]">{fmt(row.b, row.decimals, row.unit)}</td>
+                    <td className="px-3 py-1.5 text-[#F4F4F6]">{fmt(row.a, row.decimals, row.unit)}</td>
                     <td className={`px-5 py-1.5 text-right ${deltaTone(delta, row.higherBetter)}`}>
                       {delta !== null ? `${delta > 0 ? "+" : ""}${delta.toFixed(row.decimals)}${row.unit}` : "—"}
                     </td>

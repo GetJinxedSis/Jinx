@@ -64,13 +64,13 @@ export function SystemHealthCard({
   const wddmRebootPending = Boolean(health?.wddmVramRebootPending || wddmChangedInSession);
 
   return (
-    <div className="noir-panel rounded-xl overflow-hidden">
-      <div className="px-5 py-3 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between">
+    <div className="carbon-panel rounded-xl overflow-hidden">
+      <div className="px-5 py-3 border-b border-white/[0.12] border-l-[3px] border-l-[var(--accent)] bg-gradient-to-r from-[#1D1D24] via-[#16161C] to-[#101014] flex items-center justify-between">
         <div className="flex items-center gap-2">
-          <ShieldCheck className="w-4 h-4 text-[#E4B86A]" />
+          <ShieldCheck className="w-4 h-4 text-[var(--accent)]" />
           <div>
-            <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">Pre-Flight System Health</h2>
-            <p className="text-[11.5px] text-[#9E9589]">
+            <h2 className="text-[14.5px] font-semibold text-[#F4F4F6]">Pre-Flight System Health</h2>
+            <p className="text-[11.5px] text-[#A1A1AA]">
               Hardware, commit limit, cache disk space, and live NVIDIA DRS shader heap.
             </p>
           </div>
@@ -78,9 +78,9 @@ export function SystemHealthCard({
         <button
           onClick={refresh}
           disabled={loading}
-          className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+          className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
         >
-          <RefreshCw className={`w-3.5 h-3.5 text-[#E4B86A] ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent)] ${loading ? "animate-spin" : ""}`} />
           Re-Check
         </button>
       </div>
@@ -89,13 +89,13 @@ export function SystemHealthCard({
         {health ? (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">GPU VRAM</div>
-                <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">GPU VRAM</div>
+                <div className="text-[14.5px] font-mono text-[#F4F4F6] mt-0.5">
                   {health.vramGb > 0 ? `${health.vramGb.toFixed(1)} GB` : "Auto"}
                 </div>
                 <div
-                  className="text-[10px] font-mono text-[#8E8579] truncate"
+                  className="text-[10px] font-mono text-[#71717A] truncate"
                   title={
                     health.vramBudgetMb
                       ? `Live DXGI local budget: ${health.vramBudgetMb} MiB (${health.driverVersion !== "Unknown" ? `Drv ${health.driverVersion}` : health.gpuVendor})`
@@ -109,12 +109,12 @@ export function SystemHealthCard({
                       : health.gpuVendor}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">System RAM</div>
-                <div className="text-[14.5px] font-mono text-[#F5F1EB] mt-0.5">{health.ramTotalGb.toFixed(1)} GB</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">System RAM</div>
+                <div className="text-[14.5px] font-mono text-[#F4F4F6] mt-0.5">{health.ramTotalGb.toFixed(1)} GB</div>
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Effective Commit</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Effective Commit</div>
                 {(() => {
                   const eff = health.effectiveCommitGb && health.effectiveCommitGb > health.commitLimitGb
                     ? health.effectiveCommitGb
@@ -126,7 +126,7 @@ export function SystemHealthCard({
                         {eff.toFixed(1)} GB
                       </div>
                       <div
-                        className="text-[10px] font-mono text-[#8E8579] truncate"
+                        className="text-[10px] font-mono text-[#71717A] truncate"
                         title={`Current commit limit: ${health.commitLimitGb.toFixed(1)} GB + ${growth.toFixed(1)} GB growable pagefile`}
                       >
                         {growth >= 0.5
@@ -137,27 +137,27 @@ export function SystemHealthCard({
                   );
                 })()}
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">HAGS</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">HAGS</div>
                 <div className={`text-[14.5px] font-mono mt-0.5 ${health.hagsEnabled ? "text-emerald-400" : "text-amber-300"}`}>
                   {health.hagsEnabled ? "ON" : "OFF"}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Runtime</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Runtime</div>
                 <div className="text-[14px] font-mono mt-0.5 flex items-center gap-1.5">
-                  <Activity className={`w-3.5 h-3.5 ${health.gameRunning ? "text-emerald-400" : "text-[#8E8579]"}`} />
-                  <span className={health.gameRunning ? "text-emerald-300" : "text-[#A39A8E]"}>
+                  <Activity className={`w-3.5 h-3.5 ${health.gameRunning ? "text-emerald-400" : "text-[#71717A]"}`} />
+                  <span className={health.gameRunning ? "text-emerald-300" : "text-[#A1A1AA]"}>
                     {health.gameRunning ? "Running" : "Idle"}
                   </span>
                 </div>
-                <div className="text-[10px] font-mono text-[#8E8579]">{health.cacheFreeGb.toFixed(0)} GB free</div>
+                <div className="text-[10px] font-mono text-[#71717A]">{health.cacheFreeGb.toFixed(0)} GB free</div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">VBS / HVCI</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">VBS / HVCI</div>
                 <div
                   className={`text-[13px] font-mono mt-0.5 ${
                     health.hvciEnabled || health.vbsEnabled ? "text-amber-300" : "text-emerald-400"
@@ -165,10 +165,10 @@ export function SystemHealthCard({
                 >
                   {health.hvciEnabled ? "HVCI ON" : health.vbsEnabled ? "VBS ON" : "OFF (Fast)"}
                 </div>
-                <div className="text-[10px] font-mono text-[#8E8579]">Memory Integrity</div>
+                <div className="text-[10px] font-mono text-[#71717A]">Memory Integrity</div>
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">Power Plan</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">Power Plan</div>
                 <div
                   className={`text-[13px] font-mono mt-0.5 truncate ${
                     health.powerSaverActive ? "text-amber-300" : "text-emerald-400"
@@ -177,29 +177,29 @@ export function SystemHealthCard({
                 >
                   {health.powerPlanName}
                 </div>
-                <div className="text-[10px] font-mono text-[#8E8579]">
+                <div className="text-[10px] font-mono text-[#71717A]">
                   {health.powerSaverActive ? "Throttled" : "OK"}
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-[#8E8579]">2 MiB Large Pages</div>
+              <div className="p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[10px] font-mono uppercase tracking-wider text-[#71717A]">2 MiB Large Pages</div>
                 <div
                   className={`text-[13px] font-mono mt-0.5 truncate ${
-                    health.largePagesGranted ? "text-emerald-400" : "text-[#D7CFC4]"
+                    health.largePagesGranted ? "text-emerald-400" : "text-[#D4D4D8]"
                   }`}
                   title={health.largePagesStatus}
                 >
                   {health.largePagesGranted ? "Granted" : "Standard"}
                 </div>
-                <div className="text-[10px] font-mono text-[#8E8579] truncate" title={health.largePagesStatus}>
+                <div className="text-[10px] font-mono text-[#71717A] truncate" title={health.largePagesStatus}>
                   {health.largePagesStatus}
                 </div>
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
               <div>
-                <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                <div className="text-[10.5px] font-mono uppercase tracking-wider text-[#71717A]">
                   Live NVIDIA Shader Heap (DRS 0x001ABC0F)
                 </div>
                 <div
@@ -213,13 +213,13 @@ export function SystemHealthCard({
               <div className="flex items-center gap-2 shrink-0">
                 <button
                   onClick={() => onFixNvHeap(1024)}
-                  className="px-3 py-1.5 rounded-lg bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/40 text-[#F3D59B] text-[11.5px] font-medium cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)] text-[11.5px] font-medium cursor-pointer"
                 >
                   1024 MB (Admin)
                 </button>
                 <button
                   onClick={() => onFixNvHeap(2048)}
-                  className="px-3 py-1.5 rounded-lg bg-[#E4B86A] text-[#0B0A09] text-[11.5px] font-semibold cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-[var(--accent)] text-[var(--cta-ink)] text-[11.5px] font-semibold cursor-pointer"
                 >
                   2048 MB (Admin)
                 </button>
@@ -227,12 +227,12 @@ export function SystemHealthCard({
             </div>
 
             {onSetWddmVramBudget && health.wddmVramEligible && (
-              <div className="p-3.5 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08] space-y-2.5">
+              <div className="p-3.5 rounded-xl bg-[#0C0C10] border border-white/[0.08] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <Cpu className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
-                      <span className="text-[10.5px] font-mono uppercase tracking-wider text-[#8E8579]">
+                      <Cpu className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span className="text-[10.5px] font-mono uppercase tracking-wider text-[#71717A]">
                         Windows WDDM VRAM Reservation (dxgmms2)
                       </span>
                       {wddmRebootPending && (
@@ -246,7 +246,7 @@ export function SystemHealthCard({
                         wddmRebootPending
                           ? "text-amber-300"
                           : health.wddmVramMode === "default"
-                            ? "text-[#D7CFC4]"
+                            ? "text-[#D4D4D8]"
                             : "text-emerald-400"
                       }`}
                     >
@@ -262,7 +262,7 @@ export function SystemHealthCard({
                       className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 ${
                         health.wddmVramMode === "balanced"
                           ? "bg-emerald-500/20 border border-emerald-400/45 text-emerald-200"
-                          : "bg-[#E4B86A] text-[#0B0A09] font-semibold"
+                          : "bg-[var(--accent)] text-[var(--cta-ink)] font-semibold"
                       }`}
                     >
                       {health.wddmVramMode === "balanced" ? "Balanced 4/2 (Active)" : "Balanced 4/2 (Admin)"}
@@ -275,7 +275,7 @@ export function SystemHealthCard({
                       className={`px-3 py-1.5 rounded-lg text-[11.5px] font-medium cursor-pointer disabled:opacity-45 ${
                         health.wddmVramMode === "aggressive"
                           ? "bg-emerald-500/20 border border-emerald-400/45 text-emerald-200"
-                          : "bg-[#E4B86A]/15 hover:bg-[#E4B86A]/25 border border-[#E4B86A]/40 text-[#F3D59B]"
+                          : "bg-[var(--accent-soft)] hover:bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)]"
                       }`}
                     >
                       {health.wddmVramMode === "aggressive" ? "Aggressive 2/1 (Active)" : "Aggressive 2/1 (Admin)"}
@@ -300,30 +300,30 @@ export function SystemHealthCard({
                         disabled={wddmBusy}
                         onClick={() => applyWddmPreset("default")}
                         title="Deletes the four MemoryManager DWORDs to restore stock Windows 10% / 5% reservation."
-                        className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                        className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#F4F4F6] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
                       >
-                        <RotateCcw className="w-3 h-3 text-[#E4B86A]" />
+                        <RotateCcw className="w-3 h-3 text-[var(--accent)]" />
                         Revert Default
                       </button>
                     )}
                   </div>
                 </div>
-                <p className="text-[11px] text-[#9E9589] leading-relaxed">
+                <p className="text-[11px] text-[#A1A1AA] leading-relaxed">
                   Reclaims OS-reserved VRAM under{" "}
-                  <span className="font-mono text-[#C8BFB3]">
+                  <span className="font-mono text-[#A1A1AA]">
                     HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\MemoryManager
                   </span>{" "}
-                  (reboot required). <span className="text-[#D7CFC4]">Balanced (4%/2%)</span> is recommended for most PCs;{" "}
-                  <span className="text-[#D7CFC4]">Aggressive (2%/1%)</span> leaves a smaller DWM cushion and is best for Optimus/dual-GPU laptops or minimal overlays. <span className="text-red-300/90">Ultra (1%/0%)</span> is experimental and not recommended as a default.
+                  (reboot required). <span className="text-[#D4D4D8]">Balanced (4%/2%)</span> is recommended for most PCs;{" "}
+                  <span className="text-[#D4D4D8]">Aggressive (2%/1%)</span> leaves a smaller DWM cushion and is best for Optimus/dual-GPU laptops or minimal overlays. <span className="text-red-300/90">Ultra (1%/0%)</span> is experimental and not recommended as a default.
                 </p>
               </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               {onFixPagefile && (
-                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                  <div className="text-[11.5px] text-[#C8BFB3]">
-                    <span className="font-mono text-[#E4B86A]">Pagefile</span> — top up Windows commit limit to 32 GB (16–32 GB pagefile).
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                  <div className="text-[11.5px] text-[#A1A1AA]">
+                    <span className="font-mono text-[var(--accent)]">Pagefile</span> — top up Windows commit limit to 32 GB (16–32 GB pagefile).
                   </div>
                   <button
                     type="button"
@@ -331,16 +331,16 @@ export function SystemHealthCard({
                       await onFixPagefile();
                       refresh();
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] shrink-0 cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#F4F4F6] shrink-0 cursor-pointer"
                   >
                     Fix Pagefile (Admin)
                   </button>
                 </div>
               )}
               {onGrantLargePages && (
-                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                  <div className="text-[11.5px] text-[#C8BFB3]">
-                    <span className="font-mono text-[#E4B86A]">SeLockMemoryPrivilege</span> — enable 2 MiB Large Pages for lower TLB misses.
+                <div className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                  <div className="text-[11.5px] text-[#A1A1AA]">
+                    <span className="font-mono text-[var(--accent)]">SeLockMemoryPrivilege</span> — enable 2 MiB Large Pages for lower TLB misses.
                   </div>
                   <button
                     type="button"
@@ -348,7 +348,7 @@ export function SystemHealthCard({
                       await onGrantLargePages();
                       refresh();
                     }}
-                    className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] shrink-0 cursor-pointer"
+                    className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#F4F4F6] shrink-0 cursor-pointer"
                   >
                     Grant Large Pages (Admin)
                   </button>
@@ -357,16 +357,16 @@ export function SystemHealthCard({
             </div>
 
             {onAddDefenderExclusion && (
-              <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08]">
-                <div className="text-[11.5px] text-[#C8BFB3]">
-                  <span className="font-mono text-[#E4B86A]">cache\pipelines</span> Defender exclusion speeds up first-time shader compilation.
+              <div className="flex items-center justify-between gap-4 p-3 rounded-xl bg-[#0C0C10] border border-white/[0.08]">
+                <div className="text-[11.5px] text-[#A1A1AA]">
+                  <span className="font-mono text-[var(--accent)]">cache\pipelines</span> Defender exclusion speeds up first-time shader compilation.
                 </div>
                 <button
                   type="button"
                   onClick={onAddDefenderExclusion}
-                  className="px-3 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  className="px-3 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#F4F4F6] flex items-center gap-1.5 shrink-0 cursor-pointer"
                 >
-                  <Shield className="w-3.5 h-3.5 text-[#E4B86A]" /> Exclude Cache (Admin)
+                  <Shield className="w-3.5 h-3.5 text-[var(--accent)]" /> Exclude Cache (Admin)
                 </button>
               </div>
             )}
@@ -399,7 +399,7 @@ export function SystemHealthCard({
             )}
           </>
         ) : (
-          <div className="text-[12.5px] text-[#8E8579]">Checking hardware &amp; driver state...</div>
+          <div className="text-[12.5px] text-[#71717A]">Checking hardware &amp; driver state...</div>
         )}
       </div>
       {showUltraModal && (
@@ -409,11 +409,11 @@ export function SystemHealthCard({
           aria-modal="true"
           aria-labelledby="ultra-wddm-title"
         >
-          <div className="w-full max-w-md rounded-2xl border border-red-400/35 bg-[#14110E] shadow-2xl overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-[#F5E8D0]/10 bg-gradient-to-r from-[#2A1714] via-[#1C1411] to-[#14110E] flex items-center gap-2.5">
+          <div className="w-full max-w-md rounded-2xl border border-red-400/35 bg-[#101014] shadow-2xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-white/10 bg-gradient-to-r from-[#1E1416] via-[#181416] to-[#101014] flex items-center gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
               <div>
-                <h3 id="ultra-wddm-title" className="text-[14px] font-semibold text-[#FBF7F0]">
+                <h3 id="ultra-wddm-title" className="text-[14px] font-semibold text-[#F4F4F6]">
                   Ultra WDDM Preset (Experimental)
                 </h3>
                 <p className="text-[10.5px] font-mono uppercase tracking-[0.12em] text-red-300">
@@ -421,7 +421,7 @@ export function SystemHealthCard({
                 </p>
               </div>
             </div>
-            <div className="p-5 space-y-3 text-[12px] text-[#D7CFC4] leading-relaxed">
+            <div className="p-5 space-y-3 text-[12px] text-[#D4D4D8] leading-relaxed">
               <ul className="space-y-2 list-disc pl-4">
                 <li>
                   {health && health.vramDedicatedMb > 0 ? (() => {
@@ -431,27 +431,27 @@ export function SystemHealthCard({
                     const gainMb = Math.max(0, Math.round(aggRes - ultraRes));
                     return (
                       <>
-                        Reclaims only <span className="text-[#FBF7F0] font-semibold">~{gainMb} MiB more</span> than Aggressive (2%/1%) on your {vram.toLocaleString()} MiB GPU.
+                        Reclaims only <span className="text-[#F4F4F6] font-semibold">~{gainMb} MiB more</span> than Aggressive (2%/1%) on your {vram.toLocaleString()} MiB GPU.
                       </>
                     );
                   })() : (
                     <>
-                      Reclaims only <span className="text-[#FBF7F0] font-semibold">~79 MiB more</span> than Aggressive (2%/1%) on a 4 GB card.
+                      Reclaims only <span className="text-[#F4F4F6] font-semibold">~79 MiB more</span> than Aggressive (2%/1%) on a 4 GB card.
                     </>
                   )}
                 </li>
                 <li>
-                  Meant for tight <span className="text-[#FBF7F0]">4 GB / dual-GPU (Optimus) laptops</span> where the iGPU drives desktop DWM; it may destabilize compositing on single-GPU setups.
+                  Meant for tight <span className="text-[#F4F4F6]">4 GB / dual-GPU (Optimus) laptops</span> where the iGPU drives desktop DWM; it may destabilize compositing on single-GPU setups.
                 </li>
                 <li>
-                  Some Windows <span className="font-mono text-[#E4B86A]">dxgmms2.sys</span> builds ignore <span className="font-mono">0</span> values—verify the live budget after reboot and revert to Balanced, Aggressive, or Default if anything acts up.
+                  Some Windows <span className="font-mono text-[var(--accent)]">dxgmms2.sys</span> builds ignore <span className="font-mono">0</span> values—verify the live budget after reboot and revert to Balanced, Aggressive, or Default if anything acts up.
                 </li>
               </ul>
               <div className="flex items-center justify-end gap-2 pt-2">
                 <button
                   type="button"
                   onClick={() => setShowUltraModal(false)}
-                  className="px-3.5 py-1.5 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#F5F1EB] cursor-pointer"
+                  className="px-3.5 py-1.5 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#F4F4F6] cursor-pointer"
                 >
                   Cancel
                 </button>

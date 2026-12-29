@@ -31,9 +31,9 @@ export function SparklineChart({
 
   if (points.length < 2) {
     return (
-      <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between h-[168px]">
-        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A39A8E]">{title}</div>
-        <div className="text-[12px] text-[#787066] text-center my-auto">
+      <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between h-[168px]">
+        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A1A1AA]">{title}</div>
+        <div className="text-[12px] text-[#71717A] text-center my-auto">
           Run Jinx to populate live {title.toLowerCase()} samples from play.log.
         </div>
       </div>
@@ -67,21 +67,21 @@ export function SparklineChart({
   const gradId = `grad-${title.replace(/[^a-z0-9]/gi, "")}`;
 
   return (
-    <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between">
+    <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between">
       <div className="flex items-start justify-between">
         <div>
-          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A39A8E] font-medium">
+          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A1A1AA] font-medium">
             <span>{title}</span>
-            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-[#F5E8D0]/[0.07] text-[#C8BFB3]">
+            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/[0.08] text-[#A1A1AA]">
               {hovered ? `sample #${hovered.sample}` : "avg"}
             </span>
           </div>
-          <div className="text-2xl font-semibold text-[#F5F1EB] font-mono mt-0.5 tabular-nums">
+          <div className="text-2xl font-semibold text-[#F4F4F6] font-mono mt-0.5 tabular-nums">
             {headlineVal.toFixed(1)}
-            <span className="text-[12px] text-[#A39A8E] ml-1">{unit}</span>
+            <span className="text-[12px] text-[#A1A1AA] ml-1">{unit}</span>
           </div>
         </div>
-        <div className="text-right font-mono text-[10.5px] text-[#8E8579] space-y-0.5">
+        <div className="text-right font-mono text-[10.5px] text-[#71717A] space-y-0.5">
           <div>
             {higherIsBetter ? "min" : "min"} {min.toFixed(1)} · peak {max.toFixed(1)}
           </div>
@@ -105,12 +105,15 @@ export function SparklineChart({
             <stop offset="100%" stopColor={color} stopOpacity="0.01" />
           </linearGradient>
         </defs>
+        <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.75} y2={H * 0.75} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
         <path d={areaPath} fill={`url(#${gradId})`} />
         <path d={linePath} fill="none" stroke={color} strokeWidth="2" strokeLinejoin="round" />
         {hovered && (
           <>
-            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="#F5E8D0" strokeOpacity="0.22" strokeDasharray="3 3" />
-            <circle cx={hovered.x} cy={hovered.y} r="4" fill={color} stroke="#0B0A09" strokeWidth="1.5" />
+            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="rgba(255,255,255,0.22)" strokeDasharray="3 3" />
+            <circle cx={hovered.x} cy={hovered.y} r="4" fill={color} stroke="#08080A" strokeWidth="1.5" />
           </>
         )}
       </svg>
@@ -129,11 +132,11 @@ export function PresentPacingChart({
 
   if (series.length < 2) {
     return (
-      <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between h-[188px]">
-        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A39A8E]">
+      <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between h-[188px]">
+        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A1A1AA]">
           Frametime &amp; Present P95 Envelope
         </div>
-        <div className="text-[12px] text-[#787066] text-center my-auto">
+        <div className="text-[12px] text-[#71717A] text-center my-auto">
           Run Jinx to populate frametime &amp; present pacing samples from play.log.
         </div>
       </div>
@@ -170,22 +173,22 @@ export function PresentPacingChart({
   const displayFps = hovered ? hovered.pt.fps : avgFps;
 
   return (
-    <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between">
+    <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between">
       <div className="flex items-start justify-between gap-2">
         <div>
-          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A39A8E] font-medium">
+          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A1A1AA] font-medium">
             <span>Frametime &amp; Present P95</span>
-            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-[#F5E8D0]/[0.07] text-[#C8BFB3]">
+            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/[0.08] text-[#A1A1AA]">
               {hovered ? hovered.pt.label : "avg"}
             </span>
           </div>
-          <div className="text-2xl font-semibold text-[#F5F1EB] font-mono mt-0.5 tabular-nums">
+          <div className="text-2xl font-semibold text-[#F4F4F6] font-mono mt-0.5 tabular-nums">
             {displayMs.toFixed(1)}
-            <span className="text-[12px] text-[#A39A8E] ml-1">ms</span>
-            <span className="text-[13px] text-[#E4B86A] ml-2">({displayFps.toFixed(1)} FPS)</span>
+            <span className="text-[12px] text-[#A1A1AA] ml-1">ms</span>
+            <span className="text-[13px] text-[var(--accent-hi)] ml-2">({displayFps.toFixed(1)} FPS)</span>
           </div>
         </div>
-        <div className="text-right font-mono text-[10.5px] text-[#8E8579] space-y-0.5 tabular-nums">
+        <div className="text-right font-mono text-[10.5px] text-[#71717A] space-y-0.5 tabular-nums">
           {hovered ? (
             <>
               <div>
@@ -197,12 +200,12 @@ export function PresentPacingChart({
           ) : (
             <>
               <div className="flex items-center justify-end gap-2">
-                <span className="inline-flex items-center gap-1 text-[#E4B86A]">
-                  <span className="w-2 h-0.5 bg-[#E4B86A]" /> ms
+                <span className="inline-flex items-center gap-1 text-[var(--accent-hi)]">
+                  <span className="w-2 h-0.5 bg-[var(--accent)]" /> ms
                 </span>
                 {p95Segments && (
                   <span className="inline-flex items-center gap-1 text-rose-300">
-                    <span className="w-2 h-0.5 bg-rose-400" /> p95
+                    <span className="w-2 h-0.5 bg-[#FB7185]" /> p95
                   </span>
                 )}
               </div>
@@ -224,28 +227,31 @@ export function PresentPacingChart({
       >
         <defs>
           <linearGradient id="grad-pacing-ms" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#E4B86A" stopOpacity="0.26" />
-            <stop offset="100%" stopColor="#E4B86A" stopOpacity="0.01" />
+            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.24" />
+            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.01" />
           </linearGradient>
         </defs>
+        <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.75} y2={H * 0.75} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
         {showIntroShade &&
           (() => {
             const firstGp = coords.find((c) => c.pt.isGameplay);
             return firstGp && firstGp.x > 0 ? (
-              <rect x={0} y={0} width={firstGp.x} height={H} fill="#F5E8D0" fillOpacity="0.05" />
+              <rect x={0} y={0} width={firstGp.x} height={H} fill="rgba(255,255,255,0.04)" />
             ) : null;
           })()}
         <path d={areaPath} fill="url(#grad-pacing-ms)" />
         {p95Segments && (
-          <path d={p95Segments} fill="none" stroke="#FB7185" strokeOpacity="0.7" strokeWidth="1.35" strokeDasharray="4 3" />
+          <path d={p95Segments} fill="none" stroke="#FB7185" strokeOpacity="0.75" strokeWidth="1.35" strokeDasharray="4 3" />
         )}
-        <path d={msPath} fill="none" stroke="#E4B86A" strokeWidth="2" strokeLinejoin="round" />
+        <path d={msPath} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinejoin="round" />
         {hovered && (
           <>
-            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="#F5E8D0" strokeOpacity="0.22" strokeDasharray="3 3" />
-            <circle cx={hovered.x} cy={hovered.yMs} r="4" fill="#E4B86A" stroke="#0B0A09" strokeWidth="1.5" />
+            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="rgba(255,255,255,0.22)" strokeDasharray="3 3" />
+            <circle cx={hovered.x} cy={hovered.yMs} r="4" fill="var(--accent)" stroke="#08080A" strokeWidth="1.5" />
             {hovered.yP95 !== null && (
-              <circle cx={hovered.x} cy={hovered.yP95} r="3.5" fill="#FB7185" stroke="#0B0A09" strokeWidth="1.2" />
+              <circle cx={hovered.x} cy={hovered.yP95} r="3.5" fill="#FB7185" stroke="#08080A" strokeWidth="1.2" />
             )}
           </>
         )}
@@ -260,11 +266,11 @@ export function GpuBusyPrepChart({ series }: { series: PerfSeriesPoint[] }) {
 
   if (valid.length < 2) {
     return (
-      <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between h-[188px]">
-        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A39A8E]">
+      <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between h-[188px]">
+        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A1A1AA]">
           GPU Busy % &amp; Submit Prep (ms)
         </div>
-        <div className="text-[12px] text-[#787066] text-center my-auto">
+        <div className="text-[12px] text-[#71717A] text-center my-auto">
           No frame-summary GPU busy / prep lines found in this log yet.
         </div>
       </div>
@@ -300,29 +306,29 @@ export function GpuBusyPrepChart({ series }: { series: PerfSeriesPoint[] }) {
   const headlinePrep = hovered ? hovered.pt.prepMs : avgPrep;
 
   return (
-    <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between">
+    <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between">
       <div className="flex items-start justify-between gap-2">
         <div>
-          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A39A8E] font-medium">
+          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A1A1AA] font-medium">
             <span>GPU Busy % &amp; Submit Prep</span>
-            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-[#F5E8D0]/[0.07] text-[#C8BFB3]">
+            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/[0.08] text-[#A1A1AA]">
               {hovered ? hovered.pt.label : "avg"}
             </span>
           </div>
           <div className="text-2xl font-semibold font-mono mt-0.5 tabular-nums flex items-baseline gap-2.5">
-            <span className="text-emerald-300">{headlineBusy != null ? `${headlineBusy.toFixed(0)}%` : "—"}</span>
-            <span className="text-[14px] text-[#E4B86A]">
+            <span className="text-[#34D399]">{headlineBusy != null ? `${headlineBusy.toFixed(0)}%` : "—"}</span>
+            <span className="text-[14px] text-[#38BDF8]">
               {headlinePrep != null ? `${headlinePrep.toFixed(1)} ms prep` : ""}
             </span>
           </div>
         </div>
-        <div className="text-right font-mono text-[10.5px] text-[#8E8579] space-y-0.5 tabular-nums">
+        <div className="text-right font-mono text-[10.5px] text-[#71717A] space-y-0.5 tabular-nums">
           <div className="flex items-center justify-end gap-2">
-            <span className="inline-flex items-center gap-1 text-emerald-300">
-              <span className="w-2 h-0.5 bg-emerald-400" /> GPU%
+            <span className="inline-flex items-center gap-1 text-[#34D399]">
+              <span className="w-2 h-0.5 bg-[#34D399]" /> GPU%
             </span>
-            <span className="inline-flex items-center gap-1 text-[#E4B86A]">
-              <span className="w-2 h-0.5 bg-[#E4B86A]" /> prep
+            <span className="inline-flex items-center gap-1 text-[#38BDF8]">
+              <span className="w-2 h-0.5 bg-[#38BDF8]" /> prep
             </span>
           </div>
           <div>
@@ -343,18 +349,19 @@ export function GpuBusyPrepChart({ series }: { series: PerfSeriesPoint[] }) {
           setHoverIdx(Math.round(rel * (coords.length - 1)));
         }}
       >
-        <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="#F5E8D0" strokeOpacity="0.06" strokeDasharray="2 4" />
-        <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="#F5E8D0" strokeOpacity="0.06" strokeDasharray="2 4" />
+        <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.75} y2={H * 0.75} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
         {busyPath && <path d={busyPath} fill="none" stroke="#34D399" strokeWidth="2" strokeLinejoin="round" />}
-        {prepPath && <path d={prepPath} fill="none" stroke="#E4B86A" strokeWidth="1.75" strokeLinejoin="round" />}
+        {prepPath && <path d={prepPath} fill="none" stroke="#38BDF8" strokeWidth="1.75" strokeLinejoin="round" />}
         {hovered && (
           <>
-            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="#F5E8D0" strokeOpacity="0.22" strokeDasharray="3 3" />
+            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="rgba(255,255,255,0.22)" strokeDasharray="3 3" />
             {hovered.yBusy !== null && (
-              <circle cx={hovered.x} cy={hovered.yBusy} r="4" fill="#34D399" stroke="#0B0A09" strokeWidth="1.5" />
+              <circle cx={hovered.x} cy={hovered.yBusy} r="4" fill="#34D399" stroke="#08080A" strokeWidth="1.5" />
             )}
             {hovered.yPrep !== null && (
-              <circle cx={hovered.x} cy={hovered.yPrep} r="3.5" fill="#E4B86A" stroke="#0B0A09" strokeWidth="1.5" />
+              <circle cx={hovered.x} cy={hovered.yPrep} r="3.5" fill="#38BDF8" stroke="#08080A" strokeWidth="1.5" />
             )}
           </>
         )}
@@ -374,11 +381,11 @@ export function VramTimelineChart({
 
   if (series.length < 2) {
     return (
-      <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between h-[168px]">
-        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A39A8E]">
+      <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between h-[168px]">
+        <div className="text-[11px] uppercase tracking-[0.14em] text-[#A1A1AA]">
           DXGI Local VRAM vs Budget
         </div>
-        <div className="text-[12px] text-[#787066] text-center my-auto">
+        <div className="text-[12px] text-[#71717A] text-center my-auto">
           No vram_census samples found in play.log yet.
         </div>
       </div>
@@ -408,21 +415,21 @@ export function VramTimelineChart({
   const headlineBudget = hovered ? hovered.pt.budgetMb : lastPt.budgetMb;
 
   return (
-    <div className="noir-panel rounded-2xl p-4 flex flex-col justify-between">
+    <div className="carbon-panel rounded-2xl p-4 flex flex-col justify-between">
       <div className="flex items-start justify-between gap-2">
         <div>
-          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A39A8E] font-medium">
+          <div className="flex items-center gap-1.5 text-[10.5px] uppercase tracking-[0.14em] text-[#A1A1AA] font-medium">
             <span>DXGI Local VRAM vs Budget</span>
-            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-[#F5E8D0]/[0.07] text-[#C8BFB3]">
+            <span className="font-mono text-[9.5px] px-1.5 py-0.2 rounded bg-white/[0.06] border border-white/[0.08] text-[#A1A1AA]">
               {hovered ? hovered.pt.label : "avg"}
             </span>
           </div>
-          <div className="text-2xl font-semibold text-[#F5F1EB] font-mono mt-0.5 tabular-nums">
+          <div className="text-2xl font-semibold text-[#F4F4F6] font-mono mt-0.5 tabular-nums">
             {headlineUsed.toFixed(0)}
-            <span className="text-[12px] text-[#A39A8E] ml-1">/ {headlineBudget} MB</span>
+            <span className="text-[12px] text-[#A1A1AA] ml-1">/ {headlineBudget} MB</span>
           </div>
         </div>
-        <div className="text-right font-mono text-[10.5px] text-[#8E8579] space-y-0.5 tabular-nums">
+        <div className="text-right font-mono text-[10.5px] text-[#71717A] space-y-0.5 tabular-nums">
           <div>peak {maxUsed} MB</div>
           <div>
             last {lastPt.usedMb} MB · shared {hovered ? hovered.pt.sharedMb : lastPt.sharedMb} MB
@@ -442,31 +449,34 @@ export function VramTimelineChart({
       >
         <defs>
           <linearGradient id="grad-dxgi-vram" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#E4B86A" stopOpacity="0.28" />
-            <stop offset="100%" stopColor="#E4B86A" stopOpacity="0.02" />
+            <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.26" />
+            <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.02" />
           </linearGradient>
         </defs>
+        <line x1={0} x2={W} y1={H * 0.25} y2={H * 0.25} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.5} y2={H * 0.5} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
+        <line x1={0} x2={W} y1={H * 0.75} y2={H * 0.75} stroke="rgba(255,255,255,0.06)" strokeDasharray="3 4" />
         {showIntroShade &&
           (() => {
             const firstGp = coords.find((c) => c.pt.isGameplay);
             return firstGp && firstGp.x > 0 ? (
-              <rect x={0} y={0} width={firstGp.x} height={H} fill="#F5E8D0" fillOpacity="0.06" />
+              <rect x={0} y={0} width={firstGp.x} height={H} fill="rgba(255,255,255,0.04)" />
             ) : null;
           })()}
         <path d={areaPath} fill="url(#grad-dxgi-vram)" />
-        <path d={budgetPath} fill="none" stroke="#F87171" strokeOpacity="0.6" strokeWidth="1.25" strokeDasharray="4 4" />
-        <path d={linePath} fill="none" stroke="#E4B86A" strokeWidth="2" strokeLinejoin="round" />
+        <path d={budgetPath} fill="none" stroke="#FB7185" strokeOpacity="0.65" strokeWidth="1.25" strokeDasharray="4 4" />
+        <path d={linePath} fill="none" stroke="var(--accent)" strokeWidth="2" strokeLinejoin="round" />
         {coords.map((c, idx) =>
           c.pt.overBudget ? (
-            <circle key={`ob-${idx}`} cx={c.x} cy={c.y} r="3.5" fill="#F87171" />
+            <circle key={`ob-${idx}`} cx={c.x} cy={c.y} r="3.5" fill="#FB7185" />
           ) : c.pt.refusalSpike ? (
             <circle key={`rf-${idx}`} cx={c.x} cy={c.y} r="3" fill="#FBBF24" />
           ) : null
         )}
         {hovered && (
           <>
-            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="#F5E8D0" strokeOpacity="0.22" strokeDasharray="3 3" />
-            <circle cx={hovered.x} cy={hovered.y} r="4.5" fill="#E4B86A" stroke="#0B0A09" strokeWidth="1.5" />
+            <line x1={hovered.x} x2={hovered.x} y1={0} y2={H} stroke="rgba(255,255,255,0.22)" strokeDasharray="3 3" />
+            <circle cx={hovered.x} cy={hovered.y} r="4.5" fill="var(--accent)" stroke="#08080A" strokeWidth="1.5" />
           </>
         )}
       </svg>
@@ -476,11 +486,11 @@ export function VramTimelineChart({
 
 export function VramBreakdownBar({ census }: { census: VramCensus }) {
   const segments = [
-    { label: "Streamed Tex", mb: census.streamedTexturesMb, color: "bg-[#E4B86A]" },
-    { label: "Geom Pieces", mb: census.geometryPiecesMb, color: "bg-sky-400" },
+    { label: "Streamed Tex", mb: census.streamedTexturesMb, color: "bg-[var(--accent)]" },
+    { label: "Geom Pieces", mb: census.geometryPiecesMb, color: "bg-indigo-400" },
     { label: "Tex Objects", mb: census.textureObjectsMb, color: "bg-emerald-400" },
     { label: "Alias Pool", mb: census.aliasPoolMb, color: "bg-teal-400" },
-    { label: "Title Copies", mb: census.titleCopiesMb, color: "bg-indigo-400" },
+    { label: "Title Copies", mb: census.titleCopiesMb, color: "bg-purple-400" },
     { label: "Fed Heap", mb: census.fedGraphicsHeapMb, color: "bg-violet-400" },
     { label: "RT/FG/Sharp", mb: census.rayTracingMb + census.frameGenerationMb + census.sharpeningMb, color: "bg-amber-400" },
     { label: "Unnamed/Driver", mb: census.unnamedCardMb, color: "bg-rose-400/80" },
@@ -489,16 +499,16 @@ export function VramBreakdownBar({ census }: { census: VramCensus }) {
   const total = Math.max(census.dxgiBudgetMb, segments.reduce((a, b) => a + b.mb, 0), 1);
 
   return (
-    <div className="noir-panel rounded-xl p-4 space-y-2.5">
+    <div className="carbon-panel rounded-xl p-4 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <span className="text-[12.5px] font-semibold text-[#F5F1EB]">
+        <span className="text-[12.5px] font-semibold text-[#F4F4F6]">
           VRAM Breakdown (Latest Census)
         </span>
-        <span className="text-[11px] font-mono text-[#A39A8E]">
+        <span className="text-[11px] font-mono text-[#A1A1AA]">
           rt_ds={census.rtDsMb}MB · texheap frag={census.texheapFragMb}MB · empty={census.texheapEmptyMb}MB · kept_mips={census.keptMipsMb}MB · retired_wait={census.retiredWait}
         </span>
       </div>
-      <div className="h-3 w-full rounded-full bg-[#0A0908] border border-[#F5E8D0]/10 overflow-hidden flex">
+      <div className="h-3 w-full rounded-full bg-[#0C0C10] border border-white/[0.08] overflow-hidden flex">
         {segments.map((seg) => {
           const pct = Math.max(1.2, (seg.mb / total) * 100);
           return (
@@ -506,12 +516,12 @@ export function VramBreakdownBar({ census }: { census: VramCensus }) {
               key={seg.label}
               title={`${seg.label}: ${seg.mb} MB`}
               style={{ width: `${pct}%` }}
-              className={`${seg.color} h-full border-r border-[#0A0908]/50 last:border-r-0`}
+              className={`${seg.color} h-full border-r border-[#08080A]/60 last:border-r-0`}
             />
           );
         })}
       </div>
-      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10.5px] font-mono text-[#A39A8E]">
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-[10.5px] font-mono text-[#A1A1AA]">
         {segments.map((seg) => (
           <span key={seg.label} className="inline-flex items-center gap-1.5">
             <span className={`w-2 h-2 rounded-full ${seg.color}`} />

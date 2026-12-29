@@ -45,15 +45,15 @@ export function UpdatesPanel({
   const splitHistory = showHistory && releases.length > 1;
 
   return (
-    <div className="noir-panel rounded-xl overflow-hidden space-y-0">
-      <div className="px-5 py-3.5 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex items-center justify-between gap-4">
+    <div className="carbon-panel rounded-xl overflow-hidden space-y-0">
+      <div className="px-5 py-3.5 border-b border-white/[0.12] border-l-[3px] border-l-[var(--accent)] bg-gradient-to-r from-[#1D1D24] via-[#16161C] to-[#101014] flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
-          <CloudDownload className="w-4 h-4 text-[#E4B86A]" />
+          <CloudDownload className="w-4 h-4 text-[var(--accent)]" />
           <div>
-            <h2 className="text-[14.5px] font-semibold text-[#FBF7F0]">
+            <h2 className="text-[14.5px] font-semibold text-[#F4F4F6]">
               Jinx Updates &amp; Rollback
             </h2>
-            <p className="text-[11.5px] text-[#9E9589]">
+            <p className="text-[11.5px] text-[#A1A1AA]">
               GitHub primary with automatic git.gtahub.st Forgejo mirror fallback &amp; SHA-256 verification.
             </p>
           </div>
@@ -63,9 +63,9 @@ export function UpdatesPanel({
             <button
               type="button"
               onClick={() => setShowHistory((v) => !v)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
             >
-              <History className="w-3.5 h-3.5 text-[#E4B86A]" />
+              <History className="w-3.5 h-3.5 text-[var(--accent)]" />
               {showHistory ? "Hide History" : `Releases (${releases.length})`}
             </button>
           )}
@@ -73,9 +73,9 @@ export function UpdatesPanel({
             type="button"
             disabled={checking || installingTag !== null}
             onClick={onCheck}
-            className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/[0.12] text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className={`w-3.5 h-3.5 text-[#E4B86A] ${checking ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 text-[var(--accent)] ${checking ? "animate-spin" : ""}`} />
             Check Updates
           </button>
         </div>
@@ -91,14 +91,14 @@ export function UpdatesPanel({
         >
           <div className="space-y-4 min-w-0">
             {latest ? (
-              <div className="p-4 rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.09] space-y-3">
+              <div className="p-4 rounded-xl bg-[#0C0C10] border border-white/[0.09] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[14px] font-semibold text-[#F5F1EB]">
+                      <span className="text-[14px] font-semibold text-[#F4F4F6]">
                         {latest.releaseName}
                       </span>
-                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[#E4B86A]/15 text-[#E4B86A] border border-[#E4B86A]/30">
+                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] border border-[var(--accent-border)]">
                         Source: {latest.source}
                       </span>
                       {latest.updateAvailable ? (
@@ -111,7 +111,7 @@ export function UpdatesPanel({
                         </span>
                       )}
                     </div>
-                    <div className="text-[11px] font-mono text-[#8E8579]">
+                    <div className="text-[11px] font-mono text-[#71717A]">
                       Launcher: {latest.currentVersion}
                       {latest.installedRuntimeVersion ? ` · Runtime: ${latest.installedRuntimeVersion}` : ""}
                       {latest.assetName ? ` · Asset: ${latest.assetName}` : ""}
@@ -125,7 +125,7 @@ export function UpdatesPanel({
                         type="button"
                         disabled={installingTag !== null}
                         onClick={() => onInstall(latest)}
-                        className="px-3.5 py-2 rounded-lg bg-[#E4B86A] hover:bg-[#ECC57C] text-[#0B0A09] text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                        className="px-3.5 py-2 rounded-lg bg-[var(--accent)] hover:brightness-110 text-[var(--cta-ink)] text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
                       >
                         <Download className="w-3.5 h-3.5" />
                         {installingTag === latest.latestVersion
@@ -140,9 +140,9 @@ export function UpdatesPanel({
                         href={latest.releaseUrl}
                         target="_blank"
                         rel="noreferrer"
-                        className="px-2.5 py-2 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11.5px] text-[#E7DFD3] flex items-center gap-1"
+                        className="px-2.5 py-2 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11.5px] text-[#E4E4E7] flex items-center gap-1"
                       >
-                        <ExternalLink className="w-3.5 h-3.5 text-[#E4B86A]" /> Release Page
+                        <ExternalLink className="w-3.5 h-3.5 text-[var(--accent)]" /> Release Page
                       </a>
                     )}
                   </div>
@@ -155,26 +155,26 @@ export function UpdatesPanel({
                 )}
 
                 {latest.notes && (
-                  <pre className="rounded-lg bg-[#14120F] border border-[#F5E8D0]/10 p-3 text-[11.5px] font-mono text-[#C8BFB3] whitespace-pre-wrap max-h-44 overflow-y-auto">
+                  <pre className="rounded-lg bg-[#101014] border border-white/10 p-3 text-[11.5px] font-mono text-[#A1A1AA] whitespace-pre-wrap max-h-44 overflow-y-auto">
                     {latest.notes}
                   </pre>
                 )}
               </div>
             ) : (
-              <div className="text-[12.5px] text-[#8E8579]">
+              <div className="text-[12.5px] text-[#71717A]">
                 {checking ? "Checking GitHub & git.gtahub.st releases..." : "Click Check Updates to query releases."}
               </div>
             )}
 
             {progress && (
-              <div className="p-3.5 rounded-xl bg-[#0E0D0B] border border-[#E4B86A]/30 space-y-2">
-                <div className="flex items-center justify-between text-[11.5px] font-mono text-[#F3D59B]">
+              <div className="p-3.5 rounded-xl bg-[#0C0C10] border border-[var(--accent-border)] space-y-2">
+                <div className="flex items-center justify-between text-[11.5px] font-mono text-[var(--accent-hi)]">
                   <span>{progress.message}</span>
                   <span>{pct !== null ? `${pct}%` : formatBytes(progress.bytes)}</span>
                 </div>
-                <div className="h-2 w-full rounded-full bg-[#1C1814] overflow-hidden">
+                <div className="h-2 w-full rounded-full bg-[#16161C] overflow-hidden">
                   <div
-                    className="h-full bg-[#E4B86A] transition-all duration-150"
+                    className="h-full bg-[var(--accent)] transition-all duration-150"
                     style={{ width: `${pct ?? 45}%` }}
                   />
                 </div>
@@ -184,18 +184,18 @@ export function UpdatesPanel({
 
           {splitHistory && (
             <div className="space-y-2 min-w-0">
-              <div className="text-[10.5px] font-mono uppercase tracking-[0.14em] text-[#8E8579]">
+              <div className="text-[10.5px] font-mono uppercase tracking-[0.14em] text-[#71717A]">
                 Published Releases (Rollback / Reinstall)
               </div>
-              <div className="divide-y divide-[#F5E8D0]/[0.06] rounded-xl bg-[#0E0D0B] border border-[#F5E8D0]/[0.08] overflow-hidden max-h-[420px] overflow-y-auto">
+              <div className="divide-y divide-white/[0.06] rounded-xl bg-[#0C0C10] border border-white/[0.08] overflow-hidden max-h-[420px] overflow-y-auto">
                 {releases.map((rel) => (
                   <div
                     key={`${rel.source}-${rel.latestVersion}`}
                     className="flex items-center justify-between gap-3 px-4 py-2.5 text-[12px]"
                   >
                     <div className="min-w-0">
-                      <div className="font-mono text-[#F5F1EB]">{rel.latestVersion}</div>
-                      <div className="text-[11px] text-[#8E8579] truncate">
+                      <div className="font-mono text-[#F4F4F6]">{rel.latestVersion}</div>
+                      <div className="text-[11px] text-[#71717A] truncate">
                         {rel.releaseName} · {rel.source}
                         {rel.publishedAt ? ` · ${rel.publishedAt.slice(0, 10)}` : ""}
                       </div>
@@ -205,9 +205,9 @@ export function UpdatesPanel({
                         type="button"
                         disabled={installingTag !== null}
                         onClick={() => onInstall(rel)}
-                        className="px-2.5 py-1 rounded-lg bg-[#1A1714] hover:bg-[#26211C] border border-[#F5E8D0]/15 text-[11px] text-[#E7DFD3] flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-45"
+                        className="px-2.5 py-1 rounded-lg bg-[#16161C] hover:bg-[#24242E] border border-white/15 text-[11px] text-[#E4E4E7] flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-45"
                       >
-                        <RotateCcw className="w-3 h-3 text-[#E4B86A]" /> Install
+                        <RotateCcw className="w-3 h-3 text-[var(--accent)]" /> Install
                       </button>
                     )}
                   </div>

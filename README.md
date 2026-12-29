@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/jinx-hero.svg?v=0.7.1" alt="JINX v0.7.1 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
+<img src="docs/assets/jinx-hero.svg?v=0.8.0" alt="JINX v0.8.0 — Windows Direct3D 12 Runtime & Desktop Launcher" width="100%" />
 
-*Hardware VRS · In-place UAV alias clears · Async GPU submission & DirectStorage prefetch · Lossless 4–6 GB VRAM residency · Warm Noir 2.0 launcher & telemetry suite*
+*Jinx Carbon frosted-glass D3D12 overlay & desktop launcher · Hardware VRS · In-place UAV alias clears · Async GPU submission & DirectStorage prefetch · Lossless 4–6 GB VRAM residency*
 
 [Quick Start](docs/setup-and-quickstart.md) · [Performance Findings](docs/frametime-and-cpu-optimization-findings.md) · [VRAM Architecture](docs/vram-and-streaming-findings.md) · [PS5 Pro 6 GB VRAM](docs/ps5-pro-6gb-vram-optimization.md) · [Changelog](docs/CHANGELOG.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
 
@@ -82,11 +82,11 @@ Measured on a **6 GB NVIDIA RTX 4050 Laptop** (`5,152 MB` stock / `5,860 MB` WDD
 - **Dynamic Weather, Audio & QoL:** Built-in varied weather engine (`off | fix | varied`), free-roam rain fix, native pause **Exit Game**, borderless cutscenes (`LARP_NO_LETTERBOX`), 60–120° first-person FOV, process-wide `LARP_KEEP_AWAKE` for gamepad sessions, and opt-in stereo fallback (`LARP_STEREO_AUDIO=1`) for Realtek/Nahimic/Equalizer APO setups.
 - **Live Mixed-Input Prompts & Native Per-Action `bindings.ini`:** Instant prompt switching across Xbox, PlayStation, Steam, and KB+M, PS5 DualSense haptics/triggers & touchpad map gestures, direct RAGE 9 `INPUT_*` key mapping (`LARP_NATIVE_KEYS`, RDR2-adapted preset), `F6` mouse capture, and virtual-stick minigame controls.
 
-### 5. Jinx Launcher `v0.7.0` (Warm Noir 2.0) & In-Game Overlay
-- **Warm Noir 2.0 Desktop Launcher (`launcher/`):** Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 app with modular `PlayStage`, `ConfigureStage`, `LibraryStage`, `SettingsStage`, and `TelemetryStage` views; instant-pill settings with explicit defaults; searchable `advancedFlags` registry covering every `LARP_*` switch; **Unified Launch Preview** (Normal / Safe Mode + Copy PowerShell/Markdown); **VISE mod & update manager**; **Smart Save Finder**; and **non-destructive Save Restore** (preserves `settings.ini`, `menu_style.ini`, and `jinx-user-presets.ini`).
-- **Native Telemetry Analyzer & A/B Session Diff:** Built-in `frame-report`-grade `play*.log` parser (`p50`/`p95`/`p99`/jitter, `flight breakdown`, `submit ahead`, DirectStorage waits, VRAM residency, 4 draw-density buckets) with side-by-side A/B comparison and 1-click Markdown export.
+### 5. Jinx Carbon Desktop Launcher `v0.8.0` & GPU Frosted-Glass Overlay
+- **Jinx Carbon Desktop Launcher (`launcher/`):** Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 app with bundled variable Inter & JetBrains Mono typography, 3 live-synced Carbon themes (*Obsidian Ice*, *Vice Crimson*, *Tactical Amber*), modular `PlayStage`, `ConfigureStage`, `LibraryStage`, `SettingsStage`, and `TelemetryStage` views; animated toggle switches, custom range sliders, compact dropdowns, and searchable `advancedFlags` registry covering every `LARP_*` switch; **Unified Launch Preview** (Normal / Safe Mode + Copy PowerShell/Markdown); **VISE mod & update manager**; **Smart Save Finder**; and **non-destructive Save Restore** (preserves `settings.ini`, `menu_style.ini`, and `jinx-user-presets.ini`).
+- **Native Telemetry Analyzer & A/B Session Diff:** Built-in `frame-report`-grade `play*.log` parser (`p50`/`p95`/`p99`/jitter, `flight breakdown`, `submit ahead`, DirectStorage waits, VRAM residency, 4 draw-density buckets) with gridded charts, side-by-side A/B comparison, and 1-click Markdown export.
 - **Pre-Flight System Health & Cache Inspector:** Checks DXGI VRAM headroom, growable pagefile commit, HAGS, VBS/HVCI, Power Plan, Large Pages, NVIDIA DRS shader heap, and `621.xx` driver advisories, plus a read-only `VICCERT2` shader-cache inspector.
-- **Warm Noir `F10` Drawer & `F9` / `F12` Tools:** Live bidirectional `settings.ini` sync, live DLSS preset & FG switching (DLSS / FSR / XeSS 2x–4x / MVFG / Skodar), `F9` sparkline & VRAM gauge, `F12` timed benchmark capture (JSON + CSV), `F10` Emergency VRAM Trim, and zero-allocation `flight.mmap` + Windows Event Log crash bundler.
+- **GPU Frosted-Glass `F10` Command Drawer & `F9` / `F12` Tools:** Real 2-pass Dual-Kawase D3D12 backdrop blur (0 B idle VRAM), smooth GPU slide/fade transitions, 2× supersampled text + procedural SDF vector icons, slim `56 px` left icon rail, toggle switches, expandable dropdowns, inertial scrolling, live bidirectional `settings.ini` + theme sync, live DLSS preset & FG switching (DLSS / FSR / XeSS 2x–4x / MVFG / Skodar), `F9` Telemetry Deck & Pill, `F12` timed benchmark capture (JSON + CSV), `F10` Emergency VRAM Trim, and zero-allocation `flight.mmap` + Windows Event Log crash bundler.
 
 ---
 
@@ -129,7 +129,7 @@ npm install
 npm run tauri build
 
 # Package release zip + SHA256SUMS.txt
-.\scripts\package-release.ps1 -Version "v0.7.1"
+.\scripts\package-release.ps1 -Version "v0.8.0"
 ```
 
 ---
@@ -138,7 +138,7 @@ npm run tauri build
 
 | Guide | Contents |
 | --- | --- |
-| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.7.1` down to `v0.1.0`) and verified telemetry |
+| [`docs/CHANGELOG.md`](docs/CHANGELOG.md) | Full release history (`v0.8.0` down to `v0.1.0`) and verified telemetry |
 | [`docs/frametime-and-cpu-optimization-findings.md`](docs/frametime-and-cpu-optimization-findings.md) | Series X CPU frame-time analysis, LLVM profile hotspots, draw-density benchmarks, and rejected experiments |
 | [`docs/vram-and-streaming-findings.md`](docs/vram-and-streaming-findings.md) | 4 GB & 6 GB VRAM architecture, binary streaming pager analysis, and cross-rig telemetry |
 | [`docs/ps5-pro-6gb-vram-optimization.md`](docs/ps5-pro-6gb-vram-optimization.md) | PS5 Pro 6 GB VRAM residency audit, alias-pool/compaction/UI-half fixes, 5-run telemetry, and saved next steps |

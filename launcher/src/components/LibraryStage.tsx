@@ -87,9 +87,9 @@ export function LibraryStage({
           <button
             type="button"
             onClick={() => invoke("open_folder", { cfg, kind: folderAction.kind })}
-            className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+            className="px-2.5 py-1.5 rounded-lg bg-[#131318] hover:bg-[#1D1D24] border border-white/10 text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
           >
-            <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+            <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
             {folderAction.label}
           </button>
         }

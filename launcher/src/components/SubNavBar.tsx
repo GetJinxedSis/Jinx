@@ -17,10 +17,10 @@ interface SubNavBarProps<T extends string> {
 }
 
 const INACTIVE_BADGE_TONES: Record<NonNullable<SubNavItem<string>["badgeTone"]>, string> = {
-  amber: "bg-amber-500/20 text-amber-200 border border-amber-400/35",
+  amber: "bg-amber-500/18 text-amber-200 border border-amber-400/30",
   emerald: "bg-emerald-500/15 text-emerald-300",
-  gold: "bg-[#E4B86A]/20 text-[#F3D59B]",
-  neutral: "bg-[#F5E8D0]/[0.08] text-[#A39A8E]",
+  gold: "bg-[var(--accent-soft)] text-[var(--accent-hi)] border border-[var(--accent-border)]",
+  neutral: "bg-white/[0.07] text-[#A1A1AA]",
 };
 
 export function SubNavBar<T extends string>({
@@ -31,11 +31,11 @@ export function SubNavBar<T extends string>({
   maxWidthClass,
 }: SubNavBarProps<T>) {
   return (
-    <div className="border-b border-[#F5E8D0]/[0.08] bg-[#12100E]/82 backdrop-blur-md px-5 sm:px-6 shrink-0">
+    <div className="border-b border-white/[0.07] bg-[#0D0D11]/85 backdrop-blur-md px-5 sm:px-6 shrink-0">
       <div
         className={`${maxWidthClass ?? "max-w-[1280px]"} mx-auto min-h-[44px] py-1.5 flex flex-wrap items-center justify-between gap-2.5`}
       >
-        <div role="tablist" className="flex items-center gap-1.5 flex-wrap">
+        <div role="tablist" className="flex items-center gap-1 flex-wrap">
           {items.map((item) => {
             const Icon = item.icon;
             const active = item.id === activeId;
@@ -51,8 +51,8 @@ export function SubNavBar<T extends string>({
                 onClick={() => onChange(item.id)}
                 className={`px-3 py-1.5 rounded-lg text-[12px] font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
                   active
-                    ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
-                    : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.06]"
+                    ? "bg-[#F4F4F6] text-[#09090B] font-semibold shadow-sm"
+                    : "text-[#A1A1AA] hover:text-[#F4F4F6] hover:bg-white/[0.055]"
                 }`}
               >
                 <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -60,7 +60,7 @@ export function SubNavBar<T extends string>({
                 {showBadge && (
                   <span
                     className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono ${
-                      active ? "bg-[#0B0A09]/20 text-[#0B0A09]" : INACTIVE_BADGE_TONES[tone]
+                      active ? "bg-[#09090B]/15 text-[#09090B]" : INACTIVE_BADGE_TONES[tone]
                     }`}
                   >
                     {item.badge}

@@ -273,17 +273,17 @@ export function TelemetryStage({
                   fetchRuns();
                   if (telView === "log") fetchLog(logSource);
                 }}
-                className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#131318] hover:bg-[#1D1D24] border border-white/10 text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
               >
-                <RefreshCw className="w-3.5 h-3.5 text-[#E4B86A]" />
+                <RefreshCw className="w-3.5 h-3.5 text-[var(--accent)]" />
                 Refresh
               </button>
               <button
                 type="button"
                 onClick={() => invoke("open_folder", { cfg, kind: "logs" })}
-                className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+                className="px-2.5 py-1.5 rounded-lg bg-[#131318] hover:bg-[#1D1D24] border border-white/10 text-[11.5px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
               >
-                <FolderOpen className="w-3.5 h-3.5 text-[#E4B86A]" />
+                <FolderOpen className="w-3.5 h-3.5 text-[var(--accent)]" />
                 Open Logs
               </button>
               <div className="relative" ref={toolsRef}>
@@ -292,16 +292,16 @@ export function TelemetryStage({
                   aria-expanded={toolsOpen}
                   aria-haspopup="menu"
                   onClick={() => setToolsOpen((v) => !v)}
-                  className="px-2.5 py-1.5 rounded-lg bg-[#161411] hover:bg-[#211C16] border border-[#F5E8D0]/10 text-[11.5px] text-[#E7DFD3] flex items-center gap-1.5 cursor-pointer"
+                  className="px-2.5 py-1.5 rounded-lg bg-[#131318] hover:bg-[#1D1D24] border border-white/10 text-[11.5px] text-[#E4E4E7] flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Wrench className="w-3.5 h-3.5 text-[#E4B86A]" />
+                  <Wrench className="w-3.5 h-3.5 text-[var(--accent)]" />
                   Tools
-                  <ChevronDown className={`w-3 h-3 text-[#9E9589] transition-transform ${toolsOpen ? "rotate-180" : ""}`} />
+                  <ChevronDown className={`w-3 h-3 text-[#A1A1AA] transition-transform ${toolsOpen ? "rotate-180" : ""}`} />
                 </button>
                 {toolsOpen && (
                   <div
                     role="menu"
-                    className="absolute right-0 top-full mt-1.5 w-60 rounded-xl bg-[#161310] border border-[#F5E8D0]/15 shadow-2xl p-1.5 z-40 space-y-1"
+                    className="absolute right-0 top-full mt-1.5 w-60 rounded-xl bg-[#121217] border border-white/15 shadow-2xl p-1.5 z-40 space-y-1"
                   >
                     <button
                       type="button"
@@ -311,9 +311,9 @@ export function TelemetryStage({
                         setToolsOpen(false);
                         runTool("Bundle Logs", () => invoke("run_zip_logs", { cfg }));
                       }}
-                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#211C16] text-[11.5px] text-[#E7DFD3] flex items-center gap-2 cursor-pointer disabled:opacity-45"
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#1D1D24] text-[11.5px] text-[#E4E4E7] flex items-center gap-2 cursor-pointer disabled:opacity-45"
                     >
-                      <FileArchive className="w-3.5 h-3.5 text-[#E4B86A]" />
+                      <FileArchive className="w-3.5 h-3.5 text-[var(--accent)]" />
                       <span>Bundle Logs (.zip)</span>
                     </button>
                     <button
@@ -324,7 +324,7 @@ export function TelemetryStage({
                         setToolsOpen(false);
                         runTool("Clear Compiled Cache", () => invoke("clear_shader_cache", { cfg }), true);
                       }}
-                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#211C16] text-[11.5px] text-rose-200 flex items-center justify-between cursor-pointer disabled:opacity-45"
+                      className="w-full px-2.5 py-2 rounded-lg hover:bg-[#1D1D24] text-[11.5px] text-rose-200 flex items-center justify-between cursor-pointer disabled:opacity-45"
                     >
                       <span className="flex items-center gap-2">
                         <Trash2 className="w-3.5 h-3.5" />
@@ -351,27 +351,27 @@ export function TelemetryStage({
             onRefresh={onRefreshCrash}
           />
           {latestCrashBundle && (
-            <div className="rounded-xl px-4 py-2.5 bg-[#1B1611] border border-[#E4B86A]/35 flex items-center justify-between gap-3 shrink-0">
-              <div className="text-[12px] text-[#E7DFD3] truncate">
-                <span className="text-[#E4B86A] font-semibold">Latest Crash Bundle:</span>{" "}
-                <span className="font-mono text-[#F5F1EB]">{latestCrashBundle.exceptionCode}</span>{" "}
-                <span className="text-[#9C9388] truncate">· {latestCrashBundle.faultSite}</span>
+            <div className="rounded-xl px-4 py-2.5 bg-[#16161C] border border-[var(--accent-border)] flex items-center justify-between gap-3 shrink-0">
+              <div className="text-[12px] text-[#E4E4E7] truncate">
+                <span className="text-[var(--accent)] font-semibold">Latest Crash Bundle:</span>{" "}
+                <span className="font-mono text-[#F4F4F6]">{latestCrashBundle.exceptionCode}</span>{" "}
+                <span className="text-[#A1A1AA] truncate">· {latestCrashBundle.faultSite}</span>
               </div>
               <button
                 type="button"
                 onClick={() => onOpenCrashModal(latestCrashBundle)}
-                className="shrink-0 px-3 py-1 rounded-lg bg-[#E4B86A] text-[#0B0A09] font-semibold text-[11.5px] cursor-pointer"
+                className="shrink-0 px-3 py-1 rounded-lg bg-[var(--accent)] text-[var(--cta-ink)] font-semibold text-[11.5px] cursor-pointer"
               >
                 Open Crash Reporter
               </button>
             </div>
           )}
           {consoleOut && (
-            <div className="rounded-xl px-3.5 py-2 bg-[#161411] border border-[#F5E8D0]/10 flex items-start justify-between gap-3 shrink-0">
-              <pre className="text-[11px] font-mono text-[#D7CFC4] whitespace-pre-wrap max-h-24 overflow-y-auto">
+            <div className="rounded-xl px-3.5 py-2 bg-[#131318] border border-white/10 flex items-start justify-between gap-3 shrink-0">
+              <pre className="text-[11px] font-mono text-[#D4D4D8] whitespace-pre-wrap max-h-24 overflow-y-auto">
                 {consoleOut}
               </pre>
-              <button type="button" onClick={() => setConsoleOut("")} className="text-[#8E8579] hover:text-[#F5F1EB] cursor-pointer">
+              <button type="button" onClick={() => setConsoleOut("")} className="text-[#71717A] hover:text-[#F4F4F6] cursor-pointer">
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
@@ -380,29 +380,29 @@ export function TelemetryStage({
           {telView === "charts" ? (
             <div className="space-y-3.5">
               {session.running && liveMetrics && (
-                <div className="noir-panel rounded-xl px-4 py-2.5 border-emerald-400/35 bg-emerald-950/20 flex flex-wrap items-center justify-between gap-3 text-[12px] font-mono tabular-nums">
+                <div className="carbon-panel rounded-xl px-4 py-2.5 border-emerald-400/35 bg-emerald-950/20 flex flex-wrap items-center justify-between gap-3 text-[12px] font-mono tabular-nums">
                   <span className="inline-flex items-center gap-2 text-emerald-300 font-semibold">
                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
                     LIVE STREAM
                   </span>
-                  <div className="flex flex-wrap items-center gap-4 text-[#EFEAE2]">
-                    <span>FPS: <strong className="text-[#F3D59B]">{liveMetrics.fps?.toFixed(1) ?? "—"}</strong></span>
+                  <div className="flex flex-wrap items-center gap-4 text-[#E4E4E7]">
+                    <span>FPS: <strong className="text-[var(--accent-hi)]">{liveMetrics.fps?.toFixed(1) ?? "—"}</strong></span>
                     <span>GPU: <strong className="text-emerald-300">{liveMetrics.gpuBusyPct != null ? `${liveMetrics.gpuBusyPct.toFixed(0)}%` : "—"}</strong></span>
                     <span>Prep: <strong>{liveMetrics.prepMs != null ? `${liveMetrics.prepMs.toFixed(1)} ms` : "—"}</strong></span>
                     <span>P95: <strong>{liveMetrics.presentP95Ms != null ? `${liveMetrics.presentP95Ms.toFixed(1)} ms` : "—"}</strong></span>
                     <span>Draws: <strong>{liveMetrics.drawsPerFrame?.toLocaleString() ?? "—"}</strong></span>
-                    <span>VRAM: <strong className="text-[#E4B86A]">{liveMetrics.vramUsedMb && liveMetrics.vramBudgetMb ? `${liveMetrics.vramUsedMb}/${liveMetrics.vramBudgetMb} MB` : liveMetrics.vramText ?? "—"}</strong></span>
+                    <span>VRAM: <strong className="text-[var(--accent)]">{liveMetrics.vramUsedMb && liveMetrics.vramBudgetMb ? `${liveMetrics.vramUsedMb}/${liveMetrics.vramBudgetMb} MB` : liveMetrics.vramText ?? "—"}</strong></span>
                   </div>
                 </div>
               )}
 
               {activeRun && (
-                <div className="noir-panel rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[#E4B86A]">
+                <div className="carbon-panel rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-l-[3px] border-l-[var(--accent)]">
                   <div className="flex flex-wrap items-center gap-2.5 min-w-0">
                     <select
                       value={activeRun.fileName}
                       onChange={(e) => setSelectedRunName(e.target.value)}
-                      className="px-2.5 py-1 rounded-lg bg-[#0E0D0B] border border-[#E4B86A]/40 text-[12px] font-mono text-[#F3D59B] cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-[#0C0C10] border border-[var(--accent-border)] text-[12px] font-mono text-[var(--accent-hi)] cursor-pointer"
                     >
                       {runs.map((r) => (
                         <option key={r.fileName} value={r.fileName}>
@@ -411,10 +411,10 @@ export function TelemetryStage({
                       ))}
                     </select>
                     {activeRun.durationLabel && (
-                      <span className="text-[11px] font-mono text-[#A39A8E]">{activeRun.durationLabel}</span>
+                      <span className="text-[11px] font-mono text-[#A1A1AA]">{activeRun.durationLabel}</span>
                     )}
                     {activeRun.gameplayStartLabel && (
-                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-[#F5E8D0]/[0.06] text-[#C8BFB3]">
+                      <span className="text-[10.5px] font-mono px-2 py-0.5 rounded bg-white/[0.06] text-[#A1A1AA]">
                         3D @ {activeRun.gameplayStartLabel}
                       </span>
                     )}
@@ -431,12 +431,12 @@ export function TelemetryStage({
 
                   <div className="flex items-center gap-2 flex-wrap">
                     {hasGameplaySlice && (
-                      <div className="flex items-center rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 p-0.5 text-[10.5px] font-mono">
+                      <div className="flex items-center rounded-lg bg-[#0C0C10] border border-white/[0.12] p-0.5 text-[10.5px] font-mono">
                         <button
                           type="button"
                           onClick={() => setGameplayOnly(true)}
                           className={`px-2 py-1 rounded cursor-pointer ${
-                            gameplayOnly ? "bg-[#E4B86A] text-[#0B0A09] font-semibold" : "text-[#9E9589] hover:text-[#F5F1EB]"
+                            gameplayOnly ? "bg-[#F4F4F6] text-[#09090B] font-semibold" : "text-[#A1A1AA] hover:text-[#F4F4F6]"
                           }`}
                         >
                           Gameplay
@@ -445,7 +445,7 @@ export function TelemetryStage({
                           type="button"
                           onClick={() => setGameplayOnly(false)}
                           className={`px-2 py-1 rounded cursor-pointer ${
-                            !gameplayOnly ? "bg-[#E4B86A] text-[#0B0A09] font-semibold" : "text-[#9E9589] hover:text-[#F5F1EB]"
+                            !gameplayOnly ? "bg-[#F4F4F6] text-[#09090B] font-semibold" : "text-[#A1A1AA] hover:text-[#F4F4F6]"
                           }`}
                         >
                           Full
@@ -455,7 +455,7 @@ export function TelemetryStage({
                     <button
                       type="button"
                       onClick={copyRunSummary}
-                      className="px-3 py-1.5 rounded-lg bg-[#0E0D0B] hover:bg-[#24201B] border border-[#F5E8D0]/15 text-[11.5px] text-[#E4B86A] flex items-center gap-1.5 cursor-pointer"
+                      className="px-3 py-1.5 rounded-lg bg-[#0C0C10] hover:bg-[#1D1D24] border border-white/15 text-[11.5px] text-[var(--accent)] flex items-center gap-1.5 cursor-pointer"
                     >
                       {copiedSummary ? <Check className="w-3.5 h-3.5 text-emerald-300" /> : <Copy className="w-3.5 h-3.5" />}
                       {copiedSummary ? "Copied!" : "Copy Summary"}
@@ -466,13 +466,13 @@ export function TelemetryStage({
 
               {/* 6-Card Engineering KPI Strip */}
               <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-2.5">
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">Gameplay FPS</div>
-                  <div className="text-[17px] font-semibold font-mono text-[#F3D59B] mt-0.5">
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">Gameplay FPS</div>
+                  <div className="text-[17px] font-semibold font-mono text-[var(--accent-hi)] mt-0.5">
                     {(activeRun?.frameFpsMedGameplay ?? activeRun?.avgFpsGameplay ?? telemetry?.fpsEstimate)?.toFixed(1) ?? "—"}
-                    <span className="text-[11px] text-[#8E8579] ml-1">fps</span>
+                    <span className="text-[11px] text-[#71717A] ml-1">fps</span>
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     {activeRun?.frameMsMedGameplay != null
                       ? `${activeRun.frameMsMedGameplay.toFixed(1)} ms · p90 ${activeRun.frameMsP90Gameplay?.toFixed(1) ?? "—"}`
                       : telemetry?.gapMs != null
@@ -481,55 +481,55 @@ export function TelemetryStage({
                   </div>
                 </div>
 
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">Present Pacing</div>
-                  <div className="text-[17px] font-semibold font-mono text-[#F5F1EB] mt-0.5">
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">Present Pacing</div>
+                  <div className="text-[17px] font-semibold font-mono text-[#F4F4F6] mt-0.5">
                     {activeRun?.presentP50Ms != null ? `${activeRun.presentP50Ms.toFixed(1)}` : "—"}
-                    <span className="text-[11px] text-[#8E8579] ml-1">ms p50</span>
+                    <span className="text-[11px] text-[#71717A] ml-1">ms p50</span>
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     p95 {activeRun?.presentP95Ms?.toFixed(1) ?? "—"} · p99 {activeRun?.presentP99Ms?.toFixed(1) ?? "—"} · jit {activeRun?.presentJitterP50Ms?.toFixed(1) ?? "—"}
                   </div>
                 </div>
 
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">GPU Active</div>
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">GPU Active</div>
                   <div className="text-[17px] font-semibold font-mono text-emerald-300 mt-0.5">
                     {activeRun?.gpuBusyMedPct != null ? `${activeRun.gpuBusyMedPct.toFixed(0)}%` : "—"}
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     idle {activeRun?.gpuIdleMedMs?.toFixed(1) ?? "—"}ms · behind {activeRun?.gpuBehindUsMedMs?.toFixed(1) ?? "—"}ms
                   </div>
                 </div>
 
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">CPU Prep &amp; Flight</div>
-                  <div className="text-[17px] font-semibold font-mono text-[#F5F1EB] mt-0.5">
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">CPU Prep &amp; Flight</div>
+                  <div className="text-[17px] font-semibold font-mono text-[#F4F4F6] mt-0.5">
                     {activeRun?.prepMsMedGameplay != null ? `${activeRun.prepMsMedGameplay.toFixed(1)}` : "—"}
-                    <span className="text-[11px] text-[#8E8579] ml-1">ms prep</span>
+                    <span className="text-[11px] text-[#71717A] ml-1">ms prep</span>
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     to_ph {activeRun?.flightToPhasesMedMs?.toFixed(1) ?? "—"} · span {activeRun?.flightSubmitSpanMedMs?.toFixed(1) ?? "—"}
                   </div>
                 </div>
 
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">DXGI Local VRAM</div>
-                  <div className="text-[17px] font-semibold font-mono text-[#E4B86A] mt-0.5">
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">DXGI Local VRAM</div>
+                  <div className="text-[17px] font-semibold font-mono text-[var(--accent)] mt-0.5">
                     {summaryMedDxgi != null ? `${summaryMedDxgi.toFixed(0)}` : "—"}
-                    <span className="text-[11px] text-[#8E8579] ml-1">/ {activeRun?.dxgiBudgetMb ?? "—"}M</span>
+                    <span className="text-[11px] text-[#71717A] ml-1">/ {activeRun?.dxgiBudgetMb ?? "—"}M</span>
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     peak {summaryPeakDxgi ?? "—"}M · unnamed {activeRun?.unnamedCardMedGameplayMb ?? activeRun?.lastCensus?.unnamedCardMb ?? "—"}M
                   </div>
                 </div>
 
-                <div className="noir-kpi rounded-xl px-3.5 py-2.5">
-                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#8E8579]">Submit-Ahead &amp; I/O</div>
-                  <div className="text-[15px] font-semibold font-mono text-[#EFEAE2] mt-0.5 truncate">
+                <div className="carbon-kpi rounded-xl px-3.5 py-2.5">
+                  <div className="text-[9.5px] font-mono uppercase tracking-wider text-[#71717A]">Submit-Ahead &amp; I/O</div>
+                  <div className="text-[15px] font-semibold font-mono text-[#E4E4E7] mt-0.5 truncate">
                     {activeRun?.submitAheadActive ? `drain ${activeRun.submitAheadDrainMs?.toFixed(2) ?? "—"} ms` : "Sync / N/A"}
                   </div>
-                  <div className="text-[10px] font-mono text-[#9E9589] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     DS slow: {activeRun?.dstorageSlowReads ?? 0} · SL warns: {activeRun?.streamlineSlowFrameWarns ?? 0}
                   </div>
                 </div>
@@ -546,7 +546,7 @@ export function TelemetryStage({
                     className={`px-2.5 py-1 rounded-lg border ${
                       (activeRun.dstorageSlowReads ?? 0) > 0
                         ? "bg-amber-500/10 border-amber-400/30 text-amber-200"
-                        : "bg-[#14120F] border-[#F5E8D0]/10 text-[#A39A8E]"
+                        : "bg-[#101014] border-white/10 text-[#A1A1AA]"
                     }`}
                   >
                     DirectStorage Slow Reads: {activeRun.dstorageSlowReads ?? 0}
@@ -558,7 +558,7 @@ export function TelemetryStage({
                     </span>
                   )}
                   {activeRun.commitGrowthInfo && (
-                    <span className="px-2.5 py-1 rounded-lg bg-[#14120F] border border-[#F5E8D0]/10 text-[#C8BFB3]">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#101014] border border-white/10 text-[#A1A1AA]">
                       Commit Guard: {activeRun.commitGrowthInfo}
                     </span>
                   )}
@@ -568,7 +568,7 @@ export function TelemetryStage({
                     </span>
                   )}
                   {activeRun.viseVersion && (
-                    <span className="px-2.5 py-1 rounded-lg bg-[#14120F] border border-[#F5E8D0]/10 text-[#A39A8E]">
+                    <span className="px-2.5 py-1 rounded-lg bg-[#101014] border border-white/10 text-[#A1A1AA]">
                       VISE {activeRun.viseVersion} ({activeRun.viseWarnCount}W / {activeRun.viseErrorCount}E)
                     </span>
                   )}
@@ -581,19 +581,19 @@ export function TelemetryStage({
               </div>
 
               {activeRun?.drawBuckets && activeRun.drawBuckets.length > 0 && (
-                <div className="noir-panel rounded-xl overflow-hidden">
-                  <div className="px-5 py-2.5 border-b border-[#F5E8D0]/[0.1] bg-[#161310] flex items-center justify-between">
-                    <span className="text-[12.5px] font-semibold text-[#FBF7F0]">
+                <div className="carbon-panel rounded-xl overflow-hidden">
+                  <div className="px-5 py-2.5 border-b border-white/[0.1] bg-[#121217] flex items-center justify-between">
+                    <span className="text-[12.5px] font-semibold text-[#F4F4F6]">
                       Performance by Draw Density ({activeRun.fileName})
                     </span>
-                    <span className="text-[10.5px] font-mono text-[#8E8579]">
+                    <span className="text-[10.5px] font-mono text-[#71717A]">
                       Medians &amp; p90 across steady 5 s windows
                     </span>
                   </div>
                   <div className="overflow-x-auto">
                     <table className="w-full text-[11.5px] font-mono tabular-nums">
                       <thead>
-                        <tr className="border-b border-[#F5E8D0]/[0.08] text-[#8E8579] text-left">
+                        <tr className="border-b border-white/[0.08] text-[#71717A] text-left">
                           <th className="px-5 py-2">Scene Density (Draws/f)</th>
                           <th className="px-3 py-2 text-right">Windows</th>
                           <th className="px-3 py-2 text-right">FPS Med</th>
@@ -604,16 +604,16 @@ export function TelemetryStage({
                           <th className="px-5 py-2 text-right">GPU Busy</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#F5E8D0]/[0.05]">
+                      <tbody className="divide-y divide-white/[0.05]">
                         {activeRun.drawBuckets.map((b) => (
-                          <tr key={b.id} className="hover:bg-[#F5E8D0]/[0.02]">
-                            <td className="px-5 py-1.5 text-[#F3D59B] font-semibold">{b.label}</td>
-                            <td className="px-3 py-1.5 text-right text-[#A39A8E]">{b.windows}</td>
-                            <td className="px-3 py-1.5 text-right text-[#F5F1EB] font-semibold">{b.fpsMed.toFixed(1)}</td>
-                            <td className="px-3 py-1.5 text-right text-[#D7CFC4]">{b.msMed.toFixed(1)} ms</td>
-                            <td className="px-3 py-1.5 text-right text-[#C8BFB3]">{b.msP90.toFixed(1)} ms</td>
-                            <td className="px-3 py-1.5 text-right text-[#E4B86A]">{b.prepMedMs.toFixed(2)} ms</td>
-                            <td className="px-3 py-1.5 text-right text-[#A39A8E]">{b.prepP90Ms.toFixed(2)} ms</td>
+                          <tr key={b.id} className="hover:bg-white/[0.02]">
+                            <td className="px-5 py-1.5 text-[var(--accent-hi)] font-semibold">{b.label}</td>
+                            <td className="px-3 py-1.5 text-right text-[#A1A1AA]">{b.windows}</td>
+                            <td className="px-3 py-1.5 text-right text-[#F4F4F6] font-semibold">{b.fpsMed.toFixed(1)}</td>
+                            <td className="px-3 py-1.5 text-right text-[#D4D4D8]">{b.msMed.toFixed(1)} ms</td>
+                            <td className="px-3 py-1.5 text-right text-[#A1A1AA]">{b.msP90.toFixed(1)} ms</td>
+                            <td className="px-3 py-1.5 text-right text-[var(--accent)]">{b.prepMedMs.toFixed(2)} ms</td>
+                            <td className="px-3 py-1.5 text-right text-[#A1A1AA]">{b.prepP90Ms.toFixed(2)} ms</td>
                             <td className="px-5 py-1.5 text-right text-emerald-300">
                               {b.gpuBusyMedPct != null ? `${b.gpuBusyMedPct.toFixed(0)}%` : "—"}
                             </td>
@@ -629,8 +629,8 @@ export function TelemetryStage({
               {activeRun?.lastCensus && <VramBreakdownBar census={activeRun.lastCensus} />}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                <SparklineChart title="CPU Recording (submit_span)" unit="ms" samples={displayedLegacySamples} accessor={(s) => s.submitSpanMs} color="#A6C48A" />
-                <SparklineChart title="Submit-Thread Peak (max_submit)" unit="ms" samples={displayedLegacySamples} accessor={(s) => s.maxSubmitMs} color="#E5A93C" />
+                <SparklineChart title="CPU Recording (submit_span)" unit="ms" samples={displayedLegacySamples} accessor={(s) => s.submitSpanMs} color="#34D399" />
+                <SparklineChart title="Submit-Thread Peak (max_submit)" unit="ms" samples={displayedLegacySamples} accessor={(s) => s.maxSubmitMs} color="#FBBF24" />
               </div>
             </div>
           ) : telView === "compare" ? (
@@ -638,8 +638,8 @@ export function TelemetryStage({
           ) : telView === "bench" ? (
             <BenchmarkCompare runs={benchmarks} onRefresh={onRefreshBenchmarks} onDelete={onDeleteBenchmark} />
           ) : (
-            <div className="noir-panel rounded-xl overflow-hidden flex flex-col flex-1 min-h-[420px]">
-              <div className="px-4 py-2.5 border-b border-[#F5E8D0]/[0.12] border-l-[3px] border-l-[#E4B86A] bg-gradient-to-r from-[#231D16] via-[#1A1612] to-[#14120F] flex flex-wrap items-center justify-between gap-2 shrink-0">
+            <div className="carbon-panel rounded-xl overflow-hidden flex flex-col flex-1 min-h-[420px]">
+              <div className="px-4 py-2.5 border-b border-white/[0.12] border-l-[3px] border-l-[var(--accent)] bg-gradient-to-r from-[#1D1D24] via-[#16161C] to-[#101014] flex flex-wrap items-center justify-between gap-2 shrink-0">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {["play.log", "play-1.log", "play-2.log", "play-3.log", "vise.log"].map((src) => (
                     <button
@@ -648,8 +648,8 @@ export function TelemetryStage({
                       onClick={() => setLogSource(src)}
                       className={`px-2.5 py-1 rounded text-[11px] font-mono cursor-pointer ${
                         logSource === src
-                          ? "bg-[#E4B86A] text-[#0B0A09] font-semibold"
-                          : "bg-[#0E0D0B] text-[#B8AFA3] border border-[#F5E8D0]/10 hover:text-[#F5F1EB]"
+                          ? "bg-[#F4F4F6] text-[#09090B] font-semibold"
+                          : "bg-[#0C0C10] text-[#A1A1AA] border border-white/10 hover:text-[#F4F4F6]"
                       }`}
                     >
                       {src}
@@ -658,12 +658,12 @@ export function TelemetryStage({
                 </div>
                 <div className="flex items-center gap-2 flex-wrap">
                   <div className="relative">
-                    <Search className="w-3 h-3 text-[#8E8579] absolute left-2 top-1/2 -translate-y-1/2" />
+                    <Search className="w-3 h-3 text-[#71717A] absolute left-2 top-1/2 -translate-y-1/2" />
                     <input
                       value={logSearch}
                       onChange={(e) => setLogSearch(e.target.value)}
                       placeholder="Filter text..."
-                      className="pl-6 pr-2 py-1 rounded bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[11px] font-mono text-[#F5F1EB] w-36 focus:outline-none focus:border-[#E4B86A]/50"
+                      className="pl-6 pr-2 py-1 rounded bg-[#0C0C10] border border-white/[0.12] text-[11px] font-mono text-[#F4F4F6] w-36 focus:outline-none focus:border-[var(--accent-border)]"
                     />
                   </div>
                   {(
@@ -681,8 +681,8 @@ export function TelemetryStage({
                       onClick={() => setLogFilter(id)}
                       className={`px-2 py-1 rounded text-[10.5px] cursor-pointer ${
                         logFilter === id
-                          ? "bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#E4B86A]"
-                          : "bg-[#0E0D0B] border border-[#F5E8D0]/10 text-[#9E9589]"
+                          ? "bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]"
+                          : "bg-[#0C0C10] border border-white/10 text-[#A1A1AA]"
                       }`}
                     >
                       {label}
@@ -690,13 +690,13 @@ export function TelemetryStage({
                   ))}
                 </div>
               </div>
-              <div className="px-4 py-1 bg-[#110F0D] border-b border-[#F5E8D0]/[0.06] text-[10.5px] font-mono text-[#8E8579] flex justify-between">
+              <div className="px-4 py-1 bg-[#101014] border-b border-white/[0.06] text-[10.5px] font-mono text-[#71717A] flex justify-between">
                 <span className="truncate">{logResp?.path || telemetry?.logPath || logSource}</span>
                 <span>
                   showing {filteredLines.length} of {logResp?.lines.length ?? 0} tail lines ({logResp?.totalLines ?? 0} total)
                 </span>
               </div>
-              <pre className="p-4 flex-1 overflow-y-auto bg-[#0A0908]/75 text-[11px] font-mono text-[#C8BFB3] whitespace-pre-wrap leading-relaxed">
+              <pre className="p-4 flex-1 overflow-y-auto bg-[#08080A]/75 text-[11px] font-mono text-[#A1A1AA] whitespace-pre-wrap leading-relaxed">
                 {filteredLines.length > 0 ? filteredLines.join("\n") : "No matching log lines."}
               </pre>
             </div>

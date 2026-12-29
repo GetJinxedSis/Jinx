@@ -28,6 +28,7 @@ import {
   SystemStatus,
   TelemetrySummary,
   TrimAction,
+  UiThemeId,
   UpdateInfo,
   UpdateProgress,
   UserPreset,
@@ -187,26 +188,31 @@ export default function App() {
         const res = await invoke<SyncFromIniResult>("sync_from_settings_ini", { cfg: targetCfg });
         setSavedGs(res.gameSettings);
         setDraftGs(res.gameSettings);
+        let nextCfg = targetCfg;
+        let changed = false;
+        let settingsChanged = false;
+        const nextSettings: RuntimeSettings = { ...targetCfg.settings };
         if (res.found && Object.keys(res.runtimePatch).length > 0) {
-          let changed = false;
-          const nextSettings: RuntimeSettings = { ...targetCfg.settings };
           for (const [k, v] of Object.entries(res.runtimePatch)) {
             const key = k as keyof RuntimeSettings;
             if (nextSettings[key] !== v) {
               (nextSettings as unknown as Record<string, unknown>)[key] = v;
               changed = true;
+              settingsChanged = true;
             }
           }
-          if (changed) {
-            const updated: JinxConfig = { ...targetCfg, settings: nextSettings };
-            setCfg(updated);
-            setDraftSettings(nextSettings);
-            await invoke("save_config", { cfg: updated }).catch(() => {});
-            if (!silent) notify("Synced latest in-game F10 changes from settings.ini");
-            return updated;
-          } else if (!silent) {
-            notify("Pulled latest settings.ini");
-          }
+        }
+        if (res.uiTheme && (targetCfg.uiTheme || "obsidian-ice") !== res.uiTheme) {
+          nextCfg = { ...nextCfg, uiTheme: res.uiTheme };
+          changed = true;
+        }
+        if (changed) {
+          const updated: JinxConfig = settingsChanged ? { ...nextCfg, settings: nextSettings } : nextCfg;
+          setCfg(updated);
+          if (settingsChanged) setDraftSettings(nextSettings);
+          await invoke("save_config", { cfg: updated }).catch(() => {});
+          if (!silent) notify("Synced latest in-game F10 changes from settings.ini");
+          return updated;
         } else if (!silent) {
           notify(res.found ? "settings.ini is already in sync" : "settings.ini not created yet");
         }
@@ -481,6 +487,7 @@ export default function App() {
     invoke<JinxConfig>("load_config").then((loaded) => {
       const normalized: JinxConfig = {
         ...loaded,
+        uiTheme: loaded.uiTheme || "obsidian-ice",
         settings: { ...DEFAULT_RUNTIME_SETTINGS, ...loaded.settings },
         userPresets: loaded.userPresets ?? [],
         presetOverrides: loaded.presetOverrides ?? {},
@@ -496,6 +503,10 @@ export default function App() {
     });
     invoke<MonitorInfo[]>("list_monitors").then(setMonitors).catch(() => {});
   }, [refreshData, syncFromIni]);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = cfg?.uiTheme || "obsidian-ice";
+  }, [cfg?.uiTheme]);
 
   useEffect(() => {
     const onFocus = () => {
@@ -522,6 +533,20 @@ export default function App() {
       }
     },
     [cfg, notify, refreshData]
+  );
+
+  const handleChangeTheme = useCallback(
+    async (theme: UiThemeId) => {
+      if (!cfg) return;
+      const next: JinxConfig = { ...cfg, uiTheme: theme };
+      setCfg(next);
+      try {
+        await invoke("save_config", { cfg: next });
+      } catch (e) {
+        notify(String(e), "err");
+      }
+    },
+    [cfg, notify]
   );
 
   const activatePreset = useCallback(
@@ -1303,24 +1328,24 @@ export default function App() {
 
   return (
     <div
-      className={`relative h-screen w-screen overflow-hidden bg-[#0B0A09] text-[#F5F1EB] flex flex-col ${
-        isMaximized ? "border-0" : "border border-[#F5E8D0]/10"
+      className={`relative h-screen w-screen overflow-hidden bg-[var(--bg-void)] text-[#F4F4F6] flex flex-col ${
+        isMaximized ? "border-0" : "border border-white/[0.09]"
       }`}
     >
-      {/* Full-bleed Hero Artwork or Warm Noir 2.0 Backdrop */}
+      {/* Full-bleed Hero Artwork or Jinx Carbon Procedural Backdrop */}
       <div className="pointer-events-none fixed inset-0">
         {heroUrl ? (
           <img
             src={heroUrl}
             alt=""
             className={`w-full h-full object-cover transition-all duration-500 ${
-              tab === "play" ? "opacity-55 scale-[1.01]" : "opacity-15 blur-xl scale-105"
+              tab === "play" ? "opacity-50 scale-[1.01]" : "opacity-12 blur-xl scale-105"
             }`}
           />
         ) : (
-          <div className="w-full h-full subtle-grain bg-[radial-gradient(ellipse_70%_55%_at_75%_18%,rgba(228,184,106,0.16),transparent_60%),radial-gradient(ellipse_55%_45%_at_18%_82%,rgba(162,102,42,0.11),transparent_65%)]" />
+          <div className="w-full h-full carbon-mesh-bg" />
         )}
-        <div className="noir-hero-scrim absolute inset-0" />
+        <div className="carbon-hero-scrim absolute inset-0" />
       </div>
 
       <TopBar
@@ -1335,6 +1360,8 @@ export default function App() {
         latestUpdate={latestUpdate}
         status={status}
         isMaximized={isMaximized}
+        uiTheme={cfg?.uiTheme || "obsidian-ice"}
+        onChangeTheme={handleChangeTheme}
         onOpenPalette={() => setPaletteOpen(true)}
         onJumpUpdates={() => navigate("settings", "updates")}
         onMinimize={() => win.minimize()}
@@ -1344,7 +1371,7 @@ export default function App() {
 
       <main className="relative z-10 flex-1 overflow-hidden">
         {!cfg ? (
-          <div className="h-full flex items-center justify-center text-[#A39A8E] text-sm">
+          <div className="h-full flex items-center justify-center text-[#A1A1AA] text-sm">
             Loading Jinx...
           </div>
         ) : tab === "play" ? (
@@ -1594,8 +1621,8 @@ export default function App() {
               key={t.id}
               className={`pointer-events-auto flex items-center gap-2.5 px-3.5 py-2 rounded-xl text-[12px] font-medium backdrop-blur-xl border shadow-xl ${
                 t.kind === "err"
-                  ? "bg-rose-950/90 border-rose-400/45 text-rose-200"
-                  : "bg-[#1E1A14]/92 border-[#E4B86A]/45 text-[#F3D59B]"
+                  ? "bg-rose-950/92 border-rose-400/40 text-rose-200"
+                  : "bg-[#15151A]/94 border-[var(--accent-border)] text-[#F4F4F6]"
               }`}
             >
               <span className="leading-snug">{t.text}</span>

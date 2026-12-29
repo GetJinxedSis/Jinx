@@ -1,4 +1,4 @@
-//! Warm Noir & Champagne Gold F9 performance HUD renderer (Compact Pill & Telemetry Deck).
+//! Jinx Carbon F9 performance HUD renderer (Compact Pill & Telemetry Deck).
 //! Recording on the frame thread only pushes timestamps; painting happens on a dedicated
 //! background thread so gameplay recording loops never block on GDI rasterization.
 
@@ -37,6 +37,7 @@ struct Recorder {
     minute: VecDeque<(f64, f32)>,
     counts: (u64, f64, u32),
     last_paint: f64,
+    last_theme_epoch: u64,
     last_frame: Option<Instant>,
     to_paint: Sender<PaintJob>,
 }
@@ -49,11 +50,13 @@ pub(super) fn frame(presents: u64) {
     if super::perf::size() != super::perf::Size::Small {
         return;
     }
+    let cur_epoch = super::theme::epoch();
     let r = held.get_or_insert_with(|| Recorder {
         start: Instant::now(),
         minute: VecDeque::new(),
         counts: (presents, 0.0, 0),
         last_paint: -1e9,
+        last_theme_epoch: cur_epoch,
         last_frame: None,
         to_paint: painter(),
     });
@@ -70,10 +73,12 @@ pub(super) fn frame(presents: u64) {
             r.minute.pop_front();
         }
     }
-    if now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS {
+    let theme_changed = cur_epoch != r.last_theme_epoch;
+    if !theme_changed && (now - r.last_paint < EVERY.as_secs_f64() * 1000.0 || now - r.counts.1 < MIN_RATE_MS) {
         return;
     }
     r.last_paint = now;
+    r.last_theme_epoch = cur_epoch;
     let snapshot = r.snapshot(now, presents);
     let _ = r.to_paint.send(PaintJob::Small(snapshot));
 }
@@ -166,15 +171,40 @@ fn painter() -> Sender<PaintJob> {
 }
 
 fn paint_loop(from: Receiver<PaintJob>) {
-    while let Ok(mut job) = from.recv() {
-        while let Ok(newer) = from.try_recv() {
-            job = newer;
-        }
+    let mut last_small: Option<Snapshot> = None;
+    let mut last_deck: Option<(DeckSnapshot, u32)> = None;
+    let mut last_theme_epoch = super::theme::epoch();
+    loop {
+        let next = match from.recv_timeout(Duration::from_millis(120)) {
+            Ok(mut job) => {
+                while let Ok(newer) = from.try_recv() {
+                    job = newer;
+                }
+                last_theme_epoch = super::theme::epoch();
+                Some(job)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let cur_epoch = super::theme::epoch();
+                if cur_epoch != last_theme_epoch {
+                    last_theme_epoch = cur_epoch;
+                    match super::perf::size() {
+                        super::perf::Size::Small => last_small.clone().map(PaintJob::Small),
+                        super::perf::Size::Medium => last_deck.clone().map(|(d, h)| PaintJob::Deck(d, h)),
+                        super::perf::Size::Off => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(job) = next else { continue };
         match job {
             PaintJob::Small(s) => {
                 if RECORDER.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     continue;
                 }
+                last_small = Some(s.clone());
                 let canvas = small::paint(&s, s.height);
                 let (w, h, px) = canvas.into_straight();
                 let strip = Arc::new((w, h, px));
@@ -187,6 +217,7 @@ fn paint_loop(from: Receiver<PaintJob>) {
                 if super::perf::size() != super::perf::Size::Medium {
                     continue;
                 }
+                last_deck = Some((snap.clone(), height));
                 let (w, h, px) = deck::paint_deck(&snap, height);
                 let strip = Arc::new((w, h, px));
                 if super::perf::size() == super::perf::Size::Medium {
@@ -216,6 +247,7 @@ mod tests {
             minute: (0..frames).map(|i| (i as f64, 10.0)).collect(),
             counts: (0, 0.0, 0),
             last_paint: -1e9,
+            last_theme_epoch: super::super::theme::epoch(),
             last_frame: None,
             to_paint,
         }

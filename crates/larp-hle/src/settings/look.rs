@@ -1,24 +1,27 @@
-//! Jinx Warm Noir & Champagne Gold F10 Side-Drawer Overlay.
+//! Jinx Carbon F10 Command Drawer Overlay.
 //!
-//! Compact obsidian glass side-drawer docked to the right (or left) edge so visual
-//! changes preview live on the unobstructed game scene. Features:
-//! - Background painter thread (`larp-drawer-paint`) with persistent GDI DIB/font cache
-//!   so hover, scroll, and slider drags never stall the D3D12 present thread
-//! - Launcher-style clickable option chips (inline or auto-wrapped), segmented On/Off
-//!   switches, and click-and-drag numeric sliders with live readouts
-//! - Strict clip-rect list scrolling + draggable Champagne Gold scrollbar thumb + zero-overlap footer
-//! - Quick search (`/` or `Ctrl+F`), Modified/Pending filter pill, and Peek + A/B Compare mode
-//! - Dedicated Keybinds tab (with Native Bindings RDR2 preset & live key capture),
+//! Translucent obsidian-carbon side-drawer docked to the right (or left) edge so visual
+//! changes preview live over the GPU Dual-Kawase frosted backdrop. Features:
+//! - Background painter thread (`larp-drawer-paint`) with persistent 2× supersampled GDI
+//!   text mask cache and procedural SDF vector icons
+//! - Slim 56px vertical icon rail replacing wrapping tab pills
+//! - Pill toggle switches, recessed alabaster segmented controls, expandable dropdowns,
+//!   and precision sliders with monospace readouts
+//! - Hairline-divided rows with inline active-row help and smooth inertial scrolling
+//! - Quick search (`/` or `Ctrl+F`), Modified filter, Peek + A/B Compare, Keybinds tab,
 //!   Launcher User Presets, Emergency VRAM Trim, and F12 Benchmark toggle
 
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::DrawerAnchor;
+use larp_gpu::overlay::theme::{self, Palette};
 
 use crate::modules::gameinput::mouse;
 
@@ -33,6 +36,8 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     pub(super) pad: bool,
     scroll: f32,
+    target_scroll: f32,
+    expanded_dropdown: Option<usize>,
     hover_row: Option<usize>,
     hover_chip: Option<(usize, usize)>,
     hover_tab: Option<usize>,
@@ -63,6 +68,8 @@ impl Place {
         self.search_focused = false;
         self.dragging_slider = None;
         self.dragging_scrollbar = false;
+        self.expanded_dropdown = None;
+        self.target_scroll = self.scroll;
     }
 
     pub(super) fn on_close(&mut self) {
@@ -70,6 +77,7 @@ impl Place {
         self.search_focused = false;
         self.dragging_slider = None;
         self.dragging_scrollbar = false;
+        self.expanded_dropdown = None;
         self.ab_showing_before = false;
         self.ab_after = None;
     }
@@ -154,6 +162,12 @@ struct HitMap {
     rows: Vec<(usize, Rect)>,
     /// `(row_index_in_list, choice_index, chip_rect)`
     chips: Vec<(usize, usize, Rect)>,
+    /// `(row_index_in_list, switch_rect, next_choice_index)`
+    toggles: Vec<(usize, Rect, usize)>,
+    /// `(row_index_in_list, selector_rect)`
+    dropdown_toggles: Vec<(usize, Rect)>,
+    /// `(row_index_in_list, choice_index, item_rect)`
+    dropdown_items: Vec<(usize, usize, Rect)>,
     /// `(row_index_in_list, track_rect, option_count)`
     sliders: Vec<(usize, Rect, usize)>,
     /// `(row_index_in_list, action_or_keybind_btn_rect)`
@@ -275,7 +289,7 @@ const BASIC_LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "HUD & TOOLS",
         &[
-            ("Perf HUD & Drawer", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "*drawer_side", "*overlay_mode", "*text"]),
+            ("Perf HUD & Drawer", &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+ui_theme", "*drawer_side", "*overlay_mode", "*text"]),
             ("Controls & Camera", &["+sensitivity", "+invert_y", "+wheel_invert", "first_person", "first_person_fov", "+vehicle_auto_center", "+controls", "+prompts", "+mixed_input", "+ds_triggers", "+ds_touchpad_map", "+ds_ps5_feel"]),
             ("Quick Tools", &["*vram_trim", "*benchmark", "*export", "*import", "*restart"]),
         ],
@@ -684,7 +698,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             let val = if to == 1 { "advanced" } else { "basic" };
             menu::set_value(s, "overlay_mode", (to != 0).then_some(val));
             s.menu.look.tab = 0;
-            s.menu.look.scroll = 0.0;
+            reset_scroll(s);
         }
         Item::Heap => {
             let mb = super::extra::HEAPS[to.min(super::extra::HEAPS.len() - 1)];
@@ -930,14 +944,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 
     if act & UP != 0 && !list.is_empty() {
         s.menu.look.row[tab] = (at + list.len() - 1) % list.len();
+        s.menu.look.expanded_dropdown = None;
     } else if act & DOWN != 0 && !list.is_empty() {
         s.menu.look.row[tab] = (at + 1) % list.len();
+        s.menu.look.expanded_dropdown = None;
     } else if act & PREV_PAGE != 0 {
         s.menu.look.tab = (tab + n - 1) % n;
-        s.menu.look.scroll = 0.0;
+        reset_scroll(s);
     } else if act & NEXT_PAGE != 0 {
         s.menu.look.tab = (tab + 1) % n;
-        s.menu.look.scroll = 0.0;
+        reset_scroll(s);
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
@@ -945,16 +961,36 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             step_item(s, item, act & LEFT != 0, act & RESET != 0);
         }
     } else if act & BACK != 0 {
-        if !s.menu.look.search.is_empty() {
+        if s.menu.look.expanded_dropdown.is_some() {
+            s.menu.look.expanded_dropdown = None;
+        } else if !s.menu.look.search.is_empty() {
             s.menu.look.search.clear();
-            s.menu.look.scroll = 0.0;
+            reset_scroll(s);
         } else if s.menu.look.modified_only {
             s.menu.look.modified_only = false;
-            s.menu.look.scroll = 0.0;
+            reset_scroll(s);
         } else {
             menu::close(s);
         }
     }
+}
+
+/// Live scroll position currently rendered by `drawer_paint_loop` (smooth easing).
+static ANIM_SCROLL: AtomicU32 = AtomicU32::new(0);
+
+fn anim_scroll() -> f32 {
+    f32::from_bits(ANIM_SCROLL.load(Ordering::Relaxed))
+}
+
+fn set_anim_scroll(v: f32) {
+    ANIM_SCROLL.store(v.to_bits(), Ordering::Relaxed);
+}
+
+fn reset_scroll(s: &mut State) {
+    s.menu.look.scroll = 0.0;
+    s.menu.look.target_scroll = 0.0;
+    s.menu.look.expanded_dropdown = None;
+    set_anim_scroll(0.0);
 }
 
 fn slider_index_from_x(px: f32, r: Rect, count: usize) -> usize {
@@ -979,11 +1015,11 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             if s.menu.look.search_focused {
                 if ch == '\u{08}' {
                     s.menu.look.search.pop();
-                    s.menu.look.scroll = 0.0;
+                    reset_scroll(s);
                     show(s);
                 } else if !ch.is_control() && s.menu.look.search.len() < 36 {
                     s.menu.look.search.push(ch);
-                    s.menu.look.scroll = 0.0;
+                    reset_scroll(s);
                     show(s);
                 }
                 return true;
@@ -1003,7 +1039,7 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
                 } else {
                     s.menu.look.search_focused = false;
                 }
-                s.menu.look.scroll = 0.0;
+                reset_scroll(s);
                 show(s);
                 return true;
             }
@@ -1043,8 +1079,10 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             {
                 let frac = ((py - track.y0) / (track.y1 - track.y0).max(1.0)).clamp(0.0, 1.0);
                 let next = frac * map.max_scroll;
-                if (next - s.menu.look.scroll).abs() > 0.5 {
+                if (next - anim_scroll()).abs() > 0.5 || (next - s.menu.look.target_scroll).abs() > 0.5 {
                     s.menu.look.scroll = next;
+                    s.menu.look.target_scroll = next;
+                    set_anim_scroll(next);
                     show(s);
                 }
                 return true;
@@ -1068,7 +1106,12 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             let prev_tab = s.menu.look.hover_tab;
             let prev_rel = s.menu.look.hover_relaunch;
             s.menu.look.hover_row = map.rows.iter().find(|(_, r)| r.contains(px, py)).map(|(i, _)| *i);
-            s.menu.look.hover_chip = map.chips.iter().find(|(_, _, r)| r.contains(px, py)).map(|(ri, ci, _)| (*ri, *ci));
+            s.menu.look.hover_chip = map
+                .chips
+                .iter()
+                .chain(map.dropdown_items.iter())
+                .find(|(_, _, r)| r.contains(px, py))
+                .map(|(ri, ci, _)| (*ri, *ci));
             s.menu.look.hover_tab = map.tabs.iter().find(|(_, r)| r.contains(px, py)).map(|(i, _)| *i);
             s.menu.look.hover_relaunch = map.relaunch_btn.is_some_and(|r| r.contains(px, py));
             if prev_row != s.menu.look.hover_row
@@ -1114,7 +1157,7 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             if map.search_clear_btn.is_some_and(|r| r.contains(px, py)) {
                 s.menu.look.search.clear();
                 s.menu.look.search_focused = false;
-                s.menu.look.scroll = 0.0;
+                reset_scroll(s);
                 show(s);
                 return true;
             }
@@ -1127,7 +1170,7 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
 
             if map.modified_btn.is_some_and(|r| r.contains(px, py)) {
                 s.menu.look.modified_only = !s.menu.look.modified_only;
-                s.menu.look.scroll = 0.0;
+                reset_scroll(s);
                 show(s);
                 return true;
             }
@@ -1157,7 +1200,7 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
                 s.menu.look.tab = *ti;
                 s.menu.look.search.clear();
                 s.menu.look.modified_only = false;
-                s.menu.look.scroll = 0.0;
+                reset_scroll(s);
                 show(s);
                 return true;
             }
@@ -1166,7 +1209,10 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             {
                 s.menu.look.dragging_scrollbar = true;
                 let frac = ((py - track.y0) / (track.y1 - track.y0).max(1.0)).clamp(0.0, 1.0);
-                s.menu.look.scroll = frac * map.max_scroll;
+                let next = frac * map.max_scroll;
+                s.menu.look.scroll = next;
+                s.menu.look.target_scroll = next;
+                set_anim_scroll(next);
                 show(s);
                 return true;
             }
@@ -1175,18 +1221,51 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             let list = flat_items(&secs);
             s.menu.look.row.resize(tab_names.len().max(1), 0);
 
-            // 1. Direct chip click (selects exact option immediately)
-            if let Some(&(row_idx, choice_idx, _)) = map.chips.iter().find(|(_, _, r)| r.contains(px, py)) {
+            // 1. Boolean pill toggle switch
+            if let Some(&(row_idx, _, next_idx)) = map.toggles.iter().find(|(_, r, _)| r.contains(px, py)) {
                 s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = None;
+                if let Some(&item) = list.get(row_idx) {
+                    set_to(s, item, next_idx);
+                    show(s);
+                }
+                return true;
+            }
+            // 2. Expanded dropdown option click (selects value & collapses)
+            if let Some(&(row_idx, choice_idx, _)) = map.dropdown_items.iter().find(|(_, _, r)| r.contains(px, py)) {
+                s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = None;
                 if let Some(&item) = list.get(row_idx) {
                     set_to(s, item, choice_idx);
                     show(s);
                 }
                 return true;
             }
-            // 2. Slider track click & drag start
+            // 3. Dropdown selector button click (expands / collapses inline option grid)
+            if let Some(&(row_idx, _)) = map.dropdown_toggles.iter().find(|(_, r)| r.contains(px, py)) {
+                s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = if s.menu.look.expanded_dropdown == Some(row_idx) {
+                    None
+                } else {
+                    Some(row_idx)
+                };
+                show(s);
+                return true;
+            }
+            // 4. Direct segmented chip click (selects exact option immediately)
+            if let Some(&(row_idx, choice_idx, _)) = map.chips.iter().find(|(_, _, r)| r.contains(px, py)) {
+                s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = None;
+                if let Some(&item) = list.get(row_idx) {
+                    set_to(s, item, choice_idx);
+                    show(s);
+                }
+                return true;
+            }
+            // 5. Slider track click & drag start
             if let Some(&(row_idx, r, count)) = map.sliders.iter().find(|(_, r, _)| r.contains(px, py)) {
                 s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = None;
                 s.menu.look.dragging_slider = Some(row_idx);
                 if let Some(&item) = list.get(row_idx) {
                     let idx = slider_index_from_x(px, r, count);
@@ -1195,21 +1274,26 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
                 }
                 return true;
             }
-            // 3. Action / keybind button click
+            // 6. Action / keybind button click
             if let Some(&(row_idx, _)) = map.actions.iter().find(|(_, r)| r.contains(px, py)) {
                 s.menu.look.row[tab] = row_idx;
+                s.menu.look.expanded_dropdown = None;
                 if let Some(&item) = list.get(row_idx) {
                     set_to(s, item, 0);
                     show(s);
                 }
                 return true;
             }
-            // 4. Clicking row label/card ONLY selects it (shows footer help) without accidentally mutating value!
+            // 7. Clicking row label ONLY selects it (expands inline help) without mutating value
             if let Some(&(row_idx, _)) = map.rows.iter().find(|(_, r)| r.contains(px, py)) {
                 s.menu.look.row[tab] = row_idx;
+                if s.menu.look.expanded_dropdown != Some(row_idx) {
+                    s.menu.look.expanded_dropdown = None;
+                }
                 show(s);
                 return true;
             }
+            s.menu.look.expanded_dropdown = None;
             map.drawer.is_some_and(|r| r.contains(px, py))
         }
         MouseEvent::RightDown => {
@@ -1218,6 +1302,9 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
                 show(s);
             } else if s.menu.look.ask_reset {
                 s.menu.look.ask_reset = false;
+                show(s);
+            } else if s.menu.look.expanded_dropdown.is_some() {
+                s.menu.look.expanded_dropdown = None;
                 show(s);
             } else {
                 menu::close(s);
@@ -1228,8 +1315,9 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
             if map.peek_mode {
                 return false;
             }
-            let step = if delta > 0 { -72.0 } else { 72.0 };
-            s.menu.look.scroll = (s.menu.look.scroll + step).clamp(0.0, map.max_scroll.max(0.0));
+            let step = if delta > 0 { -84.0 } else { 84.0 };
+            s.menu.look.scroll = anim_scroll().clamp(0.0, map.max_scroll.max(0.0));
+            s.menu.look.target_scroll = (s.menu.look.target_scroll + step).clamp(0.0, map.max_scroll.max(0.0));
             show(s);
             true
         }
@@ -1239,9 +1327,19 @@ pub fn handle_mouse(s: &mut State, ev: MouseEvent) -> bool {
 
 #[derive(Clone, PartialEq, Debug)]
 enum Control {
+    Toggle {
+        on: bool,
+        off_idx: usize,
+        on_idx: usize,
+    },
     Chips {
         selected: usize,
         default_idx: Option<usize>,
+    },
+    Dropdown {
+        selected: usize,
+        default_idx: Option<usize>,
+        expanded: bool,
     },
     Slider {
         selected: usize,
@@ -1251,6 +1349,42 @@ enum Control {
     Keybind {
         listening: bool,
     },
+}
+
+fn toggle_pair(values: &[String]) -> Option<(usize, usize)> {
+    if values.len() != 2 {
+        return None;
+    }
+    let a = values[0].trim().to_ascii_lowercase();
+    let b = values[1].trim().to_ascii_lowercase();
+    match (a.as_str(), b.as_str()) {
+        ("off", "on") | ("disabled", "enabled") => Some((0, 1)),
+        ("on", "off") | ("enabled", "disabled") => Some((1, 0)),
+        _ => None,
+    }
+}
+
+fn classify_choice_control(
+    values: &[String],
+    selected: usize,
+    default_idx: Option<usize>,
+    is_slider: bool,
+    expanded: bool,
+) -> Control {
+    if let Some((off_idx, on_idx)) = toggle_pair(values) {
+        return Control::Toggle {
+            on: selected == on_idx,
+            off_idx,
+            on_idx,
+        };
+    }
+    if is_slider && values.len() >= 5 {
+        return Control::Slider { selected, count: values.len() };
+    }
+    if values.len() >= 5 {
+        return Control::Dropdown { selected, default_idx, expanded };
+    }
+    Control::Chips { selected, default_idx }
 }
 
 #[derive(Clone)]
@@ -1283,7 +1417,7 @@ struct View {
     hover_tab: Option<usize>,
     hover_relaunch: bool,
     scroll: f32,
-    help_title: String,
+    target_scroll: f32,
     help_badge: String,
     help_badge_warn: bool,
     help_text: String,
@@ -1337,6 +1471,7 @@ fn start_label(key: &str) -> &'static str {
         "panel_scale" => "HUD Scale",
         "panel_opacity" => "HUD Opacity",
         "panel_color" => "HUD Tint",
+        "ui_theme" => "Overlay Theme",
         "panel_small_detail" => "Pill Detail",
         "advisor" => "Advisor Hints",
         "sensitivity" => "Mouse Sensitivity",
@@ -1599,7 +1734,7 @@ fn view(s: &State) -> View {
                         label: "Keyboard Driving".into(),
                         value: if on == 1 { "On".into() } else { "Off".into() },
                         values: vec!["Off".into(), "On".into()],
-                        control: Control::Chips { selected: on, default_idx: Some(0) },
+                        control: Control::Toggle { on: on == 1, off_idx: 0, on_idx: 1 },
                         dim: false,
                         pending,
                         modified: on != 0,
@@ -1656,10 +1791,11 @@ fn view(s: &State) -> View {
                     let cur = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
-                    let control = if !fixed && is_slider_key(o.key) && values.len() >= 5 {
-                        Control::Slider { selected: cur, count: values.len() }
-                    } else {
+                    let expanded = s.menu.look.expanded_dropdown == Some(row_idx);
+                    let control = if fixed {
                         Control::Chips { selected: cur, default_idx: Some(0) }
+                    } else {
+                        classify_choice_control(&values, cur, Some(0), is_slider_key(o.key), expanded)
                     };
                     Line::Row {
                         index: row_idx,
@@ -1691,11 +1827,14 @@ fn view(s: &State) -> View {
                                 .chain((0..opt.def.choices.len()).map(|i| short_chip_text(&opt.display_text(Some(i)))))
                                 .collect();
                             let sel = menu::index(opt.wanted);
-                            let control = if is_slider_key(opt.def.key) && values.len() >= 5 {
-                                Control::Slider { selected: sel, count: values.len() }
-                            } else {
-                                Control::Chips { selected: sel, default_idx: Some(0) }
-                            };
+                            let expanded = s.menu.look.expanded_dropdown == Some(row_idx);
+                            let control = classify_choice_control(
+                                &values,
+                                sel,
+                                Some(0),
+                                is_slider_key(opt.def.key),
+                                expanded,
+                            );
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
                             Line::Row {
@@ -1716,7 +1855,7 @@ fn view(s: &State) -> View {
         }
     }
 
-    let (help_title, help_badge, help_badge_warn, help_text, status_line) = match list.get(at) {
+    let (help_badge, help_badge_warn, help_text, status_line) = match list.get(at) {
         Some(&Item::Opt(o)) => {
             let opt = &s.opts[o];
             let live_note = super::ours_status(opt.def.target);
@@ -1726,7 +1865,6 @@ fn view(s: &State) -> View {
                 When::Start(why) => ("RELAUNCH", true, why),
             };
             (
-                opt.def.label.to_owned(),
                 badge.to_owned(),
                 warn,
                 opt.def.about.to_owned(),
@@ -1736,6 +1874,7 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let live_ok = o.key.starts_with("panel_")
+                || o.key == "ui_theme"
                 || matches!(o.key, "display_mode" | "sensitivity" | "invert_y" | "wheel_invert" | "vehicle_auto_center" | "graphics_preset");
             let desc = if live_ok {
                 "Updates immediately and two-way syncs with Jinx Launcher via settings.ini."
@@ -1743,60 +1882,49 @@ fn view(s: &State) -> View {
                 "Saved to settings.ini [jinx]; click Apply & Relaunch to activate."
             };
             (
-                start_label(o.key).to_owned(),
                 if live_ok { "LIVE" } else { "RELAUNCH" }.to_owned(),
                 !live_ok,
                 desc.to_owned(),
                 String::new(),
             )
         }
-        Some(Item::Bind(idx)) => {
-            let meta = mouse::CONTROLS[*idx];
-            (
-                meta.label.to_owned(),
-                "LIVE BIND".into(),
-                false,
-                "Click button or press Enter, then press any key or Mouse3-5. Esc cancels, Delete clears.".into(),
-                format!("Saved live to {}", mouse::controls_path().file_name().unwrap_or_default().to_string_lossy()),
-            )
-        }
+        Some(Item::Bind(_)) => (
+            "LIVE BIND".into(),
+            false,
+            "Click button or press Enter, then press any key or Mouse3-5. Esc cancels, Delete clears.".into(),
+            format!("Saved live to {}", mouse::controls_path().file_name().unwrap_or_default().to_string_lossy()),
+        ),
         Some(Item::EmergencyVramTrim) => (
-            "Emergency VRAM Trim".into(),
             "INSTANT".into(),
             false,
             "Immediately evicts idle card heaps and kept streamed mip caches to recover VRAM headroom.".into(),
             String::new(),
         ),
         Some(Item::BenchmarkToggle) => (
-            "Timed Benchmark (F12)".into(),
             "30s RUN".into(),
             false,
             "Captures 30s frametime, 1%/0.1% lows, hitches, and peak VRAM into logs/benchmarks/.".into(),
             "Compare saved runs A vs B inside Jinx Launcher -> Telemetry.".into(),
         ),
-        Some(Item::UserPreset(idx)) => (
-            presets.get(*idx).map_or_else(|| "User Preset".into(), |p| p.name.clone()),
+        Some(Item::UserPreset(_)) => (
             "PRESET".into(),
             false,
             "Applies your saved Jinx Launcher user preset live to this session.".into(),
             String::new(),
         ),
         Some(Item::Console) => (
-            "Console Profile".into(),
             "RELAUNCH".into(),
             true,
             "Switches target console memory/GPU profile between Series X and Series S.".into(),
             "Restart required to switch profile.".into(),
         ),
         Some(Item::Restart) => (
-            "Relaunch Game".into(),
             "ACTION".into(),
             false,
             "Cleanly exits and asks Jinx Launcher to relaunch with your updated settings.ini.".into(),
             String::new(),
         ),
         _ => (
-            "Jinx Overlay".into(),
             "SYNCED".into(),
             false,
             "Click any option chip directly, drag sliders, or press / to search across all tabs.".into(),
@@ -1828,7 +1956,7 @@ fn view(s: &State) -> View {
         hover_tab: s.menu.look.hover_tab,
         hover_relaunch: s.menu.look.hover_relaunch,
         scroll: s.menu.look.scroll,
-        help_title,
+        target_scroll: s.menu.look.target_scroll,
         help_badge,
         help_badge_warn,
         help_text,
@@ -1868,22 +1996,88 @@ fn drawer_sender() -> &'static Mutex<Sender<PaintJob>> {
 
 fn drawer_paint_loop(rx: Receiver<PaintJob>) {
     let mut cached_canvas: Option<Canvas> = None;
-    while let Ok(mut job) = rx.recv() {
+    let mut active_job: Option<PaintJob> = None;
+    let mut cur_scroll: f32 = 0.0;
+
+    loop {
+        let mut received = false;
+        if active_job.is_none() {
+            match rx.recv() {
+                Ok(j) => {
+                    cur_scroll = j.view.scroll;
+                    active_job = Some(j);
+                    received = true;
+                }
+                Err(_) => return,
+            }
+        } else {
+            match rx.recv_timeout(Duration::from_millis(16)) {
+                Ok(j) => {
+                    cur_scroll = j.view.scroll;
+                    active_job = Some(j);
+                    received = true;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        }
+
         // Latest-wins coalescing: fast mouse wheel or hover never queues stale frames.
         while let Ok(newer) = rx.try_recv() {
-            job = newer;
+            cur_scroll = newer.view.scroll;
+            active_job = Some(newer);
+            received = true;
         }
+
         if !super::menu_open() {
+            active_job = None;
             continue;
         }
+
+        let Some(job) = active_job.as_mut() else {
+            continue;
+        };
+
+        let target = job.view.target_scroll;
+        let diff = target - cur_scroll;
+        let animating = if diff.abs() >= 0.75 {
+            cur_scroll += diff * 0.35;
+            true
+        } else {
+            cur_scroll = target;
+            false
+        };
+        job.view.scroll = cur_scroll;
+        set_anim_scroll(cur_scroll);
+
+        // Skip redundant repaint if timeout fired without actual scroll movement.
+        if !received && !animating && diff.abs() < 0.01 {
+            active_job = None;
+            continue;
+        }
+
         let anchor = job.view.anchor;
         if let Some((w, h, pixels)) = paint_with_cache(&job.view, job.out_w, job.out_h, &mut cached_canvas) {
             if !super::menu_open() {
+                active_job = None;
                 continue;
             }
+            // Clamp eased scroll if list height shrank (e.g. collapsed dropdown or filter).
+            let max_s = HITMAP
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map_or(0.0, |m| m.max_scroll);
+            if cur_scroll > max_s {
+                cur_scroll = max_s;
+                job.view.scroll = cur_scroll;
+                job.view.target_scroll = job.view.target_scroll.min(max_s);
+                set_anim_scroll(cur_scroll);
+            }
+
             let buf = Arc::new((w, h, pixels));
             let painted_for = (job.out_w, job.out_h);
-            let job_view = job.view;
+            let job_view = job.view.clone();
             larp_gpu::overlay::show_painted_drawer(
                 Arc::new(move |cur_w, cur_h| {
                     if (cur_w, cur_h) != painted_for && cur_w >= 320 && cur_h >= 200 {
@@ -1901,6 +2095,11 @@ fn drawer_paint_loop(rx: Receiver<PaintJob>) {
                 anchor,
             );
         }
+
+        if !animating || (target - cur_scroll).abs() < 0.75 {
+            cur_scroll = target.min(cur_scroll.max(target));
+            active_job = None;
+        }
     }
 }
 
@@ -1916,28 +2115,63 @@ pub(super) fn show(s: &State) -> bool {
     true
 }
 
-// ------------------------------------------------------------------ Warm Noir High-Contrast GDI Canvas
+// ------------------------------------------------------------------ Jinx Carbon Supersampled Canvas
 
 type Rgb = (u8, u8, u8);
 
-const BG_TOP: Rgb = (0x13, 0x11, 0x16);
-const BG_BOT: Rgb = (0x0A, 0x09, 0x0C);
-const CARD: Rgb = (0x1B, 0x18, 0x1F);
-const CARD_HI: Rgb = (0x27, 0x21, 0x1B);
-const CHIP_BG: Rgb = (0x11, 0x0F, 0x14);
-const CHIP_HOV: Rgb = (0x29, 0x23, 0x1C);
-const GOLD: Rgb = (0xE4, 0xB8, 0x6A);
-const GOLD_HI: Rgb = (0xF7, 0xDB, 0x9F);
-const IVORY: Rgb = (0xF8, 0xF5, 0xEF);
-const DESC: Rgb = (0xCA, 0xC2, 0xB6);
-const MUTED: Rgb = (0xA8, 0x9F, 0x93);
-const BORDER: Rgb = (0x46, 0x3E, 0x34);
-const AMBER: Rgb = (0xF0, 0xAC, 0x4E);
-const MINT: Rgb = (0x8A, 0xD4, 0xA0);
-const INK: Rgb = (0x0B, 0x0A, 0x0D);
+#[inline]
+const fn to_rgb(c: [u8; 3]) -> Rgb {
+    (c[0], c[1], c[2])
+}
 
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Segoe UI";
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Face {
+    Ui,
+    Mono,
+}
+
+impl Face {
+    fn family(self) -> &'static str {
+        static UI_FAMILY: OnceLock<&'static str> = OnceLock::new();
+        static MONO_FAMILY: OnceLock<&'static str> = OnceLock::new();
+        match self {
+            Face::Ui => UI_FAMILY.get_or_init(|| pick_face(&["Segoe UI Variable Text", "Segoe UI"])),
+            Face::Mono => MONO_FAMILY.get_or_init(|| pick_face(&["Cascadia Mono", "Consolas"])),
+        }
+    }
+}
+
+fn pick_face(candidates: &[&'static str]) -> &'static str {
+    let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    if dc.is_null() {
+        return candidates[candidates.len() - 1];
+    }
+    let mut chosen = candidates[candidates.len() - 1];
+    for &cand in candidates {
+        let wide: Vec<u16> = cand.encode_utf16().chain([0]).collect();
+        let f = unsafe { CreateFontW(-24, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, wide.as_ptr()) };
+        if !f.is_null() {
+            let old = unsafe { SelectObject(dc, f) };
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetTextFaceW(dc, buf.len() as i32, buf.as_mut_ptr()) };
+            unsafe {
+                SelectObject(dc, old);
+                DeleteObject(f);
+            }
+            if n > 0 {
+                let got = String::from_utf16_lossy(&buf[..n as usize]).trim_end_matches('\0').to_owned();
+                if got.eq_ignore_ascii_case(cand)
+                    || (cand.starts_with("Segoe UI Variable") && got.starts_with("Segoe UI Variable"))
+                {
+                    chosen = cand;
+                    break;
+                }
+            }
+        }
+    }
+    unsafe { DeleteDC(dc) };
+    chosen
+}
 
 #[repr(C)]
 struct BitmapInfoHeader {
@@ -1980,9 +2214,6 @@ unsafe extern "system" {
     ) -> *mut c_void;
     fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
     fn DeleteObject(object: *mut c_void) -> i32;
-    fn SaveDC(hdc: *mut c_void) -> i32;
-    fn RestoreDC(hdc: *mut c_void, saved: i32) -> i32;
-    fn IntersectClipRect(hdc: *mut c_void, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn CreateFontW(
         height: i32,
@@ -2004,32 +2235,49 @@ unsafe extern "system" {
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, text: *const u16, count: i32) -> i32;
     fn GetTextExtentPoint32W(hdc: *mut c_void, text: *const u16, count: i32, size: *mut GdiSize) -> i32;
+    fn GetTextFaceW(hdc: *mut c_void, count: i32, name: *mut u16) -> i32;
     fn GdiFlush() -> i32;
 }
 
-type Font = (&'static str, u32, i32);
+/// `(Face, size_q4 = (px * 4.0).round(), weight)`
+type Font = (Face, u32, i32);
 
-struct Canvas {
+#[inline]
+fn font(face: Face, px: f32, weight: i32) -> Font {
+    let q4 = (px.max(6.0) * 4.0).round() as u32;
+    (face, q4, weight)
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextKey {
+    face: Face,
+    size_q4: u32,
+    weight: i32,
+    text: String,
+}
+
+struct TextMask {
+    w: i32,
+    h: i32,
+    alpha: Vec<u8>,
+}
+
+struct ScratchDib {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
     bits: *mut u8,
     w: i32,
     h: i32,
-    clip_y: Option<(i32, i32)>,
-    fonts: HashMap<Font, *mut c_void>,
 }
 
-// SAFETY: `Canvas` is owned exclusively by the single `larp-drawer-paint` worker thread (or local in tests).
-unsafe impl Send for Canvas {}
-
-impl Canvas {
-    fn new(w: u32, h: u32) -> Option<Canvas> {
+impl ScratchDib {
+    fn new(w: i32, h: i32) -> Option<Self> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
-                width: w as i32,
-                height: -(h as i32),
+                width: w,
+                height: -h,
                 planes: 1,
                 bit_count: 32,
                 compression: 0,
@@ -2054,76 +2302,229 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, 1);
-            Some(Canvas {
+            SetTextColor(dc, 0x00FF_FFFF);
+            Some(Self {
                 dc,
                 bitmap,
                 old,
                 bits: bits.cast(),
-                w: w as i32,
-                h: h as i32,
-                clip_y: None,
-                fonts: HashMap::new(),
+                w,
+                h,
             })
         }
     }
 
-    fn px(&mut self) -> &mut [u8] {
+    fn clear_region(&mut self, rw: i32, rh: i32) {
+        let cw = rw.min(self.w).max(0) as usize;
+        let ch = rh.min(self.h).max(0) as usize;
+        let stride = self.w as usize * 4;
         unsafe {
             GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, (self.w * self.h * 4) as usize)
+            let slice = std::slice::from_raw_parts_mut(self.bits, stride * self.h as usize);
+            for row in 0..ch {
+                let off = row * stride;
+                slice[off..off + cw * 4].fill(0);
+            }
         }
     }
+}
 
-    fn font(&mut self, key: Font) -> *mut c_void {
-        *self.fonts.entry(key).or_insert_with(|| {
-            let name: Vec<u16> = key.0.encode_utf16().chain([0]).collect();
-            unsafe { CreateFontW(-(key.1 as i32), 0, 0, 0, key.2, 0, 0, 0, 1, 0, 0, 4, 0, name.as_ptr()) }
+impl Drop for ScratchDib {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+struct Canvas {
+    px: Vec<u8>,
+    w: i32,
+    h: i32,
+    clip_y: Option<(i32, i32)>,
+    scratch: Option<ScratchDib>,
+    fonts: HashMap<(Face, u32, i32), *mut c_void>,
+    masks: HashMap<TextKey, Arc<TextMask>>,
+}
+
+// SAFETY: `Canvas` is owned exclusively by the single `larp-drawer-paint` worker thread (or local in tests).
+unsafe impl Send for Canvas {}
+
+const MAX_TEXT_CACHE: usize = 3000;
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Option<Canvas> {
+        let scratch = ScratchDib::new(1280, 144)?;
+        Some(Canvas {
+            px: vec![0u8; (w * h * 4) as usize],
+            w: w as i32,
+            h: h as i32,
+            clip_y: None,
+            scratch: Some(scratch),
+            fonts: HashMap::new(),
+            masks: HashMap::with_capacity(512),
         })
     }
 
-    fn measure(&mut self, text: &str, font: Font) -> (f32, f32) {
-        let f = self.font(font);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let mut sz = GdiSize { cx: 0, cy: 0 };
-        unsafe {
-            SelectObject(self.dc, f);
-            GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
-        }
-        (sz.cx as f32, sz.cy as f32)
+    fn resize(&mut self, w: u32, h: u32) {
+        self.w = w as i32;
+        self.h = h as i32;
+        self.px.resize((w * h * 4) as usize, 0);
+        self.clip_y = None;
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
-        self.measure(text, font).0
+    fn px(&mut self) -> &mut [u8] {
+        &mut self.px
     }
 
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    /// Ensures we have a 2× supersampled GDI font handle cached for `key`.
+    fn font_2x(&mut self, key: Font) -> *mut c_void {
+        *self.fonts.entry(key).or_insert_with(|| {
+            let h2x = -((key.1 as f32 * 0.5).round().max(12.0) as i32);
+            let name: Vec<u16> = key.0.family().encode_utf16().chain([0]).collect();
+            unsafe { CreateFontW(h2x, 0, 0, 0, key.2, 0, 0, 0, 1, 0, 0, 4, 0, name.as_ptr()) }
+        })
+    }
+
+    fn rasterize_mask(&mut self, text: &str, fkey: Font) -> Arc<TextMask> {
         if text.is_empty() {
+            return Arc::new(TextMask { w: 0, h: 0, alpha: Vec::new() });
+        }
+        let key = TextKey {
+            face: fkey.0,
+            size_q4: fkey.1,
+            weight: fkey.2,
+            text: text.to_owned(),
+        };
+        if let Some(hit) = self.masks.get(&key) {
+            return hit.clone();
+        }
+        if self.masks.len() >= MAX_TEXT_CACHE {
+            self.masks.clear();
+        }
+
+        let f = self.font_2x(fkey);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+
+        let (sw, sh) = {
+            let Some(sc) = self.scratch.as_ref() else {
+                return Arc::new(TextMask { w: 0, h: 0, alpha: Vec::new() });
+            };
+            let mut sz = GdiSize { cx: 0, cy: 0 };
+            unsafe {
+                SelectObject(sc.dc, f);
+                GetTextExtentPoint32W(sc.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            }
+            (sz.cx.max(1) + 4, sz.cy.max(1) + 4)
+        };
+
+        // Even dimensions for clean 2x2 box downsample
+        let rw = (sw + 1) & !1;
+        let rh = (sh + 1) & !1;
+
+        if self.scratch.as_ref().is_none_or(|s| s.w < rw || s.h < rh) {
+            let nw = rw.max(self.scratch.as_ref().map_or(1280, |s| s.w)).min(4096);
+            let nh = rh.max(self.scratch.as_ref().map_or(144, |s| s.h)).min(512);
+            self.scratch = ScratchDib::new(nw, nh);
+        }
+
+        let Some(sc) = self.scratch.as_mut() else {
+            return Arc::new(TextMask { w: 0, h: 0, alpha: Vec::new() });
+        };
+        let cw = rw.min(sc.w);
+        let ch = rh.min(sc.h);
+        sc.clear_region(cw, ch);
+
+        unsafe {
+            SelectObject(sc.dc, f);
+            SetBkMode(sc.dc, 1);
+            SetTextColor(sc.dc, 0x00FF_FFFF);
+            TextOutW(sc.dc, 1, 1, wide.as_ptr(), wide.len() as i32);
+            GdiFlush();
+        }
+
+        let out_w = (cw / 2).max(1);
+        let out_h = (ch / 2).max(1);
+        let mut alpha = vec![0u8; (out_w * out_h) as usize];
+        let stride = sc.w as usize * 4;
+        let src = unsafe { std::slice::from_raw_parts(sc.bits, stride * sc.h as usize) };
+
+        for oy in 0..out_h as usize {
+            let sy0 = oy * 2 * stride;
+            let sy1 = sy0 + stride;
+            for ox in 0..out_w as usize {
+                let sx0 = ox * 8;
+                let lum = |off: usize| -> u32 {
+                    (u32::from(src[off]) + u32::from(src[off + 1]) + u32::from(src[off + 2])) / 3
+                };
+                let sum = lum(sy0 + sx0) + lum(sy0 + sx0 + 4) + lum(sy1 + sx0) + lum(sy1 + sx0 + 4);
+                alpha[oy * out_w as usize + ox] = (sum / 4) as u8;
+            }
+        }
+
+        let mask = Arc::new(TextMask { w: out_w, h: out_h, alpha });
+        self.masks.insert(key, mask.clone());
+        mask
+    }
+
+    fn measure(&mut self, text: &str, fkey: Font) -> (f32, f32) {
+        if text.is_empty() {
+            return (0.0, 0.0);
+        }
+        let m = self.rasterize_mask(text, fkey);
+        (m.w as f32, m.h as f32)
+    }
+
+    fn width(&mut self, text: &str, fkey: Font) -> f32 {
+        self.measure(text, fkey).0
+    }
+
+    fn text(&mut self, x: f32, mid: f32, text: &str, fkey: Font, rgb: Rgb) {
+        self.text_a(x, mid, text, fkey, rgb, 1.0);
+    }
+
+    fn text_a(&mut self, x: f32, mid: f32, text: &str, fkey: Font, rgb: Rgb, alpha_scale: f32) {
+        if text.is_empty() || alpha_scale <= 0.0 {
             return;
         }
-        let (_, ch) = self.measure(text, font);
-        let f = self.font(font);
-        let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - ch * 0.50;
-        unsafe {
-            let saved = if let Some((cy0, cy1)) = self.clip_y {
-                let s = SaveDC(self.dc);
-                IntersectClipRect(self.dc, 0, cy0, self.w, cy1);
-                Some(s)
-            } else {
-                None
-            };
-            SelectObject(self.dc, f);
-            SetTextColor(self.dc, u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16);
-            TextOutW(self.dc, x.round() as i32, top.round() as i32, wide.as_ptr(), wide.len() as i32);
-            if let Some(s) = saved {
-                RestoreDC(self.dc, s);
+        let mask = self.rasterize_mask(text, fkey);
+        let ox = x.round() as i32;
+        let oy = (mid - mask.h as f32 * 0.5).round() as i32;
+        let (w, h, clip) = (self.w, self.h, self.clip_y);
+        let px = &mut self.px;
+
+        let mut my0 = 0;
+        let mut my1 = mask.h;
+        if let Some((cy0, cy1)) = clip {
+            my0 = my0.max(cy0 - oy);
+            my1 = my1.min(cy1 - oy);
+        }
+        my0 = my0.max(-oy);
+        my1 = my1.min(h - oy);
+        if my0 >= my1 {
+            return;
+        }
+        let mx0 = (-ox).max(0);
+        let mx1 = mask.w.min(w - ox);
+        for my in my0..my1 {
+            let py = oy + my;
+            let row_off = (my * mask.w) as usize;
+            for mx in mx0..mx1 {
+                let cov = mask.alpha[row_off + mx as usize];
+                if cov == 0 {
+                    continue;
+                }
+                let a = (f32::from(cov) / 255.0) * alpha_scale;
+                Self::put(px, w, h, clip, ox + mx, py, rgb, a);
             }
         }
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
-        let w = self.width(text, font);
-        self.text(right - w, mid, text, font, rgb);
+    fn text_center(&mut self, cx: f32, mid: f32, text: &str, fkey: Font, rgb: Rgb) {
+        let w = self.width(text, fkey);
+        self.text(cx - w * 0.5, mid, text, fkey, rgb);
     }
 
     fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
@@ -2174,11 +2575,18 @@ impl Canvas {
         let a = a.min(1.0);
         let i = (y * w + x) as usize * 4;
         let p = &mut px[i..i + 4];
-        p[0] = mix(p[0], b, a);
-        p[1] = mix(p[1], g, a);
-        p[2] = mix(p[2], r, a);
-        let old = if p[3] == 0 { 255.0 } else { f32::from(p[3]) };
-        p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
+        if p[3] == 0 {
+            p[0] = b;
+            p[1] = g;
+            p[2] = r;
+            p[3] = (255.0 * a).round().clamp(1.0, 255.0) as u8;
+        } else {
+            p[0] = mix(p[0], b, a);
+            p[1] = mix(p[1], g, a);
+            p[2] = mix(p[2], r, a);
+            let old = f32::from(p[3]);
+            p[3] = (old + (255.0 - old) * a).round().clamp(1.0, 255.0) as u8;
+        }
     }
 
     fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32) {
@@ -2243,7 +2651,7 @@ impl Canvas {
     fn export_rgba(&mut self) -> Vec<[u8; 4]> {
         self.px()
             .chunks_exact(4)
-            .map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }])
+            .map(|p| [p[2], p[1], p[0], p[3]])
             .collect()
     }
 }
@@ -2251,12 +2659,9 @@ impl Canvas {
 impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.old);
             for &f in self.fonts.values() {
                 DeleteObject(f);
             }
-            DeleteObject(self.bitmap);
-            DeleteDC(self.dc);
         }
     }
 }
@@ -2271,70 +2676,353 @@ fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
 
+// ------------------------------------------------------------------ Procedural SDF Vector Icons
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Icon {
+    Sliders,
+    Monitor,
+    Sparkles,
+    Gauge,
+    Keyboard,
+    Zap,
+    Sun,
+    Cpu,
+    Layers,
+    Shadow,
+    Grid,
+    Droplet,
+    Search,
+    Filter,
+    Eye,
+    Close,
+    ChevronDown,
+    ChevronRight,
+    RotateCcw,
+}
+
+fn tab_icon_meta(name: &str) -> (Icon, &'static str) {
+    match name {
+        "UPSCALING" => (Icon::Sliders, "UPSCALE"),
+        "DISPLAY" => (Icon::Monitor, "DISPLAY"),
+        "VISUALS" => (Icon::Sparkles, "VISUALS"),
+        "HUD & TOOLS" => (Icon::Gauge, "TOOLS"),
+        "KEYBINDS" => (Icon::Keyboard, "KEYS"),
+        "FG & RT" => (Icon::Zap, "FG/RT"),
+        "RENODX HDR" => (Icon::Sun, "HDR"),
+        "MEMORY" => (Icon::Cpu, "MEM"),
+        "QUALITY" => (Icon::Layers, "QUAL"),
+        "SHADOWS" => (Icon::Shadow, "SHDW"),
+        "TEXTURES" => (Icon::Grid, "TEX"),
+        "WATER" => (Icon::Droplet, "WATR"),
+        _ => (Icon::Layers, "TAB"),
+    }
+}
+
+#[inline]
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let h = ((pax * bax + pay * bay) / (bax * bax + bay * bay).max(1e-6)).clamp(0.0, 1.0);
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt()
+}
+
+#[inline]
+fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r
+}
+
+#[inline]
+fn sd_ring(px: f32, py: f32, cx: f32, cy: f32, r: f32, half_t: f32) -> f32 {
+    sd_circle(px, py, cx, cy, r).abs() - half_t
+}
+
+#[inline]
+fn sd_round_box(px: f32, py: f32, cx: f32, cy: f32, hw: f32, hh: f32, r: f32) -> f32 {
+    let dx = (px - cx).abs() - (hw - r);
+    let dy = (py - cy).abs() - (hh - r);
+    (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - r
+}
+
+fn icon_sdf(icon: Icon, u: f32, v: f32, sw: f32) -> f32 {
+    let seg = |ax, ay, bx, by| sd_segment(u, v, ax, ay, bx, by) - sw;
+    match icon {
+        Icon::Sliders => {
+            let mut d = seg(-0.72, -0.45, 0.72, -0.45);
+            d = d.min(seg(-0.72, 0.0, 0.72, 0.0));
+            d = d.min(seg(-0.72, 0.45, 0.72, 0.45));
+            d = d.min(sd_circle(u, v, -0.25, -0.45, 0.19));
+            d = d.min(sd_circle(u, v, 0.30, 0.0, 0.19));
+            d.min(sd_circle(u, v, -0.10, 0.45, 0.19))
+        }
+        Icon::Monitor => {
+            let mut d = sd_round_box(u, v, 0.0, -0.12, 0.72, 0.48, 0.12).abs() - sw;
+            d = d.min(seg(0.0, 0.36, 0.0, 0.64));
+            d.min(seg(-0.36, 0.64, 0.36, 0.64))
+        }
+        Icon::Sparkles => {
+            // 4-point star + small accent star
+            let big = ((u * 1.1).abs().powf(0.55) + ((v + 0.02) * 1.1).abs().powf(0.55)) - 0.85;
+            let s1 = big * 0.62;
+            let s2 = sd_circle(u, v, 0.56, -0.52, 0.14);
+            let s3 = seg(0.56, -0.74, 0.56, -0.30).min(seg(0.34, -0.52, 0.78, -0.52));
+            s1.min(s2).min(s3)
+        }
+        Icon::Gauge => {
+            let ring = sd_ring(u, v, 0.0, 0.10, 0.66, sw);
+            let arc = if v > 0.44 { ring + 0.5 } else { ring };
+            let needle = seg(0.0, 0.12, 0.38, -0.28);
+            let hub = sd_circle(u, v, 0.0, 0.12, 0.14);
+            arc.min(needle).min(hub)
+        }
+        Icon::Keyboard => {
+            let mut d = sd_round_box(u, v, 0.0, 0.0, 0.78, 0.48, 0.12).abs() - sw;
+            for &kx in &[-0.45, -0.15, 0.15, 0.45] {
+                d = d.min(sd_circle(u, v, kx, -0.16, 0.075));
+            }
+            d.min(seg(-0.34, 0.20, 0.34, 0.20))
+        }
+        Icon::Zap => {
+            let a = seg(0.14, -0.74, -0.42, 0.05);
+            let b = seg(-0.42, 0.05, 0.08, 0.05);
+            let c = seg(0.08, 0.05, -0.14, 0.74);
+            let e = seg(-0.14, 0.74, 0.44, -0.06);
+            let f = seg(0.44, -0.06, -0.04, -0.06);
+            let g = seg(-0.04, -0.06, 0.14, -0.74);
+            a.min(b).min(c).min(e).min(f).min(g)
+        }
+        Icon::Sun => {
+            let mut d = sd_ring(u, v, 0.0, 0.0, 0.32, sw);
+            for i in 0..8 {
+                let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+                let (sa, ca) = ang.sin_cos();
+                d = d.min(seg(ca * 0.54, sa * 0.54, ca * 0.76, sa * 0.76));
+            }
+            d
+        }
+        Icon::Cpu => {
+            let mut d = sd_round_box(u, v, 0.0, 0.0, 0.44, 0.44, 0.08).abs() - sw;
+            d = d.min(sd_round_box(u, v, 0.0, 0.0, 0.18, 0.18, 0.03));
+            for &p in &[-0.22, 0.22] {
+                d = d.min(seg(p, -0.44, p, -0.72));
+                d = d.min(seg(p, 0.44, p, 0.72));
+                d = d.min(seg(-0.44, p, -0.72, p));
+                d = d.min(seg(0.44, p, 0.72, p));
+            }
+            d
+        }
+        Icon::Layers => {
+            let top = seg(0.0, -0.58, 0.66, -0.22)
+                .min(seg(0.66, -0.22, 0.0, 0.14))
+                .min(seg(0.0, 0.14, -0.66, -0.22))
+                .min(seg(-0.66, -0.22, 0.0, -0.58));
+            let mid = seg(-0.62, 0.16, 0.0, 0.48).min(seg(0.0, 0.48, 0.62, 0.16));
+            let bot = seg(-0.62, 0.42, 0.0, 0.72).min(seg(0.0, 0.72, 0.62, 0.42));
+            top.min(mid).min(bot)
+        }
+        Icon::Shadow => {
+            let outer = sd_ring(u, v, 0.0, 0.0, 0.62, sw);
+            let half = sd_circle(u, v, 0.0, 0.0, 0.56).max(-u);
+            outer.min(half)
+        }
+        Icon::Grid => {
+            let mut d = sd_round_box(u, v, 0.0, 0.0, 0.60, 0.60, 0.10).abs() - sw;
+            d = d.min(seg(-0.60, 0.0, 0.60, 0.0));
+            d.min(seg(0.0, -0.60, 0.0, 0.60))
+        }
+        Icon::Droplet => {
+            let bot = sd_ring(u, v, 0.0, 0.22, 0.44, sw);
+            let left = seg(-0.39, 0.02, 0.0, -0.68);
+            let right = seg(0.39, 0.02, 0.0, -0.68);
+            let clip = if v < 0.02 { bot + 0.5 } else { bot };
+            clip.min(left).min(right)
+        }
+        Icon::Search => {
+            let lens = sd_ring(u, v, -0.14, -0.14, 0.44, sw);
+            let handle = seg(0.18, 0.18, 0.64, 0.64);
+            lens.min(handle)
+        }
+        Icon::Filter => {
+            let a = seg(-0.66, -0.42, 0.66, -0.42);
+            let b = seg(-0.42, 0.02, 0.42, 0.02);
+            let c = seg(-0.18, 0.46, 0.18, 0.46);
+            a.min(b).min(c)
+        }
+        Icon::Eye => {
+            let top = sd_segment(u, v, -0.72, 0.0, 0.0, -0.44).min(sd_segment(u, v, 0.0, -0.44, 0.72, 0.0)) - sw;
+            let bot = sd_segment(u, v, -0.72, 0.0, 0.0, 0.44).min(sd_segment(u, v, 0.0, 0.44, 0.72, 0.0)) - sw;
+            let pupil = sd_circle(u, v, 0.0, 0.0, 0.20);
+            top.min(bot).min(pupil)
+        }
+        Icon::Close => seg(-0.48, -0.48, 0.48, 0.48).min(seg(0.48, -0.48, -0.48, 0.48)),
+        Icon::ChevronDown => seg(-0.48, -0.22, 0.0, 0.28).min(seg(0.0, 0.28, 0.48, -0.22)),
+        Icon::ChevronRight => seg(-0.22, -0.48, 0.28, 0.0).min(seg(0.28, 0.0, -0.22, 0.48)),
+        Icon::RotateCcw => {
+            let ring = sd_ring(u, v, 0.0, 0.04, 0.52, sw);
+            let gap = if u < 0.0 && v < -0.24 { ring + 0.5 } else { ring };
+            let head = seg(-0.56, -0.18, -0.20, -0.18).min(seg(-0.56, -0.18, -0.56, -0.54));
+            gap.min(head)
+        }
+    }
+}
+
+fn draw_icon(c: &mut Canvas, icon: Icon, cx: f32, cy: f32, sz: f32, rgb: Rgb, alpha: f32) {
+    let half = sz * 0.5;
+    let inv = 1.0 / half.max(1.0);
+    let sw = 0.088;
+    let aa = (1.15 * inv).max(0.06);
+    let (w, h, clip) = (c.w, c.h, c.clip_y);
+    let px = c.px();
+    let mut py0 = ((cy - half - 1.5).floor() as i32).max(0);
+    let mut py1 = ((cy + half + 1.5).ceil() as i32).min(h);
+    if let Some((cy0, cy1)) = clip {
+        py0 = py0.max(cy0);
+        py1 = py1.min(cy1);
+    }
+    let px0 = ((cx - half - 1.5).floor() as i32).max(0);
+    let px1 = ((cx + half + 1.5).ceil() as i32).min(w);
+    for py in py0..py1 {
+        let v = (py as f32 + 0.5 - cy) * inv;
+        for p_x in px0..px1 {
+            let u = (p_x as f32 + 0.5 - cx) * inv;
+            let d = icon_sdf(icon, u, v, sw);
+            let cov = ((aa * 0.5 - d) / aa).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                Canvas::put(px, w, h, clip, p_x, py, rgb, alpha * cov);
+            }
+        }
+    }
+}
+
 struct ChipLayout {
     inline: bool,
-    /// `(choice_index, rel_x, rel_y, w, h)` relative to row `(pad, ry0)`
+    /// `(choice_index, rel_x, rel_y, w, h)` relative to row `(row_x0, ry0)`
     items: Vec<(usize, f32, f32, f32, f32)>,
-    row_h: f32,
+    trough: Option<(f32, f32, f32, f32)>,
+    body_h: f32,
 }
 
 fn layout_chips(
     c: &mut Canvas,
     values: &[String],
     f_chip: Font,
-    card_w: f32,
+    row_w: f32,
     k: f32,
 ) -> ChipLayout {
-    let chip_h = 23.0 * k;
-    let gap_x = 5.0 * k;
-    let gap_y = 5.0 * k;
+    let chip_h = 22.0 * k;
+    let gap_x = 2.0 * k;
     let pad_x = 10.0 * k;
+    let trough_pad = 3.0 * k;
     let inner_pad = 12.0 * k;
-    let max_chip_w = (card_w - inner_pad * 2.0).max(60.0 * k);
+    let max_chip_w = (row_w - inner_pad * 2.0 - trough_pad * 2.0).max(52.0 * k);
 
     let widths: Vec<f32> = values
         .iter()
-        .map(|v| (c.width(v, f_chip) + pad_x * 2.0).clamp(34.0 * k, max_chip_w))
+        .map(|v| (c.width(v, f_chip) + pad_x * 2.0).clamp(32.0 * k, max_chip_w))
         .collect();
-    let total_inline: f32 = widths.iter().sum::<f32>() + gap_x * widths.len().saturating_sub(1) as f32;
+    let total_pills: f32 = widths.iter().sum::<f32>() + gap_x * widths.len().saturating_sub(1) as f32;
+    let trough_w = total_pills + trough_pad * 2.0;
+    let trough_h = chip_h + trough_pad * 2.0;
 
-    // Inline on right side of a single-line card if <= 3 options and compact enough.
-    if values.len() <= 3 && total_inline <= card_w * 0.50 {
-        let row_h = 40.0 * k;
+    // Inline recessed segmented control on the right when compact enough.
+    if values.len() <= 4 && trough_w <= row_w * 0.56 {
+        let body_h = 38.0 * k;
+        let tx0 = row_w - inner_pad - trough_w;
+        let ty0 = (body_h - trough_h) * 0.5;
         let mut items = Vec::with_capacity(values.len());
-        let mut x = card_w - inner_pad - total_inline;
-        let y = (row_h - chip_h) * 0.5;
+        let mut x = tx0 + trough_pad;
+        let y = ty0 + trough_pad;
         for (i, &w) in widths.iter().enumerate() {
             items.push((i, x, y, w, chip_h));
             x += w + gap_x;
         }
-        return ChipLayout { inline: true, items, row_h };
+        return ChipLayout {
+            inline: true,
+            items,
+            trough: Some((tx0, ty0, tx0 + trough_w, ty0 + trough_h)),
+            body_h,
+        };
     }
 
-    // Stacked Launcher-style multi-row chip grid right below the label.
+    // Stacked segmented grid below the label when options are wider.
+    let gap_grid_x = 4.0 * k;
+    let gap_grid_y = 4.0 * k;
+    let start_x = inner_pad + trough_pad;
+    let right_limit = row_w - inner_pad - trough_pad;
     let mut items = Vec::with_capacity(values.len());
-    let mut x = inner_pad;
-    let mut y = 29.0 * k;
-    let right_limit = card_w - inner_pad;
+    let mut x = start_x;
+    let mut y = 28.0 * k + trough_pad;
     for (i, &w) in widths.iter().enumerate() {
-        if x > inner_pad && x + w > right_limit {
-            x = inner_pad;
-            y += chip_h + gap_y;
+        if x > start_x && x + w > right_limit {
+            x = start_x;
+            y += chip_h + gap_grid_y;
         }
         items.push((i, x, y, w, chip_h));
+        x += w + gap_grid_x;
+    }
+    let bot = y + chip_h + trough_pad;
+    ChipLayout {
+        inline: false,
+        items,
+        trough: Some((inner_pad, 28.0 * k, row_w - inner_pad, bot)),
+        body_h: bot + 8.0 * k,
+    }
+}
+
+fn layout_dropdown_grid(
+    c: &mut Canvas,
+    values: &[String],
+    f_chip: Font,
+    row_w: f32,
+    k: f32,
+) -> (Vec<(usize, f32, f32, f32, f32)>, f32) {
+    let inner_pad = 12.0 * k;
+    let box_pad = 5.0 * k;
+    let gap_x = 4.0 * k;
+    let gap_y = 4.0 * k;
+    let item_h = 22.0 * k;
+    let avail = (row_w - inner_pad * 2.0 - box_pad * 2.0).max(80.0 * k);
+    let widths: Vec<f32> = values
+        .iter()
+        .map(|v| (c.width(v, f_chip) + 18.0 * k).clamp(38.0 * k, avail))
+        .collect();
+    let mut items = Vec::with_capacity(values.len());
+    let mut x = inner_pad + box_pad;
+    let mut y = box_pad;
+    let limit = inner_pad + box_pad + avail;
+    for (i, &w) in widths.iter().enumerate() {
+        if x > inner_pad + box_pad && x + w > limit {
+            x = inner_pad + box_pad;
+            y += item_h + gap_y;
+        }
+        items.push((i, x, y, w, item_h));
         x += w + gap_x;
     }
-    let row_h = y + chip_h + 9.0 * k;
-    ChipLayout { inline: false, items, row_h }
+    (items, y + item_h + box_pad)
 }
 
 fn paint_peek(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>) -> Option<(u32, u32, Vec<[u8; 4]>)> {
+    let pal: Palette = theme::palette();
+    let bg_top = to_rgb(pal.bg_top);
+    let elevated = to_rgb(pal.elevated);
+    let border_strong = to_rgb(pal.border_strong);
+    let text_primary = to_rgb(pal.text);
+    let ink = to_rgb(pal.ink);
+    let accent = to_rgb(pal.accent);
+    let cta_ink = to_rgb(pal.cta_ink);
+    let warn = to_rgb(pal.warn);
+
     let k = (out_h as f32 / 1080.0).max(0.60);
-    let pw = (310.0 * k).round() as u32;
+    let pw = (324.0 * k).round() as u32;
     let ph = (44.0 * k).round() as u32;
-    let needs_new = cache.as_ref().is_none_or(|c| c.w != pw as i32 || c.h != ph as i32);
-    if needs_new {
-        *cache = Canvas::new(pw, ph);
+    match cache.as_mut() {
+        Some(c) if c.w == pw as i32 && c.h == ph as i32 => {}
+        Some(c) => c.resize(pw, ph),
+        None => *cache = Canvas::new(pw, ph),
     }
     let c = cache.as_mut()?;
     c.clip_y = None;
@@ -2347,24 +3035,23 @@ fn paint_peek(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>) -> O
     };
     let offset_y = ((out_h.saturating_sub(ph)) / 2) as f32;
 
-    c.rounded(0.5, 0.5, pw as f32 - 0.5, ph as f32 - 0.5, 10.0 * k, BG_TOP, 0.94, Some((GOLD, 0.65)));
-    let f_btn = (BODY_FACE, (13.0 * k).round().max(10.0) as u32, 600);
-    let pad = 7.0 * k;
+    c.rounded(0.5, 0.5, pw as f32 - 0.5, ph as f32 - 0.5, 10.0 * k, bg_top, 0.84, Some((border_strong, 0.85)));
+    let f_btn = font(Face::Ui, 12.5 * k, 600);
+    let pad = 6.0 * k;
     let bh = ph as f32 - pad * 2.0;
-    let b1_w = 134.0 * k;
-    c.rounded(pad, pad, pad + b1_w, pad + bh, 7.0 * k, GOLD, 0.96, None);
-    let r_lbl = "Restore Overlay";
-    let rw = c.width(r_lbl, f_btn);
-    c.text(pad + (b1_w - rw) * 0.5, pad + bh * 0.5, r_lbl, f_btn, INK);
+    let b1_w = 148.0 * k;
+    c.rounded(pad, pad, pad + b1_w, pad + bh, 7.0 * k, accent, 0.96, None);
+    draw_icon(c, Icon::Eye, pad + 18.0 * k, pad + bh * 0.5, 13.0 * k, cta_ink, 0.95);
+    c.text(pad + 30.0 * k, pad + bh * 0.5, "Restore Drawer", f_btn, cta_ink);
 
-    let b2_x0 = pad + b1_w + 8.0 * k;
+    let b2_x0 = pad + b1_w + 6.0 * k;
     let b2_x1 = pw as f32 - pad;
-    let ab_bg = if v.ab_showing_before { AMBER } else { CARD_HI };
-    let ab_fg = if v.ab_showing_before { INK } else { IVORY };
-    c.rounded(b2_x0, pad, b2_x1, pad + bh, 7.0 * k, ab_bg, 0.95, Some((GOLD, 0.5)));
+    let ab_bg = if v.ab_showing_before { warn } else { elevated };
+    let ab_fg = if v.ab_showing_before { ink } else { text_primary };
+    let ab_bdr = if v.ab_showing_before { None } else { Some((border_strong, 0.8)) };
+    c.rounded(b2_x0, pad, b2_x1, pad + bh, 7.0 * k, ab_bg, 0.96, ab_bdr);
     let ab_lbl = if v.ab_showing_before { "A/B: Before" } else { "A/B: Live" };
-    let aw = c.width(ab_lbl, f_btn);
-    c.text(b2_x0 + ((b2_x1 - b2_x0) - aw) * 0.5, pad + bh * 0.5, ab_lbl, f_btn, ab_fg);
+    c.text_center((b2_x0 + b2_x1) * 0.5, pad + bh * 0.5, ab_lbl, f_btn, ab_fg);
 
     let hits = HitMap {
         drawer: Some(Rect { x0: offset_x, y0: offset_y, x1: offset_x + pw as f32, y1: offset_y + ph as f32 }),
@@ -2398,13 +3085,33 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
     }
 
     let k = (out_h as f32 / 1080.0).max(0.58);
+    let pal: Palette = theme::palette();
+    let bg_top = to_rgb(pal.bg_top);
+    let bg_bot = to_rgb(pal.bg_bot);
+    let surface = to_rgb(pal.surface);
+    let elevated = to_rgb(pal.elevated);
+    let well = to_rgb(pal.well);
+    let border = to_rgb(pal.border);
+    let border_strong = to_rgb(pal.border_strong);
+    let text_primary = to_rgb(pal.text);
+    let text_sec = to_rgb(pal.text_sec);
+    let muted = to_rgb(pal.muted);
+    let ink = to_rgb(pal.ink);
+    let accent = to_rgb(pal.accent);
+    let accent_hi = to_rgb(pal.accent_hi);
+    let accent_dim = to_rgb(pal.accent_dim);
+    let cta_ink = to_rgb(pal.cta_ink);
+    let ok = to_rgb(pal.ok);
+    let warn = to_rgb(pal.warn);
+
     let ts = v.text_scale;
-    // Compact side-drawer (~29% of 1080p viewport, max 540px at 1080p) so gameplay stays wide open.
-    let dw = ((out_w as f32 * 0.30).clamp(390.0 * k, 540.0 * k)).round() as u32;
+    // Spacious command drawer with 56px slim icon rail + ~384-504px content column.
+    let dw = ((out_w as f32 * 0.31).clamp(440.0 * k, 560.0 * k)).round() as u32;
     let dh = out_h;
-    let needs_new = cache.as_ref().is_none_or(|c| c.w != dw as i32 || c.h != dh as i32);
-    if needs_new {
-        *cache = Canvas::new(dw, dh);
+    match cache.as_mut() {
+        Some(c) if c.w == dw as i32 && c.h == dh as i32 => {}
+        Some(c) => c.resize(dw, dh),
+        None => *cache = Canvas::new(dw, dh),
     }
     let c = cache.as_mut()?;
     c.clip_y = None;
@@ -2428,13 +3135,13 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
         y1,
     };
 
-    // High-contrast Warm Noir obsidian glass backdrop (~92.5% opacity for crisp readability)
+    // Translucent Carbon glass backdrop (~80% alpha) so GPU Dual-Kawase blur shines through.
     {
-        let alpha = 236u8;
+        let alpha = 204u8;
         let fh = (dh.max(2) - 1) as f32;
         let px = c.px();
         for y in 0..dh as usize {
-            let col = mix_rgb(BG_TOP, BG_BOT, y as f32 / fh);
+            let col = mix_rgb(bg_top, bg_bot, y as f32 / fh);
             for x in 0..dw as usize {
                 let i = (y * dw as usize + x) * 4;
                 px[i..i + 4].copy_from_slice(&[col.2, col.1, col.0, alpha]);
@@ -2442,175 +3149,249 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
         }
     }
 
-    // Gold hairline separator on the game-facing edge
-    let edge_x = if v.anchor == DrawerAnchor::Left { dw as f32 - 2.0 * k } else { 0.0 };
-    c.rect(edge_x, 0.0, edge_x + (1.5 * k).max(1.0), dh as f32, GOLD, 0.55);
+    // Subtle darkened backing strip for the slim 56px vertical icon rail.
+    let rail_w = (56.0 * k).round();
+    c.rect(0.0, 0.0, rail_w, dh as f32, to_rgb(pal.bg_void), 0.36);
+    c.rect(rail_w, 0.0, rail_w + 1.0, dh as f32, border, 0.90);
 
-    let pad = 18.0 * k;
-    let right = dw as f32 - pad;
-    let mut y = 16.0 * k;
+    // Crisp 1px specular inner edge along the game-facing edge of the drawer.
+    let spec_x = if v.anchor == DrawerAnchor::Left { dw as f32 - 1.0 } else { 0.0 };
+    c.rect(spec_x, 0.0, spec_x + 1.0, dh as f32, (255, 255, 255), 0.12);
 
-    let f_brand = (HEAD_FACE, (23.0 * k * ts).round().max(12.0) as u32, 700);
-    let f_sub = (BODY_FACE, (12.0 * k * ts).round().max(10.0) as u32, 600);
-    let f_tab = (HEAD_FACE, (13.5 * k * ts).round().max(10.0) as u32, 600);
-    let f_sec = (HEAD_FACE, (13.0 * k * ts).round().max(10.0) as u32, 600);
-    let f_label = (BODY_FACE, (14.5 * k * ts).round().max(11.0) as u32, 600);
-    let f_chip = (BODY_FACE, (12.5 * k * ts).round().max(10.0) as u32, 600);
-    let f_help = (BODY_FACE, (12.5 * k * ts).round().max(10.0) as u32, 400);
-    let f_hint = (BODY_FACE, (11.0 * k).round().max(9.0) as u32, 400);
+    let f_brand = font(Face::Ui, 13.5 * k * ts, 700);
+    let f_sub = font(Face::Ui, 11.5 * k * ts, 500);
+    let f_mono = font(Face::Mono, 11.0 * k * ts, 500);
+    let f_rail = font(Face::Ui, 8.6 * k, 600);
+    let f_sec = font(Face::Ui, 10.5 * k * ts, 700);
+    let f_label = font(Face::Ui, 13.0 * k * ts, 500);
+    let f_chip = font(Face::Ui, 11.2 * k * ts, 600);
+    let f_help = font(Face::Ui, 11.2 * k * ts, 400);
+    let f_hint = font(Face::Mono, 9.6 * k, 400);
 
-    // Header row: Brand + Basic/Advanced segmented pill + Close [x]
-    c.rect(pad, y + 3.0 * k, pad + 3.0 * k, y + 23.0 * k, GOLD, 0.95);
-    c.text(pad + 10.0 * k, y + 13.0 * k, "JINX OVERLAY", f_brand, GOLD_HI);
+    // Slim Left Icon Rail (56px wide, 44x40px targets auto-compacted on small heights)
+    let filtering = !v.search.trim().is_empty() || v.modified_only;
+    let rail_top = 12.0 * k;
+    let rail_bot = dh as f32 - 12.0 * k;
+    let tab_count = v.tabs.len().max(1);
+    let avail_rail_h = (rail_bot - rail_top).max(120.0);
+    let step_h = (45.0 * k).min(avail_rail_h / tab_count as f32);
+    let btn_h = (40.0 * k).min((step_h - 3.0 * k).max(26.0 * k));
+    let btn_w = (44.0 * k).min(rail_w - 8.0 * k);
+    let btn_x0 = (rail_w - btn_w) * 0.5;
+    let icon_sz = if btn_h < 34.0 * k { 13.0 * k } else { 15.0 * k };
+    let show_micro = btn_h >= 33.0 * k;
 
-    let close_sz = 26.0 * k;
+    for (i, tname) in v.tabs.iter().enumerate() {
+        let (icon, short_lbl) = tab_icon_meta(tname);
+        let ry0 = rail_top + i as f32 * step_h;
+        let ry1 = ry0 + btn_h;
+        let active = !filtering && i == v.tab;
+        let hov = v.hover_tab == Some(i);
+
+        if active {
+            c.rounded(btn_x0, ry0, btn_x0 + btn_w, ry1, 7.0 * k, elevated, 0.96, Some((border_strong, 0.7)));
+            c.rounded(1.5 * k, ry0 + 7.0 * k, 4.0 * k, ry1 - 7.0 * k, 1.5 * k, accent, 1.0, None);
+        } else if hov {
+            c.rounded(btn_x0, ry0, btn_x0 + btn_w, ry1, 7.0 * k, surface, 0.85, None);
+        }
+
+        let ic_col = if active { text_primary } else if hov { text_primary } else { text_sec };
+        let ic_y = if show_micro { ry0 + btn_h * 0.36 } else { (ry0 + ry1) * 0.5 };
+        draw_icon(c, icon, rail_w * 0.5, ic_y, icon_sz, ic_col, if active { 1.0 } else { 0.82 });
+        if show_micro {
+            let lbl_col = if active { text_primary } else if hov { text_sec } else { muted };
+            let fit = c.fitted(short_lbl, f_rail, btn_w + 4.0 * k);
+            c.text_center(rail_w * 0.5, ry1 - 7.5 * k, &fit, f_rail, lbl_col);
+        }
+        hits.tabs.push((i, to_screen(btn_x0, ry0, btn_x0 + btn_w, ry1)));
+    }
+
+    // Content column geometry (right of rail divider)
+    let pad = rail_w + 15.0 * k;
+    let right = dw as f32 - 14.0 * k;
+    let content_w = (right - pad).max(180.0 * k);
+    let mut y = 0.0;
+
+    // Header (44px): accent dot + JINX / ACTIVE TAB + Basic|Pro segmented switch + Close
+    let hdr_h = 44.0 * k;
+    let hdr_mid = hdr_h * 0.5;
+    let dot_r = 3.0 * k;
+    c.rounded(pad, hdr_mid - dot_r, pad + dot_r * 2.0, hdr_mid + dot_r, dot_r, accent, 1.0, None);
+
+    let close_sz = 24.0 * k;
     let cx0 = right - close_sz;
-    c.rounded(cx0, y, right, y + close_sz, 6.0 * k, CARD, 0.95, Some((BORDER, 0.9)));
-    let xw = c.width("×", f_brand);
-    c.text(cx0 + (close_sz - xw) * 0.5, y + close_sz * 0.5, "×", f_brand, IVORY);
-    hits.close_btn = Some(to_screen(cx0, y, right, y + close_sz));
+    c.rounded(cx0, hdr_mid - close_sz * 0.5, right, hdr_mid + close_sz * 0.5, 6.0 * k, surface, 0.72, Some((border, 0.85)));
+    draw_icon(c, Icon::Close, cx0 + close_sz * 0.5, hdr_mid, 10.5 * k, text_sec, 0.95);
+    hits.close_btn = Some(to_screen(cx0, hdr_mid - close_sz * 0.5, right, hdr_mid + close_sz * 0.5));
 
-    let seg_w = 148.0 * k;
-    let seg_h = 26.0 * k;
-    let sx0 = cx0 - 8.0 * k - seg_w;
-    c.rounded(sx0, y, sx0 + seg_w, y + seg_h, seg_h * 0.5, CARD, 0.95, Some((BORDER, 0.9)));
+    let seg_w = 104.0 * k;
+    let seg_h = 24.0 * k;
+    let sx0 = cx0 - 7.0 * k - seg_w;
+    let sy0 = hdr_mid - seg_h * 0.5;
+    c.rounded(sx0, sy0, sx0 + seg_w, sy0 + seg_h, 6.0 * k, well, 0.95, Some((border, 0.9)));
     let half_w = seg_w * 0.5;
     if !v.advanced {
-        c.rounded(sx0 + 2.0, y + 2.0, sx0 + half_w - 1.0, y + seg_h - 2.0, seg_h * 0.5, GOLD, 0.96, None);
+        c.rounded(sx0 + 2.0, sy0 + 2.0, sx0 + half_w - 1.0, sy0 + seg_h - 2.0, 4.5 * k, text_primary, 0.98, None);
     } else {
-        c.rounded(sx0 + half_w + 1.0, y + 2.0, sx0 + seg_w - 2.0, y + seg_h - 2.0, seg_h * 0.5, GOLD, 0.96, None);
+        c.rounded(sx0 + half_w + 1.0, sy0 + 2.0, sx0 + seg_w - 2.0, sy0 + seg_h - 2.0, 4.5 * k, text_primary, 0.98, None);
     }
-    let bw = c.width("Basic", f_sub);
-    c.text(sx0 + (half_w - bw) * 0.5, y + seg_h * 0.5, "Basic", f_sub, if !v.advanced { INK } else { MUTED });
-    let aw = c.width("Advanced", f_sub);
-    c.text(sx0 + half_w + (half_w - aw) * 0.5, y + seg_h * 0.5, "Advanced", f_sub, if v.advanced { INK } else { MUTED });
-    hits.mode_basic = Some(to_screen(sx0, y, sx0 + half_w, y + seg_h));
-    hits.mode_advanced = Some(to_screen(sx0 + half_w, y, sx0 + seg_w, y + seg_h));
-    y += 32.0 * k;
+    c.text_center(sx0 + half_w * 0.5, hdr_mid, "Basic", f_sub, if !v.advanced { ink } else { text_sec });
+    c.text_center(sx0 + half_w * 1.5, hdr_mid, "Pro", f_sub, if v.advanced { ink } else { text_sec });
+    hits.mode_basic = Some(to_screen(sx0, sy0, sx0 + half_w, sy0 + seg_h));
+    hits.mode_advanced = Some(to_screen(sx0 + half_w, sy0, sx0 + seg_w, sy0 + seg_h));
 
-    // Live pipeline badge + optional XeFG cap note
-    let chip_w = (c.width(&v.pipeline_badge, f_sub) + 18.0 * k).min(right - pad);
-    c.rounded(pad, y, pad + chip_w, y + 21.0 * k, 10.0 * k, (0x24, 0x1E, 0x16), 0.95, Some((GOLD, 0.45)));
-    c.text(pad + 9.0 * k, y + 10.5 * k, &v.pipeline_badge, f_sub, GOLD_HI);
+    let title_room = (sx0 - (pad + 14.0 * k) - 8.0 * k).max(60.0);
+    let active_tab_name = if !v.search.trim().is_empty() {
+        "SEARCH"
+    } else if v.modified_only {
+        "MODIFIED"
+    } else {
+        v.tabs.get(v.tab).map_or("SETTINGS", String::as_str)
+    };
+    let jinx_w = c.width("JINX", f_brand);
+    c.text(pad + 13.0 * k, hdr_mid, "JINX", f_brand, text_primary);
+    let slash_txt = format!(" / {active_tab_name}");
+    let slash_fit = c.fitted(&slash_txt, f_brand, (title_room - jinx_w).max(20.0));
+    c.text(pad + 13.0 * k + jinx_w, hdr_mid, &slash_fit, f_brand, text_sec);
+    y += hdr_h;
+
+    // Live Pipeline Strip (24px): monospace pill + ok live dot + optional fg_cap_note
+    let pipe_h = 21.0 * k;
+    let pipe_text_w = c.width(&v.pipeline_badge, f_mono);
+    let chip_w = (pipe_text_w + 26.0 * k).min(content_w);
+    c.rounded(pad, y, pad + chip_w, y + pipe_h, pipe_h * 0.5, well, 0.90, Some((border, 0.95)));
+    let ldot = 2.8 * k;
+    c.rounded(pad + 9.0 * k - ldot, y + pipe_h * 0.5 - ldot, pad + 9.0 * k + ldot, y + pipe_h * 0.5 + ldot, ldot, ok, 1.0, None);
+    let p_fit = c.fitted(&v.pipeline_badge, f_mono, (chip_w - 22.0 * k).max(20.0));
+    c.text(pad + 16.0 * k, y + pipe_h * 0.5, &p_fit, f_mono, text_primary);
     if let Some(cap) = &v.fg_cap_note {
-        let cap_fit = c.fitted(cap, f_sub, (right - (pad + chip_w + 8.0 * k)).max(36.0));
-        c.text(pad + chip_w + 8.0 * k, y + 10.5 * k, &cap_fit, f_sub, AMBER);
+        let cap_room = (right - (pad + chip_w + 8.0 * k)).max(24.0);
+        if cap_room >= 48.0 * k {
+            let cap_fit = c.fitted(cap, f_mono, cap_room);
+            c.text(pad + chip_w + 8.0 * k, y + pipe_h * 0.5, &cap_fit, f_mono, warn);
+        }
     }
-    y += 27.0 * k;
+    y += 28.0 * k;
 
-    // Compact Toolbar: [ Search / ] + [ Modified ] + [ Peek ]
-    let tb_h = 26.0 * k;
-    let peek_w = 56.0 * k;
-    let mod_w = 76.0 * k;
+    // Toolbar (28px): recessed search input + Modified icon button + Peek icon button
+    let tb_h = 28.0 * k;
+    let peek_w = 58.0 * k;
+    let mod_w = 80.0 * k;
     let peek_x0 = right - peek_w;
     let mod_x0 = peek_x0 - 6.0 * k - mod_w;
     let search_x1 = mod_x0 - 6.0 * k;
 
-    let s_bdr = if v.search_focused { Some((GOLD, 0.9)) } else { Some((BORDER, 0.85)) };
-    c.rounded(pad, y, search_x1, y + tb_h, 6.0 * k, CHIP_BG, 0.95, s_bdr);
+    let s_bdr = if v.search_focused { Some((accent, 0.95)) } else { Some((border, 0.9)) };
+    c.rounded(pad, y, search_x1, y + tb_h, 6.0 * k, well, 0.94, s_bdr);
+    draw_icon(c, Icon::Search, pad + 13.0 * k, y + tb_h * 0.5, 11.5 * k, if v.search_focused { accent_hi } else { muted }, 0.95);
     let search_disp = if v.search.is_empty() {
-        if v.search_focused { "Type to filter…|" } else { "Search…  (/)" }
-    } else if v.search_focused {
-        &v.search
+        if v.search_focused { "Type to filter...|" } else { "Search...  /" }
     } else {
         &v.search
     };
-    let s_col = if v.search.is_empty() { MUTED } else { IVORY };
-    let clear_room = if v.search.is_empty() { 0.0 } else { 20.0 * k };
-    let s_fit = c.fitted(search_disp, f_sub, (search_x1 - pad - 16.0 * k - clear_room).max(24.0));
-    c.text(pad + 9.0 * k, y + tb_h * 0.5, &s_fit, f_sub, s_col);
+    let s_col = if v.search.is_empty() { muted } else { text_primary };
+    let clear_room = if v.search.is_empty() { 0.0 } else { 22.0 * k };
+    let s_fit = c.fitted(search_disp, f_sub, (search_x1 - pad - 30.0 * k - clear_room).max(20.0));
+    c.text(pad + 24.0 * k, y + tb_h * 0.5, &s_fit, f_sub, s_col);
     hits.search_box = Some(to_screen(pad, y, search_x1 - clear_room, y + tb_h));
     if !v.search.is_empty() {
-        let clr_x0 = search_x1 - 20.0 * k;
-        c.text(clr_x0 + 5.0 * k, y + tb_h * 0.5, "×", f_sub, GOLD);
+        let clr_x0 = search_x1 - 22.0 * k;
+        draw_icon(c, Icon::Close, clr_x0 + 11.0 * k, y + tb_h * 0.5, 9.0 * k, text_sec, 0.95);
         hits.search_clear_btn = Some(to_screen(clr_x0, y, search_x1, y + tb_h));
     }
 
-    let mod_fill = if v.modified_only { GOLD } else { CARD };
-    let mod_fg = if v.modified_only { INK } else { DESC };
-    c.rounded(mod_x0, y, mod_x0 + mod_w, y + tb_h, 6.0 * k, mod_fill, 0.92, if v.modified_only { None } else { Some((BORDER, 0.8)) });
-    let mw = c.width("Modified", f_sub);
-    c.text(mod_x0 + (mod_w - mw) * 0.5, y + tb_h * 0.5, "Modified", f_sub, mod_fg);
+    let mod_fill = if v.modified_only { text_primary } else { surface };
+    let mod_fg = if v.modified_only { ink } else { text_sec };
+    let mod_bdr = if v.modified_only { None } else { Some((border, 0.85)) };
+    c.rounded(mod_x0, y, mod_x0 + mod_w, y + tb_h, 6.0 * k, mod_fill, 0.90, mod_bdr);
+    draw_icon(c, Icon::Filter, mod_x0 + 13.0 * k, y + tb_h * 0.5, 11.0 * k, mod_fg, 0.95);
+    c.text(mod_x0 + 23.0 * k, y + tb_h * 0.5, "Modified", f_sub, mod_fg);
     hits.modified_btn = Some(to_screen(mod_x0, y, mod_x0 + mod_w, y + tb_h));
 
-    c.rounded(peek_x0, y, right, y + tb_h, 6.0 * k, CARD, 0.92, Some((BORDER, 0.8)));
-    let pw_t = c.width("Peek", f_sub);
-    c.text(peek_x0 + (peek_w - pw_t) * 0.5, y + tb_h * 0.5, "Peek", f_sub, GOLD_HI);
+    c.rounded(peek_x0, y, right, y + tb_h, 6.0 * k, surface, 0.90, Some((border, 0.85)));
+    draw_icon(c, Icon::Eye, peek_x0 + 13.0 * k, y + tb_h * 0.5, 11.5 * k, text_sec, 0.95);
+    c.text(peek_x0 + 23.0 * k, y + tb_h * 0.5, "Peek", f_sub, text_primary);
     hits.peek_btn = Some(to_screen(peek_x0, y, right, y + tb_h));
     y += tb_h + 8.0 * k;
 
-    // Pending restart banner with one-click Apply & Relaunch
+    // Optional Pending Restart Banner
     if v.pending_any {
-        let bh = 32.0 * k;
-        c.rounded(pad, y, right, y + bh, 7.0 * k, (0x2D, 0x22, 0x14), 0.96, Some((AMBER, 0.7)));
-        let btn_w = 122.0 * k;
-        let bx0 = right - btn_w - 5.0 * k;
-        let msg_fit = c.fitted("Restart needed for pending edits", f_sub, (bx0 - pad - 14.0 * k).max(40.0));
-        c.text(pad + 10.0 * k, y + bh * 0.5, &msg_fit, f_sub, AMBER);
-        let bg = if v.hover_relaunch { GOLD_HI } else { GOLD };
-        c.rounded(bx0, y + 4.0 * k, bx0 + btn_w, y + bh - 4.0 * k, 5.0 * k, bg, 1.0, None);
-        let label = "Apply & Relaunch";
-        let lw = c.width(label, f_sub);
-        c.text(bx0 + (btn_w - lw) * 0.5, y + bh * 0.5, label, f_sub, INK);
+        let bh = 30.0 * k;
+        c.rounded(pad, y, right, y + bh, 6.0 * k, mix_rgb(bg_top, warn, 0.14), 0.94, Some((warn, 0.55)));
+        let btn_w = 78.0 * k;
+        let bx0 = right - btn_w - 4.0 * k;
+        let msg_fit = c.fitted("Restart required for pending changes", f_sub, (bx0 - pad - 14.0 * k).max(40.0));
+        c.text(pad + 10.0 * k, y + bh * 0.5, &msg_fit, f_sub, warn);
+        let bg = if v.hover_relaunch { text_primary } else { warn };
+        c.rounded(bx0, y + 4.0 * k, bx0 + btn_w, y + bh - 4.0 * k, 4.5 * k, bg, 1.0, None);
+        c.text_center(bx0 + btn_w * 0.5, y + bh * 0.5, "Relaunch", f_sub, ink);
         hits.relaunch_btn = Some(to_screen(bx0, y + 4.0 * k, bx0 + btn_w, y + bh - 4.0 * k));
         y += bh + 8.0 * k;
     }
 
-    // Category tabs strip
-    let mut tx = pad;
-    let th = 25.0 * k;
-    let t_gap = 5.0 * k;
-    let filtering = !v.search.trim().is_empty() || v.modified_only;
-    for (i, tname) in v.tabs.iter().enumerate() {
-        let tw = c.width(tname, f_tab) + 16.0 * k;
-        if tx + tw > right {
-            tx = pad;
-            y += th + 5.0 * k;
-        }
-        let active = !filtering && i == v.tab;
-        let hov = v.hover_tab == Some(i);
-        let fill = if active { GOLD } else if hov { CARD_HI } else { CARD };
-        let border = if active { None } else { Some((BORDER, 0.8)) };
-        c.rounded(tx, y, tx + tw, y + th, 6.0 * k, fill, if active { 0.96 } else { 0.85 }, border);
-        let lw = c.width(tname, f_tab);
-        c.text(tx + (tw - lw) * 0.5, y + th * 0.5, tname, f_tab, if active { INK } else { IVORY });
-        hits.tabs.push((i, to_screen(tx, y, tx + tw, y + th)));
-        tx += tw + t_gap;
-    }
-    y += th + 9.0 * k;
-    c.rect(pad, y, right, y + (1.0 * k).max(1.0), GOLD, 0.25);
-    y += 8.0 * k;
+    // Subtle hairline separating chrome from scrollable row list.
+    c.rect(pad, y, right, y + 1.0, border, 0.9);
+    y += 4.0 * k;
 
-    // Reserve explicit non-overlapping footer height (scales cleanly with text_scale)
-    let footer_h = (118.0 * k * ts.max(0.95)).round();
+    // Sleek 30px bottom key-hint bar (no bulky fixed footer!)
+    let bottom_h = (30.0 * k).round();
     let list_top = y;
-    let list_bot = (dh as f32 - footer_h - 14.0 * k).max(list_top + 100.0 * k);
-    let sb_w = 6.0 * k;
+    let list_bot = (dh as f32 - bottom_h - 4.0 * k).max(list_top + 100.0 * k);
+    let sb_w = (4.0 * k).max(3.0);
     let list_right = right - sb_w - 6.0 * k;
-    let card_w = (list_right - pad).max(120.0 * k);
+    let row_w = (list_right - pad).max(160.0 * k);
     hits.list_area = Some(to_screen(pad, list_top, right, list_bot));
 
-    // Pre-measure every row height (dynamic height for wrapped Launcher-style chip grids!)
-    let sec_h = 22.0 * k;
-    let mut row_layouts: Vec<Option<ChipLayout>> = Vec::with_capacity(v.lines.len());
-    let mut ys = Vec::with_capacity(v.lines.len());
+    // Pre-measure inline help lines for the selected row.
+    let help_inner_w = (row_w - 24.0 * k).max(80.0 * k);
+    let help_wrapped: Vec<String> = c.wrap(&v.help_text, f_help, help_inner_w).into_iter().take(2).collect();
+    let help_note = v.foot_note.as_deref().unwrap_or(&v.status_line);
+    let help_line_step = (14.5 * k * ts.max(0.95)).round();
+    let inline_help_h = 20.0 * k
+        + help_wrapped.len() as f32 * help_line_step
+        + if help_note.is_empty() { 0.0 } else { 15.0 * k }
+        + 6.0 * k;
+
+    enum RowExtra {
+        None,
+        Chips(ChipLayout),
+        Dropdown(Vec<(usize, f32, f32, f32, f32)>, f32),
+    }
+
+    // Pre-measure every row height (dynamic height for chips, expanded dropdown, & inline help)
+    let sec_h = 24.0 * k;
+    let mut extras: Vec<RowExtra> = Vec::with_capacity(v.lines.len());
+    let mut ys: Vec<(f32, f32, f32)> = Vec::with_capacity(v.lines.len()); // (y0, body_end, y1)
     let mut ly = list_top;
-    for l in &v.lines {
-        let (h, cl) = match l {
-            Line::Heading(_) => (sec_h, None),
+    for (i, l) in v.lines.iter().enumerate() {
+        let selected = i == v.picked;
+        let (body_h, extra) = match l {
+            Line::Heading(_) => (sec_h, RowExtra::None),
             Line::Row { values, control, .. } => match control {
+                Control::Toggle { .. } => (38.0 * k, RowExtra::None),
                 Control::Chips { .. } => {
-                    let layout = layout_chips(c, values, f_chip, card_w, k);
-                    let rh = layout.row_h;
-                    (rh, Some(layout))
+                    let layout = layout_chips(c, values, f_chip, row_w, k);
+                    let bh = layout.body_h;
+                    (bh, RowExtra::Chips(layout))
                 }
-                Control::Slider { .. } => (50.0 * k, None),
-                Control::Action | Control::Keybind { .. } => (40.0 * k, None),
+                Control::Dropdown { expanded, .. } => {
+                    if *expanded {
+                        let (items, gh) = layout_dropdown_grid(c, values, f_chip, row_w, k);
+                        (38.0 * k + gh + 8.0 * k, RowExtra::Dropdown(items, gh))
+                    } else {
+                        (38.0 * k, RowExtra::None)
+                    }
+                }
+                Control::Slider { .. } => (48.0 * k, RowExtra::None),
+                Control::Action | Control::Keybind { .. } => (38.0 * k, RowExtra::None),
             },
         };
-        ys.push((ly, ly + h));
-        row_layouts.push(cl);
-        ly += h + 5.0 * k;
+        let extra_help = if selected && matches!(l, Line::Row { .. }) { inline_help_h } else { 0.0 };
+        let body_end = ly + body_h;
+        let y1 = body_end + extra_help;
+        ys.push((ly, body_end, y1));
+        extras.push(extra);
+        ly = y1;
     }
 
     let content_h = (ly - list_top).max(0.0);
@@ -2618,9 +3399,8 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
     let max_scroll = (content_h - view_h).max(0.0);
     hits.max_scroll = max_scroll;
     let mut scroll = v.scroll.clamp(0.0, max_scroll);
-    if !v.pad && v.hover_row.is_none() {
-        // Keep keyboard-selected row visible
-        if let Some(&(sy0, sy1)) = ys.get(v.picked) {
+    if !v.pad && v.hover_row.is_none() && (v.target_scroll - v.scroll).abs() < 0.75 {
+        if let Some(&(sy0, _, sy1)) = ys.get(v.picked) {
             if sy1 - scroll > list_bot {
                 scroll = (sy1 - list_bot).clamp(0.0, max_scroll);
             }
@@ -2630,67 +3410,100 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
         }
     }
 
-    // Strict clip-rect for the scrollable list so NO row or text ever bleeds into the footer!
+    // Strict clip-rect for the scrollable row list.
     c.clip_y = Some((list_top.floor() as i32, list_bot.ceil() as i32));
 
     if v.lines.is_empty() {
-        c.text(pad + 6.0 * k, list_top + 26.0 * k, "No matching settings found.", f_label, MUTED);
+        c.text(pad + 6.0 * k, list_top + 26.0 * k, "No matching settings found.", f_label, muted);
     }
 
-    for (i, ((line, &(y0, y1)), chip_layout)) in v.lines.iter().zip(&ys).zip(&row_layouts).enumerate() {
-        let (ry0, ry1) = (y0 - scroll, y1 - scroll);
+    for (i, ((line, &(y0, body_end, y1)), extra)) in v.lines.iter().zip(&ys).zip(&extras).enumerate() {
+        let (ry0, r_bend, ry1) = (y0 - scroll, body_end - scroll, y1 - scroll);
         if ry1 < list_top || ry0 > list_bot {
             continue;
         }
         match line {
             Line::Heading(title) => {
-                c.text(pad + 2.0 * k, (ry0 + ry1) * 0.5 + 1.0 * k, title, f_sec, GOLD);
+                c.text(pad + 2.0 * k, (ry0 + ry1) * 0.5 + 3.0 * k, title, f_sec, muted);
             }
             Line::Row { index, label, value, values, control, dim, pending, modified } => {
                 let selected = i == v.picked;
                 let hovered = v.hover_row == Some(*index);
-                let fill = if selected {
-                    CARD_HI
-                } else if hovered {
-                    (0x23, 0x1F, 0x26)
-                } else {
-                    CARD
-                };
-                let bdr = if selected {
-                    Some((GOLD, 0.78))
-                } else if hovered {
-                    Some((GOLD, 0.35))
-                } else {
-                    Some((BORDER, 0.55))
-                };
-                c.rounded(pad, ry0, list_right, ry1, 8.0 * k, fill, 0.94, bdr);
-                if selected {
-                    c.rect(pad + 1.0, ry0 + 6.0 * k, pad + 3.5 * k, ry1 - 6.0 * k, GOLD, 1.0);
-                } else if *modified {
-                    c.rect(pad + 1.0, ry0 + 8.0 * k, pad + 3.0 * k, ry1 - 8.0 * k, GOLD, 0.45);
-                }
 
-                let ink = if *dim { MUTED } else { IVORY };
+                // Clean hairline row fills (no heavy box-in-box cards).
+                if selected {
+                    c.rect(pad, ry0, list_right, ry1, surface, 0.90);
+                } else if hovered {
+                    c.rect(pad, ry0, list_right, ry1, elevated, 0.55);
+                }
+                // Crisp 2.5px left accent bar (selected: accent, modified: accent_dim)
+                if selected {
+                    c.rect(pad, ry0 + 1.0, pad + 2.5 * k, ry1 - 1.0, accent, 1.0);
+                } else if *modified {
+                    c.rect(pad, ry0 + 5.0 * k, pad + 2.5 * k, ry1 - 5.0 * k, accent_dim, 0.92);
+                }
+                // Bottom 1px hairline divider
+                c.rect(pad, ry1 - 1.0, list_right, ry1, border, 0.95);
+
+                let ink_txt = if *dim { muted } else { text_primary };
                 let vis_y0 = ry0.max(list_top);
                 let vis_y1 = ry1.min(list_bot);
                 if vis_y1 > vis_y0 {
                     hits.rows.push((*index, to_screen(pad, vis_y0, list_right, vis_y1)));
                 }
 
+                let row_mid = (ry0 + r_bend) * 0.5;
                 match control {
-                    Control::Chips { selected: sel_idx, default_idx } => {
-                        let layout = chip_layout.as_ref().unwrap();
-                        let label_mid = if layout.inline { (ry0 + ry1) * 0.5 } else { ry0 + 15.0 * k };
-                        let label_room = if layout.inline {
-                            (card_w * 0.44).max(80.0 * k)
-                        } else {
-                            (card_w - 28.0 * k).max(100.0 * k)
-                        };
-                        let lbl = c.fitted(label, f_label, label_room);
-                        c.text(pad + 12.0 * k, label_mid, &lbl, f_label, ink);
+                    Control::Toggle { on, off_idx, on_idx } => {
+                        let sw_w = 38.0 * k;
+                        let sw_h = 20.0 * k;
+                        let sw_x1 = list_right - 12.0 * k;
+                        let sw_x0 = sw_x1 - sw_w;
+                        let sw_y0 = row_mid - sw_h * 0.5;
+                        let sw_y1 = row_mid + sw_h * 0.5;
+
+                        let lbl = c.fitted(label, f_label, (sw_x0 - pad - 24.0 * k).max(60.0 * k));
+                        c.text(pad + 12.0 * k, row_mid, &lbl, f_label, ink_txt);
                         if *pending {
                             let lw = c.width(&lbl, f_label);
-                            c.rounded(pad + 18.0 * k + lw, label_mid - 3.0 * k, pad + 24.0 * k + lw, label_mid + 3.0 * k, 3.0 * k, AMBER, 0.95, None);
+                            c.rounded(pad + 18.0 * k + lw, row_mid - 2.8 * k, pad + 23.6 * k + lw, row_mid + 2.8 * k, 2.8 * k, warn, 1.0, None);
+                        }
+
+                        let (track_bg, track_bdr) = if *on {
+                            (accent, None)
+                        } else {
+                            (well, Some((border_strong, 1.0)))
+                        };
+                        c.rounded(sw_x0, sw_y0, sw_x1, sw_y1, sw_h * 0.5, track_bg, if *dim { 0.45 } else { 0.98 }, track_bdr);
+                        let thumb_d = 14.0 * k;
+                        let thumb_pad = (sw_h - thumb_d) * 0.5;
+                        let tx0 = if *on { sw_x1 - thumb_pad - thumb_d } else { sw_x0 + thumb_pad };
+                        c.rounded(tx0, sw_y0 + thumb_pad, tx0 + thumb_d, sw_y0 + thumb_pad + thumb_d, thumb_d * 0.5, (248, 248, 250), 1.0, Some(((0, 0, 0), 0.25)));
+
+                        let next_idx = if *on { *off_idx } else { *on_idx };
+                        let hv0 = (sw_y0 - 4.0 * k).max(list_top);
+                        let hv1 = (sw_y1 + 4.0 * k).min(list_bot);
+                        if hv1 > hv0 {
+                            hits.toggles.push((*index, to_screen(sw_x0 - 4.0 * k, hv0, sw_x1 + 4.0 * k, hv1), next_idx));
+                        }
+                    }
+                    Control::Chips { selected: sel_idx, default_idx } => {
+                        let RowExtra::Chips(layout) = extra else { continue; };
+                        let label_mid = if layout.inline { row_mid } else { ry0 + 15.0 * k };
+                        let label_room = if layout.inline {
+                            (row_w * 0.42).max(70.0 * k)
+                        } else {
+                            (row_w - 28.0 * k).max(100.0 * k)
+                        };
+                        let lbl = c.fitted(label, f_label, label_room);
+                        c.text(pad + 12.0 * k, label_mid, &lbl, f_label, ink_txt);
+                        if *pending {
+                            let lw = c.width(&lbl, f_label);
+                            c.rounded(pad + 18.0 * k + lw, label_mid - 2.8 * k, pad + 23.6 * k + lw, label_mid + 2.8 * k, 2.8 * k, warn, 1.0, None);
+                        }
+
+                        if let Some((tx0, ty0, tx1, ty1)) = layout.trough {
+                            c.rounded(pad + tx0, ry0 + ty0, pad + tx1, ry0 + ty1, 6.0 * k, well, 0.96, Some((border, 0.95)));
                         }
 
                         for &(ci, rx, ry, cw, ch) in &layout.items {
@@ -2701,29 +3514,20 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
                             let is_sel = ci == *sel_idx;
                             let is_hov = v.hover_chip == Some((*index, ci));
                             let is_def = *default_idx == Some(ci) && !is_sel;
-                            let c_fill = if is_sel {
-                                if *dim { BORDER } else { GOLD }
+                            if is_sel {
+                                let fill = if *dim { border_strong } else { text_primary };
+                                c.rounded(cx0, cy0, cx1, cy1, 4.0 * k, fill, 0.98, None);
                             } else if is_hov {
-                                CHIP_HOV
-                            } else {
-                                CHIP_BG
-                            };
-                            let c_bdr = if is_sel {
-                                None
-                            } else if is_hov {
-                                Some((GOLD, 0.70))
-                            } else {
-                                Some((BORDER, 0.70))
-                            };
-                            c.rounded(cx0, cy0, cx1, cy1, 5.0 * k, c_fill, 0.96, c_bdr);
-                            let txt_col = if is_sel { INK } else if is_hov { IVORY } else { DESC };
-                            let txt = c.fitted(&values[ci], f_chip, cw - 10.0 * k);
+                                c.rounded(cx0, cy0, cx1, cy1, 4.0 * k, elevated, 0.92, None);
+                            }
+                            let txt_col = if is_sel { ink } else if is_hov { text_primary } else { text_sec };
+                            let txt = c.fitted(&values[ci], f_chip, cw - 8.0 * k);
                             let tw = c.width(&txt, f_chip);
                             let dot_off = if is_def { 4.0 * k } else { 0.0 };
                             let tx = cx0 + (cw - tw + dot_off) * 0.5;
                             if is_def {
-                                let dsz = (4.0 * k).max(3.0);
-                                c.rounded(tx - 7.0 * k, (cy0 + cy1 - dsz) * 0.5, tx - 7.0 * k + dsz, (cy0 + cy1 + dsz) * 0.5, dsz * 0.5, GOLD, 0.85, None);
+                                let dsz = (3.6 * k).max(2.8);
+                                c.rounded(tx - 6.5 * k, (cy0 + cy1 - dsz) * 0.5, tx - 6.5 * k + dsz, (cy0 + cy1 + dsz) * 0.5, dsz * 0.5, accent, 0.92, None);
                             }
                             c.text(tx, (cy0 + cy1) * 0.5, &txt, f_chip, txt_col);
 
@@ -2734,29 +3538,102 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
                             }
                         }
                     }
-                    Control::Slider { selected: sel_idx, count } => {
-                        let top_mid = ry0 + 15.0 * k;
-                        let lbl = c.fitted(label, f_label, card_w - 110.0 * k);
-                        c.text(pad + 12.0 * k, top_mid, &lbl, f_label, ink);
+                    Control::Dropdown { selected: sel_idx, default_idx, expanded } => {
+                        let top_mid = ry0 + 19.0 * k;
+                        let val_disp = values.get(*sel_idx).map_or(value.as_str(), String::as_str);
+                        let sel_w = (c.width(val_disp, f_chip) + 34.0 * k).clamp(84.0 * k, row_w * 0.48);
+                        let bx1 = list_right - 12.0 * k;
+                        let bx0 = bx1 - sel_w;
+                        let by0 = top_mid - 12.0 * k;
+                        let by1 = top_mid + 12.0 * k;
+
+                        let lbl = c.fitted(label, f_label, (bx0 - pad - 22.0 * k).max(60.0 * k));
+                        c.text(pad + 12.0 * k, top_mid, &lbl, f_label, ink_txt);
                         if *pending {
                             let lw = c.width(&lbl, f_label);
-                            c.rounded(pad + 18.0 * k + lw, top_mid - 3.0 * k, pad + 24.0 * k + lw, top_mid + 3.0 * k, 3.0 * k, AMBER, 0.95, None);
+                            c.rounded(pad + 18.0 * k + lw, top_mid - 2.8 * k, pad + 23.6 * k + lw, top_mid + 2.8 * k, 2.8 * k, warn, 1.0, None);
                         }
-                        let val_fit = c.fitted(value, f_chip, 96.0 * k);
-                        c.text_right(list_right - 12.0 * k, top_mid, &val_fit, f_chip, GOLD_HI);
 
-                        let tr_x0 = pad + 14.0 * k;
-                        let tr_x1 = list_right - 14.0 * k;
-                        let tr_mid = ry0 + 36.0 * k;
-                        let tr_h = (5.0 * k).max(4.0);
-                        c.rounded(tr_x0, tr_mid - tr_h * 0.5, tr_x1, tr_mid + tr_h * 0.5, tr_h * 0.5, CHIP_BG, 0.95, Some((BORDER, 0.7)));
+                        let bdr = if *expanded { Some((accent, 0.90)) } else { Some((border_strong, 0.85)) };
+                        c.rounded(bx0, by0, bx1, by1, 5.0 * k, well, 0.96, bdr);
+                        let vf = c.fitted(val_disp, f_chip, sel_w - 26.0 * k);
+                        c.text(bx0 + 9.0 * k, top_mid, &vf, f_chip, if *expanded { accent_hi } else { text_primary });
+                        let chev = if *expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+                        draw_icon(c, chev, bx1 - 11.0 * k, top_mid, 8.5 * k, if *expanded { accent_hi } else { text_sec }, 0.95);
+
+                        let tv0 = by0.max(list_top);
+                        let tv1 = by1.min(list_bot);
+                        if tv1 > tv0 {
+                            hits.dropdown_toggles.push((*index, to_screen(bx0, tv0, bx1, tv1)));
+                        }
+
+                        if *expanded
+                            && let RowExtra::Dropdown(grid_items, gh) = extra
+                        {
+                            let gx0 = pad + 12.0 * k;
+                            let gy0 = ry0 + 38.0 * k;
+                            let gx1 = list_right - 12.0 * k;
+                            let gy1 = gy0 + *gh;
+                            c.rounded(gx0, gy0, gx1, gy1, 6.0 * k, well, 0.96, Some((border_strong, 0.80)));
+                            for &(ci, rx, ry, cw, ch) in grid_items {
+                                let ix0 = pad + rx;
+                                let iy0 = gy0 + ry;
+                                let ix1 = ix0 + cw;
+                                let iy1 = iy0 + ch;
+                                let is_sel = ci == *sel_idx;
+                                let is_hov = v.hover_chip == Some((*index, ci));
+                                let is_def = *default_idx == Some(ci) && !is_sel;
+                                if is_sel {
+                                    c.rounded(ix0, iy0, ix1, iy1, 4.0 * k, text_primary, 0.98, None);
+                                } else if is_hov {
+                                    c.rounded(ix0, iy0, ix1, iy1, 4.0 * k, elevated, 0.95, None);
+                                }
+                                let txt_col = if is_sel { ink } else if is_hov { text_primary } else { text_sec };
+                                let txt = c.fitted(&values[ci], f_chip, cw - 8.0 * k);
+                                let tw = c.width(&txt, f_chip);
+                                let dot_off = if is_def { 4.0 * k } else { 0.0 };
+                                let tx = ix0 + (cw - tw + dot_off) * 0.5;
+                                if is_def {
+                                    let dsz = (3.4 * k).max(2.6);
+                                    c.rounded(tx - 6.0 * k, (iy0 + iy1 - dsz) * 0.5, tx - 6.0 * k + dsz, (iy0 + iy1 + dsz) * 0.5, dsz * 0.5, accent, 0.92, None);
+                                }
+                                c.text(tx, (iy0 + iy1) * 0.5, &txt, f_chip, txt_col);
+
+                                let iv0 = iy0.max(list_top);
+                                let iv1 = iy1.min(list_bot);
+                                if iv1 > iv0 {
+                                    hits.dropdown_items.push((*index, ci, to_screen(ix0, iv0, ix1, iv1)));
+                                }
+                            }
+                        }
+                    }
+                    Control::Slider { selected: sel_idx, count } => {
+                        let top_mid = ry0 + 15.0 * k;
+                        let val_fit = c.fitted(value, f_mono, 92.0 * k);
+                        let pill_w = (c.width(&val_fit, f_mono) + 14.0 * k).max(40.0 * k);
+                        let px1 = list_right - 12.0 * k;
+                        let px0 = px1 - pill_w;
+                        let lbl = c.fitted(label, f_label, (px0 - pad - 22.0 * k).max(60.0 * k));
+                        c.text(pad + 12.0 * k, top_mid, &lbl, f_label, ink_txt);
+                        if *pending {
+                            let lw = c.width(&lbl, f_label);
+                            c.rounded(pad + 18.0 * k + lw, top_mid - 2.8 * k, pad + 23.6 * k + lw, top_mid + 2.8 * k, 2.8 * k, warn, 1.0, None);
+                        }
+                        c.rounded(px0, top_mid - 9.5 * k, px1, top_mid + 9.5 * k, 4.0 * k, well, 0.94, Some((border, 0.9)));
+                        c.text_center((px0 + px1) * 0.5, top_mid, &val_fit, f_mono, accent_hi);
+
+                        let tr_x0 = pad + 13.0 * k;
+                        let tr_x1 = list_right - 13.0 * k;
+                        let tr_mid = ry0 + 35.0 * k;
+                        let tr_h = (4.0 * k).max(3.5);
+                        c.rounded(tr_x0, tr_mid - tr_h * 0.5, tr_x1, tr_mid + tr_h * 0.5, tr_h * 0.5, well, 0.96, Some((border, 0.85)));
                         let frac = if *count > 1 { (*sel_idx as f32 / (*count - 1) as f32).clamp(0.0, 1.0) } else { 0.0 };
                         let fill_x1 = tr_x0 + (tr_x1 - tr_x0) * frac;
                         if fill_x1 > tr_x0 + 1.0 {
-                            c.rounded(tr_x0, tr_mid - tr_h * 0.5, fill_x1, tr_mid + tr_h * 0.5, tr_h * 0.5, GOLD, 0.95, None);
+                            c.rounded(tr_x0, tr_mid - tr_h * 0.5, fill_x1, tr_mid + tr_h * 0.5, tr_h * 0.5, accent, 1.0, None);
                         }
-                        let kr = 6.5 * k;
-                        c.rounded(fill_x1 - kr, tr_mid - kr, fill_x1 + kr, tr_mid + kr, kr, GOLD_HI, 1.0, Some((INK, 0.85)));
+                        let kr = 6.0 * k;
+                        c.rounded(fill_x1 - kr, tr_mid - kr, fill_x1 + kr, tr_mid + kr, kr, (248, 248, 250), 1.0, Some(((9, 9, 11), 0.72)));
 
                         let hit_y0 = (tr_mid - 11.0 * k).max(list_top);
                         let hit_y1 = (tr_mid + 11.0 * k).min(list_bot);
@@ -2765,121 +3642,110 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
                         }
                     }
                     Control::Action => {
-                        let mid = (ry0 + ry1) * 0.5;
-                        let bw = (c.width(value, f_chip) + 22.0 * k).clamp(76.0 * k, 130.0 * k);
-                        let bx0 = list_right - 10.0 * k - bw;
-                        let lbl = c.fitted(label, f_label, (bx0 - pad - 18.0 * k).max(60.0 * k));
-                        c.text(pad + 12.0 * k, mid, &lbl, f_label, ink);
-                        c.rounded(bx0, mid - 12.0 * k, bx0 + bw, mid + 12.0 * k, 6.0 * k, GOLD, 0.95, None);
-                        let vw = c.width(value, f_chip);
-                        c.text(bx0 + (bw - vw) * 0.5, mid, value, f_chip, INK);
-                        let av0 = (mid - 12.0 * k).max(list_top);
-                        let av1 = (mid + 12.0 * k).min(list_bot);
+                        let bw = (c.width(value, f_chip) + 22.0 * k).clamp(72.0 * k, 132.0 * k);
+                        let bx0 = list_right - 12.0 * k - bw;
+                        let lbl = c.fitted(label, f_label, (bx0 - pad - 20.0 * k).max(60.0 * k));
+                        c.text(pad + 12.0 * k, row_mid, &lbl, f_label, ink_txt);
+                        let is_primary = *modified || label.contains("Relaunch");
+                        let (bg, fg, bdr) = if is_primary {
+                            (accent, cta_ink, None)
+                        } else {
+                            (elevated, text_primary, Some((border_strong, 0.90)))
+                        };
+                        c.rounded(bx0, row_mid - 12.0 * k, bx0 + bw, row_mid + 12.0 * k, 5.0 * k, bg, 0.96, bdr);
+                        c.text_center(bx0 + bw * 0.5, row_mid, value, f_chip, fg);
+                        let av0 = (row_mid - 12.0 * k).max(list_top);
+                        let av1 = (row_mid + 12.0 * k).min(list_bot);
                         if av1 > av0 {
                             hits.actions.push((*index, to_screen(bx0, av0, bx0 + bw, av1)));
                         }
                     }
                     Control::Keybind { listening } => {
-                        let mid = (ry0 + ry1) * 0.5;
-                        let bw = (c.width(value, f_chip) + 22.0 * k).clamp(84.0 * k, 150.0 * k);
-                        let bx0 = list_right - 10.0 * k - bw;
-                        let lbl = c.fitted(label, f_label, (bx0 - pad - 18.0 * k).max(60.0 * k));
-                        c.text(pad + 12.0 * k, mid, &lbl, f_label, ink);
+                        let bw = (c.width(value, f_mono) + 20.0 * k).clamp(78.0 * k, 152.0 * k);
+                        let bx0 = list_right - 12.0 * k - bw;
+                        let lbl = c.fitted(label, f_label, (bx0 - pad - 20.0 * k).max(60.0 * k));
+                        c.text(pad + 12.0 * k, row_mid, &lbl, f_label, ink_txt);
                         let (bg, fg, bdr) = if *listening {
-                            (AMBER, INK, None)
+                            (warn, ink, None)
                         } else {
-                            (CHIP_BG, GOLD_HI, Some((GOLD, 0.55)))
+                            (elevated, accent_hi, Some((border_strong, 0.85)))
                         };
-                        c.rounded(bx0, mid - 12.0 * k, bx0 + bw, mid + 12.0 * k, 6.0 * k, bg, 0.96, bdr);
-                        let vw = c.width(value, f_chip);
-                        c.text(bx0 + (bw - vw) * 0.5, mid, value, f_chip, fg);
-                        let av0 = (mid - 12.0 * k).max(list_top);
-                        let av1 = (mid + 12.0 * k).min(list_bot);
+                        c.rounded(bx0, row_mid - 11.5 * k, bx0 + bw, row_mid + 11.5 * k, 5.0 * k, bg, 0.96, bdr);
+                        c.text_center(bx0 + bw * 0.5, row_mid, value, f_mono, fg);
+                        let av0 = (row_mid - 11.5 * k).max(list_top);
+                        let av1 = (row_mid + 11.5 * k).min(list_bot);
                         if av1 > av0 {
                             hits.actions.push((*index, to_screen(bx0, av0, bx0 + bw, av1)));
                         }
+                    }
+                }
+
+                // Inline help directly below the selected row's label/control
+                if selected {
+                    let mut hy = r_bend + 9.0 * k;
+                    let b_col = if v.help_badge_warn { warn } else { ok };
+                    let bw = (c.width(&v.help_badge, f_hint) + 12.0 * k).max(36.0 * k);
+                    c.rounded(pad + 12.0 * k, hy - 7.5 * k, pad + 12.0 * k + bw, hy + 7.5 * k, 3.5 * k, well, 0.95, Some((b_col, 0.65)));
+                    c.text_center(pad + 12.0 * k + bw * 0.5, hy, &v.help_badge, f_hint, b_col);
+                    hy += 17.0 * k;
+                    for wl in &help_wrapped {
+                        let lf = c.fitted(wl, f_help, help_inner_w);
+                        c.text(pad + 12.0 * k, hy, &lf, f_help, text_sec);
+                        hy += help_line_step;
+                    }
+                    if !help_note.is_empty() {
+                        let nf = c.fitted(help_note, f_help, help_inner_w);
+                        c.text(pad + 12.0 * k, hy + 1.0 * k, &nf, f_help, accent_hi);
                     }
                 }
             }
         }
     }
 
-    // Release list clip before drawing scrollbar & footer!
+    // Release list clip before drawing scrollbar & bottom bar.
     c.clip_y = None;
 
-    // Slim Champagne Gold Scrollbar Track + Thumb
+    // Slim scrollbar track + thumb
     if max_scroll > 0.5 {
         let sb_x0 = right - sb_w;
-        c.rounded(sb_x0, list_top, right, list_bot, sb_w * 0.5, CHIP_BG, 0.85, Some((BORDER, 0.5)));
+        c.rounded(sb_x0, list_top, right, list_bot, sb_w * 0.5, well, 0.70, None);
         let thumb_h = ((view_h / content_h.max(1.0)) * view_h).clamp(28.0 * k, view_h);
         let travel = (view_h - thumb_h).max(1.0);
         let thumb_y0 = list_top + (scroll / max_scroll).clamp(0.0, 1.0) * travel;
-        c.rounded(sb_x0 + 0.5, thumb_y0, right - 0.5, thumb_y0 + thumb_h, sb_w * 0.5, GOLD, 0.90, None);
-        hits.scrollbar_track = Some(to_screen(sb_x0 - 4.0 * k, list_top, right + 2.0 * k, list_bot));
+        c.rounded(sb_x0, thumb_y0, right, thumb_y0 + thumb_h, sb_w * 0.5, accent, 0.85, None);
+        hits.scrollbar_track = Some(to_screen(sb_x0 - 5.0 * k, list_top, right + 2.0 * k, list_bot));
     }
 
-    // Guaranteed Non-Overlapping Footer Inspector Card
-    let fy0 = list_bot + 8.0 * k;
-    let fy1 = dh as f32 - 12.0 * k;
-    c.rounded(pad, fy0, right, fy1, 9.0 * k, CARD, 0.96, Some((BORDER, 0.8)));
-
-    let f_inner_w = (right - pad - 24.0 * k).max(80.0 * k);
-    let badge_w = (c.width(&v.help_badge, f_hint) + 14.0 * k).min(96.0 * k);
-    let title_fit = c.fitted(&v.help_title, f_sec, (f_inner_w - badge_w - 8.0 * k).max(40.0));
-    c.text(pad + 12.0 * k, fy0 + 16.0 * k, &title_fit, f_sec, GOLD_HI);
-
-    let b_col = if v.help_badge_warn { AMBER } else { MINT };
-    c.rounded(right - 12.0 * k - badge_w, fy0 + 7.0 * k, right - 12.0 * k, fy0 + 24.0 * k, 4.0 * k, CHIP_BG, 0.95, Some((b_col, 0.65)));
-    let btw = c.width(&v.help_badge, f_hint);
-    c.text(right - 12.0 * k - badge_w + (badge_w - btw) * 0.5, fy0 + 15.5 * k, &v.help_badge, f_hint, b_col);
-
-    // Band 2: Wrapped description (strictly max 2 lines, clean spacing)
-    let mut hy = fy0 + 36.0 * k;
-    let line_step = (16.0 * k * ts.max(0.95)).round();
-    for l in c.wrap(&v.help_text, f_help, f_inner_w).into_iter().take(2) {
-        let lf = c.fitted(&l, f_help, f_inner_w);
-        c.text(pad + 12.0 * k, hy, &lf, f_help, DESC);
-        hy += line_step;
-    }
-
-    // Band 3: Status / feedback note (strictly above divider)
-    let hint_div_y = fy1 - 24.0 * k;
-    let foot_msg = v.foot_note.as_deref().unwrap_or(&v.status_line);
-    if !foot_msg.is_empty() && hy + 4.0 * k < hint_div_y {
-        let fit = c.fitted(foot_msg, f_help, f_inner_w);
-        c.text(pad + 12.0 * k, hint_div_y - 11.0 * k, &fit, f_help, GOLD);
-    }
-
-    // Band 4: Divider + Single-line Key Hints (fitted so it NEVER collides)
-    c.rect(pad + 10.0 * k, hint_div_y, right - 10.0 * k, hint_div_y + 1.0, BORDER, 0.65);
+    // Sleek 30px Bottom Key-Hint Bar
+    let by_top = dh as f32 - bottom_h;
+    c.rect(pad, by_top, right, by_top + 1.0, border, 0.90);
     let hints = if v.pad {
         "LB/RB Tabs · D-Pad Move · A Select · X Reset · B Close"
     } else {
-        "Click Chips/Sliders · / Search · Q/E Tabs · Space Reset · Esc Close"
+        "Click controls · / Search · Q/E Tabs · Space Reset · Esc Close"
     };
-    let hints_fit = c.fitted(hints, f_hint, f_inner_w);
-    c.text(pad + 12.0 * k, fy1 - 12.0 * k, &hints_fit, f_hint, MUTED);
+    let hints_fit = c.fitted(hints, f_hint, content_w);
+    c.text(pad, by_top + bottom_h * 0.5, &hints_fit, f_hint, muted);
 
     // Optional Reset-Tab confirmation modal
     if v.ask_reset {
-        c.rect(0.0, 0.0, dw as f32, dh as f32, BG_BOT, 0.88);
-        let cw = (dw as f32 - 36.0 * k).min(340.0 * k);
+        c.rect(0.0, 0.0, dw as f32, dh as f32, bg_bot, 0.86);
+        let cw = (dw as f32 - 48.0 * k).min(340.0 * k);
         let ch = 152.0 * k;
         let x0 = (dw as f32 - cw) * 0.5;
         let y0 = (dh as f32 - ch) * 0.5;
-        c.rounded(x0, y0, x0 + cw, y0 + ch, 11.0 * k, CARD, 0.98, Some((GOLD, 0.75)));
-        c.text(x0 + 20.0 * k, y0 + 30.0 * k, "RESET THIS TAB?", f_brand, GOLD_HI);
+        c.rounded(x0, y0, x0 + cw, y0 + ch, 10.0 * k, elevated, 0.98, Some((border_strong, 0.95)));
+        draw_icon(c, Icon::RotateCcw, x0 + 28.0 * k, y0 + 30.0 * k, 15.0 * k, warn, 1.0);
+        c.text(x0 + 44.0 * k, y0 + 30.0 * k, "Reset This Tab?", f_brand, text_primary);
         let msg = c.fitted("Restore all editable options on this tab to default.", f_help, cw - 40.0 * k);
-        c.text(x0 + 20.0 * k, y0 + 62.0 * k, &msg, f_help, IVORY);
+        c.text(x0 + 20.0 * k, y0 + 64.0 * k, &msg, f_help, text_sec);
         let bw = 112.0 * k;
-        let bh = 34.0 * k;
+        let bh = 32.0 * k;
         let by = y0 + ch - bh - 18.0 * k;
-        c.rounded(x0 + 20.0 * k, by, x0 + 20.0 * k + bw, by + bh, 7.0 * k, GOLD, 1.0, None);
-        let yw = c.width("Yes", f_sub);
-        c.text(x0 + 20.0 * k + (bw - yw) * 0.5, by + bh * 0.5, "Yes", f_sub, INK);
-        c.rounded(x0 + cw - 20.0 * k - bw, by, x0 + cw - 20.0 * k, by + bh, 7.0 * k, CARD_HI, 1.0, Some((BORDER, 1.0)));
-        let nw = c.width("Cancel", f_sub);
-        c.text(x0 + cw - 20.0 * k - bw + (bw - nw) * 0.5, by + bh * 0.5, "Cancel", f_sub, IVORY);
+        c.rounded(x0 + 20.0 * k, by, x0 + 20.0 * k + bw, by + bh, 6.0 * k, accent, 1.0, None);
+        c.text_center(x0 + 20.0 * k + bw * 0.5, by + bh * 0.5, "Yes", f_sub, cta_ink);
+        c.rounded(x0 + cw - 20.0 * k - bw, by, x0 + cw - 20.0 * k, by + bh, 6.0 * k, surface, 1.0, Some((border_strong, 0.9)));
+        c.text_center(x0 + cw - 20.0 * k - bw * 0.5, by + bh * 0.5, "Cancel", f_sub, text_primary);
         hits.reset_yes = Some(to_screen(x0 + 20.0 * k, by, x0 + 20.0 * k + bw, by + bh));
         hits.reset_no = Some(to_screen(x0 + cw - 20.0 * k - bw, by, x0 + cw - 20.0 * k, by + bh));
     }
@@ -2892,6 +3758,42 @@ fn paint_with_cache(v: &View, out_w: u32, out_h: u32, cache: &mut Option<Canvas>
 mod tests {
     use super::*;
 
+    /// Serializes tests that share global `HITMAP` / `theme` state.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn sample_view(lines: Vec<Line>, picked: usize) -> View {
+        View {
+            anchor: DrawerAnchor::Right,
+            advanced: false,
+            pipeline_badge: "DLSS · K · XeFG 2x".into(),
+            fg_cap_note: Some("XeFG 3x capped -> 2x".into()),
+            tabs: vec!["UPSCALING".into(), "DISPLAY".into(), "VISUALS".into(), "HUD & TOOLS".into(), "KEYBINDS".into()],
+            tab: 0,
+            lines,
+            picked,
+            hover_row: Some(1),
+            hover_chip: None,
+            hover_tab: None,
+            hover_relaunch: false,
+            scroll: 0.0,
+            target_scroll: 0.0,
+            help_badge: "LIVE".into(),
+            help_badge_warn: false,
+            help_text: "Transformer model preset switches live.".into(),
+            status_line: "Applies immediately while playing.".into(),
+            pending_any: true,
+            foot_note: None,
+            pad: false,
+            ask_reset: false,
+            text_scale: 1.0,
+            search: String::new(),
+            search_focused: false,
+            modified_only: false,
+            peek: false,
+            ab_showing_before: false,
+        }
+    }
+
     #[test]
     fn untested_tab_buckets_match_categories() {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
@@ -2903,21 +3805,16 @@ mod tests {
 
     #[test]
     fn drawer_paints_compact_chips_and_sliders() {
-        let v = View {
-            anchor: DrawerAnchor::Right,
-            advanced: false,
-            pipeline_badge: "DLSS · K  ·  XeFG 2x".into(),
-            fg_cap_note: Some("XeFG 3x capped -> 2x".into()),
-            tabs: vec!["UPSCALING".into(), "DISPLAY".into(), "KEYBINDS".into()],
-            tab: 0,
-            lines: vec![
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let v = sample_view(
+            vec![
                 Line::Heading("SUPER RESOLUTION".into()),
                 Line::Row {
                     index: 0,
                     label: "DLSS preset".into(),
                     value: "K".into(),
                     values: vec!["Auto".into(), "A".into(), "B".into(), "C".into(), "J".into(), "K".into()],
-                    control: Control::Chips { selected: 5, default_idx: Some(0) },
+                    control: Control::Dropdown { selected: 5, default_idx: Some(0), expanded: false },
                     dim: false,
                     pending: false,
                     modified: true,
@@ -2933,31 +3830,108 @@ mod tests {
                     modified: true,
                 },
             ],
-            picked: 1,
-            hover_row: Some(1),
-            hover_chip: Some((0, 5)),
-            hover_tab: None,
-            hover_relaunch: false,
-            scroll: 0.0,
-            help_title: "DLSS preset".into(),
-            help_badge: "LIVE".into(),
-            help_badge_warn: false,
-            help_text: "Transformer model preset switches live.".into(),
-            status_line: "Applies immediately while playing.".into(),
-            pending_any: true,
-            foot_note: None,
-            pad: false,
-            ask_reset: false,
-            text_scale: 1.0,
-            search: String::new(),
-            search_focused: false,
-            modified_only: false,
-            peek: false,
-            ab_showing_before: false,
-        };
+            1,
+        );
         let mut cache = None;
         let (w, h, px) = paint_with_cache(&v, 1920, 1080, &mut cache).expect("painted");
-        assert!(w <= 540 && w >= 390 && h == 1080 && px.len() == (w * h) as usize);
-        assert!(px.iter().any(|p| p[3] == 236));
+        assert!((440..=560).contains(&w) && h == 1080 && px.len() == (w * h) as usize);
+        assert!(px.iter().any(|p| p[3] == 204));
+        // Peek pill must preserve transparent rounded corners (alpha == 0 at outer corner pixel).
+        let mut v_peek = v;
+        v_peek.peek = true;
+        let (pw, ph, ppx) = paint_with_cache(&v_peek, 1920, 1080, &mut cache).expect("painted peek");
+        assert!(pw > 200 && ph >= 32 && ppx[0][3] == 0);
+    }
+
+    #[test]
+    fn toggle_and_dropdown_classification_and_paint() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let on_off = vec!["Off".into(), "On".into()];
+        assert!(matches!(
+            classify_choice_control(&on_off, 1, Some(0), false, false),
+            Control::Toggle { on: true, off_idx: 0, on_idx: 1 }
+        ));
+        let dis_en = vec!["enabled".into(), "disabled".into()];
+        assert!(matches!(
+            classify_choice_control(&dis_en, 0, Some(1), false, false),
+            Control::Toggle { on: true, off_idx: 1, on_idx: 0 }
+        ));
+        let seg = vec!["Low".into(), "Medium".into(), "High".into()];
+        assert!(matches!(
+            classify_choice_control(&seg, 2, Some(1), false, false),
+            Control::Chips { selected: 2, default_idx: Some(1) }
+        ));
+        let many: Vec<String> = (0..6).map(|i| format!("Opt {i}")).collect();
+        assert!(matches!(
+            classify_choice_control(&many, 3, Some(0), false, true),
+            Control::Dropdown { selected: 3, default_idx: Some(0), expanded: true }
+        ));
+
+        let v = sample_view(
+            vec![
+                Line::Heading("CONTROLS".into()),
+                Line::Row {
+                    index: 0,
+                    label: "Native HDR".into(),
+                    value: "On".into(),
+                    values: on_off,
+                    control: Control::Toggle { on: true, off_idx: 0, on_idx: 1 },
+                    dim: false,
+                    pending: false,
+                    modified: true,
+                },
+                Line::Row {
+                    index: 1,
+                    label: "DLSS Preset".into(),
+                    value: "Opt 3".into(),
+                    values: many,
+                    control: Control::Dropdown { selected: 3, default_idx: Some(0), expanded: true },
+                    dim: false,
+                    pending: false,
+                    modified: true,
+                },
+            ],
+            2,
+        );
+        let mut cache = None;
+        let (w, h, px) = paint_with_cache(&v, 1920, 1080, &mut cache).expect("painted toggle+dropdown");
+        assert!(px.len() == (w * h) as usize);
+        let map = HITMAP.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("hitmap");
+        assert_eq!(map.toggles.len(), 1);
+        assert_eq!(map.dropdown_toggles.len(), 1);
+        assert_eq!(map.dropdown_items.len(), 6);
+        assert_eq!(map.tabs.len(), 5);
+    }
+
+    #[test]
+    fn icon_rail_renders_across_all_three_themes() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = theme::current();
+        let all_tabs = vec![
+            "UPSCALING", "DISPLAY", "VISUALS", "HUD & TOOLS", "KEYBINDS", "FG & RT",
+            "RENODX HDR", "MEMORY", "QUALITY", "SHADOWS", "TEXTURES", "WATER",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect::<Vec<_>>();
+        let mut cache = None;
+        for &t in &theme::ALL {
+            theme::set(t);
+            let mut v = sample_view(vec![Line::Heading("TEST".into())], 0);
+            v.advanced = true;
+            v.tabs = all_tabs.clone();
+            let (w, h, px) = paint_with_cache(&v, 1280, 720, &mut cache).expect("painted theme");
+            assert!(px.len() == (w * h) as usize);
+            let map = HITMAP.lock().unwrap_or_else(|e| e.into_inner()).clone().expect("hitmap");
+            assert_eq!(map.tabs.len(), all_tabs.len());
+            // Ensure auto-compacted rail buttons never overlap vertically at 720p.
+            for pair in map.tabs.windows(2) {
+                assert!(pair[0].1.y1 <= pair[1].1.y0 + 0.5, "rail overlap for {:?}", t);
+            }
+            // Verify theme accent pixels are visibly painted.
+            let acc = t.palette().accent;
+            assert!(px.iter().any(|p| p[0] == acc[0] && p[1] == acc[1] && p[2] == acc[2]));
+        }
+        theme::set(prev);
     }
 }

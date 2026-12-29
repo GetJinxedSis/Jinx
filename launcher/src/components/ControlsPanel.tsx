@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ChevronDown, ChevronRight, Keyboard, RotateCcw, Save, Sparkles, X } from "lucide-react";
 import { BindingsConfigDto, ControlsConfig, JinxConfig } from "../types";
@@ -289,7 +289,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
   if (!cc || !nb) {
     return (
-      <div className="noir-panel rounded-2xl p-6 text-[13px] text-[#8E8579]">
+      <div className="carbon-panel rounded-2xl p-6 text-[13px] text-[#71717A]">
         Loading controls.ini &amp; bindings.ini...
       </div>
     );
@@ -304,8 +304,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
   return (
     <div className="space-y-4">
-      <div className="noir-panel rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl p-1 bg-[#0C0B09] border border-[#F5E8D0]/12">
+      <div className="carbon-panel rounded-2xl p-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-xl p-1 bg-[#0C0C10] border border-white/[0.12]">
           <button
             type="button"
             onClick={() => {
@@ -314,16 +314,16 @@ export function ControlsPanel({ cfg, notify }: Props) {
             }}
             className={`px-3 py-1.5 rounded-lg text-[12px] transition-colors flex items-center gap-2 cursor-pointer ${
               mode === "native"
-                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
-                : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                ? "bg-[#F4F4F6] text-[#09090B] font-semibold shadow-sm"
+                : "text-[#A1A1AA] hover:text-[#F4F4F6] hover:bg-white/[0.05]"
             }`}
           >
             <span>Native Per-Action (bindings.ini)</span>
             <span
               className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
                 mode === "native"
-                  ? "bg-[#0B0A09]/15 text-[#0B0A09]"
-                  : "bg-[#1A1714] border border-[#F5E8D0]/12 text-[#C8BFB3]"
+                  ? "bg-[#09090B]/12 text-[#09090B]"
+                  : "bg-[#16161C] border border-white/[0.12] text-[#A1A1AA]"
               }`}
             >
               {nb.scheme.toUpperCase()} · {nb.ruleCount} rules
@@ -337,39 +337,39 @@ export function ControlsPanel({ cfg, notify }: Props) {
             }}
             className={`px-3 py-1.5 rounded-lg text-[12px] transition-colors flex items-center gap-2 cursor-pointer ${
               mode === "legacy"
-                ? "bg-[#E4B86A] text-[#0B0A09] font-semibold shadow-sm"
-                : "text-[#B8AFA3] hover:text-[#F5F1EB] hover:bg-[#F5E8D0]/[0.05]"
+                ? "bg-[#F4F4F6] text-[#09090B] font-semibold shadow-sm"
+                : "text-[#A1A1AA] hover:text-[#F4F4F6] hover:bg-white/[0.05]"
             }`}
           >
             <span>Legacy Pad Emulation (controls.ini)</span>
             <span
               className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
                 mode === "legacy"
-                  ? "bg-[#0B0A09]/15 text-[#0B0A09]"
-                  : "bg-[#1A1714] border border-[#F5E8D0]/12 text-[#C8BFB3]"
+                  ? "bg-[#09090B]/12 text-[#09090B]"
+                  : "bg-[#16161C] border border-white/[0.12] text-[#A1A1AA]"
               }`}
             >
               {cc.enabled ? "ON" : "OFF"}
             </span>
           </button>
         </div>
-        <span className="px-3 py-1 rounded-full bg-[#0F0E0C] border border-[#F5E8D0]/10 text-[11px] text-[#9E9589]">
+        <span className="px-3 py-1 rounded-full bg-[#0C0C10] border border-white/10 text-[11px] text-[#A1A1AA]">
           bindings.ini is recommended for direct mouse/keyboard
         </span>
       </div>
 
       {/* Native Per-Action Bindings (bindings.ini) */}
       {mode === "native" && (
-      <div className="noir-panel rounded-2xl p-6 space-y-5">
+      <div className="carbon-panel rounded-2xl p-6 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
             <h3 className="text-[14px] font-semibold flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-[#E4B86A]" />
+              <Sparkles className="w-4 h-4 text-[var(--accent)]" />
               Native Per-Action Bindings (bindings.ini)
             </h3>
-            <p className="text-[12px] text-[#A39A8E] font-mono mt-0.5">
+            <p className="text-[12px] text-[#A1A1AA] font-mono mt-0.5">
               {nb.exists ? nb.filePath : `Not created yet — will save to ${nb.filePath}`} ·{" "}
-              <span className="text-[#F3D59B]">{nb.scheme.toUpperCase()}</span> · {nb.ruleCount} INPUT_* rules
+              <span className="text-[var(--accent-hi)]">{nb.scheme.toUpperCase()}</span> · {nb.ruleCount} INPUT_* rules
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
@@ -389,8 +389,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
                   onClick={() => handleNativePreset(id)}
                   className={`px-3 py-1.5 rounded-xl border text-[12px] transition-colors cursor-pointer disabled:opacity-45 ${
                     active
-                      ? "bg-[#E4B86A]/20 border-[#E4B86A]/55 text-[#F3D59B] font-semibold"
-                      : "bg-[#1A1714] hover:bg-[#24201B] border-[#F5E8D0]/12 text-[#D7CFC4]"
+                      ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)] font-semibold"
+                      : "bg-[#16161C] hover:bg-[#1D1D24] border-white/[0.12] text-[#D4D4D8]"
                   }`}
                 >
                   {label}
@@ -401,7 +401,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
               type="button"
               disabled={savingNative}
               onClick={handleSaveNative}
-              className="px-4 py-1.5 rounded-xl bg-[#E4B86A] text-[#0B0A09] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+              className="px-4 py-1.5 rounded-xl bg-[var(--accent)] text-[var(--cta-ink)] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               {savingNative ? "Saving..." : "Save bindings.ini"}
@@ -411,7 +411,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
         <div className="grid grid-cols-2 gap-5">
           <label className="space-y-1.5">
-            <span className="text-[12px] text-[#A39A8E]">
+            <span className="text-[12px] text-[#A1A1AA]">
               Look Sensitivity ({nb.sensitivity.toFixed(2)})
             </span>
             <input
@@ -421,11 +421,12 @@ export function ControlsPanel({ cfg, notify }: Props) {
               step={0.05}
               value={nb.sensitivity}
               onChange={(e) => setNb({ ...nb, sensitivity: Number(e.target.value) })}
-              className="w-full accent-[#E4B86A]"
+              style={{ "--pct": `${((nb.sensitivity - 0.1) / 2.9) * 100}%` } as CSSProperties}
+              className="carbon-range w-full"
             />
           </label>
           <label className="space-y-1.5">
-            <span className="text-[12px] text-[#A39A8E]">
+            <span className="text-[12px] text-[#A1A1AA]">
               Aim Sensitivity ({nb.aimSensitivity.toFixed(2)}×)
             </span>
             <input
@@ -435,7 +436,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
               step={0.05}
               value={nb.aimSensitivity}
               onChange={(e) => setNb({ ...nb, aimSensitivity: Number(e.target.value) })}
-              className="w-full accent-[#E4B86A]"
+              style={{ "--pct": `${((nb.aimSensitivity - 0.1) / 1.9) * 100}%` } as CSSProperties}
+              className="carbon-range w-full"
             />
           </label>
         </div>
@@ -456,8 +458,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
                 onClick={() => setNb({ ...nb, [key]: !active })}
                 className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
                   active
-                    ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
-                    : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+                    ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)]"
+                    : "bg-[#0C0C10] border-white/[0.08] text-[#A1A1AA]"
                 }`}
               >
                 {label}: <span className="font-mono">{active ? "ON" : "OFF"}</span>
@@ -466,8 +468,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
           })}
         </div>
 
-        <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
-          <div className="text-[11.5px] text-[#A39A8E] mb-2.5">
+        <div className="pt-2 border-t border-white/[0.08]">
+          <div className="text-[11.5px] text-[#A1A1AA] mb-2.5">
             Primary &amp; secondary bindings — click any slot and press a key or Mouse1–Mouse5 (Esc cancels).
           </div>
           <div className="grid grid-cols-1 @2xl:grid-cols-2 gap-2">
@@ -476,9 +478,9 @@ export function ControlsPanel({ cfg, notify }: Props) {
               return (
                 <div
                   key={key}
-                  className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                  className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-[#0C0C10] border border-white/[0.08]"
                 >
-                  <span className="text-[12px] text-[#E7DFD3] truncate">{label}</span>
+                  <span className="text-[12px] text-[#E4E4E7] truncate">{label}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {([0, 1] as const).map((slot) => {
                       const isRec =
@@ -495,8 +497,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
                             }
                             className={`min-w-[74px] px-2 py-1 rounded-lg font-mono text-[11px] border transition-colors cursor-pointer ${
                               isRec
-                                ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] animate-pulse"
-                                : "bg-[#191613] hover:bg-[#231F1B] border-[#F5E8D0]/15 text-[#F3D59B]"
+                                ? "bg-[var(--accent)] text-[var(--cta-ink)] border-[var(--accent)] animate-pulse"
+                                : "bg-[#16161C] hover:bg-[#1D1D24] border-white/15 text-[var(--accent-hi)]"
                             }`}
                           >
                             {isRec ? "Press..." : slotVal || (slot === 0 ? "Unbound" : "+ Alt")}
@@ -506,7 +508,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
                               type="button"
                               title={slot === 0 ? "Clear primary binding" : "Clear secondary binding"}
                               onClick={() => applyRecorded({ scope: "native", key, slot }, "")}
-                              className="p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                              className="p-0.5 rounded text-[#71717A] hover:text-rose-300 cursor-pointer"
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -521,11 +523,11 @@ export function ControlsPanel({ cfg, notify }: Props) {
           </div>
         </div>
 
-        <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
+        <div className="pt-2 border-t border-white/[0.08]">
           <button
             type="button"
             onClick={() => setShowRules((v) => !v)}
-            className="flex items-center gap-1.5 text-[12px] text-[#D7CFC4] hover:text-[#F3D59B] cursor-pointer"
+            className="flex items-center gap-1.5 text-[12px] text-[#D4D4D8] hover:text-[var(--accent-hi)] cursor-pointer"
           >
             {showRules ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             Advanced Action Rules (`INPUT_*` / `Axis` / `Alias`) — {nb.ruleCount} rules
@@ -547,7 +549,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
               }}
               spellCheck={false}
               rows={12}
-              className="mt-2.5 w-full p-3 rounded-xl bg-[#0B0A09] border border-[#F5E8D0]/12 text-[#E7DFD3] font-mono text-[11.5px] leading-relaxed focus:outline-none focus:border-[#E4B86A]/55"
+              className="mt-2.5 w-full p-3 rounded-xl bg-[#08080A] border border-white/[0.12] text-[#E4E4E7] font-mono text-[11.5px] leading-relaxed focus:outline-none focus:border-[var(--accent-border)]"
             />
           )}
         </div>
@@ -556,28 +558,28 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
       {/* Legacy Pad-Emulation Controls (controls.ini) */}
       {mode === "legacy" && (
-      <div className="noir-panel rounded-2xl p-6 space-y-5">
+      <div className="carbon-panel rounded-2xl p-6 space-y-5">
         <div className="flex items-center justify-between gap-4">
           <div>
             <h3 className="text-[14px] font-semibold flex items-center gap-2">
-              <Keyboard className="w-4 h-4 text-[#E4B86A]" />
+              <Keyboard className="w-4 h-4 text-[var(--accent)]" />
               Mouse &amp; Keyboard Settings (controls.ini)
             </h3>
-            <p className="text-[12px] text-[#A39A8E] font-mono mt-0.5">
+            <p className="text-[12px] text-[#A1A1AA] font-mono mt-0.5">
               {cc.exists ? cc.filePath : `Not created yet — will save to ${cc.filePath}`}
             </p>
           </div>
           <div className="flex items-center gap-2">
             <button
               onClick={resetModern}
-              className="px-3 py-2 rounded-xl bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[12px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-2 rounded-xl bg-[#16161C] hover:bg-[#1D1D24] border border-white/[0.12] text-[12px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" /> Reset Defaults
             </button>
             <button
               disabled={saving}
               onClick={handleSave}
-              className="px-4 py-2 rounded-xl bg-[#E4B86A] text-[#0B0A09] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-[var(--accent)] text-[var(--cta-ink)] font-semibold text-[12px] flex items-center gap-1.5 disabled:opacity-45 cursor-pointer"
             >
               <Save className="w-3.5 h-3.5" />
               {saving ? "Saving..." : "Save controls.ini"}
@@ -587,7 +589,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
 
         <div className="grid grid-cols-2 gap-5">
           <label className="space-y-1.5">
-            <span className="text-[12px] text-[#A39A8E]">
+            <span className="text-[12px] text-[#A1A1AA]">
               Mouse Sensitivity ({cc.sensitivity.toFixed(2)})
             </span>
             <input
@@ -597,11 +599,12 @@ export function ControlsPanel({ cfg, notify }: Props) {
               step={0.05}
               value={cc.sensitivity}
               onChange={(e) => setCc({ ...cc, sensitivity: Number(e.target.value) })}
-              className="w-full accent-[#E4B86A]"
+              style={{ "--pct": `${((cc.sensitivity - 0.1) / 2.9) * 100}%` } as CSSProperties}
+              className="carbon-range w-full"
             />
           </label>
           <label className="space-y-1.5">
-            <span className="text-[12px] text-[#A39A8E]">
+            <span className="text-[12px] text-[#A1A1AA]">
               ADS Aim Sensitivity ({cc.adsSensitivity.toFixed(2)}×)
             </span>
             <input
@@ -611,7 +614,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
               step={0.05}
               value={cc.adsSensitivity}
               onChange={(e) => setCc({ ...cc, adsSensitivity: Number(e.target.value) })}
-              className="w-full accent-[#E4B86A]"
+              style={{ "--pct": `${((cc.adsSensitivity - 0.1) / 1.9) * 100}%` } as CSSProperties}
+              className="carbon-range w-full"
             />
           </label>
         </div>
@@ -622,8 +626,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
             onClick={() => setCc({ ...cc, enabled: !cc.enabled })}
             className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
               cc.enabled
-                ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
-                : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)]"
+                : "bg-[#0C0C10] border-white/[0.08] text-[#A1A1AA]"
             }`}
           >
             MnK Enabled: <span className="font-mono">{cc.enabled ? "ON" : "OFF"}</span>
@@ -633,8 +637,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
             onClick={cycleAutoCenter}
             className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
               cc.vehicleAutoCenter !== "0"
-                ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
-                : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+                ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)]"
+                : "bg-[#0C0C10] border-white/[0.08] text-[#A1A1AA]"
             }`}
           >
             Auto-Center: <span className="font-mono">{autoCenterLabel}</span>
@@ -656,8 +660,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
                 onClick={() => setCc({ ...cc, [key]: !active })}
                 className={`px-3 py-2 rounded-xl border text-left text-[12px] transition-colors cursor-pointer ${
                   active
-                    ? "bg-[#E4B86A]/15 border-[#E4B86A]/45 text-[#F3D59B]"
-                    : "bg-[#0F0E0C] border-[#F5E8D0]/[0.08] text-[#A39A8E]"
+                    ? "bg-[var(--accent-soft)] border-[var(--accent-border)] text-[var(--accent-hi)]"
+                    : "bg-[#0C0C10] border-white/[0.08] text-[#A1A1AA]"
                 }`}
               >
                 {label}: <span className="font-mono">{active ? "ON" : "OFF"}</span>
@@ -666,8 +670,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
           })}
         </div>
 
-        <div className="pt-2 border-t border-[#F5E8D0]/[0.08]">
-          <div className="text-[11.5px] text-[#A39A8E] mb-3">
+        <div className="pt-2 border-t border-white/[0.08]">
+          <div className="text-[11.5px] text-[#A1A1AA] mb-3">
             Primary &amp; secondary bindings — click any slot and press a key or Mouse3/Mouse4/Mouse5 (Esc cancels).
           </div>
           <div className="grid grid-cols-1 @2xl:grid-cols-2 gap-2">
@@ -676,9 +680,9 @@ export function ControlsPanel({ cfg, notify }: Props) {
               return (
                 <div
                   key={action}
-                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0F0E0C] border border-[#F5E8D0]/[0.08]"
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#0C0C10] border border-white/[0.08]"
                 >
-                  <span className="text-[12.5px] text-[#E7DFD3] truncate">{label}</span>
+                  <span className="text-[12.5px] text-[#E4E4E7] truncate">{label}</span>
                   <div className="flex items-center gap-1.5 shrink-0">
                     {([0, 1] as const).map((slot) => {
                       const isRec =
@@ -695,8 +699,8 @@ export function ControlsPanel({ cfg, notify }: Props) {
                             }
                             className={`min-w-[74px] px-2 py-1 rounded-lg font-mono text-[11px] border transition-colors cursor-pointer ${
                               isRec
-                                ? "bg-[#E4B86A] text-[#0B0A09] border-[#E4B86A] animate-pulse"
-                                : "bg-[#191613] hover:bg-[#231F1B] border-[#F5E8D0]/15 text-[#F3D59B]"
+                                ? "bg-[var(--accent)] text-[var(--cta-ink)] border-[var(--accent)] animate-pulse"
+                                : "bg-[#16161C] hover:bg-[#1D1D24] border-white/15 text-[var(--accent-hi)]"
                             }`}
                           >
                             {isRec ? "Press..." : slotVal || (slot === 0 ? "Unbound" : "+ Alt")}
@@ -706,7 +710,7 @@ export function ControlsPanel({ cfg, notify }: Props) {
                               type="button"
                               title={slot === 0 ? "Clear primary binding" : "Clear secondary binding"}
                               onClick={() => applyRecorded({ scope: "controls", key: action, slot }, "")}
-                              className="p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer"
+                              className="p-0.5 rounded text-[#71717A] hover:text-rose-300 cursor-pointer"
                             >
                               <X className="w-3 h-3" />
                             </button>

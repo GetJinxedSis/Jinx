@@ -120,6 +120,16 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("black", "look.color.black"), ("plum", "look.color.plum"), ("graphite", "look.color.graphite"), ("navy", "look.color.navy"), ("petrol", "look.color.petrol"), ("forest", "look.color.forest"), ("wine", "look.color.wine"), ("violet", "look.color.violet"), ("brown", "look.color.brown"), ("midnight", "look.color.midnight")],
         first: Some("LARP_PANEL_COLOR"),
     },
+    Start {
+        key: "ui_theme",
+        store: Store::Menu,
+        values: &[
+            ("obsidian-ice", "Obsidian Ice"),
+            ("vice-crimson", "Vice Crimson"),
+            ("tactical-amber", "Tactical Amber"),
+        ],
+        first: Some("LARP_UI_THEME"),
+    },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start {
         key: "display_mode",
@@ -506,6 +516,12 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
                 }
             }
         }
+    }
+    if o.key == "ui_theme" {
+        // Live theme switch across HUD, toasts, and F10 drawer.
+        larp_gpu::overlay::theme::set_by_name(value);
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
     }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.

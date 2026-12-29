@@ -614,6 +614,18 @@ impl Default for UserPreset {
     }
 }
 
+fn default_ui_theme() -> String {
+    "obsidian-ice".into()
+}
+
+pub fn normalize_ui_theme(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "vice-crimson" => "vice-crimson",
+        "tactical-amber" => "tactical-amber",
+        _ => "obsidian-ice",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct JinxConfig {
@@ -624,6 +636,8 @@ pub struct JinxConfig {
     pub custom_base_profile: Option<String>,
     pub auto_exit_on_launch: bool,
     pub hero_image_path: String,
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
     pub settings: RuntimeSettings,
     pub user_presets: Vec<UserPreset>,
     pub preset_overrides: BTreeMap<String, PresetVisualPayload>,
@@ -640,6 +654,7 @@ impl Default for JinxConfig {
             custom_base_profile: None,
             auto_exit_on_launch: true,
             hero_image_path: String::new(),
+            ui_theme: default_ui_theme(),
             settings: RuntimeSettings::default(),
             user_presets: Vec::new(),
             preset_overrides: BTreeMap::new(),
@@ -968,6 +983,7 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     f10_ini.push(("jinx", "aim_vignette", if s.aim_vignette { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "ds_ps5_feel", s.ds_ps5_feel.clone()));
     f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
+    f10_ini.push(("jinx", "ui_theme", normalize_ui_theme(&cfg.ui_theme).to_owned()));
     f10_ini.push(("jinx", "console", console_arg.to_owned()));
     f10_ini
 }

@@ -93,13 +93,13 @@ export function GameSettingsPanel({
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between px-1">
-        <span className="text-[11px] font-mono text-[#8E8579] truncate">
+        <span className="text-[11px] font-mono text-[#71717A] truncate">
           {gs.found ? `Synced with ${gs.filePath}` : `Will create ${gs.filePath} on apply`}
         </span>
         <button
           type="button"
           onClick={onReloadIni}
-          className="px-2.5 py-1 rounded-lg bg-[#1A1714] hover:bg-[#24201B] border border-[#F5E8D0]/12 text-[11px] text-[#D7CFC4] flex items-center gap-1.5 cursor-pointer shrink-0"
+          className="px-2.5 py-1 rounded-lg bg-[#16161C] hover:bg-[#1D1D24] border border-white/[0.12] text-[11px] text-[#D4D4D8] flex items-center gap-1.5 cursor-pointer shrink-0"
         >
           <RefreshCw className="w-3 h-3" /> Pull from settings.ini
         </button>
@@ -173,13 +173,13 @@ export function GameSettingsPanel({
               placeholder="cvar name (e.g. bvh_quality)"
               value={newCvarKey}
               onChange={(e) => setNewCvarKey(e.target.value)}
-              className="flex-1 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono text-[#F5F1EB]"
+              className="flex-1 px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[12px] font-mono text-[#F4F4F6]"
             />
             <input
               placeholder="value (e.g. ultra)"
               value={newCvarVal}
               onChange={(e) => setNewCvarVal(e.target.value)}
-              className="w-36 px-3 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/12 text-[12px] font-mono text-[#F5F1EB]"
+              className="w-36 px-3 py-1.5 rounded-lg bg-[#0C0C10] border border-white/[0.12] text-[12px] font-mono text-[#F4F4F6]"
             />
             <button
               type="button"
@@ -191,7 +191,7 @@ export function GameSettingsPanel({
                 setNewCvarKey("");
                 setNewCvarVal("");
               }}
-              className="px-3.5 py-1.5 rounded-lg bg-[#E4B86A]/20 border border-[#E4B86A]/45 text-[#F3D59B] hover:bg-[#E4B86A]/30 text-[12px] font-medium flex items-center gap-1 cursor-pointer"
+              className="px-3.5 py-1.5 rounded-lg bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent-hi)] hover:bg-[var(--accent-soft)] text-[12px] font-medium flex items-center gap-1 cursor-pointer"
             >
               <Plus className="w-3.5 h-3.5" /> Add
             </button>
@@ -201,12 +201,12 @@ export function GameSettingsPanel({
               {extraEntries.map(([k, v]) => (
                 <div
                   key={k}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0E0D0B] border border-[#F5E8D0]/10 text-[11.5px] font-mono"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#0C0C10] border border-white/10 text-[11.5px] font-mono"
                 >
                   <div className="truncate">
-                    <span className="text-[#D7CFC4]">{k}</span>
-                    <span className="text-[#8E8579]"> = </span>
-                    <span className="text-[#F3D59B]">{v}</span>
+                    <span className="text-[#D4D4D8]">{k}</span>
+                    <span className="text-[#71717A]"> = </span>
+                    <span className="text-[var(--accent-hi)]">{v}</span>
                   </div>
                   <button
                     type="button"
@@ -216,7 +216,7 @@ export function GameSettingsPanel({
                       delete next[k];
                       onChangeGs({ extraCvars: next });
                     }}
-                    className="text-[#8E8579] hover:text-rose-300 cursor-pointer shrink-0"
+                    className="text-[#71717A] hover:text-rose-300 cursor-pointer shrink-0"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>

@@ -167,14 +167,14 @@ export function PlayStage({
     .join(" · ");
 
   const renderPrimaryActions = (alignEnd = false) => (
-    <div className={`flex flex-col ${alignEnd ? "items-end" : "items-start"} gap-2.5`}>
+    <div className={`flex flex-col ${alignEnd ? "items-end" : "items-start"} gap-3`}>
       <div className="flex flex-wrap items-center gap-2.5">
         {session.running ? (
           <>
             <button
               type="button"
               onClick={onFocusGame}
-              className="gold-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
+              className="carbon-cta px-6 py-3.5 rounded-xl text-[14px] font-semibold tracking-wide flex items-center gap-2 cursor-pointer"
             >
               <ExternalLink className="w-4 h-4" />
               FOCUS ({formatDuration(sessionElapsedSec)})
@@ -183,7 +183,7 @@ export function PlayStage({
               type="button"
               disabled={busy === "stop"}
               onClick={onStopGame}
-              className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/40 text-rose-200 text-[13.5px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              className="px-4 py-3.5 rounded-xl bg-rose-950/70 hover:bg-rose-900/80 border border-rose-400/35 text-rose-200 text-[13px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 transition-colors"
             >
               <Square className="w-3.5 h-3.5 fill-current" />
               {busy === "stop" ? "STOPPING..." : "STOP"}
@@ -195,9 +195,9 @@ export function PlayStage({
               type="button"
               disabled={!ready || busy === "launch"}
               onClick={onLaunch}
-              className="gold-cta disabled:opacity-40 disabled:cursor-not-allowed px-8 py-3.5 rounded-xl text-[15px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
+              className="carbon-cta disabled:opacity-40 disabled:cursor-not-allowed px-8 py-3.5 rounded-xl text-[14.5px] font-semibold tracking-wide flex items-center gap-2.5 cursor-pointer"
             >
-              <Play className="w-4 h-4 fill-[#0B0A09]" />
+              <Play className="w-4 h-4 fill-current" />
               {busy === "launch"
                 ? "LAUNCHING..."
                 : dirtyTotal > 0
@@ -208,31 +208,46 @@ export function PlayStage({
               type="button"
               onClick={onOpenLaunchPreview}
               title="Inspect exact CLI args, resolved LARP_* env variables, and settings.ini sync"
-              className="px-3.5 py-3.5 rounded-xl noir-surface-2 hover:border-[#E4B86A]/45 text-[#E7DFD3] hover:text-[#FBF7F0] text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
+              className="px-3.5 py-3.5 rounded-xl carbon-surface-2 hover:border-white/20 text-[#D4D4D8] hover:text-[#F4F4F6] text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Terminal className="w-4 h-4 text-[#E4B86A]" />
+              <Terminal className="w-4 h-4 text-[var(--accent)]" />
               <span className="hidden sm:inline">Preview</span>
             </button>
           </>
         )}
       </div>
 
-      <label className="flex items-center gap-2 text-[12px] text-[#A39A8E] cursor-pointer">
-        <input
-          type="checkbox"
-          checked={cfg.autoExitOnLaunch}
-          onChange={(e) => onToggleAutoExit(e.target.checked)}
-          className="accent-[#E4B86A]"
-        />
-        Auto-exit on launch (0 MB in-game)
-      </label>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={cfg.autoExitOnLaunch}
+        onClick={() => onToggleAutoExit(!cfg.autoExitOnLaunch)}
+        className="inline-flex items-center gap-2.5 text-[12px] text-[#A1A1AA] hover:text-[#F4F4F6] cursor-pointer transition-colors group"
+      >
+        <span
+          className={`relative w-8 h-[18px] rounded-full transition-colors border ${
+            cfg.autoExitOnLaunch
+              ? "bg-[var(--accent)] border-transparent"
+              : "bg-[#0C0C10] border-white/[0.14] group-hover:border-white/25"
+          }`}
+        >
+          <span
+            className={`absolute top-[2px] w-3 h-3 rounded-full shadow-sm transition-transform ${
+              cfg.autoExitOnLaunch
+                ? "left-[16px] bg-[#09090B]"
+                : "left-[2px] bg-[#D4D4D8]"
+            }`}
+          />
+        </span>
+        <span>Auto-exit on launch (0 MB in-game)</span>
+      </button>
     </div>
   );
 
   return (
     <div className="h-full overflow-y-auto px-6 sm:px-8 py-5">
       <div className="max-w-[1280px] mx-auto min-h-full flex flex-col justify-between gap-5">
-        {/* Top Status Rail */}
+        {/* Top Status Rail (de-duplicated: Save & Last Telemetry only appear here when sidebar is hidden) */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -250,37 +265,37 @@ export function PlayStage({
               <button
                 type="button"
                 onClick={() => onNavigate("settings", "dlls")}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium bg-amber-500/15 border border-amber-400/35 text-amber-200 hover:bg-amber-500/25 backdrop-blur-md transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] font-medium bg-amber-500/15 border border-amber-400/35 text-amber-200 hover:bg-amber-500/22 backdrop-blur-md transition-colors cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
                 Install {missingRequiredDlls.length} Required DLL{missingRequiredDlls.length > 1 ? "s" : ""}
               </button>
             )}
 
-            {telemetry?.fpsEstimate && !session.running && (
+            {heroUrl && telemetry?.fpsEstimate && !session.running && (
               <button
                 type="button"
                 onClick={() => onNavigate("telemetry", "charts")}
-                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-mono noir-pill text-[#E4B86A] hover:border-[#E4B86A]/55 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-[11.5px] font-mono carbon-pill text-[var(--accent-hi)] hover:border-[var(--accent-border)] transition-colors cursor-pointer"
               >
                 <span>Last: {telemetry.fpsEstimate.toFixed(1)} FPS</span>
-                <span className="text-[#8E8579]">·</span>
+                <span className="text-[#71717A]">·</span>
                 <span>{telemetry.gapMs?.toFixed(1)} ms</span>
                 <ArrowUpRight className="w-3 h-3" />
               </button>
             )}
 
-            {activeSave?.hasSaves ? (
+            {heroUrl && activeSave?.hasSaves ? (
               <button
                 type="button"
                 onClick={() => onNavigate("library", "saves")}
                 title={`Active Save · ${activeSave.bestMission} (${activeSave.maxCompletionPct}%) · ${activeSave.slotCount} slots · ${activeSave.latestFormatted}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] noir-pill hover:border-[#E4B86A]/50 text-[#E7DFD3] transition-colors cursor-pointer max-w-[280px]"
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] carbon-pill hover:border-[var(--accent-border)] text-[#E4E4E7] transition-colors cursor-pointer max-w-[280px]"
               >
-                <Save className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
+                <Save className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                 <span className="truncate">{activeSave.bestMission}</span>
-                <span className="text-[#8E8579]">·</span>
-                <span className="font-mono text-[#E4B86A] shrink-0">{activeSave.maxCompletionPct}%</span>
+                <span className="text-[#71717A]">·</span>
+                <span className="font-mono text-[var(--accent-hi)] shrink-0">{activeSave.maxCompletionPct}%</span>
                 {hasBetterExternalSave && (
                   <span
                     title="A newer or further-progressed save was found on this PC"
@@ -288,9 +303,9 @@ export function PlayStage({
                   />
                 )}
               </button>
-            ) : recommendedExternalSave ? (
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] bg-[#241C12]/90 border border-[#E4B86A]/45 text-[#F3D59B] backdrop-blur-md">
-                <Sparkles className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
+            ) : heroUrl && recommendedExternalSave ? (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] bg-[#15151A]/90 border border-[var(--accent-border)] text-[#F4F4F6] backdrop-blur-md">
+                <Sparkles className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                 <span className="truncate max-w-[200px]">
                   Save found: {recommendedExternalSave.bestSlot?.displayMission ?? recommendedExternalSave.sourceLabel} (
                   {recommendedExternalSave.maxCompletionPct}%)
@@ -299,14 +314,14 @@ export function PlayStage({
                   type="button"
                   disabled={quickImportingSave}
                   onClick={onQuickImportBestSave}
-                  className="px-2 py-0.5 rounded-full bg-[#E4B86A] text-[#0B0A09] text-[10.5px] font-semibold hover:bg-[#ECC57C] cursor-pointer disabled:opacity-50"
+                  className="px-2 py-0.5 rounded-full bg-[var(--accent)] text-[var(--cta-ink)] text-[10.5px] font-semibold hover:brightness-110 cursor-pointer disabled:opacity-50"
                 >
                   {quickImportingSave ? "Importing..." : "Use Best"}
                 </button>
                 <button
                   type="button"
                   onClick={() => onNavigate("library", "saves")}
-                  className="text-[10.5px] text-[#C8BFB3] hover:text-white px-1 cursor-pointer"
+                  className="text-[10.5px] text-[#A1A1AA] hover:text-[#F4F4F6] px-1 cursor-pointer"
                 >
                   All
                 </button>
@@ -317,16 +332,16 @@ export function PlayStage({
           <button
             type="button"
             onClick={onPickHero}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] text-[#C8BFB3] hover:text-[#F5F1EB] noir-pill hover:border-[#E4B86A]/40 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] text-[#A1A1AA] hover:text-[#F4F4F6] carbon-pill hover:border-white/20 transition-colors cursor-pointer"
           >
-            <ImageIcon className="w-3.5 h-3.5 text-[#E4B86A]" />
+            <ImageIcon className="w-3.5 h-3.5 text-[var(--accent)]" />
             {heroUrl ? "Change Backdrop" : "Set Hero Artwork"}
           </button>
         </div>
 
         {/* Live Session HUD Banner when game is running */}
         {session.running && (
-          <div className="noir-panel rounded-2xl px-4 py-3 border-emerald-400/35 bg-gradient-to-r from-emerald-950/30 via-[#161411]/90 to-[#14120F]/90 flex flex-wrap items-center justify-between gap-3">
+          <div className="carbon-panel rounded-2xl px-4 py-3 border-emerald-400/30 bg-gradient-to-r from-emerald-950/30 via-[#15151A]/90 to-[#111115]/90 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 min-w-0">
               <div className="flex items-center gap-2">
                 <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
@@ -334,32 +349,32 @@ export function PlayStage({
                   {session.safeMode ? "Safe Session" : "Live Session"} · {formatDuration(sessionElapsedSec)}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-3 text-[12px] font-mono tabular-nums text-[#EFEAE2]">
+              <div className="flex flex-wrap items-center gap-3 text-[12px] font-mono tabular-nums text-[#F4F4F6]">
                 <span>
-                  <span className="text-[#8E8579]">FPS </span>
-                  <span className="text-[#F3D59B] font-semibold">
+                  <span className="text-[#71717A]">FPS </span>
+                  <span className="text-[var(--accent-hi)] font-semibold">
                     {(liveMetrics.fps ?? telemetry?.fpsEstimate)?.toFixed(1) ?? "—"}
                   </span>
                 </span>
                 <span>
-                  <span className="text-[#8E8579]">GPU </span>
+                  <span className="text-[#71717A]">GPU </span>
                   <span className="text-emerald-300">
                     {liveMetrics.gpuBusyPct != null ? `${liveMetrics.gpuBusyPct.toFixed(0)}%` : "—"}
                   </span>
                 </span>
                 <span>
-                  <span className="text-[#8E8579]">Prep </span>
+                  <span className="text-[#71717A]">Prep </span>
                   <span>{liveMetrics.prepMs != null ? `${liveMetrics.prepMs.toFixed(1)} ms` : "—"}</span>
                 </span>
                 <span>
-                  <span className="text-[#8E8579]">Draws </span>
+                  <span className="text-[#71717A]">Draws </span>
                   <span>
                     {liveMetrics.drawsPerFrame != null ? liveMetrics.drawsPerFrame.toLocaleString() : "—"}
                   </span>
                 </span>
                 <span>
-                  <span className="text-[#8E8579]">VRAM </span>
-                  <span className="text-[#E4B86A]">
+                  <span className="text-[#71717A]">VRAM </span>
+                  <span className="text-[var(--accent)]">
                     {liveMetrics.vramUsedMb && liveMetrics.vramBudgetMb
                       ? `${liveMetrics.vramUsedMb} / ${liveMetrics.vramBudgetMb} MB`
                       : liveMetrics.vramText ?? telemetry?.vramText ?? "—"}
@@ -370,7 +385,7 @@ export function PlayStage({
             <button
               type="button"
               onClick={() => onNavigate("telemetry", "charts")}
-              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/35 text-[11.5px] font-medium text-emerald-200 flex items-center gap-1.5 cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/22 border border-emerald-400/30 text-[11.5px] font-medium text-emerald-200 flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               <Activity className="w-3.5 h-3.5" /> Live Telemetry
             </button>
@@ -379,24 +394,24 @@ export function PlayStage({
 
         {/* Main Center Stage */}
         {!heroUrl ? (
-          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_360px] gap-6 items-end my-auto py-2">
+          <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_356px] gap-6 items-end my-auto py-2">
             <div className="space-y-4 min-w-0">
               <div className="space-y-2 max-w-[680px]">
-                <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
+                <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[var(--accent-hi)]">
                   {specLine}
                 </div>
-                <h1 className="text-[40px] sm:text-[48px] leading-[1.03] font-semibold tracking-tight text-[#FBF7F0]">
+                <h1 className="text-[42px] sm:text-[50px] leading-[1.02] font-semibold tracking-[-0.03em] text-[#F4F4F6]">
                   {activeTitle}
                 </h1>
-                <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
+                <p className="text-[13.5px] text-[#A1A1AA] leading-relaxed max-w-[560px]">{activeSummary}</p>
               </div>
-              <div className="pt-1">{renderPrimaryActions(false)}</div>
+              <div className="pt-1.5">{renderPrimaryActions(false)}</div>
             </div>
 
-            {/* Right Column: Rig & Session Snapshot */}
-            <aside className="noir-panel rounded-2xl p-4 space-y-3 min-w-0">
+            {/* Right Column: Rig & Session Sidebar */}
+            <aside className="carbon-panel rounded-2xl p-4 space-y-3 min-w-0">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-mono uppercase tracking-[0.18em] text-[#E4B86A]">
+                <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#A1A1AA]">
                   Rig &amp; Session
                 </span>
                 <div className="flex items-center gap-1.5">
@@ -405,7 +420,7 @@ export function PlayStage({
                       type="button"
                       onClick={onLaunchSafeMode}
                       title="Launch Safe Mode (RT/FG/VISE off, -512 MB VRAM, DRED on)"
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] text-amber-200 hover:bg-amber-500/15 bg-[#0C0B09]/70 border border-amber-400/25 transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] text-amber-200 hover:bg-amber-500/15 bg-white/[0.03] border border-amber-400/25 transition-colors cursor-pointer"
                     >
                       <ShieldAlert className="w-3 h-3 text-amber-300" />
                       Safe
@@ -414,25 +429,25 @@ export function PlayStage({
                   <button
                     type="button"
                     onClick={() => onNavigate("configure")}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#C8BFB3] hover:text-[#F5F1EB] bg-[#F5E8D0]/[0.04] hover:bg-[#F5E8D0]/[0.09] border border-[#F5E8D0]/10 transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#D4D4D8] hover:text-[#F4F4F6] bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.09] transition-colors cursor-pointer"
                   >
-                    <SlidersHorizontal className="w-3 h-3 text-[#E4B86A]" />
+                    <SlidersHorizontal className="w-3 h-3 text-[var(--accent)]" />
                     Configure
                   </button>
                 </div>
               </div>
 
               {/* Hardware & Runtime Identity */}
-              <div className="noir-surface-1 rounded-xl p-3 space-y-1.5">
+              <div className="carbon-surface-1 rounded-xl p-3 space-y-1.5">
                 <div className="flex items-center gap-2 min-w-0">
-                  <Cpu className="w-3.5 h-3.5 text-[#E4B86A] shrink-0" />
-                  <span className="text-[12.5px] font-medium text-[#F5F1EB] truncate">
+                  <Cpu className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                  <span className="text-[12.5px] font-medium text-[#F4F4F6] truncate">
                     {status?.gpuName || "Detecting GPU..."}
                   </span>
                 </div>
-                <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[#8E8579]">
+                <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[#71717A]">
                   <span className="truncate">{status?.runtimeExeName || "Runtime not detected"}</span>
-                  <span className="shrink-0 text-[#A39A8E]">
+                  <span className="shrink-0 text-[#A1A1AA]">
                     {status?.runtimeSha256Short ? `#${status.runtimeSha256Short}` : "—"}
                     {status && status.cacheSizeMb > 0 ? ` · ${status.cacheSizeMb.toFixed(0)}M cache` : ""}
                   </span>
@@ -444,90 +459,112 @@ export function PlayStage({
                 <button
                   type="button"
                   onClick={() => onNavigate("library", "saves")}
-                  className="w-full text-left noir-surface-1 hover:bg-[#191511]/90 hover:border-[#E4B86A]/40 rounded-xl p-3 space-y-2 transition-colors cursor-pointer"
+                  className="w-full text-left carbon-surface-1 hover:bg-[#191920] hover:border-[var(--accent-border)] rounded-xl p-3 space-y-2 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#E7DFD3] min-w-0">
-                      <Save className="w-3 h-3 text-[#E4B86A] shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#F4F4F6] min-w-0">
+                      <Save className="w-3 h-3 text-[var(--accent)] shrink-0" />
                       <span className="truncate">{activeSave.bestMission}</span>
                     </span>
-                    <span className="text-[11px] font-mono text-[#E4B86A] shrink-0">
+                    <span className="text-[11px] font-mono text-[var(--accent-hi)] shrink-0 flex items-center gap-1.5">
+                      {hasBetterExternalSave && (
+                        <span
+                          title="Newer or further-progressed save found on this PC"
+                          className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                        />
+                      )}
                       {activeSave.maxCompletionPct}%
                     </span>
                   </div>
-                  <div className="h-1.5 w-full rounded-full bg-[#1C1814] overflow-hidden">
+                  <div className="h-1.5 w-full rounded-full bg-[#0C0C10] overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-[#B9822E] to-[#F3D59B]"
-                      style={{ width: `${Math.max(2, Math.min(100, activeSave.maxCompletionPct))}%` }}
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.max(2, Math.min(100, activeSave.maxCompletionPct))}%`,
+                        background: "var(--accent)",
+                      }}
                     />
                   </div>
-                  <div className="flex items-center justify-between text-[10px] font-mono text-[#8E8579]">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-[#71717A]">
                     <span>
                       {activeSave.slotCount} slot{activeSave.slotCount === 1 ? "" : "s"}
                     </span>
-                    <span className="inline-flex items-center gap-0.5 text-[#A39A8E]">
+                    <span className="inline-flex items-center gap-0.5 text-[#A1A1AA]">
                       Saves <ArrowUpRight className="w-2.5 h-2.5" />
                     </span>
                   </div>
                 </button>
               ) : recommendedExternalSave ? (
-                <button
-                  type="button"
-                  onClick={() => onNavigate("library", "saves")}
-                  className="w-full text-left rounded-xl bg-[#241C12]/70 hover:bg-[#2E2316]/85 border border-[#E4B86A]/35 p-3 space-y-1 transition-colors cursor-pointer"
-                >
+                <div className="w-full text-left rounded-xl bg-[#15151A]/90 border border-[var(--accent-border)] p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#F3D59B] min-w-0">
-                      <Sparkles className="w-3 h-3 text-[#E4B86A] shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#F4F4F6] min-w-0">
+                      <Sparkles className="w-3 h-3 text-[var(--accent)] shrink-0" />
                       <span className="truncate">External save found</span>
                     </span>
-                    <span className="text-[10.5px] font-mono text-[#E4B86A] shrink-0">
+                    <span className="text-[10.5px] font-mono text-[var(--accent-hi)] shrink-0">
                       {recommendedExternalSave.maxCompletionPct}%
                     </span>
                   </div>
-                  <div className="text-[10.5px] text-[#C8BFB3] truncate">
+                  <div className="text-[10.5px] text-[#A1A1AA] truncate">
                     {recommendedExternalSave.bestSlot?.displayMission ?? recommendedExternalSave.sourceLabel}
                   </div>
-                </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={quickImportingSave}
+                      onClick={onQuickImportBestSave}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)] text-[var(--cta-ink)] text-[10.5px] font-semibold hover:brightness-110 cursor-pointer disabled:opacity-50"
+                    >
+                      {quickImportingSave ? "Importing..." : "Use Best"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate("library", "saves")}
+                      className="text-[10.5px] text-[#A1A1AA] hover:text-[#F4F4F6] cursor-pointer"
+                    >
+                      View all
+                    </button>
+                  </div>
+                </div>
               ) : (
-                <div className="noir-surface-1 rounded-xl p-3 flex items-center justify-between gap-2 text-[11px] text-[#8E8579]">
+                <div className="carbon-surface-1 rounded-xl p-3 flex items-center justify-between gap-2 text-[11px] text-[#71717A]">
                   <span className="inline-flex items-center gap-1.5">
-                    <Save className="w-3 h-3 text-[#6E675D]" />
+                    <Save className="w-3 h-3 text-[#52525B]" />
                     No active saves yet
                   </span>
                   <button
                     type="button"
                     onClick={() => onNavigate("library", "saves")}
-                    className="text-[10.5px] font-mono text-[#A39A8E] hover:text-[#F3D59B] cursor-pointer"
+                    className="text-[10.5px] font-mono text-[#A1A1AA] hover:text-[var(--accent-hi)] cursor-pointer"
                   >
                     Manage
                   </button>
                 </div>
               )}
 
-              {/* Last Telemetry & Mods Mini-Grid */}
+              {/* Last Telemetry & Mods 2-Column KPI Tiles */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
                   onClick={() => onNavigate("telemetry", "charts")}
-                  className="text-left noir-kpi rounded-xl p-2.5 space-y-0.5 cursor-pointer min-w-0"
+                  className="text-left carbon-kpi rounded-xl p-2.5 space-y-0.5 cursor-pointer min-w-0"
                 >
-                  <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
+                  <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#71717A]">
                     Last Telemetry
                   </div>
                   {telemetry?.fpsEstimate ? (
                     <>
-                      <div className="text-[13px] font-mono font-semibold text-[#F5F1EB] truncate">
+                      <div className="text-[13.5px] font-mono font-semibold text-[#F4F4F6] truncate">
                         {telemetry.fpsEstimate.toFixed(1)} FPS
                       </div>
-                      <div className="text-[10px] font-mono text-[#E4B86A] truncate">
+                      <div className="text-[10px] font-mono text-[var(--accent-hi)] truncate">
                         {telemetry.gapMs != null ? `${telemetry.gapMs.toFixed(1)} ms gap` : "View charts"}
                       </div>
                     </>
                   ) : (
                     <>
-                      <div className="text-[12px] font-medium text-[#C8BFB3]">No run yet</div>
-                      <div className="text-[10px] font-mono text-[#8E8579]">Open analyzer</div>
+                      <div className="text-[12px] font-medium text-[#D4D4D8]">No run yet</div>
+                      <div className="text-[10px] font-mono text-[#71717A]">Open analyzer</div>
                     </>
                   )}
                 </button>
@@ -535,15 +572,15 @@ export function PlayStage({
                 <button
                   type="button"
                   onClick={() => onNavigate("library", "mods")}
-                  className="text-left noir-kpi rounded-xl p-2.5 space-y-0.5 cursor-pointer min-w-0"
+                  className="text-left carbon-kpi rounded-xl p-2.5 space-y-0.5 cursor-pointer min-w-0"
                 >
-                  <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#8E8579]">
+                  <div className="text-[9.5px] font-mono uppercase tracking-[0.12em] text-[#71717A]">
                     Mods &amp; VISE
                   </div>
-                  <div className="text-[12px] font-mono font-semibold text-[#F5F1EB] truncate">
+                  <div className="text-[12.5px] font-mono font-semibold text-[#F4F4F6] truncate">
                     {mods.filter((m) => m.enabled).length} loaders
                   </div>
-                  <div className="text-[10px] font-mono text-[#A39A8E] truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] truncate">
                     {viseItems.filter((v) => v.enabled).length} VISE enabled
                   </div>
                 </button>
@@ -559,13 +596,13 @@ export function PlayStage({
           {heroUrl && (
             <div className="flex flex-wrap items-end justify-between gap-6">
               <div className="space-y-2 max-w-[640px] min-w-0">
-                <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[#E4B86A]">
+                <div className="text-[11px] font-mono uppercase tracking-[0.2em] text-[var(--accent-hi)]">
                   {specLine}
                 </div>
-                <h1 className="text-[40px] sm:text-[46px] leading-[1.04] font-semibold tracking-tight text-[#FBF7F0]">
+                <h1 className="text-[42px] sm:text-[48px] leading-[1.03] font-semibold tracking-[-0.03em] text-[#F4F4F6]">
                   {activeTitle}
                 </h1>
-                <p className="text-[13.5px] text-[#B8AFA3] leading-relaxed">{activeSummary}</p>
+                <p className="text-[13.5px] text-[#A1A1AA] leading-relaxed">{activeSummary}</p>
               </div>
               <div className="shrink-0">{renderPrimaryActions(true)}</div>
             </div>
@@ -582,7 +619,7 @@ export function PlayStage({
           {/* Unified Draggable Preset Dock */}
           <div className="space-y-2 pt-1">
             <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
-              <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#8E8579]">
+              <span className="text-[10.5px] font-mono uppercase tracking-[0.18em] text-[#71717A]">
                 Visual &amp; Console Presets · Your PC/DLSS/Monitor settings stay untouched
               </span>
               <div className="flex items-center gap-2">
@@ -590,16 +627,16 @@ export function PlayStage({
                   type="button"
                   onClick={onAutoTuneGpu}
                   title="Detect GPU via DXGI and apply calibrated console target, upscaler, and VRAM settings"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/30 hover:bg-emerald-500/20 cursor-pointer transition-colors"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-400/25 hover:bg-emerald-500/18 cursor-pointer transition-colors"
                 >
                   <Wand2 className="w-3 h-3" /> Recommend for My GPU
                 </button>
                 <button
                   type="button"
                   onClick={onStartImportIni}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#F3D59B] bg-[#191510]/85 border border-[#E4B86A]/30 hover:bg-[#241E16] cursor-pointer transition-colors"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] text-[#E4E4E7] bg-[#15151A]/85 border border-white/[0.1] hover:border-white/20 hover:bg-[#1D1D24] cursor-pointer transition-colors"
                 >
-                  <Plus className="w-3 h-3" /> Import Preset
+                  <Plus className="w-3 h-3 text-[var(--accent)]" /> Import Preset
                 </button>
               </div>
             </div>
@@ -637,17 +674,23 @@ export function PlayStage({
                     onClick={() => {
                       if (!isRenaming) onActivatePreset(prof.id);
                     }}
-                    className={`group relative min-w-0 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl ${
+                    className={`group relative overflow-hidden min-w-0 rounded-xl p-3 transition-all cursor-pointer backdrop-blur-xl border ${
                       isDragTarget
-                        ? "ring-2 ring-[#E4B86A] scale-[1.02] bg-[#262018]"
+                        ? "ring-2 ring-[var(--accent)] scale-[1.02] bg-[#1D1D24] border-[var(--accent-border)]"
                         : selected
-                          ? "bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]"
-                          : "bg-[#14120F]/72 border border-[#F5E8D0]/[0.09] hover:border-[#F5E8D0]/25 hover:bg-[#1B1814]/82"
+                          ? "bg-[#191920]/95 border-[var(--accent-border)] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.85)]"
+                          : "bg-[#131318]/85 border-white/[0.08] hover:border-white/[0.18] hover:bg-[#191920]/90"
                     } ${dragPresetId === prof.id ? "opacity-55" : ""}`}
                   >
+                    {selected && (
+                      <span
+                        className="absolute inset-x-0 top-0 h-[2px]"
+                        style={{ background: "var(--accent)" }}
+                      />
+                    )}
                     <div className="flex items-center justify-between gap-1">
                       <div className="flex items-center gap-1 min-w-0 flex-1">
-                        <GripVertical className="w-3 h-3 text-[#6E675D] opacity-0 group-hover:opacity-100 cursor-grab shrink-0 transition-opacity" />
+                        <GripVertical className="w-3 h-3 text-[#52525B] opacity-0 group-hover:opacity-100 cursor-grab shrink-0 transition-opacity" />
                         {isRenaming ? (
                           <input
                             type="text"
@@ -663,12 +706,12 @@ export function PlayStage({
                               }
                             }}
                             onBlur={() => onCommitRenamePreset(prof.id, prof.isBuiltin, renameText)}
-                            className="w-full px-1.5 py-0.5 rounded bg-[#0C0B09] border border-[#E4B86A]/60 text-[12px] text-[#F5F1EB] focus:outline-none"
+                            className="w-full px-1.5 py-0.5 rounded bg-[#0C0C10] border border-[var(--accent-border)] text-[12px] text-[#F4F4F6] focus:outline-none"
                           />
                         ) : (
                           <span
                             className={`text-[13px] font-semibold truncate ${
-                              selected ? "text-[#F3D59B]" : "text-[#F5F1EB]"
+                              selected ? "text-[#F4F4F6]" : "text-[#E4E4E7]"
                             }`}
                           >
                             {prof.name}
@@ -696,7 +739,7 @@ export function PlayStage({
                               setRenamingId(prof.id);
                               setRenameText(prof.name);
                             }}
-                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-[#F3D59B] cursor-pointer transition-opacity"
+                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#71717A] hover:text-[#F4F4F6] cursor-pointer transition-opacity"
                           >
                             <Pencil className="w-2.5 h-2.5" />
                           </button>
@@ -709,7 +752,7 @@ export function PlayStage({
                               e.stopPropagation();
                               onRestoreBuiltinFactory(prof.id);
                             }}
-                            className="p-0.5 rounded text-[#E4B86A] hover:bg-[#E4B86A]/20 cursor-pointer"
+                            className="p-0.5 rounded text-[var(--accent-hi)] hover:bg-[var(--accent-soft)] cursor-pointer"
                           >
                             <RotateCcw className="w-3 h-3" />
                           </button>
@@ -722,7 +765,7 @@ export function PlayStage({
                               e.stopPropagation();
                               onDeleteUserPreset(prof.id, prof.name);
                             }}
-                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8E8579] hover:text-rose-300 cursor-pointer transition-opacity"
+                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#71717A] hover:text-rose-300 cursor-pointer transition-opacity"
                           >
                             <X className="w-3 h-3" />
                           </button>
@@ -730,8 +773,8 @@ export function PlayStage({
                       </div>
                     </div>
                     <div className="flex items-center justify-between gap-1.5 mt-1 pl-4">
-                      <span className="text-[10px] font-mono text-[#8E8579] truncate">{prof.vram}</span>
-                      <span className="text-[9.5px] font-mono uppercase text-[#A39A8E]">
+                      <span className="text-[10px] font-mono text-[#71717A] truncate">{prof.vram}</span>
+                      <span className="text-[9.5px] font-mono uppercase text-[#A1A1AA]">
                         {prof.visuals.consoleTarget === "series-s" ? "S" : "X"}
                         {prof.isEdited ? " · Edited" : !prof.isBuiltin ? " · User" : ""}
                       </span>
@@ -741,12 +784,16 @@ export function PlayStage({
               })}
 
               {cfg.activeProfile === "custom" && (
-                <div className="min-w-0 rounded-xl p-3 bg-[#231E18]/92 border border-[#E4B86A]/70 shadow-[0_8px_24px_-8px_rgba(228,184,106,0.35)]">
+                <div className="relative overflow-hidden min-w-0 rounded-xl p-3 bg-[#191920]/95 border border-[var(--accent-border)] shadow-[0_8px_24px_-12px_rgba(0,0,0,0.85)]">
+                  <span
+                    className="absolute inset-x-0 top-0 h-[2px]"
+                    style={{ background: "var(--accent)" }}
+                  />
                   <div className="flex items-center justify-between gap-1">
-                    <span className="text-[13px] font-semibold text-[#F3D59B] truncate">Custom</span>
-                    <GitFork className="w-3 h-3 text-[#E4B86A] shrink-0" />
+                    <span className="text-[13px] font-semibold text-[#F4F4F6] truncate">Custom</span>
+                    <GitFork className="w-3 h-3 text-[var(--accent)] shrink-0" />
                   </div>
-                  <div className="text-[10px] font-mono text-[#A39A8E] mt-1 truncate">
+                  <div className="text-[10px] font-mono text-[#A1A1AA] mt-1 truncate">
                     {customBaseObj ? `From ${customBaseObj.name}` : "Forked"}
                   </div>
                 </div>

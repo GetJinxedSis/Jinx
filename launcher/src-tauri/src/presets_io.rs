@@ -14,6 +14,8 @@ pub struct SyncFromIniResult {
     pub file_path: String,
     pub runtime_patch: BTreeMap<String, serde_json::Value>,
     pub game_settings: GameSettingsIni,
+    #[serde(default)]
+    pub ui_theme: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +102,7 @@ fn is_rig_game_key(key: &str) -> bool {
             | "dstorage_low_io_prio"
             | "tight_copies"
             | "keep_awake"
+            | "ui_theme"
     ) || key.starts_with("hdr_")
 }
 
@@ -143,9 +146,11 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             file_path: path.to_string_lossy().into_owned(),
             runtime_patch,
             game_settings: gs,
+            ui_theme: None,
         };
     };
 
+    let mut ui_theme: Option<String> = None;
     let mut fg_backend_seen: Option<String> = None;
     for line in raw.lines() {
         let trimmed = line.split(';').next().unwrap_or("").trim();
@@ -420,6 +425,11 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                     runtime_patch.insert("gpuDebug".into(), serde_json::Value::Bool(b));
                 }
             }
+            "ui_theme" => {
+                if matches!(val_lc.as_str(), "obsidian-ice" | "vice-crimson" | "tactical-amber") {
+                    ui_theme = Some(val_lc);
+                }
+            }
             "reflex" => {
                 runtime_patch.insert("reflex".into(), serde_json::Value::String(val_lc));
             }
@@ -518,6 +528,7 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
         file_path: path.to_string_lossy().into_owned(),
         runtime_patch,
         game_settings: gs,
+        ui_theme,
     }
 }
 

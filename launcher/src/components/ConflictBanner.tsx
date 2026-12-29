@@ -144,7 +144,7 @@ export function ConflictBanner({
               <span className={`font-semibold ${isInfo ? "text-sky-200" : "text-amber-200"}`}>
                 {c.title}:{" "}
               </span>
-              <span className="text-[#D8CEBE]">{c.detail}</span>
+              <span className="text-[#D4D4D8]">{c.detail}</span>
             </div>
           </div>
         );
