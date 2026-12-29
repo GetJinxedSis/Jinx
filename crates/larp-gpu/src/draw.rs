@@ -4662,7 +4662,7 @@ impl State {
         });
         if collect_gbuffer {
             gbuffer.0[8] = u32::from(self.depth != 0);
-            self.is_gbuffer = crate::gbuffer::note_gbuffer_targets(&gbuffer.0, &gbuffer.1);
+            self.is_gbuffer = crate::gbuffer::note_gbuffer_targets(&gbuffer.0, &gbuffer.1, self.depth);
             if watch_gbuffer {
                 crate::gbuffer::targets_bound(&gbuffer.0, &gbuffer.1);
             }

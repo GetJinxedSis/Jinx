@@ -86,6 +86,7 @@ pub(crate) enum Use {
 #[derive(Clone)]
 pub(crate) struct TitleView {
     copy: Arc<HostTexture>,
+    snapshot: Option<ID3D12Resource>,
     kind: Kind,
     counter: bool,
     words: Option<Arc<[u32; 10]>>,
@@ -113,6 +114,7 @@ impl TitleView {
         };
         Some(Self {
             copy,
+            snapshot: None,
             kind,
             counter,
             words: words.map(Arc::new),
@@ -123,6 +125,7 @@ impl TitleView {
     pub(crate) fn of_copy(copy: Arc<HostTexture>, kind: Kind) -> Self {
         Self {
             copy,
+            snapshot: None,
             kind,
             counter: false,
             words: None,
@@ -131,7 +134,11 @@ impl TitleView {
     }
 
     pub(crate) fn resource(&self) -> &ID3D12Resource {
-        &self.copy.texture
+        self.snapshot.as_ref().unwrap_or(&self.copy.texture)
+    }
+
+    pub(crate) fn is_snapshot(&self) -> bool {
+        self.snapshot.is_some()
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -196,10 +203,11 @@ impl TitleView {
         formats: &'a [DXGI_FORMAT],
         extent: [u32; 2],
     ) -> Facts<'a> {
-        let desc = unsafe { self.copy.texture.GetDesc() };
+        let resource = self.resource();
+        let desc = unsafe { resource.GetDesc() };
         let (format, view_plain, mip, plane) = self.shape(desc.Format);
         Facts {
-            id: self.copy.texture.as_raw() as usize,
+            id: resource.as_raw() as usize,
             usage,
             kind: self.kind,
             counter: self.counter,
@@ -217,16 +225,20 @@ impl TitleView {
             writable: desc
                 .Flags
                 .contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-            layout: PREFIX_LAYOUTS.with(|prefix| {
-                let prefix = prefix.borrow();
-                if self.copy.pooled() {
-                    None
-                } else if let Some(prefix) = prefix.as_ref() {
-                    list.layout_from(&self.copy, 0, prefix_layout0(prefix, &self.copy))
-                } else {
-                    list.guide_layout_of_now(&self.copy, 0)
-                }
-            }),
+            layout: if self.is_snapshot() {
+                Some(D3D12_BARRIER_LAYOUT_SHADER_RESOURCE.0 as u32)
+            } else {
+                PREFIX_LAYOUTS.with(|prefix| {
+                    let prefix = prefix.borrow();
+                    if self.copy.pooled() {
+                        None
+                    } else if let Some(prefix) = prefix.as_ref() {
+                        list.layout_from(&self.copy, 0, prefix_layout0(prefix, &self.copy))
+                    } else {
+                        list.guide_layout_of_now(&self.copy, 0)
+                    }
+                })
+            },
         }
     }
 }
@@ -381,7 +393,9 @@ fn planned(
     requests: &[Request<'_>],
 ) -> Result<Vec<[barriers::Texture; 2]>, &'static str> {
     for request in requests {
-        crate::rrraw::require_own(&request.view.copy)?;
+        if !request.view.is_snapshot() {
+            crate::rrraw::require_unpooled(&request.view.copy)?;
+        }
     }
     let facts: Vec<Facts<'_>> = requests.iter().map(|request| request.facts(list)).collect();
     let steps = plan_access(&facts)?;
@@ -530,7 +544,7 @@ pub(crate) fn submitted<T>(key: FrameKey, layouts: Arc<PrefixLayouts>, run: impl
 pub(crate) fn prefix_views(frame: FrameKey) -> PrefixLayouts {
     let frames = frames();
     let Some((_, held)) = frames.iter().find(|(key, _)| *key == frame) else { return Vec::new() };
-    held.views().into_iter().filter(|view| !view.copy.pooled()).map(|view| (view.copy.clone(), None)).collect()
+    held.views().into_iter().filter(|view| !view.is_snapshot() && !view.copy.pooled()).map(|view| (view.copy.clone(), None)).collect()
 }
 
 pub(crate) fn translating<T>(
@@ -653,6 +667,107 @@ pub(crate) fn captures(program: u64) -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapSlot {
+    WaterSurface = 0,
+    WaterDepth = 1,
+    WaterHit = 2,
+    WaterOwners = 3,
+    GlassLayer = 4,
+    GlassDistance = 5,
+    GlassOwners = 6,
+}
+
+struct SnapTarget {
+    generation: u64,
+    extent: [u32; 2],
+    format: DXGI_FORMAT,
+    depth_stencil: bool,
+    resource: ID3D12Resource,
+}
+
+static SNAPSHOTS: Mutex<[Option<SnapTarget>; 7]> = Mutex::new([const { None }; 7]);
+
+fn snap_slot(program: u64, slot: Slot) -> Option<SnapSlot> {
+    match (program, slot) {
+        (state::WATER | state::WATER_SSR, WATER_SURFACE) => Some(SnapSlot::WaterSurface),
+        (state::WATER | state::WATER_SSR, WATER_DEPTH) => Some(SnapSlot::WaterDepth),
+        (state::WATER | state::WATER_SSR, WATER_HIT) => Some(SnapSlot::WaterHit),
+        (state::WATER_RESOLVE, WATER_OWNERS) => Some(SnapSlot::WaterOwners),
+        (state::ALPHA_RESOLVE, GLASS_LAYER) => Some(SnapSlot::GlassLayer),
+        (state::ALPHA_RESOLVE, GLASS_DISTANCE) => Some(SnapSlot::GlassDistance),
+        (state::ALPHA_RESOLVE, GLASS_OWNERS) => Some(SnapSlot::GlassOwners),
+        _ => None,
+    }
+}
+
+fn acquire_snapshot(
+    slot: SnapSlot,
+    extent: [u32; 2],
+    format: DXGI_FORMAT,
+    depth_stencil: bool,
+) -> Result<ID3D12Resource, &'static str> {
+    let generation = state::boot_generation();
+    let mut pool = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = &pool[slot as usize]
+        && existing.generation == generation
+        && existing.extent == extent
+        && existing.format == format
+        && existing.depth_stencil == depth_stencil
+    {
+        return Ok(existing.resource.clone());
+    }
+    let resource = super::super::stable_surface_texture(extent, format, depth_stencil)?;
+    pool[slot as usize] = Some(SnapTarget {
+        generation,
+        extent,
+        format,
+        depth_stencil,
+        resource: resource.clone(),
+    });
+    Ok(resource)
+}
+
+/// Snapshots a shared alias-pool surface view into a dedicated texture resting in
+/// `GUIDES_READ` at capture time so later pool aliasing cannot overwrite water or glass
+/// guides before DLSS Ray Reconstruction evaluates. Non-pooled views pass through untouched.
+fn snapshot_pooled(list: &HostList, slot: SnapSlot, mut view: TitleView) -> TitleView {
+    if !view.copy.pooled() {
+        return view;
+    }
+    let desc = unsafe { view.copy.texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+    {
+        return view;
+    }
+    let Ok(width) = u32::try_from(desc.Width) else {
+        return view;
+    };
+    let extent = [width, desc.Height];
+    let depth_stencil = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+    let snap = acquire_snapshot(slot, extent, desc.Format, depth_stencil)
+        .and_then(|target| {
+            super::super::copy_subresource0_to_stable(list, &view.copy, &target)?;
+            Ok(target)
+        });
+    match snap {
+        Ok(target) => {
+            view.snapshot = Some(target);
+            view.alias = Alias::None;
+        }
+        Err(why) => {
+            static SNAP_FAILS: AtomicU64 = AtomicU64::new(0);
+            let n = SNAP_FAILS.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::warn!("LARP_RR_RAW_SURFACE_SNAPSHOT_FAILED slot={slot:?} n={n} why=\"{why}\"");
+            }
+        }
+    }
+    view
+}
+
 pub(crate) fn note(
     list: &HostList,
     frame: FrameKey,
@@ -663,7 +778,13 @@ pub(crate) fn note(
     note_views(
         frame,
         program,
-        |slot, kind| view_of(list, lookup, slot, kind),
+        |slot, kind| {
+            let view = view_of(list, lookup, slot, kind)?;
+            Some(match snap_slot(program, slot) {
+                Some(snap) => snapshot_pooled(list, snap, view),
+                None => view,
+            })
+        },
         bias,
     )
 }
@@ -776,6 +897,10 @@ pub(crate) fn clear() {
     let mut frames = frames();
     for (_, held) in frames.drain(..) {
         held.note_unused();
+    }
+    let mut pool = SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+    for slot in pool.iter_mut() {
+        *slot = None;
     }
 }
 
@@ -1194,6 +1319,22 @@ mod tests {
         let view = TitleView::of_copy(copy, Kind::Shader);
         let request = Request::read(&view, RAY_FORMATS, [8, 4]);
         assert!(matches!(planned(&list, &[request]), Err(crate::rrraw::SHARED_BINDING)));
+        list.close();
+    }
+
+    #[test]
+    fn rrraw_pooled_surface_snapshot_plans_cleanly_with_zero_barriers() {
+        let host = crate::host::host().unwrap();
+        let list = host.new_list().unwrap();
+        let resource = crate::rrraw::stable_texture([8, 4], DXGI_FORMAT_R16G16_FLOAT).unwrap();
+        let copy = Arc::new(HostTexture::new_pooled_for_test(resource, SHADER_RESOURCE));
+        let view = TitleView::of_copy(copy, Kind::Shader);
+        let snapped = snapshot_pooled(&list, SnapSlot::GlassDistance, view);
+        assert!(snapped.is_snapshot());
+        let request = Request::read(&snapped, RAY_FORMATS, [8, 4]);
+        let pairs = planned(&list, &[request]).expect("snapshotted pooled surface must plan cleanly");
+        assert!(pairs.is_empty(), "snapshot rests in GUIDES_READ and needs zero transitions");
+        clear();
         list.close();
     }
 

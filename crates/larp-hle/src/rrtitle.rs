@@ -95,12 +95,27 @@ pub(crate) fn boot_mode(
     }
 }
 
-pub(crate) fn startup_backend(boot_upscaler: Option<u32>) -> Result<(), &'static str> {
+pub(crate) fn pool_gate(title: TitleMode, share_pool: bool) -> Result<(), &'static str> {
+    // Beer boot mode snapshots deferred reflection & surface guides into dedicated
+    // textures at each dispatch site, so it runs safely on shared alias-pool GPUs
+    // (`< 10 GiB` / `shares_by_need`). Legacy `Hooks`/`Full` still require own backing.
+    if share_pool && asked_mode(title) != TitleMode::Beer {
+        Err("alias_pool_shared")
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn startup_backend_for(title: TitleMode, boot_upscaler: Option<u32>) -> Result<(), &'static str> {
     use larp_gpu::dlss;
     backend_for(boot_upscaler, || {
         dlss::effective_upscaler() == dlss::DLSS_RR && dlss::answers()
     })?;
-    if larp_gpu::cardmem::share_pool() { Err("alias_pool_shared") } else { Ok(()) }
+    pool_gate(title, larp_gpu::cardmem::share_pool())
+}
+
+pub(crate) fn startup_backend(boot_upscaler: Option<u32>) -> Result<(), &'static str> {
+    startup_backend_for(TitleMode::Beer, boot_upscaler)
 }
 
 pub(crate) fn backend_for(
@@ -838,7 +853,14 @@ fn log_arm(mode: TitleMode, sites: &[Site], outcome: &ArmOutcome) {
 /// Puts the title in the mode `LARP_RR_RAW_TITLE` asks for, before title threads start; an error
 /// means a failed placement could not be undone and the title must not be started.
 pub fn arm_at_boot(base: usize, reset_hooked: bool) -> Result<(), String> {
-    arm_asked(base, asked_at_boot(), reset_hooked, || startup_backend(crate::settings::boot_upscaler()), hand_to_host)
+    let asked = asked_at_boot();
+    arm_asked(
+        base,
+        asked,
+        reset_hooked,
+        || startup_backend_for(asked.title, crate::settings::boot_upscaler()),
+        hand_to_host,
+    )
 }
 
 fn asked_at_boot() -> Asked {
@@ -2604,6 +2626,17 @@ mod tests {
         assert_eq!(report, gpu_report(0, 0, larp_gpu::rrraw::TitleMode::Beer, "alias_pool_shared"));
         let line = arm_line(boot.title, &[], &ArmOutcome::refused(report.reason));
         assert!(line.contains("ok=0 sites=0000000") && line.ends_with("reason=alias_pool_shared"));
+    }
+
+    #[test]
+    fn shared_pool_allows_beer_boot_mode_and_refuses_legacy_modes() {
+        assert_eq!(pool_gate(TitleMode::Off, true), Ok(()));
+        assert_eq!(pool_gate(TitleMode::Beer, true), Ok(()));
+        assert_eq!(pool_gate(TitleMode::Hooks, true), Err("alias_pool_shared"));
+        assert_eq!(pool_gate(TitleMode::Full, true), Err("alias_pool_shared"));
+        for title in [TitleMode::Off, TitleMode::Beer, TitleMode::Hooks, TitleMode::Full] {
+            assert_eq!(pool_gate(title, false), Ok(()), "{title:?}");
+        }
     }
 
     #[test]

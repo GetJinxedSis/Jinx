@@ -1007,10 +1007,13 @@ pub fn set_rain_hook_available(available: bool) {
 /// Initialized from `LARP_FP_FOV` on first read if unset.
 static FIRST_PERSON_FOV: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 
+static APPLY_HOOKED: AtomicBool = AtomicBool::new(false);
 static APPLIED: AtomicBool = AtomicBool::new(false);
 
+/// Whether the title's `frame_settings_mgr_apply` hook is installed (set by [`hooked`] at boot
+/// before title threads start, or if [`applying`] has already run).
 pub fn applied() -> bool {
-    APPLIED.load(Ordering::Relaxed)
+    APPLY_HOOKED.load(Ordering::Relaxed) || APPLIED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn boot_upscaler() -> Option<u32> {
@@ -1228,6 +1231,7 @@ fn alt_enter_switched(borderless: bool) {
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
+    APPLY_HOOKED.store(true, Ordering::Relaxed);
     LIVE.store(live, Ordering::Relaxed);
     if let Some(s) = state().as_mut() {
         s.manager = Some(manager);

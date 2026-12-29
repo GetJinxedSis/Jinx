@@ -108,6 +108,11 @@ static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static KNOWN_TARGETS: [std::sync::atomic::AtomicUsize; COLOUR_TARGETS] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; COLOUR_TARGETS];
 
+/// Lock-free title resource pointer of the main scene depth buffer bound with
+/// the latest full 6-target G-buffer, so `LARP_VRS=safe` also protects forward
+/// transparent passes (vehicle windows / glass) rendering against main scene depth.
+static KNOWN_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Whether a render target set is the title's 6-RGBA8 deferred decal G-buffer
 /// bind (`[RGBA8 x 6]` with depth, slots 6..8 empty).
 fn is_gbuffer_decals(formats: &[u32; 9]) -> bool {
@@ -117,18 +122,25 @@ fn is_gbuffer_decals(formats: &[u32; 9]) -> bool {
         && formats[8] != 0
 }
 
-/// Notes `formats` / `slots` from `OMSetRenderTargets` and returns `true` when
-/// the bind is the full 6-target G-buffer, a 6-RGBA8 deferred decal G-buffer
-/// bind, or a partial render-target subset targeting any live G-buffer color
-/// resource.
-pub(crate) fn note_gbuffer_targets(formats: &[u32; 9], slots: &[usize; 8]) -> bool {
+/// Notes `formats` / `slots` / `depth` from `OMSetRenderTargets` and returns `true`
+/// when the bind should be protected at 1x1 under `LARP_VRS=safe`:
+/// - the full 6-target G-buffer,
+/// - a 6-RGBA8 deferred decal G-buffer bind,
+/// - a partial render-target subset targeting any live G-buffer color resource, or
+/// - a forward color pass rendering against the live main scene depth buffer
+///   (e.g. transparent vehicle windows / glass).
+pub(crate) fn note_gbuffer_targets(formats: &[u32; 9], slots: &[usize; 8], depth: usize) -> bool {
     if is_gbuffer(formats) {
         for (dst, &res) in KNOWN_TARGETS.iter().zip(&slots[..COLOUR_TARGETS]) {
             dst.store(res, Relaxed);
         }
+        KNOWN_DEPTH.store(depth, Relaxed);
         return true;
     }
     if is_gbuffer_decals(formats) {
+        return true;
+    }
+    if depth != 0 && slots[0] != 0 && KNOWN_DEPTH.load(Relaxed) == depth {
         return true;
     }
     for &res in slots {
@@ -188,6 +200,7 @@ pub(crate) fn clear() {
     for k in &KNOWN_TARGETS {
         k.store(0, Relaxed);
     }
+    KNOWN_DEPTH.store(0, Relaxed);
 }
 
 /// Frames the largest G-buffer seen is kept over smaller ones ([`targets_bound`]).
@@ -228,27 +241,35 @@ mod tests {
     #[test]
     fn note_gbuffer_targets_tracks_full_and_partial_gbuffer_binds() {
         clear();
+        let scene_depth = 0xD000;
         let gbuf_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RG16_FLOAT, RGBA8_UNORM, 0, 0, 1];
         let gbuf_slots = [0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0, 0];
-        assert!(note_gbuffer_targets(&gbuf_fmts, &gbuf_slots));
+        assert!(note_gbuffer_targets(&gbuf_fmts, &gbuf_slots, scene_depth));
 
         // 6-RGBA8 deferred decal pass (even before/without pointer match).
         let decal6_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, RGBA8_UNORM, 0, 0, 1];
         let decal6_slots = [0x7001, 0x7002, 0x7003, 0x7004, 0x7005, 0x7006, 0, 0];
-        assert!(note_gbuffer_targets(&decal6_fmts, &decal6_slots));
+        assert!(note_gbuffer_targets(&decal6_fmts, &decal6_slots, scene_depth));
 
         // Partial G-buffer decal pass targeting albedo + normal + roughness only (3 RTs).
         let decal_fmts = [RGBA8_UNORM_SRGB, RGBA8_UNORM, RGBA8_UNORM, 0, 0, 0, 0, 0, 1];
         let decal_slots = [0x1000, 0x2000, 0x3000, 0, 0, 0, 0, 0];
-        assert!(note_gbuffer_targets(&decal_fmts, &decal_slots));
+        assert!(note_gbuffer_targets(&decal_fmts, &decal_slots, scene_depth));
 
-        // Non-G-buffer forward / HDR / transparent pass (single RGBA16F target).
+        // Forward transparent / glass pass targeting HDR scene color with main scene depth is protected.
         let hdr_fmts = [10, 0, 0, 0, 0, 0, 0, 0, 1];
         let hdr_slots = [0x9000, 0, 0, 0, 0, 0, 0, 0];
-        assert!(!note_gbuffer_targets(&hdr_fmts, &hdr_slots));
+        assert!(note_gbuffer_targets(&hdr_fmts, &hdr_slots, scene_depth));
+
+        // Depth-only pass (no color RT) and secondary-depth passes stay free for VRS.
+        let depth_only_fmts = [0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let empty_slots = [0; 8];
+        assert!(!note_gbuffer_targets(&depth_only_fmts, &empty_slots, scene_depth));
+        assert!(!note_gbuffer_targets(&hdr_fmts, &hdr_slots, 0xD999));
 
         clear();
-        assert!(!note_gbuffer_targets(&decal_fmts, &decal_slots));
+        assert!(!note_gbuffer_targets(&decal_fmts, &decal_slots, scene_depth));
+        assert!(!note_gbuffer_targets(&hdr_fmts, &hdr_slots, scene_depth));
     }
 
     #[test]

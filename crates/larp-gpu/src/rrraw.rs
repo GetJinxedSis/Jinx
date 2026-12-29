@@ -203,8 +203,17 @@ impl Bound {
 
 pub(super) const SHARED_BINDING: &str = "a raw reflection binding lies in shared pool memory";
 
-pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
+/// Unconditionally rejects shared alias-pool backing for unsnapshotted deferred references.
+pub(super) fn require_unpooled(copy: &HostTexture) -> Result<(), &'static str> {
     if copy.pooled() { Err(SHARED_BINDING) } else { Ok(()) }
+}
+
+/// Validates live in-dispatch reflection bindings. In Beer boot mode (`state::boot_mode()`),
+/// in-dispatch reads/writes are active during the title's own dispatch and deferred reads
+/// (`rays`, `distance`, `owners`, and pooled surface guides) are snapshotted into dedicated
+/// textures before any aliased pool neighbor can overwrite them.
+pub(super) fn require_own(copy: &HostTexture) -> Result<(), &'static str> {
+    if copy.pooled() && !state::boot_mode() { Err(SHARED_BINDING) } else { Ok(()) }
 }
 
 fn bound(lookup: Lookup<'_>, slot: Slot) -> Option<Bound> {
@@ -411,9 +420,22 @@ fn snapshot_water_bias(list: &HostList, source: energy::BufferSlice<'_>) -> Opti
 }
 
 fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resource, &'static str> {
+    stable_surface_texture(extent, format, false)
+}
+
+pub(super) fn stable_surface_texture(
+    extent: [u32; 2],
+    format: DXGI_FORMAT,
+    depth_stencil: bool,
+) -> Result<ID3D12Resource, &'static str> {
     energy::check_extent(extent)?;
     let host = crate::host::host().ok_or("no host device for raw reflections")?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let flags = if depth_stencil {
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+    } else {
+        D3D12_RESOURCE_FLAG_NONE
+    };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         Width: u64::from(extent[0]),
@@ -422,10 +444,11 @@ fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resourc
         MipLevels: 1,
         Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: flags,
         ..Default::default()
     };
     let mut resource = None;
-    // SAFETY: the descriptor describes a single-sampled texture with a typed format.
+    // SAFETY: the descriptor describes a single-sampled 2D texture in GUIDES_READ state.
     unsafe {
         host.device.CreateCommittedResource(
             &heap, D3D12_HEAP_FLAG_NONE, &desc, energy::GUIDES_READ, None, &mut resource,
@@ -433,6 +456,48 @@ fn stable_texture(extent: [u32; 2], format: DXGI_FORMAT) -> Result<ID3D12Resourc
     }
     .map_err(|_| "creating a raw reflection texture failed")?;
     resource.ok_or("creating a raw reflection texture returned no resource")
+}
+
+/// Copies full subresource 0 (plane 0 for planar depth-stencil textures) of `copy`
+/// into a dedicated `target` resting in `energy::GUIDES_READ`. Passing `pSrcBox = None`
+/// guarantees D3D12 compatibility with depth-stencil formats such as `R32G8X24_TYPELESS`.
+pub(super) fn copy_subresource0_to_stable(
+    list: &HostList,
+    copy: &Arc<HostTexture>,
+    target: &ID3D12Resource,
+) -> Result<(), &'static str> {
+    hit::list2(&list.list)?;
+    let resource = &copy.texture;
+    crate::barriers::flush(list);
+    let layout = list.guide_layout_of_now(copy, 0)
+        .filter(|layout| *layout != crate::barriers::LAYOUT_UNDEFINED)
+        .ok_or("raw reflection copy source layout is unknown")?;
+    let bracket = (!crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE))
+        .then(|| crate::barriers::around(resource, [0; 6], layout, crate::barriers::ACCESS_COPY_SOURCE));
+    if let Some([enter, _]) = bracket.as_ref() {
+        crate::barriers::record_textures7(&list.list7, std::slice::from_ref(enter));
+    }
+    let location = |resource: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: borrowed interface is retained by the list before returning.
+        pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(resource) })),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    let read = energy::GUIDES_READ;
+    let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+    // SAFETY: both textures share identical subresource-0 dimensions and copy-compatible format.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(target, read, copy_dest)]);
+        list.list.CopyTextureRegion(&location(target), 0, 0, 0, &location(resource), None);
+        list.list.ResourceBarrier(&[crate::host::transition(target, copy_dest, read)]);
+    }
+    if let Some([_, back]) = bracket.as_ref() {
+        crate::barriers::record_textures7(&list.list7, std::slice::from_ref(back));
+    }
+    list.mark_work();
+    list.hold(Box::new(copy.clone()));
+    list.keep(target);
+    Ok(())
 }
 
 /// Leaves the reserved texture in its read state between submitted lists.
