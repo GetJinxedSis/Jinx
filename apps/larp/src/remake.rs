@@ -1716,8 +1716,8 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
             let was: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(WAS[WAS_FLUSH_STATE].load(Relaxed));
             return was(ctx, mask);
         }
-        if cap && mask & (1 << 24 | 1 << 27 | 1 << 28 | 1 << 29 | 1 << 30) != 0 {
-            // An index/vertex buffer, viewport, scissor, or depth-bounds update: flush held draws first.
+        if cap && (mask & (1 << 24 | 1 << 27 | 1 << 28 | 1 << 29 | 1 << 30) != 0 || (ext && rate_changed)) {
+            // An index/vertex buffer, viewport, scissor, depth-bounds, or VRS update: flush held draws first.
             queue_immediate();
             cap = false;
         }
@@ -1733,8 +1733,12 @@ extern "system" fn flush_state(ctx: u64, mut mask: u64) -> u64 {
             }
         }
         if ext && rate_changed {
-            // `list->vtable[0x3F0]` (`RSSetShadingRate`) is mapped to `ignored_state` on PC.
             wr(ctx + SHADING_RATE + SENT, rate);
+            if !cap {
+                let combiners = [(rate >> 8) & 0xFF, (rate >> 16) & 0xFF];
+                let send: extern "system" fn(u64, u32, *const [u32; 2]) = std::mem::transmute(method(list, 0x3F0));
+                send(list, rate & 0xFF, &raw const combiners);
+            }
         }
         // The pipeline: the object the engine gave, or the one its cache has for the state.
         let given: u64 = rd(ctx + PIPELINE);

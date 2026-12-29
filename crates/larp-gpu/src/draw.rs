@@ -498,6 +498,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    shading_rate_image: Option<usize>,
     /// The quad sample mask the title set since it last set a pipeline
     /// ([`State::set_quad_mask`]); none: the pipeline's own sample mask on all
     /// four pixels of the quad. A host list that continues this one after a
@@ -3899,6 +3901,8 @@ impl State {
             blend,
             stencil,
             depth_bounds,
+            shading_rate,
+            shading_rate_image,
             quad_mask,
             quad_classed,
             quad_bits,
@@ -3991,6 +3995,8 @@ impl State {
         *blend = None;
         *stencil = None;
         *depth_bounds = None;
+        *shading_rate = None;
+        *shading_rate_image = None;
         *quad_mask = None;
         *quad_classed = None;
         *quad_bits = 0;
@@ -4753,6 +4759,22 @@ impl State {
         }
     }
 
+    pub(crate) fn set_shading_rate(&mut self, list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+        let next = (base_rate, combiners);
+        if self.shading_rate != Some(next) {
+            self.shading_rate = Some(next);
+            crate::draw::shading_rate(list, base_rate, combiners);
+        }
+    }
+
+    pub(crate) fn set_shading_rate_image(&mut self, list: &HostList, resource: This) {
+        let raw = resource as usize;
+        if self.shading_rate_image != Some(raw) {
+            self.shading_rate_image = Some(raw);
+            crate::draw::shading_rate_image(list, resource);
+        }
+    }
+
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
@@ -4795,6 +4817,14 @@ impl State {
         self.set_again_with(list, false);
     }
 
+    fn heaps_only_lost(&mut self, list: &HostList) {
+        self.host_heaps = [0; 2];
+        self.host_roots = [0; 2];
+        list.views_unbound();
+        self.bind_cache[0].valid = false;
+        self.bind_cache[1].valid = false;
+    }
+
     fn set_again_with(&mut self, list: &HostList, heaps_kept: bool) {
         self.host_pipeline = 0;
         self.host_depth_bias = None;
@@ -4833,6 +4863,12 @@ impl State {
         }
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rate, combiners)) = self.shading_rate {
+            crate::draw::shading_rate(list, rate, combiners);
+        }
+        if let Some(raw) = self.shading_rate_image {
+            crate::draw::shading_rate_image(list, raw as This);
         }
     }
 
@@ -5248,6 +5284,7 @@ impl State {
         // (`HostList::twin_out`) left the list with state of its own.
         match list.pass_state_left() {
             crate::host::PassLeft::Nothing => {}
+            crate::host::PassLeft::HeapsOnly => self.heaps_only_lost(list),
             left => self.set_again_with(list, left == crate::host::PassLeft::HeapsKept),
         }
         if compute || crate::cardzones::draws_by_pipeline() {
@@ -13120,6 +13157,128 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
+fn sanitize_shading_rate(
+    base_rate: u32,
+    combiners: Option<[u32; 2]>,
+    caps: crate::host::VrsCaps,
+) -> Option<(D3D12_SHADING_RATE, Option<[D3D12_SHADING_RATE_COMBINER; 2]>)> {
+    if caps.tier == 0 {
+        return None;
+    }
+    let rate = match base_rate {
+        0 => D3D12_SHADING_RATE_1X1,
+        1 => D3D12_SHADING_RATE_1X2,
+        4 => D3D12_SHADING_RATE_2X1,
+        5 => D3D12_SHADING_RATE_2X2,
+        6 => {
+            if caps.additional_rates {
+                D3D12_SHADING_RATE_2X4
+            } else {
+                D3D12_SHADING_RATE_2X2
+            }
+        }
+        9 => {
+            if caps.additional_rates {
+                D3D12_SHADING_RATE_4X2
+            } else {
+                D3D12_SHADING_RATE_2X2
+            }
+        }
+        10 => {
+            if caps.additional_rates {
+                D3D12_SHADING_RATE_4X4
+            } else {
+                D3D12_SHADING_RATE_2X2
+            }
+        }
+        _ => D3D12_SHADING_RATE_1X1,
+    };
+    let comb = if caps.tier >= 2 {
+        combiners.map(|[c0, c1]| {
+            let map = |c: u32| {
+                if c <= 4 {
+                    D3D12_SHADING_RATE_COMBINER(c as i32)
+                } else {
+                    D3D12_SHADING_RATE_COMBINER_PASSTHROUGH
+                }
+            };
+            [map(c0), map(c1)]
+        })
+    } else {
+        None
+    };
+    Some((rate, comb))
+}
+
+pub(crate) fn shading_rate(list: &HostList, base_rate: u32, combiners: Option<[u32; 2]>) {
+    let Some(caps) = crate::host::host().map(|h| h.vrs_caps()) else {
+        return;
+    };
+    let Some((rate, comb)) = sanitize_shading_rate(base_rate, combiners, caps) else {
+        return;
+    };
+    if rate != D3D12_SHADING_RATE_1X1 {
+        static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                base_rate,
+                ?combiners,
+                tier = caps.tier,
+                "vrs: first non-1x1 RSSetShadingRate forwarded to host D3D12"
+            );
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE {base_rate} {combiners:?}")
+    });
+    // SAFETY: an open list7 (inherits CommandList5) on a device supporting VRS Tier 1+.
+    unsafe {
+        list.list7
+            .RSSetShadingRate(rate, comb.as_ref().map(|c| c.as_ptr()));
+    }
+}
+
+pub(crate) fn shading_rate_image(list: &HostList, resource: This) {
+    let Some(caps) = crate::host::host().map(|h| h.vrs_caps()) else {
+        return;
+    };
+    if caps.tier < 2 {
+        return;
+    }
+    if resource.is_null() {
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(std::ptr::from_ref(list) as usize, || "SHADING RATE IMAGE null".to_owned());
+        // SAFETY: an open list7 (inherits CommandList5) on a VRS Tier 2 host device.
+        unsafe { list.list7.RSSetShadingRateImage(None::<&ID3D12Resource>) };
+        return;
+    }
+    let Some((copy, _)) = crate::resource::host_side(resource) else {
+        return;
+    };
+    // D3D12 VRS Tier 2 requires DXGI_FORMAT_R8_UINT (62).
+    if copy.desc().Format.0 != 62 {
+        return;
+    }
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let d = copy.desc();
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            tile_size = caps.tile_size,
+            "vrs: first RSSetShadingRateImage forwarded to host D3D12"
+        );
+    }
+    list.keep(&copy.texture);
+    #[cfg(feature = "diagnostics")]
+    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+        format!("SHADING RATE IMAGE {resource:?}")
+    });
+    // SAFETY: an open list7 (inherits CommandList5), VRS Tier 2, valid R8_UINT texture kept alive.
+    unsafe { list.list7.RSSetShadingRateImage(Some(&copy.texture)) };
+}
+
 #[cfg(test)]
 mod heap_pass_tests {
     use super::*;
@@ -13237,6 +13396,57 @@ mod heap_pass_tests {
         assert!(matches!(s, WatchSlots::One(7)));
         assert!(!s.remove(42));
         assert!(s.remove(7));
+    }
+
+    #[test]
+    fn sanitize_shading_rate_enforces_tier_and_additional_rates() {
+        let off = crate::host::VrsCaps::DISABLED;
+        let t1 = crate::host::VrsCaps { tier: 1, tile_size: 0, additional_rates: false };
+        let t2_basic = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: false };
+        let t2_full = crate::host::VrsCaps { tier: 2, tile_size: 16, additional_rates: true };
+
+        assert_eq!(sanitize_shading_rate(5, Some([1, 2]), off), None);
+        // Tier 1 strips combiners and clamps 4x4 (10) -> 2x2 (5) when additional_rates=false.
+        assert_eq!(sanitize_shading_rate(5, Some([1, 2]), t1), Some((D3D12_SHADING_RATE_2X2, None)));
+        assert_eq!(sanitize_shading_rate(10, Some([1, 2]), t1), Some((D3D12_SHADING_RATE_2X2, None)));
+        // Tier 2 preserves combiners, clamping out-of-range combiners to PASSTHROUGH.
+        assert_eq!(
+            sanitize_shading_rate(10, Some([3, 99]), t2_basic),
+            Some((
+                D3D12_SHADING_RATE_2X2,
+                Some([D3D12_SHADING_RATE_COMBINER_MAX, D3D12_SHADING_RATE_COMBINER_PASSTHROUGH])
+            ))
+        );
+        assert_eq!(
+            sanitize_shading_rate(10, Some([1, 4]), t2_full),
+            Some((
+                D3D12_SHADING_RATE_4X4,
+                Some([D3D12_SHADING_RATE_COMBINER_OVERRIDE, D3D12_SHADING_RATE_COMBINER_SUM])
+            ))
+        );
+        // Unknown shading rate value falls back safely to 1x1.
+        assert_eq!(sanitize_shading_rate(99, None, t2_full), Some((D3D12_SHADING_RATE_1X1, None)));
+    }
+
+    #[test]
+    fn heaps_only_lost_preserves_pipeline_and_clears_heaps_and_roots() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        let list = host.new_list().expect("a host list");
+        let mut state = State::default();
+        state.host_heaps = [11, 22];
+        state.host_roots = [33, 44];
+        state.host_pipeline = 55;
+        state.bind_cache[0].valid = true;
+        state.bind_cache[1].valid = true;
+        state.heaps_only_lost(&list);
+        assert_eq!(state.host_heaps, [0, 0]);
+        assert_eq!(state.host_roots, [0, 0]);
+        assert_eq!(state.host_pipeline, 55, "PSO must survive heap-only invalidation");
+        assert!(!state.bind_cache[0].valid && !state.bind_cache[1].valid);
+        unsafe { list.list.Close() }.expect("close");
     }
 }
 

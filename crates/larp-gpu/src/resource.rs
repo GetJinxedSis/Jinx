@@ -1612,6 +1612,9 @@ pub(crate) struct HostTexture {
     desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
     /// Pre-resolved concrete RTV format for zero-clears (`None` when ineligible).
     clear_format: Option<u32>,
+    /// Pre-resolved concrete UAV format `(dxgi_format, use_uint)` for in-place
+    /// `ClearUnorderedAccessView{Uint,Float}` zero-clears (`None` falls back to copy).
+    uav_clear_format: Option<(u32, bool)>,
     /// The color in the title's creation clear value, when supplied.
     clear_color: Option<[f32; 4]>,
     /// Lazy per-resource `GetCopyableFootprints` table for `DISCARD_ZERO` copies.
@@ -1620,6 +1623,10 @@ pub(crate) struct HostTexture {
     zero_rtvs: std::sync::OnceLock<Option<CachedRtvViews>>,
     /// Frame throttle tag when `DISCARD_RTV_ARENA` cannot grow transiently.
     zero_rtvs_failed: std::sync::atomic::AtomicU64,
+    /// Lazy persistent paired CPU+GPU UAV handles for `DISCARD_ZERO_UAV` clears.
+    zero_uavs: std::sync::OnceLock<Option<CachedUavViews>>,
+    /// Frame throttle tag when `DISCARD_UAV_ARENA` cannot grow transiently.
+    zero_uavs_failed: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -1741,6 +1748,195 @@ static DISCARD_RTV_ARENA: std::sync::Mutex<DiscardRtvArena> = std::sync::Mutex::
     step: 0,
     _heaps: Vec::new(),
     free: Vec::new(),
+});
+
+pub(crate) struct CachedUavViews {
+    slab_idx: usize,
+    gpu_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_base: u64,
+    step: usize,
+    mips: u32,
+    slices: u32,
+    use_uint: bool,
+    slots: Box<[u32]>,
+}
+
+impl CachedUavViews {
+    #[inline]
+    pub(crate) fn gpu_heap(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap {
+        &self.gpu_heap
+    }
+
+    #[inline]
+    pub(crate) fn use_uint(&self) -> bool {
+        self.use_uint
+    }
+
+    #[inline]
+    pub(crate) fn handles(
+        &self,
+        mip: u32,
+        slice: u32,
+    ) -> Option<(
+        windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE,
+        windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE,
+    )> {
+        if mip >= self.mips || slice >= self.slices {
+            return None;
+        }
+        let idx = mip.checked_add(slice.checked_mul(self.mips)?)? as usize;
+        let slot = *self.slots.get(idx)? as usize;
+        let byte_off = slot * self.step;
+        Some((
+            windows::Win32::Graphics::Direct3D12::D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: self.cpu_base + byte_off,
+            },
+            windows::Win32::Graphics::Direct3D12::D3D12_GPU_DESCRIPTOR_HANDLE {
+                ptr: self.gpu_base + byte_off as u64,
+            },
+        ))
+    }
+}
+
+impl Drop for CachedUavViews {
+    fn drop(&mut self) {
+        if !self.slots.is_empty() {
+            DISCARD_UAV_ARENA
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .release(self.slab_idx, &self.slots);
+        }
+    }
+}
+
+struct UavSlab {
+    _cpu_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    gpu_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_cpu_base: usize,
+    gpu_base: u64,
+    free: Vec<u32>,
+}
+
+#[derive(Default)]
+struct DiscardUavArena {
+    device_raw: usize,
+    step: usize,
+    slabs: Vec<UavSlab>,
+}
+
+struct UavAlloc {
+    slab_idx: usize,
+    gpu_heap: windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_cpu_base: usize,
+    gpu_base: u64,
+    step: usize,
+    slots: Box<[u32]>,
+}
+
+impl DiscardUavArena {
+    fn alloc(
+        &mut self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        count: usize,
+    ) -> Option<UavAlloc> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            ID3D12DescriptorHeap,
+        };
+        use windows::core::Interface;
+        if count == 0 {
+            return None;
+        }
+        let raw = device.as_raw() as usize;
+        if self.device_raw == 0 {
+            // SAFETY: plain query on a live device.
+            let step = unsafe {
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            } as usize;
+            if step == 0 {
+                return None;
+            }
+            self.device_raw = raw;
+            self.step = step;
+        } else if self.device_raw != raw || self.step == 0 {
+            return None;
+        }
+        let slab_idx = match self.slabs.iter().position(|s| s.free.len() >= count) {
+            Some(idx) => idx,
+            None => {
+                let cap = count.max(16_384);
+                let Ok(num) = u32::try_from(cap) else {
+                    return None;
+                };
+                // SAFETY: paired non-shader-visible CPU + shader-visible GPU descriptor heaps.
+                let cpu_heap = unsafe {
+                    device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: num,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                        NodeMask: 0,
+                    })
+                }
+                .ok()?;
+                let gpu_heap = unsafe {
+                    device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: num,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                }
+                .ok()?;
+                // SAFETY: plain queries on the newly created heaps.
+                let cpu_base = unsafe { cpu_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                let gpu_cpu_base = unsafe { gpu_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                let gpu_base = unsafe { gpu_heap.GetGPUDescriptorHandleForHeapStart() }.ptr;
+                let mut free = Vec::with_capacity(cap);
+                for slot in (0..num).rev() {
+                    free.push(slot);
+                }
+                self.slabs.push(UavSlab {
+                    _cpu_heap: cpu_heap,
+                    gpu_heap,
+                    cpu_base,
+                    gpu_cpu_base,
+                    gpu_base,
+                    free,
+                });
+                self.slabs.len() - 1
+            }
+        };
+        let slab = &mut self.slabs[slab_idx];
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            slots.push(slab.free.pop()?);
+        }
+        Some(UavAlloc {
+            slab_idx,
+            gpu_heap: slab.gpu_heap.clone(),
+            cpu_base: slab.cpu_base,
+            gpu_cpu_base: slab.gpu_cpu_base,
+            gpu_base: slab.gpu_base,
+            step: self.step,
+            slots: slots.into_boxed_slice(),
+        })
+    }
+
+    fn release(&mut self, slab_idx: usize, slots: &[u32]) {
+        if let Some(slab) = self.slabs.get_mut(slab_idx) {
+            slab.free.extend_from_slice(slots);
+        }
+    }
+}
+
+static DISCARD_UAV_ARENA: std::sync::Mutex<DiscardUavArena> = std::sync::Mutex::new(DiscardUavArena {
+    device_raw: 0,
+    step: 0,
+    slabs: Vec::new(),
 });
 
 /// The layouts of a host texture's subresources ([`HostTexture::layouts`]):
@@ -2839,7 +3035,7 @@ impl HostTexture {
     }
 
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -2858,10 +3054,13 @@ impl HostTexture {
             samples: desc.SampleDesc.Count,
             desc,
             clear_format: crate::barriers::clear_format(format),
+            uav_clear_format: crate::barriers::uav_clear_format(format),
             clear_color: None,
             zero_copy: std::sync::OnceLock::new(),
             zero_rtvs: std::sync::OnceLock::new(),
             zero_rtvs_failed: std::sync::atomic::AtomicU64::new(0),
+            zero_uavs: std::sync::OnceLock::new(),
+            zero_uavs_failed: std::sync::atomic::AtomicU64::new(0),
             texture,
             bytes,
             flags: desc.Flags.0 as u32,
@@ -3152,6 +3351,151 @@ impl HostTexture {
         }
         let _ = self.zero_rtvs.set(Some(views));
         self.zero_rtvs.get().and_then(Option::as_ref)
+    }
+
+    /// Lazily allocates and populates persistent paired CPU (non-shader-visible)
+    /// and GPU (shader-visible) UAV handles for every `(mip, slice)` subresource
+    /// of this texture so `barriers::zero_textures` can clear `Taken::Copied`
+    /// alias-pool textures in place via `ClearUnorderedAccessView{Uint,Float}`.
+    pub(crate) fn ensure_clear_uavs(&self) -> Option<&CachedUavViews> {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        use windows::core::Interface;
+
+        if let Some(cached) = self.zero_uavs.get() {
+            return cached.as_ref();
+        }
+        let (Some((uav_fmt_raw, use_uint)), Some(kind)) = (
+            self.uav_clear_format,
+            crate::barriers::rtv_kind(self.desc.Dimension, self.desc.DepthOrArraySize > 1),
+        ) else {
+            let _ = self.zero_uavs.set(None);
+            return None;
+        };
+        let [mips, slices, planes] = self.shape;
+        let total = mips.saturating_mul(slices);
+        let flags = self.desc.Flags;
+        if planes != 1
+            || self.samples > 1
+            || total == 0
+            || total > 4096
+            || !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            || flags.contains(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)
+        {
+            let _ = self.zero_uavs.set(None);
+            return None;
+        }
+        let tag = crate::frame::current().wrapping_add(1);
+        if self.zero_uavs_failed.load(Relaxed) == tag {
+            return None;
+        }
+        let host = crate::host::host()?;
+        let mut tex_dev: Option<ID3D12Device> = None;
+        // SAFETY: plain device query on a live texture.
+        let same_dev = unsafe { self.texture.GetDevice(&mut tex_dev) }.is_ok()
+            && tex_dev
+                .as_ref()
+                .is_some_and(|d| d.as_raw() == host.device.as_raw());
+        if !same_dev {
+            let _ = self.zero_uavs.set(None);
+            return None;
+        }
+        let Some(alloc) = DISCARD_UAV_ARENA
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .alloc(&host.device, total as usize)
+        else {
+            self.zero_uavs_failed.store(tag, Relaxed);
+            return None;
+        };
+
+        // Wrap immediately so any race loser or unwind recycles slots via `Drop`.
+        let gpu_cpu_base = alloc.gpu_cpu_base;
+        let views = CachedUavViews {
+            slab_idx: alloc.slab_idx,
+            gpu_heap: alloc.gpu_heap,
+            cpu_base: alloc.cpu_base,
+            gpu_base: alloc.gpu_base,
+            step: alloc.step,
+            mips,
+            slices,
+            use_uint,
+            slots: alloc.slots,
+        };
+        let uav_format = DXGI_FORMAT(uav_fmt_raw as i32);
+        let depth_or_array = u32::from(self.desc.DepthOrArraySize).max(1);
+        for slice in 0..slices {
+            for mip in 0..mips {
+                let idx = (mip + slice * mips) as usize;
+                let byte_off = (views.slots[idx] as usize) * views.step;
+                let cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: views.cpu_base + byte_off,
+                };
+                let gpu_cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: gpu_cpu_base + byte_off,
+                };
+                let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: uav_format,
+                    ..Default::default()
+                };
+                match kind {
+                    crate::barriers::RtvKind::Texture3D => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+                        view.Anonymous.Texture3D = D3D12_TEX3D_UAV {
+                            MipSlice: mip,
+                            FirstWSlice: 0,
+                            WSize: (depth_or_array >> mip).max(1),
+                        };
+                    }
+                    crate::barriers::RtvKind::Texture2DArray => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                        view.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV {
+                            MipSlice: mip,
+                            FirstArraySlice: slice,
+                            ArraySize: 1,
+                            PlaneSlice: 0,
+                        };
+                    }
+                    crate::barriers::RtvKind::Texture2D => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                        view.Anonymous.Texture2D = D3D12_TEX2D_UAV {
+                            MipSlice: mip,
+                            PlaneSlice: 0,
+                        };
+                    }
+                    crate::barriers::RtvKind::Texture1DArray => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1DARRAY;
+                        view.Anonymous.Texture1DArray = D3D12_TEX1D_ARRAY_UAV {
+                            MipSlice: mip,
+                            FirstArraySlice: slice,
+                            ArraySize: 1,
+                        };
+                    }
+                    crate::barriers::RtvKind::Texture1D => {
+                        view.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE1D;
+                        view.Anonymous.Texture1D = D3D12_TEX1D_UAV { MipSlice: mip };
+                    }
+                }
+                // SAFETY: exclusive arena CPU + shader-visible UAV slots for live resource.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        &self.texture,
+                        None::<&ID3D12Resource>,
+                        Some(&view),
+                        cpu_handle,
+                    );
+                    host.device.CreateUnorderedAccessView(
+                        &self.texture,
+                        None::<&ID3D12Resource>,
+                        Some(&view),
+                        gpu_cpu_handle,
+                    );
+                }
+            }
+        }
+        let _ = self.zero_uavs.set(Some(views));
+        self.zero_uavs.get().and_then(Option::as_ref)
     }
 
     /// The layout each of its subresources has after the lists submitted

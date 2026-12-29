@@ -592,6 +592,8 @@ pub(crate) fn replay(this: This, n: &crate::defer::Notes) {
             N::BlendFactor(f) => with_state(this, |l, s| s.set_blend_factor(l, f.as_ref())),
             N::StencilRef(r) => with_state(this, |l, s| s.set_stencil_ref(l, r)),
             N::DepthBounds(a, b) => with_state(this, |l, s| s.set_depth_bounds(l, a, b)),
+            N::ShadingRate { rate, combiners } => with_state(this, |l, s| s.set_shading_rate(l, rate, combiners)),
+            N::ShadingRateImage(r) => with_state(this, |l, s| s.set_shading_rate_image(l, r as This)),
             N::QuadMask(m) => with_state(this, |_, s| s.set_quad_mask(m)),
             N::Heaps { at, count } => {
                 let heaps: Vec<This> = n.wide[at as usize..(at + count) as usize].iter().map(|&p| p as This).collect();
@@ -683,6 +685,8 @@ fn slow_note(note: &crate::defer::Note, t0: std::time::Instant) {
         N::BlendFactor(_) => "blend factor",
         N::StencilRef(_) => "stencil reference",
         N::DepthBounds(..) => "depth bounds",
+        N::ShadingRate { .. } => "shading rate",
+        N::ShadingRateImage(_) => "shading rate image",
         N::QuadMask(_) => "quad mask",
         N::Heaps { .. } => "heaps",
         N::Table { .. } => "table",
@@ -758,6 +762,8 @@ fn replay_lean(this: This, n: &crate::defer::Notes) {
             N::BlendFactor(f) => ws!(|l, s| s.set_blend_factor(l, f.as_ref())),
             N::StencilRef(r) => ws!(|l, s| s.set_stencil_ref(l, r)),
             N::DepthBounds(a, b) => ws!(|l, s| s.set_depth_bounds(l, a, b)),
+            N::ShadingRate { rate, combiners } => ws!(|l, s| s.set_shading_rate(l, rate, combiners)),
+            N::ShadingRateImage(r) => ws!(|l, s| s.set_shading_rate_image(l, r as This)),
             N::QuadMask(m) => ws!(|_, s| s.set_quad_mask(m)),
             N::Heaps { at, count } => {
                 let mut heaps = [std::ptr::null_mut::<std::ffi::c_void>() as This; 4];
@@ -3068,6 +3074,24 @@ mod state {
         }
         with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
+    pub(super) extern "system" fn shading_rate(this: This, rate: u32, combiners: *const [u32; 2]) {
+        crate::listhold::held("list.shading_rate");
+        // SAFETY: nullable pointer to two D3D12_SHADING_RATE_COMBINER dwords passed by the title.
+        let comb = (!combiners.is_null()).then(|| unsafe { combiners.read_unaligned() });
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::ShadingRate { rate, combiners: comb });
+            return;
+        }
+        with_state(this, |list, s| s.set_shading_rate(list, rate, comb));
+    }
+    pub(super) extern "system" fn shading_rate_image(this: This, resource: This) {
+        crate::listhold::held("list.shading_rate_image");
+        if let Some(mut n) = super::noting(this) {
+            n.notes.push(crate::defer::Note::ShadingRateImage(resource as usize));
+            return;
+        }
+        with_state(this, |list, s| s.set_shading_rate_image(list, resource));
+    }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) { crate::listhold::held("list.quad_mask");
         if let Some(mut n) = super::noting(this) {
             n.notes.push(crate::defer::Note::QuadMask(mask));
@@ -3876,7 +3900,7 @@ fn defer_write_on(list: &crate::host::HostList, address: u64, what: Written, byt
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -3927,8 +3951,10 @@ const METHODS: [(usize, *const ()); 52] = [
     (73, ignored_state as *const ()),             // 0x248 pixel shader depth order
     (83, copy_texture_region_x as *const ()),     // 0x298
     (84, copy_resource_x as *const ()),           // 0x2a0
-    (124, ignored_state as *const ()),            // 0x3e0 shading rate
-    (127, state::dispatch_mesh as *const ()),     // 0x3f8 mesh dispatch
+    (124, state::shading_rate as *const ()),      // 0x3e0 (0x3f0 newer) RSSetShadingRate
+    (125, state::shading_rate_image as *const ()),// 0x3e8 (0x3f8 newer) RSSetShadingRateImage
+    (126, ignored_state as *const ()),            // 0x3f0 (0x400 newer) Xbox VRS image config
+    (127, state::dispatch_mesh as *const ()),     // 0x3f8 (0x408 newer) mesh dispatch
 ];
 /// The rest of [`METHODS`], kept apart only to stay readable.
 const MORE_METHODS: [(usize, *const ()); 9] = [

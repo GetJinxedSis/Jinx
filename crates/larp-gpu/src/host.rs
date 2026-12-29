@@ -3472,12 +3472,14 @@ impl Drop for PlaneViews {
 const PASS_NONE: u8 = 0;
 const PASS_OWN_HEAP: u8 = 1;
 const PASS_HEAPS_KEPT: u8 = 2;
+const PASS_HEAPS_ONLY: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PassLeft {
     Nothing,
     OwnHeap,
     HeapsKept,
+    HeapsOnly,
 }
 
 /// What the pass draws with: the heap of its views of twins, and per kind
@@ -3708,6 +3710,7 @@ fn record_plane_pass(
     // before the (slice, mip) loop instead of re-binding on every subresource.
     // SAFETY: an open list; the pass's heap, root signature and pipeline live
     // for the process.
+    let vrs = host.vrs_caps();
     unsafe {
         if !lease.keeps_title_heap() {
             list.SetDescriptorHeaps(&[Some(lease.heap().clone())]);
@@ -3717,6 +3720,14 @@ fn record_plane_pass(
         list.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
+        if vrs.tier > 0
+            && let Ok(list5) = list.cast::<ID3D12GraphicsCommandList5>()
+        {
+            list5.RSSetShadingRate(D3D12_SHADING_RATE_1X1, None);
+            if vrs.tier >= 2 {
+                list5.RSSetShadingRateImage(None::<&ID3D12Resource>);
+            }
+        }
     }
     let mut subresource = 0usize;
     for slice in 0..slices {
@@ -9257,6 +9268,52 @@ impl Host {
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host device: depth bounds test");
             supported
+        })
+    }
+
+    /// Hardware Variable-Rate Shading capabilities of the host GPU, gated by
+    /// `LARP_VRS` (default ON; `0`/`off`/`false`/`no` disables); logged once.
+    pub(crate) fn vrs_caps(&self) -> VrsCaps {
+        static CAPS: OnceLock<VrsCaps> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let enabled = parse_vrs_enabled(std::env::var("LARP_VRS").ok().as_deref());
+            if !enabled {
+                tracing::info!(enabled = false, "host device: variable-rate shading disabled (LARP_VRS=0)");
+                return VrsCaps::DISABLED;
+            }
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS6,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let caps = if ok {
+                let tier = match options.VariableShadingRateTier {
+                    D3D12_VARIABLE_SHADING_RATE_TIER_1 => 1,
+                    D3D12_VARIABLE_SHADING_RATE_TIER_2 => 2,
+                    _ => 0,
+                };
+                VrsCaps {
+                    tier,
+                    tile_size: options.ShadingRateImageTileSize,
+                    additional_rates: options.AdditionalShadingRatesSupported.as_bool(),
+                }
+            } else {
+                VrsCaps::DISABLED
+            };
+            tracing::info!(
+                enabled = true,
+                tier = caps.tier,
+                tile_size = caps.tile_size,
+                additional_rates = caps.additional_rates,
+                "host device: variable-rate shading (LARP_VRS)"
+            );
+            caps
         })
     }
 
@@ -15785,11 +15842,29 @@ impl HostList {
 
     fn pass_left(&self, heaps_kept: bool) {
         if heaps_kept {
-            self.pass_state.store(PASS_HEAPS_KEPT, Ordering::Relaxed);
+            let _ = self.pass_state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(match cur {
+                    PASS_OWN_HEAP | PASS_HEAPS_ONLY => PASS_OWN_HEAP,
+                    _ => PASS_HEAPS_KEPT,
+                })
+            });
         } else {
             self.views_unbound();
             self.pass_state.store(PASS_OWN_HEAP, Ordering::Relaxed);
         }
+    }
+
+    /// Marks that layer work (e.g. in-place UAV zero clears) replaced the bound
+    /// descriptor heaps on this list without disturbing PSO, render targets,
+    /// viewports, scissors, topology, depth bounds, or VRS state.
+    pub(crate) fn heaps_only_left(&self) {
+        self.views_unbound();
+        let _ = self.pass_state.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(match cur {
+                PASS_NONE | PASS_HEAPS_ONLY => PASS_HEAPS_ONLY,
+                _ => PASS_OWN_HEAP,
+            })
+        });
     }
 
     pub(crate) fn note_views_bound(&self, ring: Option<std::sync::Arc<PlaneRing>>) {
@@ -15901,6 +15976,7 @@ impl HostList {
         match self.pass_state.swap(PASS_NONE, Ordering::Relaxed) {
             PASS_HEAPS_KEPT => PassLeft::HeapsKept,
             PASS_OWN_HEAP => PassLeft::OwnHeap,
+            PASS_HEAPS_ONLY => PassLeft::HeapsOnly,
             _ => PassLeft::Nothing,
         }
     }
@@ -24606,7 +24682,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(kept, kind == Kind::Main, "only a lease of the title's heap keeps it bound");
         match list.pass_state_left() {
             PassLeft::HeapsKept => {}
-            PassLeft::OwnHeap => title.bind(list),
+            PassLeft::OwnHeap | PassLeft::HeapsOnly => title.bind(list),
             PassLeft::Nothing => panic!("a recorded pass left no state"),
         }
         title.draw(host, list);
@@ -25586,6 +25662,27 @@ pub(crate) fn capture_completed(queue: usize) -> u64 {
     host().map_or(0, |h| unsafe { h.fences[queue].GetCompletedValue() })
 }
 
+/// Hardware Variable-Rate Shading capabilities exposed by `Host::vrs_caps()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VrsCaps {
+    pub(crate) tier: u32,
+    pub(crate) tile_size: u32,
+    pub(crate) additional_rates: bool,
+}
+
+impl VrsCaps {
+    pub(crate) const DISABLED: Self = Self {
+        tier: 0,
+        tile_size: 0,
+        additional_rates: false,
+    };
+}
+
+fn parse_vrs_enabled(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 fn barrier_compact_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -25710,4 +25807,35 @@ fn compact_layout_entries_drops_overwritten_and_matches_replay() {
         |_, sub| sub[1] == 0 && sub[0] == u32::MAX,
     );
     assert_eq!(short, short_orig);
+}
+
+#[cfg(test)]
+#[test]
+fn heaps_only_left_state_upgrades_and_vrs_flag_parsing() {
+    assert!(parse_vrs_enabled(None));
+    assert!(parse_vrs_enabled(Some("")));
+    assert!(parse_vrs_enabled(Some("1")));
+    assert!(parse_vrs_enabled(Some("on")));
+    for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+        assert!(!parse_vrs_enabled(Some(off)), "{off}");
+    }
+
+    let Some(host) = host() else {
+        eprintln!("skip: no D3D12 adapter available");
+        return;
+    };
+    let list = host.new_list().expect("a host list");
+    assert_eq!(list.pass_state_left(), PassLeft::Nothing);
+    list.heaps_only_left();
+    assert_eq!(list.pass_state_left(), PassLeft::HeapsOnly);
+    assert_eq!(list.pass_state_left(), PassLeft::Nothing);
+    // HeapsKept followed by heaps_only_left upgrades to OwnHeap (both pipeline & heaps dirty).
+    list.pass_left(true);
+    list.heaps_only_left();
+    assert_eq!(list.pass_state_left(), PassLeft::OwnHeap);
+    // HeapsOnly followed by pass_left(true) also upgrades to OwnHeap.
+    list.heaps_only_left();
+    list.pass_left(true);
+    assert_eq!(list.pass_state_left(), PassLeft::OwnHeap);
+    unsafe { list.list.Close() }.expect("close");
 }

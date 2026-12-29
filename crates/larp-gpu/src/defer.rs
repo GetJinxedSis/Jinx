@@ -48,6 +48,8 @@ pub(crate) enum Note {
     BlendFactor(Option<[f32; 4]>),
     StencilRef(u32),
     DepthBounds(f32, f32),
+    ShadingRate { rate: u32, combiners: Option<[u32; 2]> },
+    ShadingRateImage(usize),
     QuadMask(u64),
     Heaps { at: u32, count: u32 },
     Table { compute: bool, slot: u32, handle: u64, noted: Option<u64> },
@@ -899,6 +901,8 @@ struct Set {
     blend: Option<Option<[f32; 4]>>,
     stencil: Option<u32>,
     depth_bounds: Option<(f32, f32)>,
+    shading_rate: Option<(u32, Option<[u32; 2]>)>,
+    shading_rate_image: Option<usize>,
     quad: Option<u64>,
     uploads: Vec<(u64, u64)>,
 }
@@ -944,6 +948,8 @@ impl Set {
                 Note::BlendFactor(f) => set.blend = Some(f),
                 Note::StencilRef(r) => set.stencil = Some(r),
                 Note::DepthBounds(a, b) => set.depth_bounds = Some((a, b)),
+                Note::ShadingRate { rate, combiners } => set.shading_rate = Some((rate, combiners)),
+                Note::ShadingRateImage(r) => set.shading_rate_image = Some(r),
                 Note::QuadMask(m) => set.quad = Some(m),
                 Note::Heaps { at, count } => set.heaps = Some((at, count)),
                 // `crate::port`: a table's words are not carried over a cut: its list is walked.
@@ -1070,6 +1076,12 @@ impl Set {
         }
         if let Some((a, b)) = self.depth_bounds {
             new.notes.push(Note::DepthBounds(a, b));
+        }
+        if let Some((rate, combiners)) = self.shading_rate {
+            new.notes.push(Note::ShadingRate { rate, combiners });
+        }
+        if let Some(r) = self.shading_rate_image {
+            new.notes.push(Note::ShadingRateImage(r));
         }
         if let Some(m) = self.quad {
             new.notes.push(Note::QuadMask(m));
@@ -1476,6 +1488,8 @@ fn state_alone(notes: &Notes) -> Option<(usize, bool)> {
             | N::BlendFactor(_)
             | N::StencilRef(_)
             | N::DepthBounds(..)
+            | N::ShadingRate { .. }
+            | N::ShadingRateImage(_)
             | N::QuadMask(_)
             | N::Heaps { .. }
             | N::Table { .. }

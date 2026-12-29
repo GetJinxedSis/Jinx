@@ -3051,6 +3051,60 @@ pub(crate) fn clear_format(format: u32) -> Option<u32> {
     }
 }
 
+/// Concrete `(DXGI_FORMAT, use_uint)` suitable for an in-place zero
+/// `ClearUnorderedAccessViewUint` (`use_uint = true`) or
+/// `ClearUnorderedAccessViewFloat` (`use_uint = false`) of a UAV texture of
+/// `format`, or `None` when the format must fall back to `copy_zeros_cached`.
+///
+/// Typeless formats cast to their same-bitwidth `*_UINT` concrete format
+/// (`B8G8R8A8_TYPELESS` -> `B8G8R8A8_UNORM` float clear because DXGI has no
+/// `BGRA8_UINT`), since all-zero bit patterns are identical across integer,
+/// float, and normalized views.
+pub(crate) fn uav_clear_format(format: u32) -> Option<(u32, bool)> {
+    match format {
+        // Typeless -> same-width UINT concrete format (except BGRA8 -> UNORM).
+        1 => Some((3, true)),    // R32G32B32A32_TYPELESS -> R32G32B32A32_UINT
+        9 => Some((12, true)),   // R16G16B16A16_TYPELESS -> R16G16B16A16_UINT
+        15 => Some((17, true)),  // R32G32_TYPELESS -> R32G32_UINT
+        23 => Some((25, true)),  // R10G10B10A2_TYPELESS -> R10G10B10A2_UINT
+        27 => Some((30, true)),  // R8G8B8A8_TYPELESS -> R8G8B8A8_UINT
+        33 => Some((36, true)),  // R16G16_TYPELESS -> R16G16_UINT
+        39 => Some((42, true)),  // R32_TYPELESS -> R32_UINT
+        48 => Some((50, true)),  // R8G8_TYPELESS -> R8G8_UINT
+        53 => Some((57, true)),  // R16_TYPELESS -> R16_UINT
+        60 => Some((62, true)),  // R8_TYPELESS -> R8_UINT
+        90 => Some((87, false)), // B8G8R8A8_TYPELESS -> B8G8R8A8_UNORM
+        // Concrete UINT / SINT formats -> ClearUnorderedAccessViewUint.
+        3 | 4 | 12 | 14 | 17 | 18 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64 => {
+            Some((format, true))
+        }
+        // Concrete FLOAT / UNORM / SNORM formats -> ClearUnorderedAccessViewFloat.
+        2 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 31 | 34 | 35 | 37 | 41 | 49 | 51 | 54 | 56 | 58 | 61 | 63 | 87 => {
+            Some((format, false))
+        }
+        _ => None,
+    }
+}
+
+fn parse_discard_zero_uav(raw: Option<&str>) -> bool {
+    !raw.map(str::trim)
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// `LARP_DISCARD_ZERO_UAV` (default ON; `0`/`off`/`false`/`no` falls back to
+/// legacy `CopyTextureRegion` zeroing for `Taken::Copied` alias-pool UAVs).
+fn discard_zero_uav_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_discard_zero_uav(std::env::var("LARP_DISCARD_ZERO_UAV").ok().as_deref());
+        tracing::info!(
+            on,
+            "barriers: in-place ClearUnorderedAccessView alias-pool zeroing (LARP_DISCARD_ZERO_UAV, 0: copy fallback)"
+        );
+        on
+    })
+}
+
 /// The batches [`zero_textures`] records: the call's entries with each
 /// picked entry (one per resource and subresource range) sent to
 /// RENDER_TARGET in place, the clears' entries, and the transitions back.
@@ -3072,8 +3126,13 @@ pub(crate) fn clear_format(format: u32) -> Option<u32> {
 /// part out of RENDER_TARGET before the clear. The check is symmetric, so
 /// when both overlapping entries are picked neither is injected and the
 /// whole conflicting set stands as the title stated it.
-fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScratch) {
-    scratch.split(textures.len(), zeroed.len());
+fn zeroed_and_uav_batch(
+    textures: &[Texture],
+    zeroed: &[usize],
+    uav_zeroed: &[usize],
+    scratch: &mut BatchScratch,
+) {
+    scratch.split(textures.len(), zeroed.len() + uav_zeroed.len());
     for &i in zeroed {
         let t = textures[i];
         if scratch.cleared.iter().any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub) {
@@ -3097,6 +3156,33 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
             }
         }
     }
+    for &i in uav_zeroed {
+        let t = textures[i];
+        if scratch
+            .uav_cleared
+            .iter()
+            .chain(scratch.cleared.iter())
+            .any(|&c| textures[c].resource == t.resource && textures[c].sub == t.sub)
+        {
+            continue;
+        }
+        let Some(last) = chain_end(textures, i) else { continue };
+        scratch.uav_cleared.push(i);
+        let fin = textures[last];
+        scratch.then.push(Texture {
+            sync: [SYNC_CLEAR_UAV, fin.sync[1]],
+            access: [ACCESS_UNORDERED_ACCESS, fin.access[1]],
+            layout: [LAYOUT_UNORDERED_ACCESS, fin.layout[1]],
+            resource: t.resource,
+            sub: t.sub,
+            flags: 0,
+        });
+        for j in i + 1..=last {
+            if textures[j].resource == t.resource && textures[j].sub == t.sub {
+                scratch.dropped[j] = true;
+            }
+        }
+    }
     for (idx, t) in textures.iter().enumerate() {
         if scratch.dropped[idx] {
             continue;
@@ -3106,9 +3192,18 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
             e.layout[1] = LAYOUT_RENDER_TARGET;
             e.access[1] = ACCESS_RENDER_TARGET;
             e.sync[1] = SYNC_RENDER_TARGET;
+        } else if scratch.uav_cleared.contains(&idx) {
+            e.layout[1] = LAYOUT_UNORDERED_ACCESS;
+            e.access[1] = ACCESS_UNORDERED_ACCESS;
+            e.sync[1] = SYNC_CLEAR_UAV;
         }
         scratch.first.push(e);
     }
+}
+
+#[cfg(test)]
+fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScratch) {
+    zeroed_and_uav_batch(textures, zeroed, &[], scratch);
 }
 
 /// Per-thread clear and copy batches. Only growth past the previous high
@@ -3116,6 +3211,9 @@ fn zeroed_batch(textures: &[Texture], zeroed: &[usize], scratch: &mut BatchScrat
 #[derive(Default)]
 struct BatchScratch {
     cleared: Vec<usize>,
+    uav_cleared: Vec<usize>,
+    uav_candidates: Vec<usize>,
+    fallback_copied: Vec<usize>,
     dropped: Vec<bool>,
     then: Vec<Texture>,
     first: Vec<Texture>,
@@ -3130,10 +3228,11 @@ impl BatchScratch {
     }
 
     /// Clears the buffers and sizes them for this call: `dropped` one flag
-    /// per entry, `then` room for the `zeroed` picks, `cleared` and `first`
-    /// empty. [`zeroed_batch`] fills them through `scratch`.
+    /// per entry, `then` room for the clear picks, `cleared`/`uav_cleared`/`first`
+    /// empty. [`zeroed_and_uav_batch`] fills them through `scratch`.
     fn split(&mut self, textures: usize, zeroed: usize) {
         self.cleared.clear();
+        self.uav_cleared.clear();
         self.dropped.clear();
         self.dropped.resize(textures, false);
         self.then.clear();
@@ -3254,38 +3353,70 @@ fn subresource_ranges_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
 /// ([`zero_plan`]).
 fn zero_textures(list: &HostList, read: &mut Read) {
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows::core::Interface;
     // One-time notices. Each flag is read before it is taken, so once set the
     // steady path only reads the flag — no shared cache-line write per call —
     // and the first event takes it, so each line is said exactly once.
     static SAID: AtomicBool = AtomicBool::new(false);
+    static SAID_UAV: AtomicBool = AtomicBool::new(false);
     static SKIPPED: AtomicBool = AtomicBool::new(false);
     // Pre-warm persistent per-`HostTexture` RTV handles; `needed` is nonzero
     // only if a texture falls back to this thread's transient `RTV_VIEWS` heap.
     let needed = cleared_slots(&read.copies, &read.says, &read.textures, &read.zeroed);
-    // Keep both clear and copy batches in this thread's scratch.
+    let uav_on = discard_zero_uav_enabled();
+    // Keep clear, UAV-clear, and copy-fallback batches in this thread's scratch.
     SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
         let scratch = scratch.get_or_insert_with(BatchScratch::new);
-        let planned = zero_plan(&read.textures, &read.zeroed, needed, reserve_views, scratch);
-        // Said once, and the flag is only read on the steady path: once it
-        // is set, no write touches the shared cache line per call.
-        if planned.is_none() && !SKIPPED.load(Relaxed) {
+        scratch.uav_candidates.clear();
+        scratch.fallback_copied.clear();
+        for &i in &read.copied {
+            let can_uav = uav_on
+                && read
+                    .says
+                    .get(i)
+                    .and_then(|&(at, _)| read.copies.get(at))
+                    .is_some_and(|host_tex| host_tex.ensure_clear_uavs().is_some());
+            if can_uav {
+                scratch.uav_candidates.push(i);
+            } else {
+                scratch.fallback_copied.push(i);
+            }
+        }
+        let rtv_ok = needed == 0 || reserve_views(needed).is_ok();
+        if !rtv_ok && !SKIPPED.load(Relaxed) {
             SKIPPED.store(true, Relaxed);
             tracing::warn!("alias pool: render target clears skipped, the view heap could not be grown (said once)");
         }
-        let zeros = (!read.copied.is_empty()).then(zero_texels).flatten();
+        let rtv_slice: &[usize] = if rtv_ok { &read.zeroed } else { &[] };
+        let use_first = !rtv_slice.is_empty() || !scratch.uav_candidates.is_empty();
+        if use_first {
+            // Move `uav_candidates` temporarily to avoid double-borrowing `scratch`.
+            let uav_candidates = std::mem::take(&mut scratch.uav_candidates);
+            zeroed_and_uav_batch(&read.textures, rtv_slice, &uav_candidates, scratch);
+            scratch.uav_candidates = uav_candidates;
+        } else {
+            scratch.cleared.clear();
+            scratch.uav_cleared.clear();
+            scratch.then.clear();
+            scratch.first.clear();
+        }
+        let zeros = (!scratch.fallback_copied.is_empty()).then(zero_texels).flatten();
         if zeros.is_some() {
-            copied_batch(&read.textures, &read.copied, scratch);
+            let fallback_copied = std::mem::take(&mut scratch.fallback_copied);
+            copied_batch(&read.textures, &fallback_copied, scratch);
+            scratch.fallback_copied = fallback_copied;
         } else {
             scratch.to_copy.clear();
             scratch.from_copy.clear();
             scratch.copied_picks.clear();
         }
         ensure_memory_drain(&mut read.kept, &read.textures, &scratch.cleared, &scratch.copied_picks);
-        // A failed plan leaves the title's own batch standing (nothing
-        // cleared, nothing restored): `read.textures` is recorded as it is,
-        // no clone. A planned one records the scratch's rewritten entries.
-        let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        if !scratch.uav_cleared.is_empty() {
+            ensure_memory_drain(&mut read.kept, &read.textures, &scratch.uav_cleared, &[]);
+        }
+        // When neither RTV nor UAV clears were planned, record the title's own batch verbatim.
+        let first: &[Texture] = if use_first { &scratch.first } else { &read.textures };
         record(&list.list7, &read.kept, first);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
@@ -3295,7 +3426,37 @@ fn zero_textures(list: &HostList, read: &mut Read) {
                 clear_range_cached(&list.list7, host_tex, t.sub);
             }
         }
-        // (Behind the title's batch and the clears, whose textures are others.)
+        if !scratch.uav_cleared.is_empty() {
+            let mut bound_heap_raw: usize = 0;
+            for &i in &scratch.uav_cleared {
+                let t = &read.textures[i];
+                if let Some(&(at, _)) = read.says.get(i)
+                    && let Some(host_tex) = read.copies.get(at)
+                    && let Some(cached) = host_tex.ensure_clear_uavs()
+                {
+                    let heap = cached.gpu_heap();
+                    let raw = heap.as_raw() as usize;
+                    if raw != bound_heap_raw {
+                        list.keep(heap);
+                        // SAFETY: an open direct list and a live shader-visible CBV/SRV/UAV heap.
+                        unsafe { list.list7.SetDescriptorHeaps(&[Some(heap.clone())]) };
+                        bound_heap_raw = raw;
+                    }
+                    clear_uav_range_cached(&list.list7, host_tex, cached, t.sub);
+                }
+            }
+            if bound_heap_raw != 0 {
+                list.heaps_only_left();
+                if !SAID_UAV.load(Relaxed) {
+                    SAID_UAV.store(true, Relaxed);
+                    tracing::info!(
+                        "alias pool: a UAV texture the title takes into use with discard is cleared in place via \
+                         ClearUnorderedAccessView (LARP_DISCARD_ZERO_UAV=1; said once)"
+                    );
+                }
+            }
+        }
+        // (Behind the title's batch and the clears, for any formats that cannot UAV-clear.)
         if let Some(zeros) = zeros
             && !scratch.to_copy.is_empty()
         {
@@ -3499,6 +3660,7 @@ fn copy_zeros_fallback(
 /// as though the clear had happened. Nothing to reserve (`needed` zero):
 /// the injection stands without a reservation. The batches live in
 /// `scratch`, reused across calls.
+#[cfg(test)]
 fn zero_plan(
     textures: &[Texture],
     zeroed: &[usize],
@@ -3625,6 +3787,50 @@ fn clear_range_cached(
         return;
     }
     clear_range_fallback(list, &host_tex.texture, host_tex.desc(), host_tex.clear_format(), color, mip_range, slice_range);
+}
+
+/// Clears subresource range `sub` of `host_tex` in `UNORDERED_ACCESS` to zero
+/// using persistent paired CPU + shader-visible GPU UAV handles from
+/// [`crate::resource::CachedUavViews`]. Caller must have bound `cached.gpu_heap()`.
+fn clear_uav_range_cached(
+    list: &ID3D12GraphicsCommandList7,
+    host_tex: &crate::resource::HostTexture,
+    cached: &crate::resource::CachedUavViews,
+    sub: [u32; 6],
+) {
+    let [mips, slices, _] = host_tex.shape();
+    let (mip_range, slice_range) = clear_ranges(mips, slices, sub);
+    if mip_range.is_empty() || slice_range.is_empty() {
+        return;
+    }
+    let use_uint = cached.use_uint();
+    for mip in mip_range {
+        for slice in slice_range.clone() {
+            if let Some((cpu_handle, gpu_handle)) = cached.handles(mip, slice) {
+                // SAFETY: `cached.gpu_heap()` is bound on `list`, `cpu_handle` is a
+                // non-shader-visible UAV for `(mip, slice)` of live `host_tex.texture`.
+                unsafe {
+                    if use_uint {
+                        list.ClearUnorderedAccessViewUint(
+                            gpu_handle,
+                            cpu_handle,
+                            &host_tex.texture,
+                            &[0u32; 4],
+                            &[],
+                        );
+                    } else {
+                        list.ClearUnorderedAccessViewFloat(
+                            gpu_handle,
+                            cpu_handle,
+                            &host_tex.texture,
+                            &[0.0f32; 4],
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn clear_range_fallback(
@@ -5622,6 +5828,261 @@ mod tests {
         );
         assert_eq!(before, (LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET));
         assert_eq!(after, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+    }
+
+    #[test]
+    fn uav_clear_format_and_batch_folding() {
+        // Typeless -> same-width UINT (except BGRA8_TYPELESS -> BGRA8_UNORM float).
+        assert_eq!(uav_clear_format(1), Some((3, true)));
+        assert_eq!(uav_clear_format(9), Some((12, true)));
+        assert_eq!(uav_clear_format(27), Some((30, true)));
+        assert_eq!(uav_clear_format(39), Some((42, true)));
+        assert_eq!(uav_clear_format(90), Some((87, false)));
+        // Concrete UINT/SINT -> uint clear; FLOAT/UNORM -> float clear.
+        assert_eq!(uav_clear_format(42), Some((42, true)));
+        assert_eq!(uav_clear_format(10), Some((10, false)));
+        assert_eq!(uav_clear_format(28), Some((28, false)));
+        // BC / depth / unsupported -> None (copy fallback).
+        assert_eq!(uav_clear_format(70), None);
+        assert_eq!(uav_clear_format(44), None);
+        assert_eq!(uav_clear_format(98), None);
+
+        assert!(parse_discard_zero_uav(None));
+        assert!(parse_discard_zero_uav(Some("")));
+        assert!(parse_discard_zero_uav(Some("1")));
+        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+            assert!(!parse_discard_zero_uav(Some(off)), "{off}");
+        }
+
+        // Combined RTV + UAV batch folding.
+        let mut rtv_entry = tex(0x1000, 0, LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE, 1);
+        rtv_entry.sync = [SYNC_NONE, SYNC_PIXEL_SHADING];
+        rtv_entry.access = [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE];
+        let mut uav_entry = tex(0x2000, 0, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 1);
+        uav_entry.sync = [SYNC_NONE, SYNC_COMPUTE_SHADING];
+        uav_entry.access = [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS];
+        let mut uav_followup = tex(0x2000, 0, LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, 0);
+        uav_followup.sync = [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING];
+        uav_followup.access = [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
+        let textures = [rtv_entry, uav_entry, uav_followup];
+
+        let mut scratch = BatchScratch::new();
+        zeroed_and_uav_batch(&textures, &[0], &[1], &mut scratch);
+        assert_eq!(scratch.cleared, vec![0]);
+        assert_eq!(scratch.uav_cleared, vec![1]);
+        assert_eq!(scratch.first.len(), 2, "duplicate chain entry 2 must collapse into UAV restore");
+        assert_eq!(
+            (scratch.first[0].layout, scratch.first[0].sync[1], scratch.first[0].access[1]),
+            ([LAYOUT_UNDEFINED, LAYOUT_RENDER_TARGET], SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET)
+        );
+        assert_eq!(
+            (scratch.first[1].layout, scratch.first[1].sync[1], scratch.first[1].access[1]),
+            ([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], SYNC_CLEAR_UAV, ACCESS_UNORDERED_ACCESS)
+        );
+        assert_eq!(scratch.then.len(), 2);
+        assert_eq!(
+            (scratch.then[1].layout, scratch.then[1].sync, scratch.then[1].access, scratch.then[1].flags),
+            (
+                [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+                [SYNC_CLEAR_UAV, SYNC_ALL_SHADING],
+                [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                0
+            )
+        );
+    }
+
+    #[test]
+    fn ensure_clear_uavs_zeroes_2d_2darray_3d_formats_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::Win32::Foundation::CloseHandle;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skip: no D3D12 adapter available");
+            return;
+        };
+        let cases: &[(D3D12_RESOURCE_DIMENSION, u32, u64, u32, u16, u16, bool)] = &[
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 39, 16, 16, 1, 1, true),  // R32_TYPELESS -> UINT
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 10, 16, 16, 1, 1, false), // R16G16B16A16_FLOAT -> Float
+            (D3D12_RESOURCE_DIMENSION_TEXTURE2D, 28, 16, 16, 2, 2, false), // 2DArray R8G8B8A8_UNORM -> Float
+            (D3D12_RESOURCE_DIMENSION_TEXTURE3D, 9, 8, 8, 4, 2, true),     // 3D R16G16B16A16_TYPELESS -> UINT
+        ];
+        let queue: ID3D12CommandQueue = unsafe {
+            host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        }
+        .expect("CreateCommandQueue");
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("CreateFence");
+        let event = unsafe { CreateEventW(None, false, false, None) }.expect("CreateEventW");
+        let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let upload_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+
+        for (case_idx, &(dim, fmt_raw, w, h, d_or_a, mips, want_uint)) in cases.iter().enumerate() {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dim,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: d_or_a,
+                MipLevels: mips,
+                Format: DXGI_FORMAT(fmt_raw as i32),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &default_heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut tex,
+                )
+            }
+            .expect("CreateCommittedResource texture");
+            let tex = tex.unwrap();
+            let host_tex = crate::resource::HostTexture::new(tex.clone(), LAYOUT_COPY_DEST);
+            let cached = host_tex
+                .ensure_clear_uavs()
+                .unwrap_or_else(|| panic!("case {case_idx} fmt={fmt_raw} must produce CachedUavViews"));
+            assert_eq!(cached.use_uint(), want_uint, "case {case_idx} use_uint");
+
+            let [shape_mips, shape_slices, _] = host_tex.shape();
+            let num_subs = (shape_mips * shape_slices) as usize;
+            let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); num_subs];
+            let mut num_rows = vec![0u32; num_subs];
+            let mut row_bytes = vec![0u64; num_subs];
+            let mut total_bytes = 0u64;
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &desc,
+                    0,
+                    num_subs as u32,
+                    0,
+                    Some(fps.as_mut_ptr()),
+                    Some(num_rows.as_mut_ptr()),
+                    Some(row_bytes.as_mut_ptr()),
+                    Some(&mut total_bytes),
+                );
+            }
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: total_bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT(0),
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+                ..Default::default()
+            };
+            let mut upload: Option<ID3D12Resource> = None;
+            let mut readback: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(&upload_heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut upload).unwrap();
+                host.device.CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback).unwrap();
+            }
+            let upload = upload.unwrap();
+            let readback = readback.unwrap();
+            unsafe {
+                let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                upload.Map(0, None, Some(&mut ptr)).unwrap();
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0x3C, total_bytes as usize);
+                upload.Unmap(0, None);
+            }
+
+            let hlist = host.new_list().expect("host list");
+            unsafe {
+                for s in 0..num_subs {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s as u32 },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fps[s] },
+                    };
+                    hlist.list7.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                record(
+                    &hlist.list7,
+                    &[],
+                    &[Texture {
+                        sync: [SYNC_COPY, SYNC_CLEAR_UAV],
+                        access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+                        layout: [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS],
+                        resource: tex.as_raw(),
+                        sub: WHOLE,
+                        flags: 0,
+                    }],
+                );
+                hlist.list7.SetDescriptorHeaps(&[Some(cached.gpu_heap().clone())]);
+                clear_uav_range_cached(&hlist.list7, &host_tex, cached, WHOLE);
+                record(
+                    &hlist.list7,
+                    &[],
+                    &[Texture {
+                        sync: [SYNC_CLEAR_UAV, SYNC_COPY],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+                        layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE],
+                        resource: tex.as_raw(),
+                        sub: WHOLE,
+                        flags: 0,
+                    }],
+                );
+                for s in 0..num_subs {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&readback),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fps[s] },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s as u32 },
+                    };
+                    hlist.list7.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                hlist.list7.Close().unwrap();
+                let cmd: ID3D12CommandList = hlist.list.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let val = (case_idx + 1) as u64;
+                queue.Signal(&fence, val).unwrap();
+                fence.SetEventOnCompletion(val, event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+
+                let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let data = std::slice::from_raw_parts(ptr.cast::<u8>(), total_bytes as usize);
+                for s in 0..num_subs {
+                    let fp = fps[s];
+                    let pitch = fp.Footprint.RowPitch as usize;
+                    let rb = row_bytes[s] as usize;
+                    let rows = num_rows[s] as usize;
+                    let depth = fp.Footprint.Depth as usize;
+                    for z in 0..depth {
+                        for y in 0..rows {
+                            let off = fp.Offset as usize + (z * rows + y) * pitch;
+                            assert!(
+                                data[off..off + rb].iter().all(|&b| b == 0),
+                                "case {case_idx} fmt={fmt_raw} sub={s} z={z} y={y} was not zeroed"
+                            );
+                        }
+                    }
+                }
+                readback.Unmap(0, None);
+            }
+        }
+        unsafe { let _ = CloseHandle(event); }
     }
 }
 
