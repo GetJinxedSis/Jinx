@@ -73,6 +73,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
 
   const buildMarkdown = () => {
     if (!plan) return "";
+    const cli = plan.args.length > 0 ? `${plan.runtimeExe} ${plan.args.join(" ")}` : plan.runtimeExe;
     const envLines = plan.env
       .filter((e) => e.layer !== "core")
       .map((e) => `- \`${e.key}=${e.value}\` *(${e.layer})*`)
@@ -82,7 +83,7 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
       .join("\n");
     return [
       `### Jinx Launch Plan (${plan.safeMode ? "Safe Mode" : "Normal"})`,
-      `**CLI:** \`${plan.runtimeExe} ${plan.args.join(" ")}\``,
+      `**CLI:** \`${cli}\``,
       "",
       "**Active Settings & Custom Env Overrides:**",
       envLines || "_None (all defaults)_",
@@ -119,7 +120,9 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                 Effective Launch Preview
               </h2>
               <p className="text-[11.5px] text-[#A1A1AA]">
-                Exact CLI args, resolved LARP_* env variables, and settings.ini sync from your current draft.
+                {cfg.settings.engineMode === "native"
+                  ? "Direct native executable launch, resolved JINX_NATIVE_* / DARNER_* env variables, and settings.ini sync."
+                  : "Exact CLI args, resolved LARP_* env variables, and settings.ini sync from your current draft."}
               </p>
             </div>
           </div>
@@ -176,7 +179,13 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                   <button
                     type="button"
                     onClick={() =>
-                      copyText("cli", `"${plan.runtimeExe}" ${plan.args.join(" ")}`, "CLI arguments")
+                      copyText(
+                        "cli",
+                        plan.args.length > 0
+                          ? `"${plan.runtimeExe}" ${plan.args.join(" ")}`
+                          : `"${plan.runtimeExe}"`,
+                        "CLI arguments"
+                      )
                     }
                     className="px-2 py-1 rounded-md bg-[#16161C] hover:bg-[#24242E] border border-white/[0.12] text-[11px] text-[#D4D4D8] flex items-center gap-1 cursor-pointer"
                   >
@@ -185,8 +194,13 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                   </button>
                 </div>
                 <pre className="text-[11.5px] font-mono text-[#E4E4E7] bg-[#08080A] rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap break-all border border-white/[0.06]">
-                  {plan.runtimeExe} {plan.args.join(" ")}
+                  {plan.args.length > 0 ? `${plan.runtimeExe} ${plan.args.join(" ")}` : plan.runtimeExe}
                 </pre>
+                {plan.args.length === 0 && (
+                  <div className="text-[10.5px] font-mono text-[#71717A]">
+                    Args: <span className="text-[#A1A1AA]">(none — direct native executable)</span>
+                  </div>
+                )}
                 {plan.workingDir && (
                   <div className="text-[10.5px] font-mono text-[#71717A]">
                     Working Dir: <span className="text-[#A1A1AA]">{plan.workingDir}</span>
@@ -223,7 +237,9 @@ export function LaunchPreviewModal({ open, cfg, onClose, notify }: LaunchPreview
                         type="text"
                         value={envFilter}
                         onChange={(e) => setEnvFilter(e.target.value)}
-                        placeholder="Filter LARP_..."
+                        placeholder={
+                          cfg.settings.engineMode === "native" ? "Filter JINX_NATIVE_..." : "Filter LARP_..."
+                        }
                         className="pl-7 pr-2.5 py-1 rounded-lg bg-[#08080A] border border-white/[0.12] text-[11px] font-mono text-[#F4F4F6] w-44 focus:outline-none focus:border-[var(--accent)]"
                       />
                     </div>

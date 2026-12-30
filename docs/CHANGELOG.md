@@ -16,6 +16,16 @@ This document is the canonical technical changelog for the **Jinx (`v0.5.1`-base
 
 ## Release & Optimization History
 
+## Unreleased — Native PC Engine (Hustler / Darner 87efae0)
+*Shader cache impact (Classic): **NONE** (`crates/larp-shader/`, `shaders/`, and `bin\jinx.exe` are completely untouched).*
+
+- **Dual-Mode Architecture (`engine = classic | native`):** Added an opt-in, side-by-side Native PC Engine runtime deployed to `C:\Games\Jinx\runtime\native\` alongside Classic (`bin\jinx.exe`). Both engines share `data\` (saves & `settings.ini`), `cache\`, and `logs\` while keeping binaries, shader packs, and `mods\` isolated.
+- **Isolated `native/` Workspace (`native/Cargo.toml`, Thin LTO default):** Ported Hustler / Darner (`87efae05ddd92f58d4bc775ec840533999052207`) into 15 renamed crates (`jinx-native`, `jinx-native-{core,deflate,formats,game,grips,input,loader,opus,pc,pe,sound,tracy,shader}`, `jinx-archive`, `jinx-pack`), preserving `fast_sim`, Beer RR, Frame Warp, DLSS/DLSS 5, XeSS/FSR FG, `jinx-native-input` (TrueKeys `GPL-3.0-only` + DualSense/Impulse triggers), `jinx-native-sound`, and `jinx-native-grips`. Env lookup checks `JINX_NATIVE_*` → `LARP_*` → `DARNER_*`.
+- **Stripped Optional Subsystems:** Excluded `online` (`darner-coop` / `darner-mp` / `darner-mp-relay` / Menyoo DX12), `trainer` (`worldsmith`), and `achievements` (`Meritline`) to reduce compile surface and keep the engine focused on single-player bring-up.
+- **Offline `jinx-pack` Shader Pack Builder & Deploy Script (`scripts/build-deploy-native.ps1`):** Added `native/shaders/replace/` (186 replacement shaders) and automated sequential Thin-LTO build (`jinx-native --lib`, then `--bin jinx-native`, then `jinx-pack`), SDK sidecar staging, `jinx-native pc-program` executable patching, `render.pack` (`HUSTLER2`, `nvidia-32`) + `render.raw.pack` (Beer RR) compilation with provenance stamps, and `render.pipelines` seeding from `created-pipelines.bin` (`VICPSOS1`).
+- **Tauri Launcher Dual-Mode Toggle & Pack Builder (`launcher/src-tauri/src/native_engine.rs`, `PlayStage.tsx`, `presets_io.rs`):** Added `Engine: Classic (Larp) | Native (Hustler)` toggle, `nativeNoMods` safe bring-up default, two-way `settings.ini` `engine` key sync (rig-scoped, preserved across visual presets), `get_native_status` / `prepare_native_runtime` IPC with progress events, and dual-mode `LaunchPlan` routing (`24/24` launcher unit tests + `npm run build` passing).
+- **Licensing & Attribution (`NOTICE.md`, `native/NOTICE.md`, `native/THIRD-PARTY-NOTICES.md`):** Explicitly documented `GPL-3.0-only` licensing for combined Jinx Native binaries (`jinx_native.dll` linking TrueKeys) while Jinx Classic (`jinx.exe`) remains `GPL-3.0-or-later`, with credits matching retained subsystems only.
+
 ### v0.8.1 — 5-Tier F9 Telemetry HUD v2, Beer RR Shared-Pool Unblock & Safe VRS Forward-Glass Protection (`Cache: NONE`)
 *Shader cache impact: **NONE** (zero game shaders retranslated; all `v0.7.0`/`v0.7.1`/`v0.8.0` caches stay 100% warm).*
 

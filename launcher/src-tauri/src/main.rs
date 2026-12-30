@@ -19,6 +19,7 @@ mod diagnostics;
 mod features;
 mod live;
 mod mods;
+mod native_engine;
 mod presets_io;
 mod runtimes;
 mod saves;
@@ -309,9 +310,22 @@ fn de_rt_experimental<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, 
     })
 }
 
+fn default_engine_mode() -> String {
+    "classic".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RuntimeSettings {
+    // Engine Mode (PC / Rig; never overwritten by visual presets)
+    #[serde(default = "default_engine_mode")]
+    pub engine_mode: String,
+    #[serde(default = "default_true")]
+    pub native_no_mods: bool,
     // Console Target (Preset-scoped)
     pub console_target: String,
     // Startup, Movies & DLC
@@ -432,6 +446,8 @@ pub struct RuntimeSettings {
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            engine_mode: default_engine_mode(),
+            native_no_mods: true,
             console_target: "series-x".into(),
             skip_to_iis: true,
             movies: "intro".into(),
@@ -985,6 +1001,12 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
     f10_ini.push(("jinx", "crash_dred", if s.gpu_debug { "1".into() } else { "0".into() }));
     f10_ini.push(("jinx", "ui_theme", normalize_ui_theme(&cfg.ui_theme).to_owned()));
     f10_ini.push(("jinx", "console", console_arg.to_owned()));
+    let engine_arg = if s.engine_mode.trim().eq_ignore_ascii_case("native") {
+        "native"
+    } else {
+        "classic"
+    };
+    f10_ini.push(("jinx", "engine", engine_arg.to_owned()));
     f10_ini
 }
 
@@ -1234,7 +1256,125 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+fn build_native_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bool) -> Result<LaunchPlan, String> {
+    let runtime_root = if cfg.runtime_dir.trim().is_empty() {
+        PathBuf::from(".")
+    } else {
+        PathBuf::from(&cfg.runtime_dir)
+    };
+    let native_dir = runtime_root.join("native");
+    let runtime_exe = native_dir.join("jinx.exe");
+
+    if require_paths {
+        let mut missing = Vec::new();
+        if !runtime_exe.is_file() {
+            missing.push("jinx.exe");
+        }
+        if !native_dir.join("jinx_native.dll").is_file() {
+            missing.push("jinx_native.dll");
+        }
+        if !native_engine::has_hustler2_magic(&native_dir.join("render.pack")) {
+            missing.push("render.pack");
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "Native runtime is not ready (missing {}). Click Build Native Pack first.",
+                missing.join(", ")
+            ));
+        }
+        if resolve_game_exe(cfg).is_none() {
+            return Err("game_scarlett_master.exe not found in Game Directory.".to_owned());
+        }
+    }
+
+    let console_arg = match cfg.settings.console_target.as_str() {
+        "series-s" | "s" => "series-s",
+        _ => "series-x",
+    };
+
+    let mut env_map: Vec<LaunchEnvEntry> = Vec::new();
+    let mut set_env = |key: &str, value: String, layer: &str| {
+        if let Some(pos) = env_map.iter().position(|e| e.key.eq_ignore_ascii_case(key)) {
+            env_map[pos] = LaunchEnvEntry {
+                key: key.to_owned(),
+                value,
+                layer: layer.to_owned(),
+            };
+        } else {
+            env_map.push(LaunchEnvEntry {
+                key: key.to_owned(),
+                value,
+                layer: layer.to_owned(),
+            });
+        }
+    };
+
+    if !cfg.game_dir.trim().is_empty() {
+        set_env("JINX_NATIVE_GAME_DIR", cfg.game_dir.clone(), "core");
+        set_env("DARNER_GAME_DIR", cfg.game_dir.clone(), "core");
+    }
+
+    let data_dir = runtime_root.join("data").to_string_lossy().into_owned();
+    let cache_dir = runtime_root.join("cache").to_string_lossy().into_owned();
+    let log_path = runtime_root.join("logs").join("native.log").to_string_lossy().into_owned();
+
+    set_env("JINX_NATIVE_DATA_DIR", data_dir.clone(), "core");
+    set_env("DARNER_DATA_DIR", data_dir, "core");
+    set_env("JINX_NATIVE_CACHE_DIR", cache_dir.clone(), "core");
+    set_env("DARNER_CACHE_DIR", cache_dir, "core");
+    set_env("JINX_NATIVE_LOG_FILE", log_path.clone(), "core");
+    set_env("DARNER_LOG_FILE", log_path, "core");
+
+    set_env("JINX_NATIVE_CONSOLE", console_arg.to_owned(), "setting");
+    set_env("DARNER_CONSOLE", console_arg.to_owned(), "setting");
+
+    if safe_mode || cfg.settings.native_no_mods {
+        set_env("JINX_NATIVE_NO_MODS", "1".into(), "setting");
+        set_env("DARNER_NO_MODS", "1".into(), "setting");
+    }
+
+    for (k, v) in &cfg.settings.extra_env {
+        if !k.trim().is_empty() {
+            set_env(k.trim(), v.trim().to_owned(), "custom");
+        }
+    }
+
+    let ini_updates: Vec<LaunchIniEntry> = collect_f10_ini_updates(cfg)
+        .into_iter()
+        .map(|(sec, key, value)| LaunchIniEntry {
+            section: sec.to_owned(),
+            key: key.to_owned(),
+            value,
+        })
+        .collect();
+
+    let working_dir = native_dir.to_string_lossy().into_owned();
+    let runtime_exe_str = runtime_exe.to_string_lossy().into_owned();
+    let mut ps_lines: Vec<String> = Vec::with_capacity(env_map.len() + 2);
+    if !working_dir.is_empty() {
+        ps_lines.push(format!("Set-Location -LiteralPath {}", ps_quote(&working_dir)));
+    }
+    for e in &env_map {
+        ps_lines.push(format!("$env:{} = {}", e.key, ps_quote(&e.value)));
+    }
+    ps_lines.push(format!("& {}", ps_quote(&runtime_exe_str)));
+
+    Ok(LaunchPlan {
+        runtime_exe: runtime_exe_str,
+        working_dir,
+        args: Vec::new(),
+        env: env_map,
+        ini_updates,
+        powershell_snippet: ps_lines.join("\n"),
+        safe_mode,
+    })
+}
+
 fn build_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bool) -> Result<LaunchPlan, String> {
+    if cfg.settings.engine_mode.trim().eq_ignore_ascii_case("native") {
+        return build_native_launch_plan(cfg, safe_mode, require_paths);
+    }
+
     let runtime_exe = match resolve_runtime_exe(cfg) {
         Some(p) => p,
         None if require_paths => {
@@ -2310,6 +2450,8 @@ fn main() {
             preview_launch_plan,
             launch_game,
             launch_game_safe_mode,
+            native_engine::get_native_status,
+            native_engine::prepare_native_runtime,
             live::recommend_gpu_settings,
             live::get_active_session,
             live::focus_game_window,
@@ -2456,5 +2598,71 @@ mod launch_plan_tests {
         cfg.settings.vrs_mode = "2x1".into();
         let plan_2x1 = build_launch_plan(&cfg, false, false).expect("2x1 plan");
         assert!(plan_2x1.env.iter().any(|e| e.key == "LARP_VRS" && e.value == "2x1"));
+    }
+
+    #[test]
+    fn classic_mode_targets_bin_jinx_with_run_args() {
+        let cfg = JinxConfig {
+            game_dir: "C:\\Games\\Title".into(),
+            runtime_dir: "C:\\Games\\Jinx\\runtime".into(),
+            ..Default::default()
+        };
+        let plan = build_launch_plan(&cfg, false, false).expect("classic plan");
+        assert!(plan.runtime_exe.ends_with("bin\\jinx.exe") || plan.runtime_exe.ends_with("bin/jinx.exe"));
+        assert_eq!(plan.args.first().map(String::as_str), Some("run"));
+        assert!(plan.args.iter().any(|a| a == "--execute"));
+        assert!(plan.env.iter().any(|e| e.key == "LARP_GAME_DIR" && e.value == "C:\\Games\\Title"));
+    }
+
+    #[test]
+    fn native_mode_targets_native_jinx_with_empty_args_and_native_env() {
+        let mut cfg = JinxConfig {
+            game_dir: "C:\\Games\\Title".into(),
+            runtime_dir: "C:\\Games\\Jinx\\runtime".into(),
+            ..Default::default()
+        };
+        cfg.settings.engine_mode = "native".into();
+        cfg.settings.native_no_mods = true;
+        cfg.settings.console_target = "series-s".into();
+
+        let plan = build_launch_plan(&cfg, false, false).expect("native plan");
+        let get = |k: &str| plan.env.iter().find(|e| e.key == k).map(|e| e.value.as_str());
+
+        assert!(plan.runtime_exe.ends_with("native\\jinx.exe") || plan.runtime_exe.ends_with("native/jinx.exe"));
+        assert!(plan.working_dir.ends_with("native"));
+        assert!(plan.args.is_empty());
+        assert_eq!(get("JINX_NATIVE_GAME_DIR"), Some("C:\\Games\\Title"));
+        assert_eq!(get("DARNER_GAME_DIR"), Some("C:\\Games\\Title"));
+        assert_eq!(get("JINX_NATIVE_DATA_DIR"), Some("C:\\Games\\Jinx\\runtime\\data"));
+        assert_eq!(get("DARNER_DATA_DIR"), Some("C:\\Games\\Jinx\\runtime\\data"));
+        assert_eq!(get("JINX_NATIVE_CACHE_DIR"), Some("C:\\Games\\Jinx\\runtime\\cache"));
+        assert_eq!(get("DARNER_CACHE_DIR"), Some("C:\\Games\\Jinx\\runtime\\cache"));
+        assert_eq!(get("JINX_NATIVE_LOG_FILE"), Some("C:\\Games\\Jinx\\runtime\\logs\\native.log"));
+        assert_eq!(get("DARNER_LOG_FILE"), Some("C:\\Games\\Jinx\\runtime\\logs\\native.log"));
+        assert_eq!(get("JINX_NATIVE_LOG"), None);
+        assert_eq!(get("JINX_NATIVE_CONSOLE"), Some("series-s"));
+        assert_eq!(get("DARNER_CONSOLE"), Some("series-s"));
+        assert_eq!(get("JINX_NATIVE_NO_MODS"), Some("1"));
+        assert_eq!(get("DARNER_NO_MODS"), Some("1"));
+        assert!(plan.ini_updates.iter().any(|i| i.section == "jinx" && i.key == "engine" && i.value == "native"));
+        assert!(!plan.powershell_snippet.ends_with(' '));
+    }
+
+    #[test]
+    fn native_mode_omits_no_mods_when_disabled_unless_safe_mode() {
+        let mut cfg = JinxConfig {
+            game_dir: "C:\\Games\\Title".into(),
+            runtime_dir: "C:\\Games\\Jinx\\runtime".into(),
+            ..Default::default()
+        };
+        cfg.settings.engine_mode = "native".into();
+        cfg.settings.native_no_mods = false;
+
+        let normal = build_launch_plan(&cfg, false, false).expect("native normal");
+        assert!(!normal.env.iter().any(|e| e.key == "JINX_NATIVE_NO_MODS"));
+
+        let safe = build_launch_plan(&cfg, true, false).expect("native safe");
+        assert!(safe.env.iter().any(|e| e.key == "JINX_NATIVE_NO_MODS" && e.value == "1"));
+        assert!(safe.env.iter().any(|e| e.key == "DARNER_NO_MODS" && e.value == "1"));
     }
 }

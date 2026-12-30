@@ -103,6 +103,7 @@ fn is_rig_game_key(key: &str) -> bool {
             | "tight_copies"
             | "keep_awake"
             | "ui_theme"
+            | "engine"
     ) || key.starts_with("hdr_")
 }
 
@@ -428,6 +429,11 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
             "ui_theme" => {
                 if matches!(val_lc.as_str(), "obsidian-ice" | "vice-crimson" | "tactical-amber") {
                     ui_theme = Some(val_lc);
+                }
+            }
+            "engine" => {
+                if matches!(val_lc.as_str(), "classic" | "native") {
+                    runtime_patch.insert("engineMode".into(), serde_json::Value::String(val_lc));
                 }
             }
             "reflex" => {
@@ -1657,5 +1663,40 @@ water_reflection_ssr = true
         assert!(parsed.unsupported_keys.contains(&"graphics.heatwave".into()));
         assert!(parsed.unsupported_keys.contains(&"raw_block.ambient_lighting_quality".into()));
         assert!(parsed.unsupported_keys.contains(&"raw_block.particle_lighting_quality".into()));
+    }
+
+    #[test]
+    fn settings_ini_round_trip_preserves_engine_without_mutating_visuals() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jinx-launcher-engine-ini-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        for mode in ["classic", "native"] {
+            let mut cfg = JinxConfig {
+                runtime_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            cfg.settings.engine_mode = mode.into();
+            let updates = crate::collect_f10_ini_updates(&cfg);
+            crate::features::sync_launch_settings_to_ini(&cfg.runtime_dir, &updates);
+
+            let synced = sync_from_settings_ini(cfg);
+            assert!(synced.found);
+            assert_eq!(
+                synced.runtime_patch.get("engineMode").and_then(|v| v.as_str()),
+                Some(mode)
+            );
+            assert!(is_rig_game_key("engine"));
+            assert!(!synced.game_settings.extra_cvars.contains_key("engine"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

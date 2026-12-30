@@ -1,0 +1,25 @@
+[package]
+name = "jinx-pack"
+description = "Makes render.pack: the game's programs as PC programs, from the player's own files."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jinx-pack"
+path = "src/main.rs"
+
+[dependencies]
+blake3.workspace = true
+jinx-archive.workspace = true
+jinx-native-shader.workspace = true
+# Our own programs are kept deflated (`build.rs`).
+flate2.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+
+[lints]
+workspace = true

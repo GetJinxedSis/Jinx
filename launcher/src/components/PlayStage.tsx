@@ -10,6 +10,8 @@ import {
   GitFork,
   GripVertical,
   Image as ImageIcon,
+  Loader2,
+  Package,
   Pencil,
   Play,
   Plus,
@@ -30,6 +32,8 @@ import {
   JinxConfig,
   LiveSessionMetrics,
   ModEntry,
+  NativeProgressEvent,
+  NativeStatus,
   RuntimeComponent,
   SystemStatus,
   TelemetrySummary,
@@ -81,6 +85,12 @@ interface PlayStageProps {
   onFocusGame: () => void;
   onStopGame: () => void;
   onToggleAutoExit: (checked: boolean) => void;
+  nativeStatus: NativeStatus | null;
+  nativeProgress: NativeProgressEvent | null;
+  preparingNative: boolean;
+  onSetEngineMode: (mode: "classic" | "native") => void;
+  onToggleNativeNoMods: (checked: boolean) => void;
+  onPrepareNative: () => void;
   onPickHero: () => void;
   onQuickImportBestSave: () => void;
   onApplyTrim: (action: TrimAction) => void;
@@ -140,6 +150,12 @@ export function PlayStage({
   onFocusGame,
   onStopGame,
   onToggleAutoExit,
+  nativeStatus,
+  nativeProgress,
+  preparingNative,
+  onSetEngineMode,
+  onToggleNativeNoMods,
+  onPrepareNative,
   onPickHero,
   onQuickImportBestSave,
   onApplyTrim,
@@ -153,7 +169,9 @@ export function PlayStage({
   onDeleteUserPreset,
 }: PlayStageProps) {
   const s = cfg.settings;
+  const isNative = s.engineMode === "native";
   const specLine = [
+    isNative ? "NATIVE" : null,
     activeTag,
     s.consoleTarget.toUpperCase(),
     s.resolution === "default" ? "AUTO RES" : s.resolution.toUpperCase(),
@@ -165,6 +183,147 @@ export function PlayStage({
   ]
     .filter(Boolean)
     .join(" · ");
+
+  const nativePct =
+    nativeProgress && nativeProgress.total > 0
+      ? Math.max(0, Math.min(100, Math.round((nativeProgress.done / nativeProgress.total) * 100)))
+      : null;
+
+  const renderEngineControls = (alignEnd = false) => (
+    <div className={`flex flex-col ${alignEnd ? "items-end" : "items-start"} gap-2 w-full max-w-[560px]`}>
+      <div className={`flex flex-wrap items-center gap-2 ${alignEnd ? "justify-end" : "justify-start"}`}>
+        <span className="text-[10.5px] font-mono uppercase tracking-[0.14em] text-[#71717A]">
+          Engine
+        </span>
+        <div
+          role="group"
+          aria-label="Engine mode"
+          className="inline-flex rounded-xl p-0.5 bg-[#0C0C10]/90 border border-white/[0.12] backdrop-blur-md"
+        >
+          <button
+            type="button"
+            disabled={session.running || preparingNative}
+            onClick={() => onSetEngineMode("classic")}
+            className={`px-3 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              !isNative
+                ? "bg-[#F4F4F6] text-[#09090B] font-semibold"
+                : "text-[#A1A1AA] hover:text-[#F4F4F6]"
+            }`}
+          >
+            Classic (Larp)
+          </button>
+          <button
+            type="button"
+            disabled={session.running || preparingNative}
+            onClick={() => onSetEngineMode("native")}
+            className={`px-3 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+              isNative
+                ? "bg-[var(--accent)] text-[var(--cta-ink)] font-semibold"
+                : "text-[#A1A1AA] hover:text-[#F4F4F6]"
+            }`}
+          >
+            Native (Hustler)
+          </button>
+        </div>
+      </div>
+
+      {isNative && (
+        <div className="w-full carbon-surface-1 rounded-xl p-3 space-y-2.5 text-left border border-white/[0.09]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 min-w-0 text-[11.5px]">
+              {nativeStatus?.readyToPlay ? (
+                <>
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="font-mono text-emerald-300 truncate">
+                    Ready · render.pack {nativeStatus.packSizeMb.toFixed(0)} MB
+                    {nativeStatus.rawPackReady ? ` · raw ${nativeStatus.rawPackSizeMb.toFixed(0)} MB` : ""}
+                    {nativeStatus.morePackReady ? " · more" : ""}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="text-amber-200 truncate">
+                    Setup Needed:{" "}
+                    {nativeStatus && nativeStatus.missingSummary.length > 0
+                      ? nativeStatus.missingSummary.join(", ")
+                      : "checking native runtime..."}
+                  </span>
+                </>
+              )}
+            </div>
+
+            <button
+              type="button"
+              disabled={preparingNative || session.running || !status?.gameReady}
+              onClick={onPrepareNative}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--accent-soft)] hover:bg-[var(--accent)] hover:text-[var(--cta-ink)] border border-[var(--accent-border)] text-[var(--accent-hi)] text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+            >
+              {preparingNative ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Package className="w-3 h-3" />
+              )}
+              {preparingNative
+                ? "Building..."
+                : nativeStatus?.readyToPlay
+                  ? "Update Native Pack"
+                  : "Build Native Pack"}
+            </button>
+          </div>
+
+          {preparingNative && nativeProgress && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[#A1A1AA]">
+                <span className="truncate">{nativeProgress.message}</span>
+                {nativePct !== null && (
+                  <span className="text-[var(--accent-hi)] shrink-0">{nativePct}%</span>
+                )}
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#0C0C10] overflow-hidden">
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${nativePct ?? 20}%`,
+                    background: "var(--accent)",
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 border-t border-white/[0.06]">
+            <button
+              type="button"
+              role="switch"
+              aria-checked={s.nativeNoMods}
+              onClick={() => onToggleNativeNoMods(!s.nativeNoMods)}
+              className="inline-flex items-center gap-2 text-[11px] text-[#D4D4D8] hover:text-[#F4F4F6] cursor-pointer transition-colors"
+            >
+              <span
+                className={`relative w-7 h-[15px] rounded-full transition-colors border ${
+                  s.nativeNoMods
+                    ? "bg-[var(--accent)] border-transparent"
+                    : "bg-[#0C0C10] border-white/[0.14]"
+                }`}
+              >
+                <span
+                  className={`absolute top-[1.5px] w-2.5 h-2.5 rounded-full transition-transform ${
+                    s.nativeNoMods ? "left-[14px] bg-[#09090B]" : "left-[2px] bg-[#D4D4D8]"
+                  }`}
+                />
+              </span>
+              <span>Clean Mods (Recommended)</span>
+            </button>
+          </div>
+
+          <p className="text-[10.5px] text-[#71717A] leading-snug">
+            Native uses built-in F1/F3 overlay in Phase 1; Classic-only toggles (VRS Safe, Recomp) are ignored in Native mode.
+          </p>
+        </div>
+      )}
+    </div>
+  );
 
   const renderPrimaryActions = (alignEnd = false) => (
     <div className={`flex flex-col ${alignEnd ? "items-end" : "items-start"} gap-3`}>
@@ -207,7 +366,11 @@ export function PlayStage({
             <button
               type="button"
               onClick={onOpenLaunchPreview}
-              title="Inspect exact CLI args, resolved LARP_* env variables, and settings.ini sync"
+              title={
+                isNative
+                  ? "Inspect direct native executable path, JINX_NATIVE_* / DARNER_* env variables, and settings.ini sync"
+                  : "Inspect exact CLI args, resolved LARP_* env variables, and settings.ini sync"
+              }
               className="px-3.5 py-3.5 rounded-xl carbon-surface-2 hover:border-white/20 text-[#D4D4D8] hover:text-[#F4F4F6] text-[12.5px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               <Terminal className="w-4 h-4 text-[var(--accent)]" />
@@ -241,6 +404,8 @@ export function PlayStage({
         </span>
         <span>Auto-exit on launch (0 MB in-game)</span>
       </button>
+
+      {renderEngineControls(alignEnd)}
     </div>
   );
 
@@ -258,7 +423,13 @@ export function PlayStage({
               }`}
             >
               {ready ? <CheckCircle2 className="w-3.5 h-3.5" /> : <AlertTriangle className="w-3.5 h-3.5" />}
-              {ready ? `${status?.runtimeExeName} · Ready` : "Configure paths in Settings"}
+              {ready
+                ? `${isNative ? "jinx.exe (Native)" : status?.runtimeExeName} · Ready`
+                : isNative
+                  ? status?.gameReady
+                    ? "Native Setup Needed"
+                    : "Configure paths in Settings"
+                  : "Configure paths in Settings"}
             </span>
 
             {missingRequiredDlls.length > 0 && (

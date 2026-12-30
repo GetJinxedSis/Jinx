@@ -1,0 +1,31 @@
+[package]
+name = "jinx-native"
+description = "The library the game's own PC program begins in, and the tool that makes that program (docs/PC_SYSTEM.md)."
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+publish.workspace = true
+
+[lib]
+name = "jinx_native"
+crate-type = ["cdylib"]
+# (The start of a program, called by Windows: nothing a test could call.)
+test = false
+doctest = false
+
+[[bin]]
+name = "jinx-native"
+path = "src/main.rs"
+
+[features]
+# For the bench kit (tools/bench-kit) only.
+bench-remote = ["jinx-native-pc/bench-remote"]
+
+[dependencies]
+blake3.workspace = true
+jinx-native-pc.workspace = true
+mimalloc.workspace = true
+
+[lints]
+workspace = true

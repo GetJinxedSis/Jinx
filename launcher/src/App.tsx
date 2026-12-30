@@ -17,6 +17,8 @@ import {
   LiveTelemetryDelta,
   ModEntry,
   MonitorInfo,
+  NativeProgressEvent,
+  NativeStatus,
   ParsedIniPreset,
   RuntimeComponent,
   RuntimeProgress,
@@ -106,6 +108,9 @@ export default function App() {
 
   const [heroUrl, setHeroUrl] = useState<string | null>(null);
   const [status, setStatus] = useState<SystemStatus | null>(null);
+  const [nativeStatus, setNativeStatus] = useState<NativeStatus | null>(null);
+  const [nativeProgress, setNativeProgress] = useState<NativeProgressEvent | null>(null);
+  const [preparingNative, setPreparingNative] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
   const [benchmarks, setBenchmarks] = useState<BenchmarkRun[]>([]);
   const [mods, setMods] = useState<ModEntry[]>([]);
@@ -260,6 +265,9 @@ export default function App() {
       .finally(() => setScanningSaves(false));
     invoke<TelemetrySummary>("get_play_log_summary", { cfg: c }).then(setTelemetry).catch(() => {});
     invoke<SystemStatus>("get_status", { cfg: c }).then(setStatus).catch(() => {});
+    invoke<NativeStatus>("get_native_status", { runtimeDir: c.runtimeDir, gameDir: c.gameDir })
+      .then(setNativeStatus)
+      .catch(() => {});
     invoke<CrashDiagnosis>("get_crash_diagnosis", { cfg: c }).then(setCrashDiag).catch(() => {});
     invoke<CrashBundleInfo | null>("get_latest_crash_bundle", { cfg: c }).then(setLatestCrashBundle).catch(() => {});
     invoke<ViseItem[]>("list_vise_items", { cfg: c }).then(setViseItems).catch(() => {});
@@ -1013,8 +1021,16 @@ export default function App() {
   }, [cfg, draftSettings, draftGs]);
 
   useEffect(() => {
+    if (!cfg || cfg.settings.engineMode !== "native") return;
+    invoke<NativeStatus>("get_native_status", { runtimeDir: cfg.runtimeDir, gameDir: cfg.gameDir })
+      .then(setNativeStatus)
+      .catch(() => {});
+  }, [cfg?.settings.engineMode, cfg?.runtimeDir, cfg?.gameDir]);
+
+  useEffect(() => {
     let unsubUpd: (() => void) | undefined;
     let unsubRt: (() => void) | undefined;
+    let unsubNative: (() => void) | undefined;
     listen<UpdateProgress>("update-progress", (ev) => setUpdateProgress(ev.payload))
       .then((fn) => {
         unsubUpd = fn;
@@ -1027,11 +1043,44 @@ export default function App() {
         unsubRt = fn;
       })
       .catch(() => {});
+    listen<NativeProgressEvent>("jinx-native-progress", (ev) => {
+      setNativeProgress(ev.payload.step === "done" ? null : ev.payload);
+    })
+      .then((fn) => {
+        unsubNative = fn;
+      })
+      .catch(() => {});
     return () => {
       unsubUpd?.();
       unsubRt?.();
+      unsubNative?.();
     };
   }, []);
+
+  const handlePrepareNative = useCallback(async () => {
+    const c = cfgRef.current;
+    if (!c) return;
+    setPreparingNative(true);
+    setNativeProgress({ step: "sidecars", done: 0, total: 1, message: "Starting native pack build..." });
+    try {
+      const updated = await invoke<NativeStatus>("prepare_native_runtime", {
+        runtimeDir: c.runtimeDir,
+        gameDir: c.gameDir,
+        buildRaw: true,
+      });
+      setNativeStatus(updated);
+      notify(
+        updated.readyToPlay
+          ? `Native pack ready (render.pack ${updated.packSizeMb.toFixed(0)} MB)`
+          : "Native build finished, check missing items."
+      );
+    } catch (e) {
+      notify(String(e), "err");
+    } finally {
+      setPreparingNative(false);
+      setNativeProgress(null);
+    }
+  }, [notify]);
 
   const handleCheckUpdates = useCallback(async () => {
     const c = cfgRef.current;
@@ -1149,7 +1198,10 @@ export default function App() {
         : "Custom visual & console configuration."
       : activePresetObj?.summary ?? "";
 
-  const ready = Boolean(status?.gameReady && status?.runtimeReady);
+  const ready =
+    cfg?.settings.engineMode === "native"
+      ? Boolean(status?.gameReady && nativeStatus?.readyToPlay)
+      : Boolean(status?.gameReady && status?.runtimeReady);
   const missingRequiredDlls = components.filter((c) => c.required && !c.verified);
   const pendingRecommendedDlls = components.filter((c) => c.recommended && !c.verified);
   const mfgDllInstalled = components.find((c) => c.id === "mfg_unlocker")?.installed ?? true;
@@ -1415,6 +1467,24 @@ export default function App() {
             onFocusGame={handleFocusGame}
             onStopGame={handleStopGame}
             onToggleAutoExit={(checked) => updateCfg((p) => ({ ...p, autoExitOnLaunch: checked }))}
+            nativeStatus={nativeStatus}
+            nativeProgress={nativeProgress}
+            preparingNative={preparingNative}
+            onSetEngineMode={(mode) => {
+              updateCfg((p) => ({ ...p, settings: { ...p.settings, engineMode: mode } }));
+              if (mode === "native") {
+                invoke<NativeStatus>("get_native_status", {
+                  runtimeDir: cfg.runtimeDir,
+                  gameDir: cfg.gameDir,
+                })
+                  .then(setNativeStatus)
+                  .catch(() => {});
+              }
+            }}
+            onToggleNativeNoMods={(checked) =>
+              updateCfg((p) => ({ ...p, settings: { ...p.settings, nativeNoMods: checked } }))
+            }
+            onPrepareNative={handlePrepareNative}
             onPickHero={handlePickHero}
             onQuickImportBestSave={handleQuickImportBestSave}
             onApplyTrim={handleApplyTrim}

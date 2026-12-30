@@ -672,6 +672,17 @@ pub fn spawn_session_monitors(app: tauri::AppHandle, runtime_dir: String, pid: u
                                     if fm.gpu_busy_pct.is_some() {
                                         gpu_busy_pct = fm.gpu_busy_pct;
                                     }
+                                    // Native PC Engine omits Classic `gap=` flight lines; synthesize live chart samples from frame summary.
+                                    if new_samples.is_empty() && fm.ms > 1.0 && fm.ms < 500.0 {
+                                        sample_idx += 1;
+                                        new_samples.push(TelemetrySample {
+                                            index: sample_idx,
+                                            fps: fm.fps,
+                                            gap_ms: fm.ms,
+                                            submit_span_ms: None,
+                                            max_submit_ms: None,
+                                        });
+                                    }
                                 }
                                 if let Some(pr) = crate::telemetry::parse_present_intervals_line(&line) {
                                     present_p95_ms = Some(pr.p95_ms);

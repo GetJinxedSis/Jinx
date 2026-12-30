@@ -394,21 +394,57 @@ pub(crate) fn parse_present_intervals_line(line: &str) -> Option<PresentInterval
     })
 }
 
-/// Parses `host.rs:2174` card clock line.
+/// Parses `host.rs:2174` card clock line OR Native `hooks.rs` graphics queue work/idle line.
 fn parse_card_clock_line(line: &str) -> Option<CardClockParsed> {
-    if !line.contains("the card's clock per frame:") {
+    if line.contains("the card's clock per frame:") {
+        let idle_ms = extract_num(line, "nothing of ours queued ")?;
+        let busy_pct = extract_num(line, "the card about ");
+        let behind_us_ms = extract_num_before(line, " ms of that while the submitting thread was working");
+        let stood_ms = extract_num(line, "stood waiting for the card ");
+        return Some(CardClockParsed {
+            idle_ms,
+            busy_pct,
+            behind_us_ms,
+            stood_ms,
+        });
+    }
+    // Native PC Engine:
+    // `PC renderer: the card worked 33.6 ms for a frame on the graphics queue (62 frames looked at); between lists it stood 3.9 ms (4.3 at once) with a list there and nothing of ours to wait for, 0.1 ms (3.9 at once) behind memory, 10.4 ms (24.3 at once) with no list there`
+    if line.contains("the card worked ") && line.contains("between lists it stood ") {
+        let work_ms = extract_num(line, "the card worked ")?;
+        let wait_ours_ms = extract_num(line, "between lists it stood ").unwrap_or(0.0);
+        let mem_ms = line
+            .split_once("nothing of ours to wait for, ")
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(n, _)| n.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let no_list_ms = line
+            .split_once("behind memory, ")
+            .and_then(|(_, rest)| rest.split_once(" ms"))
+            .and_then(|(n, _)| n.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let idle_ms = wait_ours_ms + mem_ms + no_list_ms;
+        let total = work_ms + idle_ms;
+        let busy_pct = (total > 0.0).then_some((work_ms / total) * 100.0);
+        return Some(CardClockParsed {
+            idle_ms,
+            busy_pct,
+            behind_us_ms: Some(wait_ours_ms),
+            stood_ms: Some(mem_ms),
+        });
+    }
+    None
+}
+
+/// Parses Native `darner_gpu::host: card memory: ...` line including shared RAM.
+fn parse_native_card_memory_line(line: &str) -> Option<(u64, u64, u64)> {
+    if !line.contains("the card's own in use ") {
         return None;
     }
-    let idle_ms = extract_num(line, "nothing of ours queued ")?;
-    let busy_pct = extract_num(line, "the card about ");
-    let behind_us_ms = extract_num_before(line, " ms of that while the submitting thread was working");
-    let stood_ms = extract_num(line, "stood waiting for the card ");
-    Some(CardClockParsed {
-        idle_ms,
-        busy_pct,
-        behind_us_ms,
-        stood_ms,
-    })
+    let used = extract_u64(line, "the card's own in use ")?;
+    let budget = extract_u64(line, "of a budget of ")?;
+    let shared = extract_u64(line, "shared with the card in use ").unwrap_or(0);
+    Some((used, budget, shared))
 }
 
 /// Parses `submitahead.rs:542` periodic submit-ahead summary line.
@@ -627,10 +663,11 @@ fn parse_play_log_str(
         if line.contains("compaction refused") {
             compaction_refused_count += 1;
         }
-        if line.contains("Streamline") {
+        if line.contains("Streamline") || line.contains("[streamline]") {
             let lc = line.to_ascii_lowercase();
             if lc.contains(">100")
                 || lc.contains("> 100")
+                || lc.contains("over 100")
                 || lc.contains("slow frame")
                 || lc.contains("multiple presents")
             {
@@ -741,6 +778,31 @@ fn parse_play_log_str(
             });
             pending_refusal_spike = false;
             last_census = Some(c);
+        } else if last_census.is_none() {
+            // Native PC Engine emits `card memory: the card's own in use X MB of a budget of Y MB, the PC's shared with the card in use Z MB`
+            // without a Classic `vram_census:` breakdown.
+            if let Some((used_mb, budget_mb, shared_mb)) = parse_native_card_memory_line(&line) {
+                if gameplay_started {
+                    gp_dxgi_local.push(used_mb);
+                }
+                dxgi_budget_mb = Some(budget_mb);
+                dxgi_last = Some(used_mb);
+                shared_last = Some(shared_mb);
+                let label = last_hms
+                    .clone()
+                    .unwrap_or_else(|| format!("#{}", vram_series.len() + 1));
+                vram_series.push(VramSeriesPoint {
+                    index: vram_series.len() + 1,
+                    label,
+                    used_mb,
+                    budget_mb,
+                    shared_mb,
+                    over_budget: budget_mb > 0 && used_mb > budget_mb,
+                    refusal_spike: pending_refusal_spike,
+                    is_gameplay: gameplay_started,
+                });
+                pending_refusal_spike = false;
+            }
         }
 
         if let Some(clk) = parse_card_clock_line(&line) {

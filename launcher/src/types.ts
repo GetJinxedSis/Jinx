@@ -1,4 +1,7 @@
 export interface RuntimeSettings {
+  // Engine Mode (PC / Rig; never overwritten by visual presets)
+  engineMode: "classic" | "native";
+  nativeNoMods: boolean;
   // Console Target (Preset-scoped)
   consoleTarget: string;
   // Startup, Movies & DLC (PC / Rig)
@@ -410,6 +413,29 @@ export interface SystemStatus {
   configPath: string;
   cpuName: string;
   gpuName: string;
+}
+
+export interface NativeStatus {
+  dllReady: boolean;
+  patcherReady: boolean;
+  packerReady: boolean;
+  gameExeReady: boolean;
+  packReady: boolean;
+  rawPackReady: boolean;
+  morePackReady: boolean;
+  pipelinesReady: boolean;
+  packSizeMb: number;
+  rawPackSizeMb: number;
+  readyToPlay: boolean;
+  nativeDir: string;
+  missingSummary: string[];
+}
+
+export interface NativeProgressEvent {
+  step: string;
+  done: number;
+  total: number;
+  message: string;
 }
 
 export interface TelemetrySample {

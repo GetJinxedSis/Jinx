@@ -8,6 +8,8 @@ import {
 } from "./types";
 
 export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
+  engineMode: "classic",
+  nativeNoMods: true,
   consoleTarget: "series-x",
   skipToIis: true,
   movies: "intro",
