@@ -1758,6 +1758,46 @@ mod host {
     }
 
     #[cfg(test)]
+    static TESTING_PADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[cfg(test)]
+    fn scan_paused() -> bool {
+        RELEASING.load(Ordering::Acquire) || TESTING_PADS.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(test))]
+    fn scan_paused() -> bool {
+        RELEASING.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) struct IsolatedPads(Vec<Pad>);
+
+    #[cfg(test)]
+    impl IsolatedPads {
+        pub(super) fn enter() -> Self {
+            TESTING_PADS.store(true, Ordering::Release);
+            let mut pads = lock();
+            let saved = std::mem::take(&mut *pads);
+            note_media_pad(&pads);
+            CONNECTED_NOW.store(false, Ordering::Release);
+            Self(saved)
+        }
+    }
+
+    #[cfg(test)]
+    impl Drop for IsolatedPads {
+        fn drop(&mut self) {
+            let mut pads = lock();
+            *pads = std::mem::take(&mut self.0);
+            note_media_pad(&pads);
+            CONNECTED_NOW.store(!pads.is_empty(), Ordering::Release);
+            drop(pads);
+            TESTING_PADS.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn insert_test_pad(id: u64, releasing: bool) {
         insert_test_pad_at(id, releasing, "", None);
     }
@@ -2219,7 +2259,7 @@ mod host {
 
     /// Opens the pads not open yet, each with a reader thread.
     fn scan() {
-        if RELEASING.load(Ordering::Acquire) {
+        if scan_paused() {
             return;
         }
         let mut paths = hid_paths();
@@ -2288,7 +2328,7 @@ mod host {
             let mut took_over = false;
             let id = {
                 let mut pads = lock();
-                if RELEASING.load(Ordering::Acquire) {
+                if scan_paused() {
                     None
                 } else {
                     let twin = twin_of(&pads, mac);
@@ -2326,7 +2366,7 @@ mod host {
                 }
             };
             let Some(id) = id else {
-                if !RELEASING.load(Ordering::Acquire) {
+                if !scan_paused() {
                     tracing::info!(path = %lower, pad = name, bluetooth, "PlayStation pad already open over the other transport");
                     if let Some(mac) = mac {
                         TWINS
@@ -4202,6 +4242,7 @@ mod tests {
         assert_eq!(lightbar(), green);
         // And the last pad going away; not one of two.
         {
+            let _isolated = host::IsolatedPads::enter();
             host::insert_test_pad(9101, true);
             host::insert_test_pad(9102, true);
             police(red);

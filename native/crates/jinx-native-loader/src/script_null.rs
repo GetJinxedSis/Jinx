@@ -304,6 +304,58 @@ fn call_of(ctx: &CONTEXT) -> Option<Call> {
 mod tests {
     use super::*;
 
+    struct HighBuffer {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl HighBuffer {
+        fn new(len: usize, min_addr: usize) -> Self {
+            const MEM_COMMIT_RESERVE: u32 = 0x3000;
+            const PAGE_READWRITE: u32 = 0x04;
+            unsafe extern "system" {
+                fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut core::ffi::c_void;
+            }
+            let start = min_addr.max(0x2000_0000).next_multiple_of(0x0100_0000);
+            for i in 0..64 {
+                let hint = (start + i * 0x0100_0000) as *mut core::ffi::c_void;
+                // SAFETY: allocates fresh zeroed read/write virtual pages above `min_addr`.
+                let ptr = unsafe { VirtualAlloc(hint, len, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+                if !ptr.is_null() {
+                    assert!(ptr as usize >= min_addr);
+                    return Self { ptr: ptr.cast(), len };
+                }
+            }
+            panic!("could not allocate {len}-byte test buffer at or above {min_addr:#x}");
+        }
+    }
+
+    impl std::ops::Deref for HighBuffer {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            // SAFETY: `self.ptr` is valid for `self.len` committed bytes until drop.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl std::ops::DerefMut for HighBuffer {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `self.ptr` is exclusively owned and valid for `self.len` bytes until drop.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for HighBuffer {
+        fn drop(&mut self) {
+            const MEM_RELEASE: u32 = 0x8000;
+            unsafe extern "system" {
+                fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+            }
+            // SAFETY: `self.ptr` was returned by `VirtualAlloc` with `MEM_RESERVE | MEM_COMMIT`.
+            unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn only_steps_that_test_the_answer_count() {
         // The two scripts whose steps are known: a jump on the answer, and 2 pushed and compared.
@@ -326,10 +378,10 @@ mod tests {
     #[test]
     fn a_tested_call_without_an_object_is_answered_and_others_are_left() {
         let gap = GO_ON.0 - READ.0;
-        let mut image = vec![0u8; gap + GO_ON.1.len()];
+        let mut image = HighBuffer::new(gap + GO_ON.1.len(), READ.0);
         image[..READ.1.len()].copy_from_slice(&READ.1);
         image[gap..].copy_from_slice(&GO_ON.1);
-        let base = (image.as_ptr() as usize).wrapping_sub(READ.0);
+        let base = image.as_ptr() as usize - READ.0;
         let mut code = [0u8, 0, 0, 0, 0x57, 0x14, 0x45, 0x4c];
         let first = code.as_mut_ptr();
         let pc = first as usize + 4;
@@ -415,8 +467,9 @@ mod tests {
         assert!([[0x48, 0x89, 0x14, 0x08, 0, 0], [0x48, 0x89, 0x54, 0x08, 8, 0], [0x0f, 0xb6, 0x4c, 0x11, 8, 0]].iter().all(|&b| field_write(b).is_none()));
 
         const AT: usize = 0x3de_5f4f;
-        let image = [0x42u8, 0x89, 0x4c, 0x02, 0x08, 0xe9, 0, 0];
-        let base = (image.as_ptr() as usize).wrapping_sub(AT);
+        let mut image = HighBuffer::new(8, AT);
+        image.copy_from_slice(&[0x42u8, 0x89, 0x4c, 0x02, 0x08, 0xe9, 0, 0]);
+        let base = image.as_ptr() as usize - AT;
         let mut stack = [7usize, 0, 5];
         let top = [stack.as_mut_ptr().wrapping_add(3) as usize];
         // SAFETY: plain numbers, pointers and byte arrays.
@@ -448,8 +501,9 @@ mod tests {
     #[test]
     fn a_field_of_an_object_that_is_not_there_is_0() {
         const AT: usize = 0x3de_8e27;
-        let mut image = [0x0fu8, 0xb6, 0x4c, 0x11, 0x08, 0xe9, 0, 0];
-        let base = (image.as_mut_ptr() as usize).wrapping_sub(AT);
+        let mut image = HighBuffer::new(8, AT);
+        image.copy_from_slice(&[0x0fu8, 0xb6, 0x4c, 0x11, 0x08, 0xe9, 0, 0]);
+        let base = image.as_ptr() as usize - AT;
         let mut stack = [7usize, 0];
         let top = [stack.as_mut_ptr().wrapping_add(2) as usize];
         let program = [0usize; 30];
@@ -492,10 +546,10 @@ mod tests {
     #[test]
     fn an_entry_of_a_list_that_is_not_there_is_0() {
         let gap = AFTER_LIST.0 - LIST.0;
-        let mut image = vec![0u8; gap + AFTER_LIST.1.len()];
+        let mut image = HighBuffer::new(gap + AFTER_LIST.1.len(), LIST.0);
         image[..LIST.1.len()].copy_from_slice(&LIST.1);
         image[gap..].copy_from_slice(&AFTER_LIST.1);
-        let base = (image.as_ptr() as usize).wrapping_sub(LIST.0);
+        let base = image.as_ptr() as usize - LIST.0;
         let mut stack = [7usize, 0, 3, 9];
         let top = [stack.as_ptr().wrapping_add(3) as usize];
         let mut program = [0usize; 30];

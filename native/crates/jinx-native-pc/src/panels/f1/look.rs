@@ -60,6 +60,8 @@ pub(super) struct Place {
     pub(super) editing: bool,
     /// The action bar under the list has the focus: the place on it (none: the list).
     pub(super) bar: Option<BarSpot>,
+    /// Peek mode: collapses the Carbon drawer into a compact floating pill (`P` or `Esc` restores).
+    pub(super) peek: bool,
     /// The bar's menu that is open (from which place) and its entry with the focus, an
     /// index into [`entries`].
     pub(super) open: Option<(BarSpot, usize)>,
@@ -244,7 +246,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.output",
                 &["resolution", "*console", "+aspect_ratio", "+ultrawide", "+ultrawide_scale", "+supersampling", "+stretch", "+pause_bars", "+cutscene_bars", "upscaler", "upscaler_mode", "scaling_mode", "frame_rate", "reflex", "frame_warp", "frame_warp_reach", "+adapter"],
             ),
-            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener"]),
+            ("look.section.upscaler", &["+dlss_preset", "upscaler_sharpening", "+sharpener", "+vrs_mode"]),
             ("look.section.detail", &["+mip_bias", "+aniso", "taa", "draw_distance", "car_detail_distance"]),
             ("look.section.world", &["crowd_density", "traffic_density"]),
             ("look.section.ray_tracing", &["+ray_tracing", "+ray_reconstruction", "+rr_preset", "+rr_raw", "+water_filter", "reflection_quality", "+hw_rt_host", "+hw_rt_positions", "+hw_rt_compact"]),
@@ -307,7 +309,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             // Darner's order: what is on the screen, then the window, the start and the rest.
-            ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+panel_corner", "+advisor"]),
+            ("look.section.indicators", &["+what_limits_fps", "+fps_line", "+ui_theme", "+panel_corner", "+advisor"]),
             ("look.section.hud", &["hud_placement", "hud_scale"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+display_mode", "+monitor", "+hdr", "+hdr_paper_white", "+hdr_max_nits", "sync_interval", "+tearing", "+pace"]),
@@ -964,7 +966,7 @@ fn tabs(s: &State) -> Vec<Tab> {
                         // (NVIDIA's file for it is the player's to fetch. Without it the row does nothing.)
                         &&(s.opts[o].def.key!="frame_warp"||crate::render::warp::there()),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
-                        "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
+                        "picture_preset"|"aspect_ratio"|"ultrawide"|"ultrawide_scale"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"|"vrs_mode"|"ui_theme"
                         // The menu's own layout: never only in Expert, or a column with its
                         // switch out of reach leaves no way back (anth_iv, 12-17).
                         |"menu_layout"|"menu_graphs")
@@ -1155,7 +1157,18 @@ pub(super) fn search_input(s: &mut State, pressed: &[u8]) -> bool {
     if s.menu.look.choosing.is_some() || s.menu.look.ask_reset || super::tools::list_open() {
         return false;
     }
+    if s.menu.look.peek {
+        if pressed.iter().any(|&vk| vk == 0x50 || vk == 0x1B) {
+            s.menu.look.peek = false;
+            return true;
+        }
+        return false;
+    }
     let Some(mut words) = s.menu.look.search.clone() else {
+        if pressed.iter().any(|&vk| vk == 0x50) {
+            s.menu.look.peek = true;
+            return true;
+        }
         if pressed.iter().any(|&vk| vk == 0xBF || vk == 0x6F) {
             s.menu.look.shortcut = None;
             s.menu.look.search_from = s.menu.look.tab;
@@ -2114,6 +2127,9 @@ fn click_inner(s: &mut State, hit: dmenu::Hit) {
                 search_input(s, &[0xBF]);
             }
         }
+        dmenu::Hit::Peek => {
+            s.menu.look.peek = !s.menu.look.peek;
+        }
         dmenu::Hit::More => studio::launch(s,false),
         dmenu::Hit::Optimize => studio::launch(s,true),
         dmenu::Hit::Preset(index) => {
@@ -2273,6 +2289,12 @@ fn page_up(_s: &mut State, _tab: usize, _name: &str) -> bool {
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     if studio::active(s){studio::act(s,act);return}
+    if s.menu.look.peek {
+        if act & (BACK | CONFIRM) != 0 {
+            s.menu.look.peek = false;
+        }
+        return;
+    }
     if act==RESET_ALL && s.menu.look.pad && s.menu.look.tab==0 && s.menu.look.bar.is_none() &&
         !s.menu.look.ask_reset && !super::tools::list_open() && s.menu.look.choosing.is_none(){
         studio::launch(s,false);
@@ -2761,7 +2783,10 @@ fn menu_graphs(s: &State) -> bool {
 }
 
 fn menu_layout(s: &State) -> String {
-    menu::value(s, "menu_layout").or_else(|| jinx_native_core::switch::env_var("DARNER_MENU_LAYOUT").ok()).unwrap_or_default()
+    menu::value(s, "menu_layout")
+        .or_else(|| jinx_native_core::switch::env_var("DARNER_MENU_LAYOUT").ok())
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "right".to_owned())
 }
 
 fn upper(text: &str, chinese: bool) -> String {
@@ -3460,8 +3485,7 @@ fn view(s: &State) -> View {
         kinds,
         shortcut: s.menu.look.shortcut,
         phase: s.menu.look.studio.phase,
-        preview: !s.menu.look.expert && !studio::active(s) && !super::tools::list_open()
-            && s.menu.look.choosing.is_none() && matches!(subject,Some(Item::Opt(o)) if matches!(s.opts[o].when(s.live),When::Now|When::Reset)),
+        preview: s.menu.look.peek && !studio::active(s) && !super::tools::list_open(),
         scale: s.menu.look.studio.scale.max(1),
         graph: if s.menu.look.expert && menu_graphs(s) {s.menu.look.studio.graph.clone()}else{vec![]},
         compact: !s.menu.look.expert && (s.menu.look.footer_menu || s.menu.look.bar.is_none() && s.menu.look.open.is_none()),
@@ -3570,7 +3594,7 @@ fn view(s: &State) -> View {
         view.help_text = help.into();
         view.options.clear();
         view.notes.clear();
-        view.preview = false;
+        view.preview = s.menu.look.peek;
     }
     studio::decorate(s,&mut view);
     view

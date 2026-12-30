@@ -54,9 +54,9 @@ pub(crate) fn hide() {
     CHANGED.fetch_add(1, Release);
 }
 
-/// A number that is another one whenever there is something else to paint.
+/// A number that is another one whenever there is something else to paint (including live theme changes).
 pub(crate) fn changed() -> u64 {
-    CHANGED.load(Acquire)
+    CHANGED.load(Acquire).wrapping_add(crate::panels::theme::epoch())
 }
 
 /// The menu for a picture of that size: where it lies, its size, and its pixels as [`crate::panels::Pane`] has them.

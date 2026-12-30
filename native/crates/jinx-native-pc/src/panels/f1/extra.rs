@@ -142,6 +142,13 @@ const fn same(a: &str, b: &str) -> bool {
 /// A row's text (`what`: "label" or "about"). Some rows share one, and where Darner's classic way has a row that means another thing here, there is a
 /// text for here.
 pub(super) fn words(row: &str, what: &str) -> &'static str {
+    match (row, what) {
+        ("ui_theme", "label") => return "UI theme",
+        ("ui_theme", "about") => return "Color accent theme shared across the F10 drawer, F9 telemetry HUD, and launcher.",
+        ("vrs_mode", "label") => return "Variable-rate shading",
+        ("vrs_mode", "about") => return "Hardware VRS policy. Safe keeps G-buffer and forward glass at 1x1 while accelerating shaded passes.",
+        _ => {}
+    }
     let of = match (row, what) {
         ("ds_aim_trigger" | "ds_shoot_trigger" | "ds_brake_trigger" | "ds_gas_trigger", "about") => "ds_own_trigger",
         ("ds_lightbar_first" | "ds_lightbar_second", "about") => "ds_lightbar_own",
@@ -722,8 +729,20 @@ pub(super) const STARTS: &[Start] = &[
     // CONTROLLER. `darner run` hands each to the next start as its variable.
     Start { key: "mouse_capture", store: Store::Menu, values: ON_OFF, first: Some("DARNER_MOUSE_CAPTURE") },
     Start { key: "menu_mouse", store: Store::Menu, values: ON_OFF, first: Some("DARNER_MENU_MOUSE") },
-    // F1 as a box in the middle, or a column down the left edge (anth_iv, 12-17).
-    Start { key: "menu_layout", store: Store::Menu, values: &[("middle", "look.menu_layout.middle"), ("left", "look.menu_layout.left"), ("right", "look.menu_layout.right")], first: Some("DARNER_MENU_LAYOUT") },
+    // F1 as a Carbon docked side-drawer (right by default, switchable to left or centered middle).
+    Start { key: "menu_layout", store: Store::Menu, values: &[("right", "look.menu_layout.right"), ("left", "look.menu_layout.left"), ("middle", "look.menu_layout.middle")], first: Some("DARNER_MENU_LAYOUT") },
+    Start {
+        key: "ui_theme",
+        store: Store::Menu,
+        values: &[("obsidian-ice", "Obsidian Ice"), ("vice-crimson", "Vice Crimson"), ("tactical-amber", "Tactical Amber")],
+        first: Some("JINX_NATIVE_UI_THEME"),
+    },
+    Start {
+        key: "vrs_mode",
+        store: Store::Menu,
+        values: &[("safe", "Safe"), ("2x1", "2x1"), ("full", "Full"), ("off", "menu.choice.off")],
+        first: Some("JINX_NATIVE_VRS"),
+    },
     Start { key: "menu_graphs", store: Store::Menu, values: ON_OFF, first: Some("DARNER_MENU_GRAPHS") },
     Start { key: "bindings_only", store: Store::Menu, values: OFF_ON, first: Some("DARNER_BINDINGS_ONLY") },
     Start { key: "wheel_hold", store: Store::Menu, values: OFF_ON, first: Some("DARNER_WHEEL_HOLD") },

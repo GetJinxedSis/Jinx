@@ -191,16 +191,17 @@ struct Heap {
     ready: u64,
 }
 
-/// Cards under 7 GiB default to 16 MiB texture heaps to reduce contiguous-allocation spills.
+/// Cards under 7 GiB default to 8 MiB texture heaps to reduce contiguous-allocation spills.
 const TINY_CARD_BUDGET: u64 = 7 << 30;
 
-/// Bytes of a heap for the larger textures: `DARNER_PC_RENDER_TEXTURE_HEAP=8`, `16`, or `32` (MiB), or [`HEAP`] (16 MiB on < 7 GiB GPUs).
+/// Bytes of a heap for the larger textures: `DARNER_PC_RENDER_TEXTURE_HEAP` /
+/// `JINX_NATIVE_PC_RENDER_TEXTURE_HEAP` = `8`, `16`, or `32` (MiB), or [`HEAP`] (8 MiB on < 7 GiB GPUs).
 /// Windows looks for one piece of the card's memory for a heap, and where it finds none the heap lies in the PC's, whatever is free in all:
 /// on an RTX 2070 Super heaps of 32 MiB did from 6,272 MiB on, of 16 from 6,720 and of 8 from 6,952.
 fn larger() -> u64 {
     static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
         let budget = super::card::given().map_or(0, |[_, room]| room);
-        let bytes = said_for(jinx_native_core::switch::env_var("DARNER_PC_RENDER_TEXTURE_HEAP").ok().as_deref(), budget);
+        let bytes = said_for(jinx_native_core::switch::env_var("JINX_NATIVE_PC_RENDER_TEXTURE_HEAP").ok().as_deref(), budget);
         tracing::info!("PC renderer: the files' larger textures lie in heaps of {} MiB", bytes >> 20);
         bytes
     });
@@ -212,7 +213,7 @@ fn said_for(mib: Option<&str>, budget: u64) -> u64 {
         Some("8") => 8 << 20,
         Some("16") => 16 << 20,
         Some("32") => 32 << 20,
-        _ if budget > 0 && budget < TINY_CARD_BUDGET => 16 << 20,
+        _ if budget > 0 && budget < TINY_CARD_BUDGET => 8 << 20,
         _ => HEAP[1],
     }
 }
@@ -2595,6 +2596,8 @@ mod tests {
     #[test]
     fn the_larger_heaps_are_as_large_as_somebody_says() {
         assert_eq!([None, Some(""), Some("32"), Some("7"), Some("0"), Some(" 8 "), Some("16")].map(|v| said_for(v, 12 << 30)), [32, 32, 32, 32, 32, 8, 16].map(|mib| mib << 20));
+        assert_eq!([None, Some(""), Some("7"), Some(" 8 "), Some("16"), Some("32")].map(|v| said_for(v, 5_854 << 20)), [8, 8, 8, 8, 16, 32].map(|mib| mib << 20));
+        assert_eq!(said_for(None, 0), 32 << 20);
     }
 
     /// Many textures, most of which go again: those that are left move together, are the same as before, and the memory goes back.

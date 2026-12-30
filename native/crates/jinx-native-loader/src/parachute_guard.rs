@@ -146,13 +146,69 @@ fn recover_for(base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool
 mod tests {
     use super::*;
 
+    struct HighBuffer {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl HighBuffer {
+        fn new(len: usize, min_addr: usize) -> Self {
+            const MEM_COMMIT_RESERVE: u32 = 0x3000;
+            const MEM_RELEASE: u32 = 0x8000;
+            const PAGE_READWRITE: u32 = 0x04;
+            unsafe extern "system" {
+                fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut core::ffi::c_void;
+                fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+            }
+            let _ = MEM_RELEASE;
+            let _ = VirtualFree;
+            let start = min_addr.max(0x2000_0000).next_multiple_of(0x0100_0000);
+            for i in 0..64 {
+                let hint = (start + i * 0x0100_0000) as *mut core::ffi::c_void;
+                // SAFETY: allocates fresh zeroed read/write virtual pages above `min_addr`.
+                let ptr = unsafe { VirtualAlloc(hint, len, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+                if !ptr.is_null() {
+                    assert!(ptr as usize >= min_addr);
+                    return Self { ptr: ptr.cast(), len };
+                }
+            }
+            panic!("could not allocate {len}-byte test buffer at or above {min_addr:#x}");
+        }
+    }
+
+    impl std::ops::Deref for HighBuffer {
+        type Target = [u8];
+        fn deref(&self) -> &[u8] {
+            // SAFETY: `self.ptr` is valid for `self.len` committed bytes until drop.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl std::ops::DerefMut for HighBuffer {
+        fn deref_mut(&mut self) -> &mut [u8] {
+            // SAFETY: `self.ptr` is exclusively owned and valid for `self.len` bytes until drop.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for HighBuffer {
+        fn drop(&mut self) {
+            const MEM_RELEASE: u32 = 0x8000;
+            unsafe extern "system" {
+                fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+            }
+            // SAFETY: `self.ptr` was returned by `VirtualAlloc` with `MEM_RESERVE | MEM_COMMIT`.
+            unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn recovers_only_the_captured_parachute_call() {
         let offset = DISPATCH_RVA - FAULT_RVA;
-        let mut image = vec![0u8; offset + DISPATCH_CODE.len()];
+        let mut image = HighBuffer::new(offset + DISPATCH_CODE.len(), FAULT_RVA);
         image[..FAULT_CODE.len()].copy_from_slice(&FAULT_CODE);
         image[offset..].copy_from_slice(&DISPATCH_CODE);
-        let base = (image.as_ptr() as usize).wrapping_sub(FAULT_RVA);
+        let base = image.as_ptr() as usize - FAULT_RVA;
         assert!(!enable_parachute_guard("other image", base));
         assert!(!enable_parachute_guard(TITLE_HASH, usize::MAX));
         assert!(matches_image(base));

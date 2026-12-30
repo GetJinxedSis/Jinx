@@ -56,9 +56,11 @@ impl Pair {
 #[test]
 fn cache_identity_matches_the_reference() {
     // Both decoders include the same files. Catch accidental edits to either.
+    // Upstream Darner renamed `LARP_BCPACK_OLD_BC7` -> `DARNER_BCPACK_OLD_BC7` in `bcpack/bcpack.rs`,
+    // shifting its FNV-1a from `0x8a76_a2c6_6aab_6db1` to `0x66be_70eb_b38c_1179`.
     assert_eq!(
         IDENTITY.map(fnv),
-        [0x8a76_a2c6_6aab_6db1, 0x4808_7033_15ea_e4f0]
+        [0x66be_70eb_b38c_1179, 0x4808_7033_15ea_e4f0]
     );
     assert_eq!(IDENTITY, reference::IDENTITY);
     assert_eq!(old_bc7_reading(), reference::old_bc7_reading());

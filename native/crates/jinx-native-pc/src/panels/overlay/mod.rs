@@ -1,10 +1,9 @@
-//! How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one line, what one
-//! looks at most, all of it, nothing). All of them look as Darner's menu does.
+//! Jinx Carbon F9 Telemetry HUD v2 for Native PC Engine.
 //!
-//! All of it happens on the panels' thread, twice a second while it is open ([`EVERY`]). A panel that says the same as before is not painted again, and
-//! so not copied for the card either. What this renderer does not know has no line: when the card itself was idle, what a frame copied.
-//! In the place of Darner's bar of a frame's phases is what [`render::slow`] notes: how long whatever of ours can hold a frame up took, for each
-//! frame. That is the sum of all threads, so it is no part of the frame's own time.
+//! 5-tier F9 cycle: `Off (0) -> Pill (1) -> Bar (2) -> Deck (3) -> Pro (4)`, plus `F3` toggle
+//! (`Off <-> Pro`), and `JINX_NATIVE_PERF_OVERLAY` / `LARP_PERF_OVERLAY` / `DARNER_PERF_OVERLAY`
+//! startup selection. Repaints instantaneously whenever `panels::theme::epoch()` or `look::epoch()`
+//! changes.
 mod bar;
 mod draw;
 pub(super) mod line;
@@ -18,7 +17,6 @@ pub(super) fn pc() -> String {
     specs::line()
 }
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,109 +27,246 @@ use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use super::Pane;
 use super::figures::Figures;
 use super::page::Colour;
+use super::theme::{self as carbon, Palette};
 use crate::render::figures::{Counted, Kept, Made};
 use crate::render::rr::State;
 use crate::render::slow::{KINDS, On};
 use crate::{render, settings};
-use draw::theme;
 use look::{Look, Part};
-#[allow(unused_imports, reason = "for Darner's menu, which has these options")]
+#[allow(unused_imports, reason = "called by the F10/F1 menu settings dispatch")]
 pub(crate) use look::set;
 use small::Said;
-use stats::{GRAPHS, HISTORY, Piece, Row, Stats, largest_first, metric, small, strong};
+use stats::HISTORY;
 
-/// How often there are new figures (10 Hz smooth sparkline updates).
+/// Refresh cadence (10 Hz smooth sparkline updates).
 pub(super) const EVERY: Duration = Duration::from_millis(100);
-/// How much there is of the figures (5-tier Jinx Carbon F9 cycle: Off -> Pill -> Bar -> Deck -> Pro).
+/// 5-tier Jinx Carbon F9 cycle: Off -> Pill -> Bar -> Deck -> Pro.
 pub(super) const NOTHING: u8 = 0;
 pub(super) const SMALL: u8 = 1;
 pub(super) const BAR: u8 = 2;
 pub(super) const MEDIUM: u8 = 3;
 pub(super) const ALL: u8 = 4;
 
-/// ... after F3: all if there was nothing, else nothing.
+/// F3 toggle: all (`Pro`) if hidden, else hidden (`Off`).
 pub(super) fn shown_or_not(now: u8) -> u8 {
     if now == NOTHING { ALL } else { NOTHING }
 }
 
-/// ... after F9.
+/// F9 cycle: `Off -> Pill -> Bar -> Deck -> Pro -> Off`.
 pub(super) fn next_size(now: u8) -> u8 {
     if now >= ALL { NOTHING } else { now + 1 }
 }
 
-/// ... at the start, by what `JINX_NATIVE_PERF_OVERLAY` / `DARNER_PERF_OVERLAY` says.
+/// Startup tier parser for `JINX_NATIVE_PERF_OVERLAY` / `LARP_PERF_OVERLAY` / `DARNER_PERF_OVERLAY`.
 pub(super) fn size_named(name: &str) -> u8 {
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => NOTHING,
         "mini" | "small" | "simple" | "pill" => SMALL,
-        "bar" | "strip" => BAR,
-        "large" | "full" | "all" | "pro" => ALL,
+        "bar" | "strip" | "horizontal" => BAR,
+        "large" | "full" | "all" | "pro" | "2" | "diag" | "diagnostics" => ALL,
         _ => MEDIUM,
     }
 }
 
-/// The slowest hundredth of fewer frames than this says little.
+/// Minimum frames required before reporting 1% / 0.1% lows.
 const ENOUGH: usize = 100;
-/// How much of what is new counts in the bar of what held frames up: one slow frame does not throw it about.
+/// Exponential smoothing factor for per-frame engine phase timings.
 const SMOOTH: f32 = 0.25;
-/// Parts of the bars smaller than this lie together: microseconds of a frame, bytes; and bytes that are worth a line.
-const LEAST_TIME: u64 = 500;
-const LEAST_BYTES: u64 = 100 << 20;
-const LINE_BYTES: u64 = 64 << 20;
-/// A frame at thirty a second, in microseconds.
-const MARK: u64 = 33_333;
 
-/// The kinds of [`render::slow`] on the bar. Not there: the driver's long calls, what it compiles and what stood still, which happen inside of others.
-const HELD: [(On, &str, &str, Colour); KINDS - 3] = [
-    (On::Card, "GPU", "Waits for GPU", [164, 168, 180]),
-    (On::Programs, "PRG", "Waits for programs", [255, 98, 124]),
-    (On::Textures, "TXW", "Waits for textures", [255, 140, 70]),
-    (On::Making, "TXM", "Textures made", [210, 130, 250]),
-    (On::Mapping, "MAP", "Memory mappings", [180, 140, 190]),
-    (On::Heaps, "HEA", "Heaps made", [230, 210, 120]),
-    (On::Buffers, "BUF", "Buffers followed", [255, 190, 70]),
-    (On::Pages, "PAG", "Pages", [140, 210, 235]),
-    (On::Lists, "EXE", "Lists sent", [170, 155, 255]),
-    (On::Screen, "PRS", "Present", [86, 156, 255]),
-    (On::Memory, "WIN", "Windows' memory", [110, 200, 150]),
-    (On::Report, "LOG", "Log lines", [160, 160, 120]),
-    (On::Books, "TXB", "Textures' books", [235, 110, 180]),
-];
+/// Deterministic frame pacing / bottleneck classification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundState {
+    Healthy,
+    GpuBound,
+    CpuBound,
+    VramSpill,
+}
 
-/// The PC's memory in bytes: what of the game's is in it, and all the game has; free, all of it, and what is left with the page file.
+/// Deterministic bottleneck classifier matching Jinx Carbon HUD v2 spec.
+pub(super) fn classify_bound(
+    fps: f32,
+    gpu_busy_pct: Option<f32>,
+    card_wait_ms: Option<f32>,
+    draws_per_frame: Option<f32>,
+    vram: Option<(u64, u64, u64)>,
+    moved_out_bytes: u64,
+    shared_vram: Option<(u64, u64)>,
+) -> BoundState {
+    if let Some((used, target, budget)) = vram {
+        if (budget > 0 && used > budget)
+            || moved_out_bytes >= crate::render::strayed::WORTH_A_WORD
+            || (target > 0 && used > target && shared_vram.is_some_and(|(sh, _)| sh >= (512 << 20)))
+        {
+            return BoundState::VramSpill;
+        }
+    }
+    if let Some(busy) = gpu_busy_pct.filter(|v| v.is_finite()) {
+        if busy >= 88.0 || (busy >= 76.0 && card_wait_ms.is_some_and(|w| w >= 8.0)) {
+            return BoundState::GpuBound;
+        }
+        if busy < 78.0 && (draws_per_frame.is_some_and(|d| d >= 3500.0 && fps > 0.5 && fps < 55.0)) {
+            return BoundState::CpuBound;
+        }
+    }
+    BoundState::Healthy
+}
+
+/// Compact host cache summary displayed in `Pro`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HostCacheInfo {
+    pub(super) used: u64,
+    pub(super) limit: u64,
+    pub(super) saved: u64,
+    pub(super) restores: u64,
+    pub(super) errors: u64,
+}
+
+/// Unified live telemetry snapshot shared across `Pill`, `Bar`, `Deck`, and `Pro`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct HudSnapshot {
+    pub(super) fps: f32,
+    pub(super) screen_fps: Option<f32>,
+    pub(super) frame_ms: f32,
+    pub(super) low1_ms: Option<f32>,
+    pub(super) low01_ms: Option<f32>,
+    pub(super) counted: bool,
+    pub(super) hitch_count: u32,
+    pub(super) sparkline: Vec<f32>,
+    pub(super) upscaler_badge: String,
+    pub(super) fg_badge: Option<String>,
+    pub(super) vrs_badge: Option<&'static str>,
+    pub(super) upscaler_rr: String,
+    pub(super) rr_warning: bool,
+    pub(super) reflex_label: String,
+    pub(super) ray_tracing: bool,
+    pub(super) gpu_busy_pct: Option<f32>,
+    pub(super) cpu_pct: Option<f32>,
+    pub(super) draws_per_frame: Option<f32>,
+    pub(super) card_wait_ms: Option<f32>,
+    pub(super) idle_ms: Option<f32>,
+    pub(super) idle_or_reflex_ms: Option<f32>,
+    pub(super) bound: BoundState,
+    pub(super) gpu_temp_c: Option<u32>,
+    pub(super) gpu_power_w: Option<f32>,
+    pub(super) gpu_clock_mhz: Option<u32>,
+    pub(super) mem_clock_mhz: Option<u32>,
+    pub(super) commit_bytes: u64,
+    pub(super) ram_used_bytes: Option<u64>,
+    pub(super) ram_total_bytes: Option<u64>,
+    /// `(used_bytes, target_bytes, budget_bytes)`
+    pub(super) vram: Option<(u64, u64, u64)>,
+    /// Muted-Carbon VRAM pool rows: `(name, bytes, rgb)`.
+    pub(super) pools: Vec<(String, u64, Colour)>,
+    pub(super) shared_vram: Option<(u64, u64)>,
+    pub(super) moved_out_bytes: u64,
+    pub(super) host_cache: Option<HostCacheInfo>,
+    pub(super) pcie_lanes_warn: Option<u32>,
+    pub(super) console_model: String,
+    pub(super) pipelines_ready: u64,
+    pub(super) pipelines_compiling: u64,
+    pub(super) specs: Vec<String>,
+    pub(super) cost_us: f32,
+}
+
+impl Default for BoundState {
+    fn default() -> Self {
+        BoundState::Healthy
+    }
+}
+
+/// Combined upscaler + VRS badge (e.g. `"DLSS · VRS Safe"`).
+pub(super) fn pipeline_badge(s: &HudSnapshot) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    if !s.upscaler_badge.is_empty() {
+        parts.push(&s.upscaler_badge);
+    }
+    if let Some(fg) = s.fg_badge.as_deref().filter(|f| !f.is_empty()) {
+        parts.push(fg);
+    }
+    if let Some(vrs) = s.vrs_badge.filter(|v| !v.is_empty()) {
+        parts.push(vrs);
+    }
+    parts.join(" · ")
+}
+
+/// Accent dot color reflecting bottleneck severity.
+pub(super) fn status_dot_color(bound: BoundState, p: &Palette) -> Colour {
+    match bound {
+        BoundState::VramSpill => p.danger,
+        BoundState::CpuBound => p.warn,
+        BoundState::GpuBound => p.accent,
+        BoundState::Healthy => p.ok,
+    }
+}
+
+/// Semantic color for local VRAM usage against target and budget thresholds.
+pub(super) fn vram_color(used: u64, target: u64, budget: u64, p: &Palette, healthy: Colour) -> Colour {
+    if budget > 0 && used > budget {
+        p.danger
+    } else if target > 0 && used > target {
+        p.warn
+    } else {
+        healthy
+    }
+}
+
+/// Semantic color for GPU die temperature.
+pub(super) fn temp_color(temp_c: Option<u32>, p: &Palette, healthy: Colour) -> Colour {
+    match temp_c {
+        Some(t) if t >= 86 => p.danger,
+        Some(t) if t >= 78 => p.warn,
+        _ => healthy,
+    }
+}
+
+/// Cohesive muted-Carbon VRAM pool palette anchored to the active `UiTheme` (no rainbow stripes).
+pub(super) fn muted_pool_palette(p: &Palette) -> [Colour; 5] {
+    let blend = |a: Colour, b: Colour, t: f32| -> Colour {
+        [
+            draw::lerp_u8(a[0], b[0], t),
+            draw::lerp_u8(a[1], b[1], t),
+            draw::lerp_u8(a[2], b[2], t),
+        ]
+    };
+    [
+        p.accent,                                 // Files
+        blend(p.accent, [148, 163, 184], 0.55),   // Textures
+        blend(p.text_sec, [100, 116, 139], 0.45), // Buffers
+        blend(p.accent_dim, p.surface, 0.35),     // Kept
+        blend(p.muted, p.border, 0.35),           // Space
+    ]
+}
+
+/// Process & system memory reading in bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Memory {
-    game: u64,
     committed: u64,
     free: u64,
     all: u64,
-    left: u64,
 }
 
 impl Memory {
     fn now() -> Option<Memory> {
         let mut game = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
-        // SAFETY: questions about this process and the system; both structures say how large they are.
+        // SAFETY: Win32 process/system memory queries with properly initialized struct sizes.
         unsafe {
             let mut all: MEMORYSTATUSEX = std::mem::zeroed();
             all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
-            let known = K32GetProcessMemoryInfo(windows::Win32::Foundation::HANDLE(GetCurrentProcess()), &mut game, game.cb).as_bool() && GlobalMemoryStatusEx(&mut all) != 0;
-            known.then(|| Memory {
-                game: game.WorkingSetSize as u64,
+            let known = K32GetProcessMemoryInfo(windows::Win32::Foundation::HANDLE(GetCurrentProcess()), &mut game, game.cb).as_bool()
+                && GlobalMemoryStatusEx(&mut all) != 0;
+            known.then_some(Memory {
                 committed: game.PagefileUsage as u64,
                 free: all.ullAvailPhys,
                 all: all.ullTotalPhys,
-                left: all.ullAvailPageFile,
             })
         }
     }
 }
 
-/// For each frame since the last figures: draws, those left out, and microseconds of each kind of [`render::slow`].
+/// Per-frame average counts and phase waits between two [`Counted`] snapshots.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Each {
     draws: f32,
-    late: f32,
     held: [f32; KINDS],
 }
 
@@ -140,42 +275,11 @@ impl Each {
         let frames = now.frames.checked_sub(before.frames).filter(|&n| n > 0)? as f32;
         let each = |a: u64, b: u64| b.saturating_sub(a) as f32 / frames;
         let mut held: [f32; KINDS] = std::array::from_fn(|i| each(before.held[i], now.held[i]) / 1000.0);
-        // (Heaps are made while memory is mapped, and noted there too.)
         held[On::Mapping as usize] = (held[On::Mapping as usize] - held[On::Heaps as usize]).max(0.0);
-        Some(Each { draws: each(before.draws, now.draws), late: each(before.late, now.late), held })
+        Some(Each { draws: each(before.draws, now.draws), held })
     }
 }
 
-/// What the whole panel is made of.
-#[derive(Clone, Debug, Default)]
-struct Facts {
-    numbers: Figures,
-    size: [u32; 2],
-    model: &'static str,
-    build: &'static str,
-    made: Made,
-    each: Option<Each>,
-    /// Milliseconds Reflex holds each frame back, if it is on.
-    reflex: Option<f32>,
-    pipelines: u64,
-    /// Used and given: of the card's memory, of the PC's that the card reads.
-    card: Option<[[u64; 2]; 2]>,
-    kept: Kept,
-    memory: Option<Memory>,
-    warm: Option<(String, temps::Heat)>,
-    /// Its lanes to the PC, if they are too few.
-    lanes: Option<u32>,
-    specs: Vec<String>,
-    graphs: [Vec<f32>; GRAPHS],
-    /// What the panel itself costs a frame (microseconds).
-    cost: f32,
-}
-
-fn gigabytes(bytes: u64) -> f64 {
-    bytes as f64 / f64::from(1 << 30)
-}
-
-/// What stands behind the upscaler's name of Ray Reconstruction, and whether something of it is missing. (The menu says why.)
 fn reconstruction(state: &State) -> (&'static str, bool) {
     match state {
         State::Off => ("", false),
@@ -187,292 +291,84 @@ fn reconstruction(state: &State) -> (&'static str, bool) {
     }
 }
 
-fn warmth(heat: temps::Heat) -> Colour {
-    match heat {
-        temps::Heat::Waiting => theme::MUTED,
-        temps::Heat::Normal => theme::TEXT,
-        temps::Heat::Hot => theme::AMBER,
+fn vrs_badge() -> Option<&'static str> {
+    match render::vrs::mode_label() {
+        "" | "Off" | "N/A" => None,
+        "Safe" => Some("VRS Safe"),
+        "2x1" | "Steady2x1" => Some("VRS 2x1"),
+        "Full" => Some("VRS Full"),
+        other => {
+            if other.eq_ignore_ascii_case("off") || other.eq_ignore_ascii_case("n/a") {
+                None
+            } else {
+                Some("VRS")
+            }
+        }
     }
 }
 
-impl Facts {
-    /// How fast the game runs, at a glance: the frames a second, how long one takes, what the window gets with generated ones, and the last frames.
-    fn head(&self) -> Vec<Row> {
-        let n = &self.numbers;
-        let mut beside: Vec<_> = n.frame.map(|ms| (format!("{ms:.1} ms"), theme::TEXT)).into_iter().collect();
-        // (The engine's own are among them. While none are made there is no word of it.)
-        beside.extend(n.shown.map(|shown| (format!("{shown} with frame gen"), theme::MINT)));
-        let mut rows = vec![Row::Head { rate: n.frame.map_or("-".into(), |ms| format!("{:.0}", 1000.0 / ms.max(0.001))), beside }];
-        rows.extend(n.frame.filter(|_| n.last.len() > 1).map(|usual| Row::Frames { times: n.last.clone(), usual }));
-        rows
+fn build_pools(used: u64, kept: &Kept, pal: &Palette) -> Vec<(String, u64, Colour)> {
+    let cols = muted_pool_palette(pal);
+    let mut all = vec![
+        ("Files".to_owned(), kept.files, cols[0]),
+        ("Textures".to_owned(), kept.drawn, cols[1]),
+        ("Buffers".to_owned(), kept.buffers, cols[2]),
+        ("Kept".to_owned(), kept.later, cols[3]),
+        ("Space".to_owned(), kept.free, cols[4]),
+    ];
+    let named: u64 = all.iter().map(|p| p.1).sum();
+    if used > named + (64 << 20) {
+        all.push(("Driver".to_owned(), used - named, pal.muted));
     }
-
-    /// Whether the card's memory is full.
-    fn full(&self, [used, given]: [u64; 2]) -> bool {
-        // (What only stays for later goes as soon as anything needs the room: with it alone the card is not full.)
-        given > 0 && used.saturating_sub(self.kept.later) as f64 > given as f64 * 0.85
-    }
-
-    /// The medium panel: what one looks at most, to be read while playing.
-    fn glance(&self, look: &Look) -> Stats {
-        let n = &self.numbers;
-        let mut parts: Vec<Vec<Row>> = Vec::new();
-        if look.has(Part::Fps) {
-            let mut rows = self.head();
-            if let Some([hundredth, _, longest]) = n.slow.filter(|_| n.last.len() >= ENOUGH) {
-                rows.push(metric("1% low", format!("{:.0} FPS", 1000.0 / hundredth.max(0.001)), theme::TEXT));
-                rows.push(metric("Longest", format!("{longest:.0} ms"), theme::TEXT));
-            }
-            parts.push(rows);
-        }
-        let share = |used: u64, all: u64| if all > 0 { used as f32 / all as f32 } else { 0.0 };
-        let meter = |label, value, part, warn| Row::Meter { label, value, part, warn };
-        let mut meters = Vec::new();
-        if look.has(Part::Gpu) {
-            meters.extend(n.card.map(|busy| meter("GPU", format!("{busy:.0}%"), busy / 100.0, false)));
-        }
-        if let Some([own @ [used, given], _]) = self.card.filter(|_| look.has(Part::Memory)) {
-            meters.push(meter("VRAM", format!("{:.1} / {:.1} GB", gigabytes(used), gigabytes(given)), share(used, given), self.full(own)));
-        }
-        if look.has(Part::Cpu) {
-            meters.extend(n.processor.map(|[_, all]| meter("CPU", format!("{all:.0}%"), all / 100.0, false)));
-        }
-        if let Some(m) = self.memory.filter(|_| look.has(Part::Memory)) {
-            let used = m.all.saturating_sub(m.free);
-            meters.push(meter("RAM", format!("{:.1} / {:.0} GB", gigabytes(used), gigabytes(m.all)), share(used, m.all), m.free < 3 << 30));
-        }
-        parts.push(meters);
-        if look.has(Part::Picture) {
-            let [w, h] = self.made.output;
-            let (rays, missing) = reconstruction(&self.made.reconstruction);
-            let name = self.made.upscaler.map_or("Title's own", |(name, _)| name);
-            let mut rows = vec![
-                metric("Upscaler", name.to_owned() + rays, if missing { theme::AMBER } else { theme::CYAN }),
-                metric("VRS", crate::render::vrs::mode_label().to_owned(), theme::CYAN),
-                metric("Output", format!("{w} \u{d7} {h}"), theme::TEXT),
-            ];
-            // (While some are being made, stutter and missing things come from that.)
-            rows.extend((n.waiting > 0).then(|| metric("Shaders", format!("{} queued", n.waiting), theme::AMBER)));
-            parts.push(rows);
-        }
-        if let Some((value, heat)) = self.warm.clone().filter(|_| look.has(Part::Warm)) {
-            parts.push(vec![metric("GPU temperature", value, warmth(heat))]);
-        }
-        parts.retain(|rows| !rows.is_empty());
-        Stats { rows: parts.join(&Row::Divider), ..Stats::default() }
-    }
-
-    fn stats(&self, look: &Look) -> Stats {
-        let n = &self.numbers;
-        let mut parts: Vec<Vec<Row>> = Vec::new();
-        let rate = |ms: f32| format!("{:.1}", 1000.0 / ms.max(0.001));
-        if look.has(Part::Fps) {
-            let mut rows = self.head();
-            // (More were asked for than the card or its driver makes.)
-            rows.extend(n.less.map(|[asked, shown]| metric("Frame gen", format!("{shown}x of {asked}x"), theme::TEXT)));
-            match n.slow.filter(|_| n.last.len() >= ENOUGH) {
-                Some([hundredth, thousandth, longest]) => rows.extend([
-                    metric("1% low", rate(hundredth) + " FPS", theme::TEXT),
-                    metric("0.1% low", rate(thousandth) + " FPS", theme::TEXT),
-                    metric("Longest", format!("{longest:.0} ms"), theme::MUTED),
-                ]),
-                None => rows.push(metric("Longest", "-".into(), theme::MUTED)),
-            }
-            parts.push(rows);
-        }
-        if look.has(Part::Game) {
-            parts.push(vec![
-                metric("Console", self.model.trim_start_matches("Xbox ").to_owned(), theme::TEXT),
-                metric("Build", self.build.chars().take(28).collect(), theme::MUTED),
-            ]);
-        }
-        if look.has(Part::Picture) {
-            let size = |[w, h]: [u32; 2]| format!("{w} \u{d7} {h}");
-            let on = |on: bool| if on { theme::MINT } else { theme::MUTED };
-            let mut rows = Vec::new();
-            rows.extend(self.made.upscaler.map(|(_, drawn)| metric("Scene", size(drawn), theme::TEXT)));
-            rows.push(metric("Output", size(self.made.output) + if self.made.hdr { "  HDR" } else { "" }, theme::TEXT));
-            if self.made.output != self.size {
-                rows.push(metric("Window", size(self.size), theme::MUTED));
-            }
-            let (rays, missing) = reconstruction(&self.made.reconstruction);
-            rows.push(match self.made.upscaler {
-                Some((name, _)) => metric("Upscaler", name.to_owned() + rays, if missing { theme::AMBER } else { theme::CYAN }),
-                None => metric("Upscaler", "Title's own".to_owned() + rays, if missing { theme::AMBER } else { theme::MUTED }),
-            });
-            let reflex = ["Off", "On", "On + boost", "Rests (XeSS)"][usize::from(self.made.reflex.min(render::reflex::RESTING))];
-            rows.push(metric("Reflex", reflex.into(), on(self.made.reflex > 0)));
-            rows.push(if self.made.rays { strong("Ray tracing", "Hardware (DXR)".into(), theme::PINK) } else { metric("Ray tracing", "Off".into(), theme::MUTED) });
-            rows.push(metric("Hardware VRS", crate::render::vrs::mode_label().to_owned(), theme::CYAN));
-            parts.push(rows);
-        }
-        if look.has(Part::Gpu) {
-            let mut rows = Vec::new();
-            if let Some(each) = &self.each {
-                rows.extend([
-                    metric("Waits for GPU", format!("{:.1} ms", each.held[On::Card as usize] / 1000.0), theme::TEXT),
-                ]);
-                // (With Reflex on the wait for the card is there, before a frame begins, and none is left for the line above.)
-                rows.extend(self.reflex.map(|ms| metric("Reflex waits", format!("{ms:.1} ms"), theme::TEXT)));
-                rows.extend([
-                    metric("Draws", format!("{:.0}", each.draws), theme::TEXT),
-                    metric("Dropped", format!("{:.0}", each.late), if each.late >= 1.0 { theme::CORAL } else { theme::MINT }),
-                ]);
-            }
-            rows.extend(n.card.map(|busy| small("GPU", format!("{busy:.0}%"), theme::MUTED)));
-            rows.extend(self.lanes.map(|lanes| metric("PCIe lanes", format!("only {lanes}"), theme::CORAL)));
-            parts.push(rows);
-        }
-        if let Some((value, heat)) = self.warm.clone().filter(|_| look.has(Part::Warm)) {
-            let row = metric("GPU temperature", value, warmth(heat));
-            // (With the card's other lines, if they are there.)
-            match parts.last_mut().filter(|_| look.has(Part::Gpu)) {
-                Some(rows) => rows.push(row),
-                None => parts.push(vec![row]),
-            }
-        }
-        if look.has(Part::Memory) {
-            let mut rows = Vec::new();
-            if let Some(m) = self.memory {
-                rows.push(metric("Game RAM", format!("{:.1} GB", gigabytes(m.game)), theme::TEXT));
-                rows.push(small("Commit", format!("{:.1} GB", gigabytes(m.committed)), theme::MUTED));
-            }
-            let cache = crate::render::host_cache::stats();
-            if cache.limit > 0 || cache.used > 0 || cache.entries > 0 {
-                let pct = if cache.limit > 0 { (cache.used.saturating_mul(100) / cache.limit).min(100) } else { 0 };
-                let value = format!("{:.2}/{:.2} GB ({pct}%)", gigabytes(cache.used), gigabytes(cache.limit));
-                let colour = if cache.limit == 0 { theme::MUTED } else if pct >= 90 { theme::AMBER } else { theme::TEXT };
-                rows.push(metric("RAM cache", value, colour));
-                let saved = if cache.saved >= 1 << 30 { format!("{:.1} GB", gigabytes(cache.saved)) } else { format!("{} MiB", cache.saved >> 20) };
-                let restores = if cache.restores >= 10_000 { format!("{}k", cache.restores / 1000) } else { cache.restores.to_string() };
-                let errors = if cache.errors > 0 { format!(" · {} ERR", cache.errors) } else { String::new() };
-                rows.push(small("Cache saved", format!("{saved} · {restores} restores{errors}"), if cache.errors > 0 { theme::AMBER } else { theme::MUTED }));
-                if cache.captures > 0 || cache.expired > 0 {
-                    let late = if cache.expired_asked > 0 { format!(" · {} late", cache.expired_asked) } else { String::new() };
-                    rows.push(small("Cache kept", format!("{} captured · {} expired{late}", cache.captures, cache.expired), theme::MUTED));
-                }
-            }
-            if let Some([own, beside]) = self.card {
-                let of = |[used, given]: [u64; 2]| format!("{:.1}/{:.1} GB", gigabytes(used), gigabytes(given));
-                rows.push(metric("VRAM", of(own), if self.full(own) { theme::CORAL } else { theme::TEXT }));
-                rows.push(small("Shared", of(beside), theme::MUTED));
-                // (Windows counts it as the card's all the same: without this row a slow card looks as if it had room.)
-                let strayed = crate::render::strayed::bytes();
-                if strayed >= crate::render::strayed::WORTH_A_WORD {
-                    rows.push(small("Moved out", format!("{:.1} GB", gigabytes(strayed)), theme::AMBER));
-                }
-            }
-            parts.push(rows);
-        }
-        if look.has(Part::Cpu) {
-            let mut rows = Vec::new();
-            if let Some([game, all]) = n.processor {
-                rows.push(metric("CPU, game", format!("{game:.0}%"), theme::TEXT));
-                rows.push(metric("CPU, whole PC", format!("{all:.0}%"), theme::TEXT));
-            }
-            if let Some(m) = self.memory {
-                let colour = if m.free < 3 << 30 { theme::AMBER } else { theme::TEXT };
-                rows.push(metric("Free RAM", format!("{:.1}/{:.0} GB", gigabytes(m.free), gigabytes(m.all)), colour));
-                rows.push(small("RAM + page file left", format!("{:.1} GB", gigabytes(m.left)), theme::MUTED));
-            }
-            // (While some are being made, stutter and missing things come from that.)
-            rows.push(if n.waiting > 0 { metric("Shaders", format!("{} queued", n.waiting), theme::AMBER) } else { metric("Shaders", "Ready".into(), theme::MUTED) });
-            rows.push(small("Pipelines", self.pipelines.to_string(), theme::MUTED));
-            parts.push(rows);
-        }
-        if look.has(Part::Specs) {
-            parts.push(self.specs.iter().cloned().map(Row::Line).collect());
-        }
-        if look.has(Part::Cost) {
-            parts.push(vec![small("This panel", format!("{:.0} \u{b5}s a frame", self.cost), theme::MUTED)]);
-        }
-        parts.retain(|rows| !rows.is_empty());
-        let graphs = look.has(Part::Graphs);
-        Stats {
-            rows: parts.join(&Row::Divider),
-            graphs: graphs.then(|| self.graphs.clone()),
-            below: if graphs { self.held().into_iter().chain(self.on_card()).collect() } else { Vec::new() },
-        }
-    }
-
-    /// What held frames up: a bar as long as a frame and a half at thirty a second, or as all of it, and a line for each kind.
-    fn held(&self) -> Vec<Row> {
-        let Some(each) = &self.each else { return Vec::new() };
-        let mut all: Vec<Piece> = HELD.iter().map(|&(on, short, name, colour)| Piece { short, name, amount: each.held[on as usize].round() as u64, colour }).collect();
-        all.sort_by_key(|p| std::cmp::Reverse(p.amount));
-        let sum: u64 = all.iter().map(|p| p.amount).sum();
-        let time = |us: u64| format!("{:.1} ms", us as f64 / 1000.0);
-        let bar = Row::Bar { pieces: largest_first(&all, LEAST_TIME), whole: sum.max(MARK * 3 / 2), mark: MARK, over: true };
-        [strong("Held up, all threads", time(sum), theme::TEXT), bar].into_iter().chain(all.iter().filter(|p| p.amount >= 50).map(|p| small(p.name, time(p.amount), p.colour))).collect()
-    }
-
-    /// The card's memory by what it is for, with a mark at what Windows gives, and what nobody has a name for at the end.
-    fn on_card(&self) -> Vec<Row> {
-        let Some([[used, given], _]) = self.card else { return Vec::new() };
-        let k = &self.kept;
-        let mut all = vec![
-            Piece { short: "FIL", name: "Files' textures", amount: k.files, colour: [86, 156, 255] },
-            Piece { short: "KPT", name: "Kept for later", amount: k.later, colour: [104, 146, 214] },
-            Piece { short: "DRW", name: "Drawn textures", amount: k.drawn, colour: [255, 146, 72] },
-            Piece { short: "BUF", name: "Buffers", amount: k.buffers, colour: [184, 124, 255] },
-            Piece { short: "FRE", name: "Heaps' free space", amount: k.free, colour: [142, 162, 192] },
-        ];
-        let mut pieces = largest_first(&all, LEAST_BYTES);
-        let named: u64 = all.iter().map(|p| p.amount).sum();
-        if used > named {
-            let rest = Piece { short: "DRV", name: "Named by no pool", amount: used - named, colour: [128, 136, 156] };
-            pieces.push(rest.clone());
-            all.push(rest);
-        }
-        all.sort_by_key(|p| std::cmp::Reverse(p.amount));
-        let head = strong("VRAM by use", format!("{:.1} GB", gigabytes(used)), theme::TEXT);
-        let bar = Row::Bar { pieces, whole: named.max(given).max(used), mark: given, over: false };
-        let lines = all.iter().filter(|p| p.amount >= LINE_BYTES).map(|p| small(p.name, format!("{:.2} GB", gigabytes(p.amount)), p.colour));
-        [head, bar].into_iter().chain(lines).collect()
-    }
+    all.retain(|p| p.1 >= (16 << 20));
+    all.sort_by_key(|p| std::cmp::Reverse(p.1));
+    all
 }
 
-/// What a panel was painted from.
+fn count_hitches(samples: &[f32]) -> u32 {
+    if samples.len() < 8 {
+        return 0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let median = sorted[sorted.len() / 2].max(1.0);
+    samples.iter().filter(|&&ms| ms > median * 1.5).count() as u32
+}
+
+/// What a rendered HUD pane was painted from.
 #[derive(Clone, Debug, PartialEq)]
 enum Says {
     Little(Said),
     Bar(bar::Bar),
-    Medium(Stats),
-    All(Stats),
+    Deck(HudSnapshot),
+    Pro(HudSnapshot),
 }
 
-/// The panel while it is open.
+/// Cached overlay state owned by the `pc-panels` thread.
 #[derive(Default)]
 pub(super) struct Overlay {
     counted: Option<Counted>,
     each: Option<Each>,
     sampled: Option<Instant>,
-    graphs: [VecDeque<f32>; GRAPHS],
     cost: f32,
-    /// What was painted last, for which picture, theme epoch, and size, and how it came out.
-    before: Option<(Says, Look, [u32; 2], u32, u64, Arc<Pane>)>,
+    before: Option<(Says, Look, [u32; 2], u32, u64, u64, Arc<Pane>)>,
     failed: bool,
 }
 
 impl Overlay {
-    /// The panel with these figures in one of its sizes, for a picture of this size. None: it cannot be painted.
+    /// Produces the cached or freshly painted [`Pane`] for the current F9 tier.
     pub(super) fn pane(&mut self, numbers: &Figures, how: u8, picture: [u32; 2], now: Instant) -> Option<Arc<Pane>> {
         let (began, look) = (Instant::now(), look::now());
         let says = match how {
-            ALL => Says::All(self.facts(numbers, picture, now, &look).stats(&look)),
-            MEDIUM => Says::Medium(self.facts(numbers, picture, now, &look).glance(&look)),
+            ALL => Says::Pro(self.snapshot(numbers, picture, now, &look)),
+            MEDIUM => Says::Deck(self.snapshot(numbers, picture, now, &look)),
             BAR => {
-                let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
-                let card = render::figures::memory();
-                let (used_mib, budget_mib) = match card {
-                    Some([[u, g], _]) => (Some(u >> 20), Some(g >> 20)),
-                    None => (None, None),
-                };
-                Says::Bar(bar::Bar::build(numbers.frame, slow, numbers.shown, used_mib, budget_mib, render::vrs::mode_label()))
+                let snap = self.snapshot(numbers, picture, now, &look);
+                Says::Bar(bar::Bar::from_hud(&snap, look.has(Part::Graphs), look.has(Part::Warm)))
             }
             _ => {
-                let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
-                Says::Little(Said::of(numbers.frame, slow, numbers.shown, look.detail))
+                let snap = self.snapshot(numbers, picture, now, &look);
+                Says::Little(Said::from_hud(&snap, look.detail))
             }
         };
         let pane = self.painted(says, look, picture, settings::panel_scale(), !settings::panel_left());
@@ -491,75 +387,162 @@ impl Overlay {
         }
     }
 
-    fn facts(&mut self, numbers: &Figures, size: [u32; 2], now: Instant, look: &Look) -> Facts {
+    fn snapshot(&mut self, numbers: &Figures, size: [u32; 2], now: Instant, look: &Look) -> HudSnapshot {
         let (card, memory, counted) = (render::figures::memory(), Memory::now(), render::figures::counted());
-        // (Another picture or size of the panel comes in between, and is no new sample.)
         if self.sampled.is_none_or(|at| now.saturating_duration_since(at) >= EVERY * 9 / 10) {
             self.sampled = Some(now);
             let new = self.counted.replace(counted).and_then(|before| Each::between(&before, &counted));
             self.each = match (self.each, new) {
-                (Some(old), Some(new)) => Some(Each { held: std::array::from_fn(|i| old.held[i] + SMOOTH * (new.held[i] - old.held[i])), ..new }),
+                (Some(old), Some(new)) => Some(Each {
+                    held: std::array::from_fn(|i| old.held[i] + SMOOTH * (new.held[i] - old.held[i])),
+                    ..new
+                }),
                 (old, new) => new.or(old),
             };
-            let part = |used: u64, all: u64| if all > 0 { used as f32 / all as f32 } else { 0.0 };
-            let samples = [
-                numbers.frame.map_or(0.0, |ms| 1000.0 / ms.max(0.001) / 60.0),
-                numbers.processor.map_or(0.0, |p| p[0] / 100.0),
-                memory.map_or(0.0, |m| 1.0 - part(m.free, m.all)),
-                card.map_or(0.0, |[[used, given], _]| part(used, given)),
-            ];
-            for (graph, sample) in self.graphs.iter_mut().zip(samples) {
-                graph.push_back(sample.clamp(0.0, 1.0));
-                if graph.len() > HISTORY {
-                    graph.pop_front();
-                }
-            }
         }
-        Facts {
-            numbers: numbers.clone(),
-            size,
-            model: crate::system::model(),
-            build: option_env!("DARNER_BUILD_ID").unwrap_or("dev"),
-            made: render::figures::made(size),
-            each: self.each,
-            reflex: render::reflex::holds(),
-            pipelines: counted.pipelines,
-            card,
-            kept: render::figures::kept(),
-            memory,
-            warm: if look.has(Part::Warm) { temps::row(temps::gpu()) } else { None },
-            lanes: temps::few_lanes(),
+
+        let pal = carbon::current();
+        let made: Made = render::figures::made(size);
+        let kept = render::figures::kept();
+        let moved_out_bytes = crate::render::strayed::bytes();
+
+        let frame_ms = numbers.frame.filter(|&ms| ms > 0.05).unwrap_or(0.0);
+        let fps = if frame_ms > 0.05 { 1000.0 / frame_ms } else { 0.0 };
+        let counted_enough = numbers.last.len() >= ENOUGH;
+        let (low1_ms, low01_ms) = match numbers.slow.filter(|_| counted_enough) {
+            Some([l1, l01, _]) => (Some(l1), Some(l01)),
+            None => (None, None),
+        };
+        let sparkline = if numbers.last.len() > HISTORY {
+            numbers.last[numbers.last.len() - HISTORY..].to_vec()
+        } else {
+            numbers.last.clone()
+        };
+        let hitch_count = count_hitches(&numbers.last);
+
+        let (rays_text, rr_warning) = reconstruction(&made.reconstruction);
+        let up_name = made.upscaler.map_or("Title's own", |(name, _)| name);
+        let upscaler_badge = made.upscaler.map_or_else(String::new, |(name, _)| name.to_owned());
+        let upscaler_rr = format!("{up_name}{rays_text}");
+        let fg_badge = numbers.shown.map(|n| format!("FG {n}"));
+        let vrs = vrs_badge();
+
+        let reflex_label = ["Off", "On", "On + boost", "Rests (XeSS)"]
+            [usize::from(made.reflex.min(render::reflex::RESTING))]
+            .to_owned();
+
+        let vram = card.map(|[[used, budget], _]| {
+            let target = (budget * 94 / 100).max(used.min(budget));
+            (used, target, budget)
+        });
+        let shared_vram = card.map(|[_, [sh_used, sh_bud]]| (sh_used, sh_bud));
+        let pools = vram.map_or_else(Vec::new, |(used, _, _)| build_pools(used, &kept, &pal));
+
+        let draws_per_frame = self.each.map(|e| e.draws);
+        let card_wait_ms = self.each.map(|e| e.held[On::Card as usize] / 1000.0);
+        let idle_or_reflex_ms = render::reflex::holds();
+        let bound = classify_bound(fps, numbers.card, card_wait_ms, draws_per_frame, vram, moved_out_bytes, shared_vram);
+
+        let gpu_temp_c = if look.has(Part::Warm) {
+            match temps::gpu() {
+                temps::Reading::Celsius(c) => Some(c),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let cache = render::host_cache::stats();
+        let host_cache = (cache.limit > 0 || cache.used > 0 || cache.entries > 0).then_some(HostCacheInfo {
+            used: cache.used,
+            limit: cache.limit,
+            saved: cache.saved,
+            restores: cache.restores,
+            errors: cache.errors,
+        });
+
+        let (commit_bytes, ram_used_bytes, ram_total_bytes) = match memory {
+            Some(m) => (m.committed, Some(m.all.saturating_sub(m.free)), Some(m.all)),
+            None => (0, None, None),
+        };
+
+        HudSnapshot {
+            fps,
+            screen_fps: numbers.shown.map(|n| n as f32),
+            frame_ms,
+            low1_ms,
+            low01_ms,
+            counted: counted_enough,
+            hitch_count,
+            sparkline,
+            upscaler_badge,
+            fg_badge,
+            vrs_badge: vrs,
+            upscaler_rr,
+            rr_warning,
+            reflex_label,
+            ray_tracing: made.rays,
+            gpu_busy_pct: numbers.card,
+            cpu_pct: numbers.processor.map(|p| p[1]),
+            draws_per_frame,
+            card_wait_ms,
+            idle_ms: None,
+            idle_or_reflex_ms,
+            bound,
+            gpu_temp_c,
+            gpu_power_w: None,
+            gpu_clock_mhz: None,
+            mem_clock_mhz: None,
+            commit_bytes,
+            ram_used_bytes,
+            ram_total_bytes,
+            vram,
+            pools,
+            shared_vram,
+            moved_out_bytes,
+            host_cache,
+            pcie_lanes_warn: temps::few_lanes(),
+            console_model: crate::system::model().trim_start_matches("Xbox ").to_owned(),
+            pipelines_ready: counted.pipelines,
+            pipelines_compiling: numbers.waiting,
             specs: specs::lines(memory.map_or(0, |m| m.all)),
-            graphs: self.graphs.each_ref().map(|g| g.iter().copied().collect()),
-            cost: self.cost,
+            cost_us: self.cost,
         }
     }
 
-    /// `scale`: how much larger than usual the player wants it; `right`: on which side, unless `look` says it.
+    /// Paints `says` for `picture` at `scale`, reusing the cached [`Pane`] unless inputs,
+    /// `theme::epoch()`, or `look::epoch()` changed.
     fn painted(&mut self, says: Says, mut look: Look, picture: [u32; 2], scale: f32, right: bool) -> Result<Arc<Pane>, String> {
         let [width, height] = picture;
         let percent = (scale * 100.0).round() as u32;
         let corner = look.corner.unwrap_or([right, false]);
         look.corner = Some(corner);
-        let theme_epoch = super::theme::epoch();
-        if let Some((said, looked, over, large, ep, pane)) = &self.before
-            && (said, looked, over, large, ep) == (&says, &look, &picture, &percent, &theme_epoch)
+        let theme_epoch = carbon::epoch();
+        let look_epoch = look::epoch();
+        if let Some((said, looked, over, large, te, le, pane)) = &self.before
+            && (said, looked, over, large, te, le) == (&says, &look, &picture, &percent, &theme_epoch, &look_epoch)
         {
             return Ok(pane.clone());
         }
+
         let margin = (14 * height).div_ceil(941);
         let usual = look.percent.unwrap_or_else(|| draw::scale_for(height));
-        let wanted = (usual as f32 * scale).round() as u32;
+        let wanted = ((usual as f32) * scale).round().max(40.0) as u32;
+        let room = [width, height].map(|n| n.saturating_sub(2 * margin));
+
         let (size, texels) = match &says {
             Says::Little(said) => said.paint(wanted, &look.ground())?,
-            Says::Bar(bar) => bar.paint(wanted, &look.ground())?,
-            Says::Medium(stats) | Says::All(stats) => {
-                let mut stats = stats.clone();
-                let percent = stats::fit(&mut stats, usual, wanted, [width, height].map(|n| n.saturating_sub(2 * margin)));
-                let ground = if matches!(says, Says::All(_)) { look.whole_ground() } else { look.ground() };
-                stats::paint(&stats, percent, &ground)?
+            Says::Bar(bar) => bar.paint(wanted, &look.ground(), width)?,
+            Says::Deck(snap) => {
+                let fit = stats::fit_pct(snap, false, &look, wanted, room);
+                stats::paint(snap, false, &look, fit, &look.ground())?
+            }
+            Says::Pro(snap) => {
+                let fit = stats::fit_pct(snap, true, &look, wanted, room);
+                stats::paint(snap, true, &look, fit, &look.whole_ground())?
             }
         };
+
         let at = if matches!(says, Says::Bar(_)) {
             let free_x = picture[0].saturating_sub(size[0]);
             let free_y = picture[1].saturating_sub(size[1]);
@@ -570,8 +553,9 @@ impl Overlay {
                 if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
             })
         };
+
         let pane = Arc::new(Pane { at, size, texels });
-        self.before = Some((says, look, picture, percent, theme_epoch, pane.clone()));
+        self.before = Some((says, look, picture, percent, theme_epoch, look_epoch, pane.clone()));
         Ok(pane)
     }
 }

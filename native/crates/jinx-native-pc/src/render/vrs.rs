@@ -1,13 +1,13 @@
 //! Hardware Variable-Rate Shading (`VrsMode::Safe` default | `Steady2x1` | `Full` | `Off`).
 //!
-//! Forwards RAGE's Tier-1 per-draw `RSSetShadingRate` calls to the host D3D12 command list while
-//! protecting full 6-RT G-buffer passes, 6-RGBA8 deferred decal passes, partial G-buffer subsets,
-//! and forward transparent passes bound against the live main scene depth buffer (vehicle windows /
-//! glass) at `1x1` under `VrsMode::Safe`.
+//! Forwards RAGE's per-draw shading rate from graphics context offset `0x12380` (`at::SHADING_RATE`,
+//! verified in `sub_140032520` / `sub_14248C0F0` / `sub_14248C0D0`) to the host D3D12 command list
+//! while protecting full 6-RT G-buffer passes, 6-RGBA8 deferred decal passes, partial G-buffer
+//! subsets, and forward transparent passes bound against the live main scene depth buffer (vehicle
+//! windows / glass) at `1x1` under `VrsMode::Safe`.
 
-use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -81,15 +81,11 @@ static CAPS: OnceLock<VrsCaps> = OnceLock::new();
 static MODE: AtomicU8 = AtomicU8::new(VrsMode::Safe as u8);
 static MODE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static LOGGED_FIRST: AtomicBool = AtomicBool::new(false);
+static NON_1X1_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free texture IDs of the latest full 6-RT G-buffer color targets and main scene depth buffer.
 static KNOWN_TARGETS: [AtomicU32; COLOUR_TARGETS] = [const { AtomicU32::new(0) }; COLOUR_TARGETS];
 static KNOWN_DEPTH: AtomicU32 = AtomicU32::new(0);
-
-thread_local! {
-    /// Last `(base_rate, combiners)` requested by the engine on this recording thread.
-    static THREAD_REQUESTED: Cell<(u32, Option<[u32; 2]>)> = const { Cell::new((0, None)) };
-}
 
 fn ensure_env_loaded() {
     if !MODE_INITIALIZED.swap(true, Relaxed) {
@@ -141,18 +137,19 @@ pub(crate) fn set_mode_str(value: &str) -> bool {
     true
 }
 
-/// Called from `objects::List` vtable slot `0x3f0` (`RSSetShadingRate`) on the engine's recording thread.
-pub(crate) fn record_thread_request(base_rate: u32, combiners: Option<[u32; 2]>) {
-    THREAD_REQUESTED.set((base_rate, combiners));
+/// Count of non-1x1 shading-rate transitions applied to D3D12 command lists.
+pub(crate) fn non_1x1_count() -> u64 {
+    NON_1X1_DRAWS.load(Relaxed)
 }
 
-/// Resets per-list requested VRS state when a command list begins anew.
-pub(crate) fn reset_thread_request() {
-    THREAD_REQUESTED.set((0, None));
-}
-
-pub(crate) fn thread_request() -> (u32, Option<[u32; 2]>) {
-    THREAD_REQUESTED.get()
+/// Unpacks RAGE's `ctx + 0x12380` shading-rate word (`byte 0` base rate, `byte 1` comb0,
+/// `byte 2` comb1).
+///
+/// No Tier-2 VRS shading-rate image is bound on host lists (`sub_14248C140` is stubbed), so
+/// combiners are always returned as `None`: passing `OVERRIDE`/`MIN` against an unbound `1x1`
+/// shading-rate image would silently cancel the per-draw base rate on Tier-2 GPUs.
+pub(crate) fn unpack_context_word(raw: u32) -> (u32, Option<[u32; 2]>) {
+    (raw & 0xff, None)
 }
 
 fn is_rgba8(f: u32) -> bool {
@@ -174,10 +171,18 @@ fn is_gbuffer_decal_formats(formats: &[u32], colours: usize, has_depth: bool) ->
 /// at `1x1` under `VrsMode::Safe` (full 6-RT G-buffer, 6-RGBA8 deferred decals, partial G-buffer
 /// target subset, or forward transparent pass bound against main scene depth).
 pub(crate) fn note_gbuffer_targets(formats: &[u32; 8], bound: &[Bound], colours: usize, has_depth: bool) -> bool {
+    let mut ids = [0u32; COLOUR_TARGETS];
+    for (dst, b) in ids.iter_mut().zip(bound.iter().take(colours)) {
+        *dst = b.tex.id;
+    }
     let depth_id = if has_depth && bound.len() > colours { bound[colours].tex.id } else { 0 };
+    note_gbuffer_ids(formats, &ids[..colours.min(COLOUR_TARGETS)], depth_id, colours, has_depth)
+}
+
+fn note_gbuffer_ids(formats: &[u32; 8], colour_ids: &[u32], depth_id: u32, colours: usize, has_depth: bool) -> bool {
     if is_gbuffer_formats(formats, colours, has_depth) {
-        for (dst, b) in KNOWN_TARGETS.iter().zip(bound.iter().take(COLOUR_TARGETS)) {
-            dst.store(b.tex.id, Relaxed);
+        for (dst, &id) in KNOWN_TARGETS.iter().zip(colour_ids.iter().take(COLOUR_TARGETS)) {
+            dst.store(id, Relaxed);
         }
         KNOWN_DEPTH.store(depth_id, Relaxed);
         return true;
@@ -188,8 +193,7 @@ pub(crate) fn note_gbuffer_targets(formats: &[u32; 8], bound: &[Bound], colours:
     if depth_id != 0 && colours > 0 && KNOWN_DEPTH.load(Relaxed) == depth_id {
         return true;
     }
-    for b in bound.iter().take(colours) {
-        let id = b.tex.id;
+    for &id in colour_ids.iter().take(colours) {
         if id != 0 && KNOWN_TARGETS.iter().any(|k| k.load(Relaxed) == id) {
             return true;
         }
@@ -262,12 +266,14 @@ pub(crate) fn sanitize_rate(
     Some((rate, comb))
 }
 
-/// Applies the effective shading rate to `list` when it differs from `applied`.
+/// Applies the effective shading rate from `raw_ctx` (`ctx + 0x12380`) to `list` when it differs
+/// from `applied`.
 ///
 /// # Safety
 /// `list` must be an open D3D12 graphics command list.
 pub(crate) unsafe fn sync_list(
     list: &ID3D12GraphicsCommandList7,
+    raw_ctx: u32,
     is_protected: bool,
     applied: &mut Option<(u32, Option<[u32; 2]>)>,
 ) {
@@ -276,7 +282,8 @@ pub(crate) unsafe fn sync_list(
         return;
     }
     let m = mode();
-    let eff = effective_rate(thread_request(), is_protected, m);
+    let req = unpack_context_word(raw_ctx);
+    let eff = effective_rate(req, is_protected, m);
     if *applied == Some(eff) {
         return;
     }
@@ -285,8 +292,11 @@ pub(crate) unsafe fn sync_list(
         return;
     }
     let Some((rate, comb)) = sanitize_rate(eff.0, eff.1, c) else { return };
-    if rate != D3D12_SHADING_RATE_1X1 && !LOGGED_FIRST.swap(true, Relaxed) {
-        tracing::info!("PC renderer: hardware VRS active (first non-1x1 rate={:?} mode={})", rate, m.label());
+    if rate != D3D12_SHADING_RATE_1X1 {
+        NON_1X1_DRAWS.fetch_add(1, Relaxed);
+        if !LOGGED_FIRST.swap(true, Relaxed) {
+            tracing::info!("PC renderer: hardware VRS active (first non-1x1 rate={:?} mode={})", rate, m.label());
+        }
     }
     // SAFETY: caller guarantees `list` is an open graphics command list and `c.tier >= 1`.
     unsafe {
@@ -312,17 +322,48 @@ mod tests {
     }
 
     #[test]
+    fn unpack_context_word_drops_combiners_without_sri() {
+        assert_eq!(unpack_context_word(0), (0, None));
+        assert_eq!(unpack_context_word(0x0001_0205), (5, None));
+        assert_eq!(unpack_context_word(0x0002_0104), (4, None));
+        assert_eq!(unpack_context_word(0xFF03_040A), (10, None));
+    }
+
+    #[test]
     fn safe_mode_clamps_protected_passes_to_1x1() {
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0205), true, VrsMode::Safe), (0, None));
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0204), true, VrsMode::Safe), (0, None));
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0205), false, VrsMode::Safe), (5, None));
         assert_eq!(effective_rate((5, Some([0, 0])), true, VrsMode::Safe), (0, Some([0, 0])));
         assert_eq!(effective_rate((4, Some([0, 0])), true, VrsMode::Safe), (0, Some([0, 0])));
         assert_eq!(effective_rate((5, Some([0, 0])), false, VrsMode::Safe), (5, Some([0, 0])));
     }
 
     #[test]
+    fn note_gbuffer_targets_protects_gbuffer_decals_and_forward_depth() {
+        let mut gbuf_fmt = [RGBA8_UNORM; 8];
+        gbuf_fmt[MOTION_SLOT] = RG16_FLOAT;
+        assert!(note_gbuffer_ids(&gbuf_fmt, &[9101, 9102, 9103, 9104, 9105, 9106], 9200, COLOUR_TARGETS, true));
+
+        let decal_fmt = [RGBA8_UNORM; 8];
+        assert!(note_gbuffer_ids(&decal_fmt, &[9301, 9302, 9303, 9304, 9305, 9306], 9399, COLOUR_TARGETS, true));
+
+        // Partial G-buffer subset
+        let single_fmt = [RGBA8_UNORM; 8];
+        assert!(note_gbuffer_ids(&single_fmt, &[9102], 0, 1, false));
+
+        // Forward transparent bound against main scene depth
+        assert!(note_gbuffer_ids(&single_fmt, &[9401], 9200, 1, true));
+
+        // Unrelated target + depth
+        assert!(!note_gbuffer_ids(&single_fmt, &[9501], 9599, 1, true));
+    }
+
+    #[test]
     fn steady_2x1_normalizes_alternating_gbuffer_rates() {
-        assert_eq!(effective_rate((1, Some([0, 0])), true, VrsMode::Steady2x1), (4, Some([0, 0])));
-        assert_eq!(effective_rate((5, Some([0, 0])), true, VrsMode::Steady2x1), (4, Some([0, 0])));
-        assert_eq!(effective_rate((5, Some([0, 0])), false, VrsMode::Steady2x1), (5, Some([0, 0])));
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0201), true, VrsMode::Steady2x1), (4, None));
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0205), true, VrsMode::Steady2x1), (4, None));
+        assert_eq!(effective_rate(unpack_context_word(0x0001_0205), false, VrsMode::Steady2x1), (5, None));
     }
 
     #[test]

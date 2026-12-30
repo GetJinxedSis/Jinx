@@ -74,9 +74,18 @@ fn beyond(said: &str) -> Option<u64> {
     (SHORT >> 20..=RESERVE_MOST).contains(&mib).then(|| (mib << 20) - SHORT)
 }
 
+/// Cards under 7 GiB keep a wider safety margin so streaming steps down before WDDM eviction.
+const TINY_CARD_ROOM: u64 = 7 << 30;
+const TINY_FREE: u64 = 768 << 20;
+
 /// What is left until textures go beside the card (below nought: what is over), with `used` bytes of a limit of `room`.
 pub(super) fn left([used, room]: [u64; 2]) -> i64 {
-    let line = room.saturating_sub((room / 10).max(FREE));
+    let reserve = if room > 0 && room < TINY_CARD_ROOM {
+        (room / 7).max(TINY_FREE)
+    } else {
+        (room / 10).max(FREE)
+    };
+    let line = room.saturating_sub(reserve);
     line as i64 - used as i64
 }
 
@@ -117,7 +126,16 @@ mod tests {
     fn a_tenth_stays_free_and_half_a_gigabyte_at_the_least() {
         const GIB: u64 = 1 << 30;
         assert_eq!(left([4 * GIB, 10 * GIB]), 5 * GIB as i64);
-        assert_eq!(left([4 * GIB, 4 * GIB]), -(FREE as i64));
+        assert_eq!(left([4 * GIB, 4 * GIB]), -(TINY_FREE as i64));
         assert_eq!(left([GIB, 0]), -(GIB as i64));
+    }
+
+    #[test]
+    fn tight_cards_keep_a_seventh_or_768_mib_free() {
+        let room = 5_854 << 20;
+        let expected_reserve = (room / 7).max(TINY_FREE);
+        assert_eq!(left([5_000 << 20, room]), (room - expected_reserve) as i64 - (5_000i64 << 20));
+        assert!(left([5_050 << 20, room]) < 0, "steps down before hitting 5,854 MiB");
+        assert!(left([4_950 << 20, room]) > 0);
     }
 }

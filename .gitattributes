@@ -2,3 +2,5 @@
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+native/crates/jinx-native-formats/src/bcpack/bcpack.rs text eol=lf
+native/crates/jinx-native-shader/** text eol=lf

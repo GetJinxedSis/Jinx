@@ -17,9 +17,77 @@ pub(in crate::panels) type Rgb = (u8, u8, u8);
 
 /// The faces: the rows and numbers that line up.
 pub(in crate::panels) const MONO: &str = "Consolas";
+/// Modern Carbon monospace face for numeric readouts, FPS badges, and keycaps.
+pub(in crate::panels) const CARBON_MONO: &str = "Cascadia Mono";
 const CJK: &str = "Microsoft YaHei UI";
-/// The settings menu's face (Windows' own; GDI falls back to another where it is missing).
-pub(in crate::panels) const UI: &str = "Bahnschrift";
+/// The settings menu's face (Windows' own; GDI falls back to Segoe UI / Tahoma where missing).
+pub(in crate::panels) const UI: &str = "Segoe UI Variable Text";
+/// Display face for Carbon headers and hero badges.
+pub(in crate::panels) const UI_DISPLAY: &str = "Segoe UI Variable Display";
+
+/// Dynamic Jinx Carbon palette resolved live from [`crate::panels::theme::current()`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::panels) struct CarbonColors {
+    pub(in crate::panels) bg_void: Rgb,
+    pub(in crate::panels) bg_top: Rgb,
+    pub(in crate::panels) bg_bot: Rgb,
+    pub(in crate::panels) rail_bg: Rgb,
+    pub(in crate::panels) surface: Rgb,
+    pub(in crate::panels) elevated: Rgb,
+    pub(in crate::panels) well: Rgb,
+    pub(in crate::panels) border: Rgb,
+    pub(in crate::panels) border_strong: Rgb,
+    pub(in crate::panels) text: Rgb,
+    pub(in crate::panels) text_sec: Rgb,
+    pub(in crate::panels) muted: Rgb,
+    pub(in crate::panels) ink: Rgb,
+    pub(in crate::panels) accent: Rgb,
+    pub(in crate::panels) accent_hi: Rgb,
+    pub(in crate::panels) accent_dim: Rgb,
+    pub(in crate::panels) cta_ink: Rgb,
+    pub(in crate::panels) ok: Rgb,
+    pub(in crate::panels) warn: Rgb,
+    pub(in crate::panels) danger: Rgb,
+    pub(in crate::panels) shadow: Rgb,
+    pub(in crate::panels) white: Rgb,
+}
+
+/// Returns the active Jinx Carbon theme colors as `(r, g, b)` tuples.
+pub(in crate::panels) fn carbon() -> CarbonColors {
+    use crate::panels::theme as pt;
+    let active = pt::active();
+    let pal = active.palette();
+    let rgb = |c: [u8; 3]| (c[0], c[1], c[2]);
+    let cta_ink = match active {
+        pt::UiTheme::ObsidianIce => (6, 19, 28),
+        pt::UiTheme::ViceCrimson => (255, 245, 247),
+        pt::UiTheme::TacticalAmber => (9, 9, 11),
+    };
+    CarbonColors {
+        bg_void: (8, 8, 10),
+        bg_top: rgb(pal.bg_top),
+        bg_bot: rgb(pal.bg_bot),
+        rail_bg: (7, 7, 10),
+        surface: rgb(pal.surface),
+        elevated: rgb(pal.elevated),
+        well: rgb(pal.well),
+        border: rgb(pal.border),
+        border_strong: (58, 58, 68),
+        text: rgb(pal.text),
+        text_sec: rgb(pal.text_sec),
+        muted: rgb(pal.muted),
+        ink: (9, 9, 11),
+        accent: rgb(pal.accent),
+        accent_hi: rgb(pal.accent_hi),
+        accent_dim: rgb(pal.accent_dim),
+        cta_ink,
+        ok: rgb(pal.ok),
+        warn: rgb(pal.warn),
+        danger: rgb(pal.danger),
+        shadow: (5, 5, 7),
+        white: (255, 255, 255),
+    }
+}
 
 /// The colours of every box.
 pub(in crate::panels) mod theme {
@@ -201,11 +269,15 @@ fn installed(families: &[&str]) -> (Vec<u16>, bool) {
 /// and whether it stands in for the one asked for.
 fn host_face(name: &'static str) -> &'static (Vec<u16>, bool) {
     static MONO_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    static CARBON_MONO_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     static UI_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
+    static UI_DISPLAY_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     static CJK_FACE: OnceLock<(Vec<u16>, bool)> = OnceLock::new();
     match name {
         CJK => CJK_FACE.get_or_init(|| installed(&[CJK, "Microsoft YaHei"])),
-        UI => UI_FACE.get_or_init(|| installed(&[UI, "Tahoma"])),
+        UI => UI_FACE.get_or_init(|| installed(&[UI, "Segoe UI", "Tahoma"])),
+        UI_DISPLAY => UI_DISPLAY_FACE.get_or_init(|| installed(&[UI_DISPLAY, UI, "Segoe UI", "Tahoma"])),
+        CARBON_MONO => CARBON_MONO_FACE.get_or_init(|| installed(&[CARBON_MONO, MONO, "Courier New", "Lucida Console"])),
         _ => MONO_FACE.get_or_init(|| installed(&[MONO, "Courier New", "Lucida Console"])),
     }
 }
@@ -269,8 +341,16 @@ impl Face {
         Face { name: MONO, px, bold }
     }
 
+    pub(in crate::panels) const fn carbon_mono(px: u32, bold: bool) -> Face {
+        Face { name: CARBON_MONO, px, bold }
+    }
+
     pub(in crate::panels) const fn ui(px: u32, bold: bool) -> Face {
         Face { name: UI, px, bold }
+    }
+
+    pub(in crate::panels) const fn ui_display(px: u32, bold: bool) -> Face {
+        Face { name: UI_DISPLAY, px, bold }
     }
 
     fn for_text(self, text: &str) -> Face {
@@ -279,6 +359,60 @@ impl Face {
         } else {
             self
         }
+    }
+}
+
+/// Vector icon kinds for the Carbon drawer chrome and vertical icon rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::panels) enum IconKind {
+    Quick,
+    Display,
+    Effects,
+    Light,
+    Memory,
+    Frames,
+    Screen,
+    Hud,
+    Input,
+    Audio,
+    Tools,
+    Advanced,
+    Search,
+    Eye,
+    Close,
+    ChevronDown,
+    ChevronUp,
+}
+
+/// Maps a localized or English tab name to its Carbon vector icon and concise micro-label.
+pub(in crate::panels) fn tab_icon_meta(tab_name: &str) -> (IconKind, &'static str) {
+    let lower = tab_name.trim().to_ascii_lowercase();
+    if lower.contains("quick") || lower.contains("home") {
+        (IconKind::Quick, "Quick")
+    } else if lower.contains("effect") || lower.contains("post") {
+        (IconKind::Effects, "FX")
+    } else if lower.contains("light") || lower.contains("shadow") || lower.contains("water") {
+        (IconKind::Light, "Light")
+    } else if lower.contains("mem") || lower.contains("vram") || lower.contains("texture") {
+        (IconKind::Memory, "VRAM")
+    } else if lower.contains("frame") || lower.contains("dlss") || lower.contains("upscal") {
+        (IconKind::Frames, "Frames")
+    } else if lower.contains("stat") || lower.contains("hud") || lower.contains("perf") || lower.contains("overlay") {
+        (IconKind::Hud, "HUD")
+    } else if lower.contains("control") || lower.contains("input") || lower.contains("pad") || lower.contains("key") {
+        (IconKind::Input, "Input")
+    } else if lower.contains("audio") || lower.contains("sound") {
+        (IconKind::Audio, "Audio")
+    } else if lower.contains("tool") || lower.contains("file") || lower.contains("folder") {
+        (IconKind::Tools, "Tools")
+    } else if lower.contains("adv") || lower.contains("engine") || lower.contains("pro") {
+        (IconKind::Advanced, "Adv")
+    } else if lower.contains("display") || lower.contains("interface") || lower.contains("info") || lower.contains("screen") {
+        (IconKind::Screen, "Screen")
+    } else if lower.contains("picture") || lower.contains("graphic") || lower.contains("visual") {
+        (IconKind::Display, "Visual")
+    } else {
+        (IconKind::Advanced, "Menu")
     }
 }
 
@@ -411,6 +545,342 @@ impl Canvas {
                 chunk.copy_from_slice(&px);
             }
         }
+    }
+
+    /// A translucent filled rectangle blended over the canvas (0.0..=1.0 alpha).
+    pub(in crate::panels) fn fill_alpha_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, col: Rgb, alpha: f32) {
+        let (x0, x1) = (x0.min(self.width), x1.min(self.width));
+        let (y0, y1) = (y0.min(self.height), y1.min(self.height));
+        if x0 >= x1 || y0 >= y1 || alpha <= 0.0 {
+            return;
+        }
+        let w = self.width as usize;
+        let a = alpha.clamp(0.0, 1.0);
+        let buf = self.pixels_mut();
+        for y in y0..y1 {
+            let row = y as usize * w * 4;
+            for chunk in buf[row + x0 as usize * 4..row + x1 as usize * 4].chunks_exact_mut(4) {
+                over(chunk, col, a);
+            }
+        }
+    }
+
+    /// A rounded rectangle supporting translucent glass alpha (0.0..=1.0).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::panels) fn round_rect_alpha(&mut self, rect: (f32, f32, f32, f32), radius: f32, left: Rgb, right: Rgb, alpha: f32, line: Option<f32>) {
+        self.round_rect(rect, radius, left, right, alpha, line);
+    }
+
+    /// Anti-aliased line segment drawn via SDF distance.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::panels) fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: Rgb, alpha: f32) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let pad = width * 0.5 + 1.5;
+        let min_x = ((x0.min(x1) - pad).floor() as i32).max(0);
+        let max_x = ((x0.max(x1) + pad).ceil() as i32).min(w);
+        let min_y = ((y0.min(y1) - pad).floor() as i32).max(0);
+        let max_y = ((y0.max(y1) + pad).ceil() as i32).min(h);
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len_sq = dx * dx + dy * dy;
+        let hw = width * 0.5;
+        let buf = self.pixels_mut();
+        for py in min_y..max_y {
+            for px in min_x..max_x {
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                let t = if len_sq > 1e-4 { (((fx - x0) * dx + (fy - y0) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
+                let dist = ((fx - (x0 + t * dx)).powi(2) + (fy - (y0 + t * dy)).powi(2)).sqrt();
+                let cover = (hw + 0.5 - dist).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    let at = (py * w + px) as usize * 4;
+                    over(&mut buf[at..at + 4], col, cover * alpha);
+                }
+            }
+        }
+    }
+
+    /// Anti-aliased circle or ring drawn via SDF distance.
+    pub(in crate::panels) fn draw_circle_aa(&mut self, cx: f32, cy: f32, r: f32, col: Rgb, alpha: f32, line: Option<f32>) {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let pad = r + line.unwrap_or(0.0) + 1.5;
+        let min_x = ((cx - pad).floor() as i32).max(0);
+        let max_x = ((cx + pad).ceil() as i32).min(w);
+        let min_y = ((cy - pad).floor() as i32).max(0);
+        let max_y = ((cy + pad).ceil() as i32).min(h);
+        let buf = self.pixels_mut();
+        for py in min_y..max_y {
+            for px in min_x..max_x {
+                let dist = ((px as f32 + 0.5 - cx).powi(2) + (py as f32 + 0.5 - cy).powi(2)).sqrt();
+                let cover = match line {
+                    None => (r + 0.5 - dist).clamp(0.0, 1.0),
+                    Some(lw) => (lw * 0.5 + 0.5 - (dist - r).abs()).clamp(0.0, 1.0),
+                };
+                if cover > 0.0 {
+                    let at = (py * w + px) as usize * 4;
+                    over(&mut buf[at..at + 4], col, cover * alpha);
+                }
+            }
+        }
+    }
+
+    /// True Jinx Carbon rounded pill toggle switch with sliding white/ink knob.
+    pub(in crate::panels) fn pill_switch(&mut self, rect: (f32, f32, f32, f32), on: bool, active: bool, pal: &CarbonColors) {
+        let (x0, y0, x1, y1) = rect;
+        let h = (y1 - y0).max(8.0);
+        let r = h * 0.5;
+        let track = if on { pal.accent } else { pal.well };
+        self.round_rect(rect, r, track, track, 1.0, None);
+        let stroke = if on {
+            if active { pal.accent_hi } else { pal.accent }
+        } else if active {
+            pal.border_strong
+        } else {
+            pal.border
+        };
+        self.round_rect(rect, r, stroke, stroke, 0.95, Some(1.0));
+        let pad = (h * 0.16).max(2.0);
+        let knob = (h - 2.0 * pad).max(4.0);
+        let kx0 = if on { x1 - pad - knob } else { x0 + pad };
+        let ky0 = y0 + pad;
+        let knob_col = if on { pal.cta_ink } else if active { pal.text } else { pal.text_sec };
+        self.round_rect((kx0, ky0, kx0 + knob, ky0 + knob), knob * 0.5, knob_col, knob_col, 1.0, None);
+    }
+
+    /// Recessed Carbon segmented bar with monochrome alabaster active pill (`#F4F4F6` + `#09090B` ink).
+    /// Returns the pixel rectangles of each segment.
+    pub(in crate::panels) fn segmented_bar(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        labels: &[&str],
+        active_idx: Option<usize>,
+        face: Face,
+        pal: &CarbonColors,
+    ) -> Vec<(f32, f32, f32, f32)> {
+        let (x0, y0, x1, y1) = rect;
+        let n = labels.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let h = (y1 - y0).max(12.0);
+        self.round_rect(rect, (h * 0.28).min(6.0), pal.well, pal.well, 0.96, None);
+        self.round_rect(rect, (h * 0.28).min(6.0), pal.border, pal.border, 0.95, Some(1.0));
+        let pad = 2.0;
+        let inner_w = (x1 - x0 - pad * 2.0).max(1.0);
+        let seg_w = inner_w / n as f32;
+        let mid_y = ((y0 + y1) * 0.5).round() as i32;
+        let mut out = Vec::with_capacity(n);
+        for (i, label) in labels.iter().enumerate() {
+            let sx0 = x0 + pad + i as f32 * seg_w;
+            let sx1 = if i + 1 == n { x1 - pad } else { sx0 + seg_w };
+            let sy0 = y0 + pad;
+            let sy1 = y1 - pad;
+            let is_on = active_idx == Some(i);
+            if is_on {
+                self.round_rect((sx0, sy0, sx1, sy1), ((sy1 - sy0) * 0.26).min(4.5), pal.text, pal.text, 0.98, None);
+            }
+            let fit = self.fitted(label, face, ((sx1 - sx0) - 6.0).max(8.0) as i32);
+            let tw = self.text_width(fit, face);
+            let tx = (((sx0 + sx1) * 0.5).round() as i32) - tw / 2;
+            self.text_mid(tx, mid_y, fit, face, if is_on { pal.ink } else { pal.text_sec }, false);
+            out.push((sx0, sy0, sx1, sy1));
+        }
+        out
+    }
+
+    /// Sleek Carbon precision slider track with accent fill, crisp thumb, and monospace readout pill.
+    /// Returns the track rect `(tx0, ty0, tx1, ty1)`.
+    pub(in crate::panels) fn slider_bar(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        frac: f32,
+        value_text: &str,
+        focused: bool,
+        face: Face,
+        pal: &CarbonColors,
+    ) -> (f32, f32, f32, f32) {
+        let (x0, y0, x1, y1) = rect;
+        let mid_y = (y0 + y1) * 0.5;
+        let pill_w = (self.text_width(value_text, face) as f32 + 12.0).max(38.0).min((x1 - x0) * 0.52);
+        let px0 = x1 - pill_w;
+        let ph = ((y1 - y0) * 0.78).max(16.0);
+        let py0 = mid_y - ph * 0.5;
+        self.round_rect((px0, py0, x1, py0 + ph), 4.0, pal.well, pal.well, 0.95, None);
+        let pbdr = if focused { pal.accent } else { pal.border };
+        self.round_rect((px0, py0, x1, py0 + ph), 4.0, pbdr, pbdr, 0.9, Some(1.0));
+        let fit = self.fitted(value_text, face, (pill_w - 6.0).max(6.0) as i32);
+        let tw = self.text_width(fit, face);
+        self.text_mid(
+            ((px0 + x1) * 0.5).round() as i32 - tw / 2,
+            mid_y.round() as i32,
+            fit,
+            face,
+            if focused { pal.accent_hi } else { pal.text },
+            false,
+        );
+
+        let tr_x0 = x0;
+        let tr_x1 = (px0 - 10.0).max(tr_x0 + 24.0);
+        let th = 4.0;
+        let tr_y0 = mid_y - th * 0.5;
+        self.round_rect((tr_x0, tr_y0, tr_x1, tr_y0 + th), th * 0.5, pal.well, pal.well, 1.0, None);
+        self.round_rect((tr_x0, tr_y0, tr_x1, tr_y0 + th), th * 0.5, pal.border, pal.border, 0.85, Some(1.0));
+        let f = frac.clamp(0.0, 1.0);
+        let fx = tr_x0 + (tr_x1 - tr_x0) * f;
+        if fx > tr_x0 + 1.0 {
+            self.round_rect((tr_x0, tr_y0, fx, tr_y0 + th), th * 0.5, pal.accent_dim, pal.accent, 1.0, None);
+        }
+        let thumb_r = if focused { 6.0 } else { 5.0 };
+        let tcx = fx.clamp(tr_x0 + thumb_r, tr_x1 - thumb_r);
+        self.draw_circle_aa(tcx, mid_y, thumb_r, if focused { pal.text } else { pal.accent_hi }, 1.0, None);
+        self.draw_circle_aa(tcx, mid_y, thumb_r, pal.bg_bot, 0.9, Some(1.2));
+        (tr_x0, tr_y0 - 6.0, tr_x1, tr_y0 + th + 6.0)
+    }
+
+    /// Procedural crisp vector glyph for the vertical icon rail and drawer toolbar.
+    pub(in crate::panels) fn rail_icon(&mut self, cx: f32, cy: f32, size: f32, kind: IconKind, col: Rgb, alpha: f32) {
+        let r = size * 0.5;
+        let lw = (size * 0.11).clamp(1.2, 2.0);
+        match kind {
+            IconKind::Quick => {
+                // Sharp lightning bolt
+                self.draw_line_aa(cx + r * 0.15, cy - r * 0.85, cx - r * 0.45, cy + r * 0.06, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.45, cy + r * 0.06, cx + r * 0.12, cy + r * 0.06, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.12, cy + r * 0.06, cx - r * 0.18, cy + r * 0.85, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.18, cy + r * 0.85, cx + r * 0.48, cy - r * 0.08, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.48, cy - r * 0.08, cx - r * 0.08, cy - r * 0.08, lw, col, alpha);
+            }
+            IconKind::Display | IconKind::Screen => {
+                // Monitor outline + stand
+                self.round_rect((cx - r * 0.88, cy - r * 0.65, cx + r * 0.88, cy + r * 0.42), (lw * 1.1).max(1.5), col, col, alpha, Some(lw));
+                self.draw_line_aa(cx, cy + r * 0.42, cx, cy + r * 0.78, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.42, cy + r * 0.78, cx + r * 0.42, cy + r * 0.78, lw, col, alpha);
+            }
+            IconKind::Effects => {
+                // 4-point sparkle star
+                self.draw_line_aa(cx, cy - r * 0.85, cx, cy + r * 0.85, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.85, cy, cx + r * 0.85, cy, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.45, cy - r * 0.45, cx + r * 0.45, cy + r * 0.45, lw * 0.85, col, alpha * 0.85);
+                self.draw_line_aa(cx + r * 0.45, cy - r * 0.45, cx - r * 0.45, cy + r * 0.45, lw * 0.85, col, alpha * 0.85);
+            }
+            IconKind::Light => {
+                // Sun ring + short cardinal rays
+                self.draw_circle_aa(cx, cy, r * 0.36, col, alpha, Some(lw));
+                for (dx, dy) in [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] {
+                    self.draw_line_aa(cx + dx * r * 0.62, cy + dy * r * 0.62, cx + dx * r * 0.88, cy + dy * r * 0.88, lw * 0.9, col, alpha);
+                }
+            }
+            IconKind::Memory => {
+                // Stacked memory layers
+                for dy in [-0.48, 0.0, 0.48] {
+                    self.draw_line_aa(cx - r * 0.75, cy + r * dy, cx + r * 0.75, cy + r * dy, lw * 1.15, col, alpha);
+                }
+                self.draw_circle_aa(cx - r * 0.38, cy - r * 0.48, lw * 0.7, col, alpha, None);
+                self.draw_circle_aa(cx + r * 0.32, cy, lw * 0.7, col, alpha, None);
+                self.draw_circle_aa(cx - r * 0.12, cy + r * 0.48, lw * 0.7, col, alpha, None);
+            }
+            IconKind::Frames => {
+                // Dual forward chevrons (frame generation / upscaling)
+                self.draw_line_aa(cx - r * 0.62, cy - r * 0.55, cx - r * 0.05, cy, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.05, cy, cx - r * 0.62, cy + r * 0.55, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.08, cy - r * 0.55, cx + r * 0.65, cy, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.65, cy, cx + r * 0.08, cy + r * 0.55, lw, col, alpha);
+            }
+            IconKind::Hud => {
+                // Precision gauge / bars
+                self.round_rect((cx - r * 0.78, cy + r * 0.10, cx - r * 0.36, cy + r * 0.75), 1.0, col, col, alpha, None);
+                self.round_rect((cx - r * 0.21, cy - r * 0.72, cx + r * 0.21, cy + r * 0.75), 1.0, col, col, alpha, None);
+                self.round_rect((cx + r * 0.36, cy - r * 0.28, cx + r * 0.78, cy + r * 0.75), 1.0, col, col, alpha, None);
+            }
+            IconKind::Input => {
+                // Gamepad outline + d-pad + buttons
+                self.round_rect((cx - r * 0.90, cy - r * 0.48, cx + r * 0.90, cy + r * 0.52), r * 0.38, col, col, alpha, Some(lw));
+                self.draw_line_aa(cx - r * 0.58, cy + r * 0.02, cx - r * 0.22, cy + r * 0.02, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.40, cy - r * 0.16, cx - r * 0.40, cy + r * 0.20, lw, col, alpha);
+                self.draw_circle_aa(cx + r * 0.44, cy - r * 0.08, lw * 0.85, col, alpha, None);
+                self.draw_circle_aa(cx + r * 0.26, cy + r * 0.14, lw * 0.85, col, alpha, None);
+            }
+            IconKind::Audio => {
+                // Speaker + wave
+                self.draw_line_aa(cx - r * 0.75, cy - r * 0.24, cx - r * 0.35, cy - r * 0.24, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.75, cy + r * 0.24, cx - r * 0.35, cy + r * 0.24, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.75, cy - r * 0.24, cx - r * 0.75, cy + r * 0.24, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.35, cy - r * 0.24, cx + r * 0.12, cy - r * 0.65, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.35, cy + r * 0.24, cx + r * 0.12, cy + r * 0.65, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.12, cy - r * 0.65, cx + r * 0.12, cy + r * 0.65, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.48, cy - r * 0.32, cx + r * 0.60, cy, lw * 0.9, col, alpha);
+                self.draw_line_aa(cx + r * 0.60, cy, cx + r * 0.48, cy + r * 0.32, lw * 0.9, col, alpha);
+            }
+            IconKind::Tools => {
+                // Wrench diagonal
+                self.draw_line_aa(cx - r * 0.60, cy + r * 0.60, cx + r * 0.38, cy - r * 0.38, lw * 1.25, col, alpha);
+                self.draw_circle_aa(cx + r * 0.48, cy - r * 0.48, r * 0.28, col, alpha, Some(lw));
+                self.draw_circle_aa(cx - r * 0.62, cy + r * 0.62, lw * 0.8, col, alpha, None);
+            }
+            IconKind::Advanced => {
+                // Three precision sliders
+                for (dy, kx) in [(-0.52, -0.28), (0.0, 0.32), (0.52, -0.10)] {
+                    self.draw_line_aa(cx - r * 0.78, cy + r * dy, cx + r * 0.78, cy + r * dy, lw * 0.9, col, alpha * 0.8);
+                    self.draw_circle_aa(cx + r * kx, cy + r * dy, lw * 1.15, col, alpha, None);
+                }
+            }
+            IconKind::Search => {
+                self.draw_circle_aa(cx - r * 0.16, cy - r * 0.16, r * 0.50, col, alpha, Some(lw));
+                self.draw_line_aa(cx + r * 0.20, cy + r * 0.20, cx + r * 0.78, cy + r * 0.78, lw * 1.15, col, alpha);
+            }
+            IconKind::Eye => {
+                self.draw_line_aa(cx - r * 0.85, cy, cx, cy - r * 0.52, lw, col, alpha);
+                self.draw_line_aa(cx, cy - r * 0.52, cx + r * 0.85, cy, lw, col, alpha);
+                self.draw_line_aa(cx - r * 0.85, cy, cx, cy + r * 0.52, lw, col, alpha);
+                self.draw_line_aa(cx, cy + r * 0.52, cx + r * 0.85, cy, lw, col, alpha);
+                self.draw_circle_aa(cx, cy, r * 0.22, col, alpha, None);
+            }
+            IconKind::Close => {
+                self.draw_line_aa(cx - r * 0.55, cy - r * 0.55, cx + r * 0.55, cy + r * 0.55, lw, col, alpha);
+                self.draw_line_aa(cx + r * 0.55, cy - r * 0.55, cx - r * 0.55, cy + r * 0.55, lw, col, alpha);
+            }
+            IconKind::ChevronDown => {
+                self.draw_line_aa(cx - r * 0.55, cy - r * 0.22, cx, cy + r * 0.30, lw, col, alpha);
+                self.draw_line_aa(cx, cy + r * 0.30, cx + r * 0.55, cy - r * 0.22, lw, col, alpha);
+            }
+            IconKind::ChevronUp => {
+                self.draw_line_aa(cx - r * 0.55, cy + r * 0.22, cx, cy - r * 0.30, lw, col, alpha);
+                self.draw_line_aa(cx, cy - r * 0.30, cx + r * 0.55, cy + r * 0.22, lw, col, alpha);
+            }
+        }
+    }
+
+    /// Exports RGBA pixels where Carbon glass backdrop pixels carry `glass_alpha` (~204 / 80%)
+    /// so GPU Dual-Kawase blur shines through, while text, icons, pills, and borders stay solid.
+    pub(in crate::panels) fn rgba_glass(&self, bg_top: Rgb, bg_bot: Rgb, rail_bg: Rgb, glass_alpha: u8) -> Vec<[u8; 4]> {
+        let near = |a: u8, lo: u8, hi: u8| (lo.saturating_sub(3)..=hi.saturating_add(3)).contains(&a);
+        let lo_r = bg_bot.0.min(bg_top.0);
+        let hi_r = bg_bot.0.max(bg_top.0);
+        let lo_g = bg_bot.1.min(bg_top.1);
+        let hi_g = bg_bot.1.max(bg_top.1);
+        let lo_b = bg_bot.2.min(bg_top.2);
+        let hi_b = bg_bot.2.max(bg_top.2);
+        let is_glass = |r: u8, g: u8, b: u8| {
+            let main_bg = near(r, lo_r, hi_r) && near(g, lo_g, hi_g) && near(b, lo_b, hi_b);
+            let rail = near(r, rail_bg.0, rail_bg.0) && near(g, rail_bg.1, rail_bg.1) && near(b, rail_bg.2, rail_bg.2);
+            main_bg || rail
+        };
+        let rail_alpha = glass_alpha.saturating_add(16).min(242);
+        self.pixels()
+            .chunks_exact(4)
+            .map(|s| {
+                let (r, g, b) = (s[2], s[1], s[0]);
+                let a = if glass_alpha >= 0xFF {
+                    0xFF
+                } else if near(r, rail_bg.0, rail_bg.0) && near(g, rail_bg.1, rail_bg.1) && near(b, rail_bg.2, rail_bg.2) {
+                    rail_alpha
+                } else if is_glass(r, g, b) {
+                    glass_alpha
+                } else {
+                    0xFF
+                };
+                [r, g, b, a]
+            })
+            .collect()
     }
 
     /// A border `thickness` wide round the picture's first `height` rows.

@@ -611,24 +611,66 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
-/// Whether the engine is to make textures smaller that are over their budget, for a card with so much of its `[used, room]`: from when
-/// it has more than Windows gives it until there is some room again, or they would come and go. (Not from where the budgets give back, a tenth before
-/// that: a card of 10 GB is beyond that most of the time and runs well.) While they are within their budget they are as large as ever.
-fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
-    const ROOM_AGAIN: u64 = 512 << 20;
-    match memory {
-        Some([used, room]) if used > room => true,
-        Some([used, room]) if room - used >= ROOM_AGAIN => false,
-        Some(_) => now,
-        None => false,
+/// Cards under 7 GiB enable automatic over-budget texture shrinking and tighter hysteresis.
+const TINY_CARD_MEMORY: u64 = 7 << 30;
+const ROOM_AGAIN: u64 = 512 << 20;
+const TINY_TRIGGER_HEADROOM: u64 = 256 << 20;
+const TINY_ROOM_AGAIN: u64 = 640 << 20;
+
+/// Resolves whether texture shrinking is enabled from an optional env override and card memory.
+/// Defaults to `true` on `< 7 GiB` GPUs; `0`/`off`/`false`/`no` opts out, `1`/`on`/`true`/`yes` opts in.
+fn shrink_wanted(env: Option<&str>, card_bytes: u64) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        Some("") | None => card_bytes > 0 && card_bytes < TINY_CARD_MEMORY,
+        Some(_) => true,
     }
 }
 
-/// Once a second, with `DARNER_PC_TEXTURES_SHRINK=1` (a test): [`shrinks`].
+/// Whether the engine is to make textures smaller that are over their budget, for a card with so much of its `[used, room]`: from when
+/// it has more than Windows gives it (or within 256 MiB on `< 7 GiB` cards) until there is some room again (`512 MiB`, or `640 MiB` on `< 7 GiB`),
+/// or they would come and go. (Not from where the budgets give back, a tenth before that: a card of 10 GB is beyond that most of the time and
+/// runs well.) While they are within their budget they are as large as ever.
+fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
+    let Some([used, room]) = memory else { return false };
+    let tiny = room > 0 && room < TINY_CARD_MEMORY;
+    let trigger = if tiny { used.saturating_add(TINY_TRIGGER_HEADROOM) >= room } else { used > room };
+    let room_again = if tiny { TINY_ROOM_AGAIN } else { ROOM_AGAIN };
+    if trigger {
+        true
+    } else if room.saturating_sub(used) >= room_again {
+        false
+    } else {
+        now
+    }
+}
+
+/// Once a second, automatically on `< 7 GiB` GPUs (opt-out with `JINX_NATIVE_PC_TEXTURES_SHRINK=0` /
+/// `DARNER_PC_TEXTURES_SHRINK=0`) or opt-in on larger cards (`=1`): [`shrinks`].
 fn shrink() {
     static WANTED: OnceLock<bool> = OnceLock::new();
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    if !*WANTED.get_or_init(|| jinx_native_core::switch::env_var("DARNER_PC_TEXTURES_SHRINK").is_ok_and(|v| v.trim() == "1")) {
+    let wanted = match WANTED.get().copied() {
+        Some(v) => v,
+        None => {
+            let env = jinx_native_core::switch::env_var("JINX_NATIVE_PC_TEXTURES_SHRINK").ok();
+            let card_bytes = crate::render::card_memory();
+            if env.as_deref().is_none_or(|s| s.trim().is_empty()) && card_bytes == 0 {
+                return;
+            }
+            let on = shrink_wanted(env.as_deref(), card_bytes);
+            if on {
+                tracing::info!(
+                    "streamed memory: over-budget texture shrinking enabled (card={} MiB, override={:?})",
+                    card_bytes >> 20,
+                    env
+                );
+            }
+            *WANTED.get_or_init(|| on)
+        }
+    };
+    if !wanted {
         return;
     }
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
@@ -765,3 +807,42 @@ pub(super) unsafe fn install(base: usize, asked: Asked) -> Result<(), String> {
 #[cfg(test)]
 #[path = "streamed_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shrink_tests {
+    use super::{shrink_wanted, shrinks};
+
+    #[test]
+    fn shrink_defaults_on_for_tiny_cards_and_honors_overrides() {
+        let tiny = 5_921 << 20;
+        let large = 12 << 30;
+        assert!(shrink_wanted(None, tiny));
+        assert!(shrink_wanted(Some(""), tiny));
+        assert!(!shrink_wanted(Some("0"), tiny));
+        assert!(!shrink_wanted(Some("off"), tiny));
+        assert!(!shrink_wanted(Some("false"), tiny));
+        assert!(shrink_wanted(Some("1"), tiny));
+
+        assert!(!shrink_wanted(None, large));
+        assert!(!shrink_wanted(Some(""), large));
+        assert!(shrink_wanted(Some("1"), large));
+        assert!(!shrink_wanted(Some("0"), large));
+        assert!(!shrink_wanted(None, 0));
+    }
+
+    #[test]
+    fn shrinks_triggers_earlier_and_clears_wider_on_tiny_cards() {
+        let mib = |used: u64, room: u64| Some([used << 20, room << 20]);
+        let room = 5_854;
+        // Triggers at used + 256 >= room -> 5,598 MiB
+        assert!(!shrinks(false, mib(room - 257, room)));
+        assert!(shrinks(false, mib(room - 256, room)));
+        assert!(shrinks(false, mib(room + 50, room)));
+        // Hysteresis: stays on until room - used >= 640 -> 5,214 MiB
+        assert!(shrinks(true, mib(room - 639, room)));
+        assert!(!shrinks(true, mib(room - 640, room)));
+        // Zero budget never panics or triggers
+        assert!(!shrinks(false, mib(0, 0)));
+        assert!(shrinks(true, mib(0, 0)));
+    }
+}

@@ -193,11 +193,15 @@ pub(super) fn short() -> bool {
 
 /// What is kept for so long with nothing in it is not wanted any more.
 const KEPT: Duration = Duration::from_secs(5);
+/// Shorter empty-heap hold time on tight (< 7 GiB) cards to curb WDDM spills.
+const KEPT_TINY: Duration = Duration::from_secs(2);
+const TINY_CARD_MEMORY: u64 = 7 << 30;
 
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    let kept = if get().is_some_and(|c| c.memory > 0 && c.memory < TINY_CARD_MEMORY) { KEPT_TINY } else { KEPT };
+    short() || since.elapsed() >= kept
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies

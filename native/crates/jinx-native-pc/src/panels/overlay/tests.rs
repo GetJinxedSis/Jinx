@@ -1,184 +1,153 @@
+use super::super::theme::{self as carbon, UiTheme};
 use super::*;
 
-/// Figures as a game has them.
-fn facts() -> Facts {
-    let mut numbers = Figures::of_frames(&(0..3000).map(|i| if i % 97 == 0 { 31.0 } else { 16.4 + (i % 7) as f32 * 0.1 }).collect::<Vec<_>>());
-    (numbers.card, numbers.processor, numbers.waiting) = (Some(97.0), Some([41.0, 55.0]), 12);
-    let mut held = [0.0; KINDS];
-    for (on, us) in [(On::Card, 5200.0), (On::Screen, 900.0), (On::Lists, 700.0), (On::Buffers, 610.0), (On::Pages, 90.0), (On::Heaps, 20.0)] {
-        held[on as usize] = us;
+fn sample_snapshot() -> HudSnapshot {
+    let pal = UiTheme::ObsidianIce.palette();
+    let kept = Kept {
+        files: 2400 << 20,
+        drawn: 920 << 20,
+        buffers: 510 << 20,
+        later: 380 << 20,
+        free: 200 << 20,
+    };
+    HudSnapshot {
+        fps: 60.0,
+        screen_fps: Some(120.0),
+        frame_ms: 16.7,
+        low1_ms: Some(18.5),
+        low01_ms: Some(22.0),
+        counted: true,
+        hitch_count: 2,
+        sparkline: (0..64).map(|i| 15.2 + (i % 7) as f32 * 0.7 + if i == 42 { 18.0 } else { 0.0 }).collect(),
+        upscaler_badge: "DLSS".into(),
+        fg_badge: Some("FG 120".into()),
+        vrs_badge: Some("VRS Safe"),
+        upscaler_rr: "DLSS + RR".into(),
+        rr_warning: false,
+        reflex_label: "On".into(),
+        ray_tracing: true,
+        gpu_busy_pct: Some(92.0),
+        cpu_pct: Some(48.0),
+        draws_per_frame: Some(5312.0),
+        card_wait_ms: Some(5.2),
+        idle_ms: None,
+        idle_or_reflex_ms: Some(11.4),
+        bound: BoundState::GpuBound,
+        gpu_temp_c: Some(72),
+        gpu_power_w: Some(68.0),
+        gpu_clock_mhz: Some(2355),
+        mem_clock_mhz: Some(8001),
+        commit_bytes: 6 << 30,
+        ram_used_bytes: Some(11 << 30),
+        ram_total_bytes: Some(16 << 30),
+        vram: Some((4410 << 20, 4830 << 20, 5152 << 20)),
+        pools: build_pools(4410 << 20, &kept, &pal),
+        shared_vram: Some((420 << 20, 8192 << 20)),
+        moved_out_bytes: 0,
+        host_cache: Some(HostCacheInfo {
+            used: 720 << 20,
+            limit: 1024 << 20,
+            saved: 2400 << 20,
+            restores: 12_500,
+            errors: 0,
+        }),
+        pcie_lanes_warn: None,
+        console_model: "Series X".into(),
+        pipelines_ready: 8421,
+        pipelines_compiling: 3,
+        specs: vec!["CPU i5-13420H · 12 threads".into(), "GPU RTX 4050 Laptop · 6 GB".into()],
+        cost_us: 14.0,
     }
-    let gb = |n: f64| (n * f64::from(1 << 30)) as u64;
-    Facts {
-        numbers,
-        size: [2560, 1440],
-        model: "Xbox Series X",
-        build: "v2026.12.23.01",
-        made: Made { output: [2560, 1440], upscaler: Some(("DLSS", [1704, 960])), hdr: true, reflex: 1, rays: true, reconstruction: State::Off },
-        each: Some(Each { draws: 5312.0, late: 0.0, held }),
-        reflex: Some(37.4),
-        pipelines: 8421,
-        card: Some([[gb(8.6), gb(11.0)], [gb(0.7), gb(15.6)]]),
-        kept: Kept { files: gb(4.1), later: 0, free: gb(0.3), drawn: gb(1.7), buffers: gb(1.9) },
-        memory: Some(Memory { game: gb(9.4), committed: gb(14.2), free: gb(12.6), all: gb(31.2), left: gb(30.1) }),
-        warm: Some(("64 °C".into(), temps::Heat::Normal)),
-        lanes: None,
-        specs: ["CPU Ryzen 7 7800X3D 8-Core", "CPU 4.85 GHz  16 threads", "RAM 31 GB  6000 MT/s  2 sticks", "GPU GeForce RTX 5070  12 GB"].map(str::to_owned).to_vec(),
-        graphs: std::array::from_fn(|g| (0..HISTORY).map(|i| 0.55 + 0.2 * ((i + g * 30) as f32 / 17.0).sin()).collect()),
-        cost: 12.0,
-    }
-}
-
-fn values(rows: &[Row]) -> Vec<(&str, &str)> {
-    rows.iter().filter_map(|r| if let Row::Metric { label, value, .. } = r { Some((*label, value.as_str())) } else { None }).collect()
 }
 
 #[test]
 fn f3_shows_all_or_nothing() {
-    assert_eq!([NOTHING, SMALL, MEDIUM, ALL].map(shown_or_not), [ALL, NOTHING, NOTHING, NOTHING]);
+    assert_eq!([NOTHING, SMALL, BAR, MEDIUM, ALL].map(shown_or_not), [ALL, NOTHING, NOTHING, NOTHING, NOTHING]);
 }
 
 #[test]
-fn f9_goes_through_every_size() {
+fn f9_goes_through_every_size_and_parses_aliases() {
     assert_eq!([NOTHING, SMALL, BAR, MEDIUM, ALL].map(next_size), [SMALL, BAR, MEDIUM, ALL, NOTHING]);
-    // The menu's values, by their places in its row, and what a player may write.
     assert_eq!(["0", "mini", "bar", "1", "large"].map(size_named), [NOTHING, SMALL, BAR, MEDIUM, ALL]);
-    assert_eq!(["", " Off ", "pill", "bar", "deck", "pro"].map(size_named), [NOTHING, NOTHING, SMALL, BAR, MEDIUM, ALL]);
+    assert_eq!(["", " Off ", "pill", "strip", "horizontal", "deck", "pro", "2", "diag"].map(size_named), [
+        NOTHING, NOTHING, SMALL, BAR, BAR, MEDIUM, ALL, ALL, ALL,
+    ]);
 }
 
-/// The medium panel is read while playing: how fast it runs, what is full, what makes the picture.
 #[test]
-fn the_medium_one_has_what_one_looks_at_most() {
-    let mut facts = facts();
+fn bound_state_classification_is_deterministic() {
+    assert_eq!(classify_bound(60.0, Some(50.0), Some(2.0), Some(1200.0), Some((4000 << 20, 4800 << 20, 5152 << 20)), 0, None), BoundState::Healthy);
+    assert_eq!(classify_bound(45.0, Some(94.0), Some(12.0), Some(2000.0), Some((4000 << 20, 4800 << 20, 5152 << 20)), 0, None), BoundState::GpuBound);
+    assert_eq!(classify_bound(40.0, Some(62.0), Some(3.0), Some(4800.0), Some((4000 << 20, 4800 << 20, 5152 << 20)), 0, None), BoundState::CpuBound);
+    assert_eq!(classify_bound(35.0, Some(80.0), Some(5.0), Some(2000.0), Some((5300 << 20, 4800 << 20, 5152 << 20)), 0, None), BoundState::VramSpill);
+    assert_eq!(classify_bound(35.0, Some(80.0), Some(5.0), Some(2000.0), Some((4900 << 20, 4800 << 20, 5152 << 20)), 0, Some((600 << 20, 8192 << 20))), BoundState::VramSpill);
+}
+
+#[test]
+fn draw_sheet_baseline_metrics_and_primitives() {
+    let p = UiTheme::ObsidianIce.palette();
+    let mut c = draw::Sheet::new([160, 80], 1.0);
+    c.backdrop(8.0, 0.80, &p, p.border, 0.9, true);
+    let (w, h, asc) = c.measure_metrics(draw::Face::Mono, 14.0, 600, "60 FPS");
+    assert!(w > 0.0 && h > 0.0 && asc > 0.0 && asc <= h);
+    c.glow_dot(20.0, 20.0, 2.5, p.accent, 1.0);
+    c.pill(32.0, 12.0, 54.0, 16.0, p.well, 0.92, p.accent_dim, 0.7);
+    c.sparkline(&[16.0, 17.5, 22.0, 15.8, 16.2, 34.0, 16.4], 10.0, 34.0, 140.0, 28.0, &p, true);
+    c.vram_bar(10.0, 68.0, 140.0, 6.0, &[(10.0, 90.0, p.accent, 0.95)], Some(0.82), false, &p);
+    let texels = c.into_texels();
+    assert_eq!(texels.len(), 160 * 80);
+    assert!(texels.iter().filter(|&&t| (t >> 24) > 0).count() > 8000);
+}
+
+#[test]
+fn all_four_carbon_modes_render_across_all_three_themes() {
+    let snap = sample_snapshot();
     let look = Look::default();
-    let of = facts.glance(&look);
-    let meters = |of: &Stats| -> Vec<_> {
-        of.rows.iter().filter_map(|r| if let Row::Meter { label, value, part, warn } = r { Some((*label, value.clone(), (part * 100.0).round() as u32, *warn)) } else { None }).collect()
-    };
-    let said = |label, value: &str, part, warn| (label, value.to_owned(), part, warn);
-    assert_eq!(meters(&of), [said("GPU", "97%", 97, false), said("VRAM", "8.6 / 11.0 GB", 78, false), said("CPU", "55%", 55, false), said("RAM", "18.6 / 31 GB", 60, false)]);
-    assert_eq!(values(&of.rows), [("1% low", "32 FPS"), ("Longest", "31 ms"), ("Upscaler", "DLSS"), ("VRS", "N/A"), ("Output", "2560 \u{d7} 1440"), ("Shaders", "12 queued")]);
-    assert!(of.graphs.is_none() && of.below.is_empty());
-    let gb = |n: f64| (n * f64::from(1 << 30)) as u64;
-    facts.card = Some([[gb(10.8), gb(11.0)], [0, gb(8.0)]]);
-    assert!(meters(&facts.glance(&look))[1].3, "a full card");
-    // Nothing known: no meters, no two lines after another.
-    let none = Facts::default().glance(&look);
-    assert!(meters(&none).is_empty() && none.rows.windows(2).all(|two| two != [Row::Divider, Row::Divider]));
-}
+    let ground = look.ground();
+    for theme in UiTheme::ALL {
+        let p = theme.palette();
 
-#[test]
-fn the_upscaler_s_line_says_what_ray_reconstruction_does() {
-    let mut facts = facts();
-    let mut line = |state, upscaler| {
-        (facts.made.reconstruction, facts.made.upscaler) = (state, upscaler);
-        let rows = facts.stats(&Look::default()).rows;
-        rows.iter().find_map(|r| if let Row::Metric { label: "Upscaler", value, colour, .. } = r { Some((value.clone(), *colour == theme::AMBER)) } else { None }).unwrap()
-    };
-    let dlss = Some(("DLSS", [1704, 960]));
-    for (state, want) in [
-        (State::Off, ("DLSS", false)),
-        (State::Waits, ("DLSS + RR waits", false)),
-        (State::Makes, ("DLSS + RR", false)),
-        (State::Filtered { next: true }, ("DLSS + RR (restart)", true)),
-        (State::Filtered { next: false }, ("DLSS + RR (filtered)", true)),
-        (State::Not("ray tracing is off".into()), ("DLSS, no RR", true)),
-    ] {
-        assert_eq!(line(state, dlss), (want.0.to_owned(), want.1));
+        let pill = Said::from_hud(&snap, true);
+        let ([pw, ph], ptex) = pill.paint_with(100, &ground, &p);
+        assert!(pw > 100 && ph == 34 && ptex.len() == (pw * ph) as usize);
+        assert_eq!(ptex[0] >> 24, 0, "rounded corner");
+
+        let bar = bar::Bar::from_hud(&snap, true, true);
+        let ([bw, bh], btex) = bar.paint_with(100, &ground, 1920, &p);
+        assert!(bw > 240 && bw <= 1920 && bh == 34 && btex.len() == (bw * bh) as usize);
+
+        let ([dw, dh], dtex) = stats::paint_with(&snap, false, &look, 100, &ground, &p);
+        assert!(dw == 336 && dh > 180 && dtex.len() == (dw * dh) as usize);
+
+        let ([prw, prh], prtex) = stats::paint_with(&snap, true, &look, 100, &ground, &p);
+        assert!(prw == 356 && prh > dh && prtex.len() == (prw * prh) as usize);
     }
-    assert_eq!(line(State::Not("DLSS is not the upscaler".into()), None), ("Title's own, no RR".to_owned(), true));
 }
 
 #[test]
-fn a_picture_larger_than_the_window_has_both_sizes() {
-    let mut facts = facts();
-    let line = |facts: &Facts, of: &str| values(&facts.stats(&Look::default()).rows).iter().find(|(label, _)| *label == of).map(|(_, v)| (*v).to_owned());
-    assert_eq!(line(&facts, "Window"), None);
-    facts.size = [1920, 1080];
-    assert_eq!([line(&facts, "Output"), line(&facts, "Window")], [Some("2560 × 1440  HDR".into()), Some("1920 × 1080".into())]);
+fn toggling_modular_parts_auto_measures_and_shrinks_deck() {
+    let snap = sample_snapshot();
+    let p = UiTheme::TacticalAmber.palette();
+    let full_look = Look::default();
+    let ground = full_look.ground();
+    let ([_, full_h], _) = stats::paint_with(&snap, true, &full_look, 100, &ground, &p);
+
+    let mut slim = Look::default();
+    slim.set_part(Part::Graphs, false);
+    slim.set_part(Part::Warm, false);
+    slim.set_part(Part::VramPools, false);
+    slim.set_part(Part::EngineStats, false);
+    let ([_, slim_h], _) = stats::paint_with(&snap, true, &slim, 100, &ground, &p);
+    assert!(slim_h + 120 < full_h, "expected slim height ({slim_h}) well below full ({full_h})");
 }
 
 #[test]
-fn generated_pictures_are_said_while_there_are_any() {
-    let mut facts = facts();
-    let beside = |facts: &Facts| facts.head().into_iter().find_map(|r| if let Row::Head { beside, .. } = r { Some(beside.into_iter().map(|b| b.0).collect::<Vec<_>>()) } else { None });
-    assert_eq!(beside(&facts), Some(vec!["16.7 ms".into()]));
-    facts.numbers.shown = Some(118);
-    assert_eq!(beside(&facts), Some(vec!["16.7 ms".into(), "118 with frame gen".into()]));
-}
-
-#[test]
-fn fewer_generated_pictures_than_asked_for_have_a_line() {
-    let mut facts = facts();
-    let line = |facts: &Facts| values(&facts.stats(&Look::default()).rows).iter().find(|(label, _)| *label == "Frame gen").map(|(_, v)| (*v).to_owned());
-    assert_eq!(line(&facts), None);
-    facts.numbers.less = Some([3, 2]);
-    assert_eq!(line(&facts), Some("2x of 3x".into()));
-}
-
-#[test]
-fn a_card_with_too_few_lanes_has_a_line() {
-    let mut facts = facts();
-    let line = |facts: &Facts| values(&facts.stats(&Look::default()).rows).iter().find(|(label, _)| *label == "PCIe lanes").map(|(_, v)| (*v).to_owned());
-    assert_eq!(line(&facts), None);
-    facts.lanes = Some(2);
-    assert_eq!(line(&facts), Some("only 2".into()));
-}
-
-#[test]
-fn only_what_is_known_has_a_line() {
-    let look = Look::default();
-    let all = facts().stats(&look);
-    let said = values(&all.rows);
-    for want in [
-        ("Scene", "1704 × 960"),
-        ("Output", "2560 × 1440  HDR"),
-        ("Upscaler", "DLSS"),
-        ("Reflex", "On"),
-        ("Console", "Series X"),
-        ("Draws", "5312"),
-        ("Waits for GPU", "5.2 ms"),
-        ("Reflex waits", "37.4 ms"),
-        ("VRAM", "8.6/11.0 GB"),
-        ("Shaders", "12 queued"),
-    ] {
-        assert!(said.contains(&want), "{want:?}: {said:?}");
-    }
-    assert!(!said.iter().any(|(name, _)| ["Frame gen", "This panel"].contains(name)), "{said:?}");
-    let below = values(&all.below);
-    assert_eq!(below[..2], [("Held up, all threads", "7.5 ms"), ("Waits for GPU", "5.2 ms")]);
-    assert!(below.contains(&("Files' textures", "4.10 GB")) && below.contains(&("Named by no pool", "0.60 GB")), "{below:?}");
-    // Before there is a frame or a card there is little to say, and nothing is divided by nought.
-    let none = Facts::default().stats(&look);
-    assert_eq!((&none.rows[0], values(&none.rows)[0]), (&Row::Head { rate: "-".into(), beside: Vec::new() }, ("Longest", "-")));
-    assert!(none.below.is_empty() && !values(&none.rows).iter().any(|v| ["VRAM", "Draws", "CPU, whole PC"].contains(&v.0)));
-    assert!(none.rows.windows(2).all(|two| two != [Row::Divider, Row::Divider]));
-}
-
-#[test]
-fn reflex_that_rests_for_xess_is_not_called_off() {
-    let mut facts = facts();
-    facts.made.reflex = crate::render::reflex::RESTING;
-    assert!(values(&facts.stats(&Look::default()).rows).contains(&("Reflex", "Rests (XeSS)")));
-}
-
-/// Textures that only stay while there is room fill a large card. That is no lack of memory, and the panel says what it is.
-#[test]
-fn a_card_filled_with_what_stays_for_later_is_not_called_full() {
-    let gb = |n: f64| (n * f64::from(1 << 30)) as u64;
-    let row = |later: f64| {
-        let mut f = facts();
-        f.card = Some([[gb(10.4), gb(11.0)], [0, gb(8.0)]]);
-        f.kept.later = gb(later);
-        let said = f.stats(&Look::default());
-        let colour = said.rows.iter().find_map(|r| match r {
-            Row::Metric { label: "VRAM", colour, .. } => Some(*colour),
-            _ => None,
-        });
-        (colour.unwrap(), values(&said.below).iter().any(|v| *v == ("Kept for later", "2.00 GB")))
-    };
-    assert_eq!(row(2.0), (theme::TEXT, true));
-    assert_eq!(row(0.0), (theme::CORAL, false));
+fn muted_pool_palette_tracks_active_theme_accent() {
+    let ice = muted_pool_palette(&UiTheme::ObsidianIce.palette());
+    let crm = muted_pool_palette(&UiTheme::ViceCrimson.palette());
+    assert_eq!(ice[0], UiTheme::ObsidianIce.palette().accent);
+    assert_eq!(crm[0], UiTheme::ViceCrimson.palette().accent);
+    assert_ne!(ice[0], crm[0]);
 }
 
 #[test]
@@ -188,74 +157,60 @@ fn what_is_counted_is_said_for_each_frame() {
     now.held[On::Mapping as usize] = 30_000_000;
     now.held[On::Heaps as usize] = 10_000_000;
     let each = Each::between(&before, &now).unwrap();
-    assert_eq!((each.draws, each.late), (5000.0, 2.0));
-    assert_eq!((each.held[On::Mapping as usize], each.held[On::Heaps as usize]), (2000.0, 1000.0), "microseconds, and none of them twice");
+    assert_eq!(each.draws, 5000.0);
+    assert_eq!((each.held[On::Mapping as usize], each.held[On::Heaps as usize]), (2000.0, 1000.0));
     assert_eq!(Each::between(&now, &now), None);
 }
 
 #[test]
-fn what_says_the_same_is_not_painted_again() {
+fn cache_reuses_identical_pane_and_invalidates_on_theme_change() {
     let mut overlay = Overlay::default();
-    let mut paint = |says: &Says, picture, scale, right| overlay.painted(says.clone(), Look::default(), picture, scale, right).unwrap();
-    let all = Says::All(facts().stats(&Look::default()));
-    let first = paint(&all, [2560, 1440], 1.0, false);
-    assert!(Arc::ptr_eq(&first, &paint(&all, [2560, 1440], 1.0, false)));
+    let snap = sample_snapshot();
+    let look = Look::default();
+    let bar = Says::Bar(bar::Bar::from_hud(&snap, true, true));
+    let deck = Says::Deck(snap.clone());
+    let pro = Says::Pro(snap);
+
+    let first = overlay.painted(pro.clone(), look.clone(), [2560, 1440], 1.0, false).unwrap();
+    assert!(Arc::ptr_eq(&first, &overlay.painted(pro.clone(), look.clone(), [2560, 1440], 1.0, false).unwrap()));
     assert_eq!(first.at, [22, 22]);
-    let right = paint(&all, [2560, 1440], 1.0, true);
+
+    let right = overlay.painted(pro.clone(), look.clone(), [2560, 1440], 1.0, true).unwrap();
     assert_eq!(right.at, [2560 - 22 - right.size[0], 22]);
-    // However small the picture and however large the player wants it, it lies in it.
+
+    // Bar docks horizontally centered.
+    let top_bar = overlay.painted(bar.clone(), look.clone(), [2560, 1440], 1.0, false).unwrap();
+    assert_eq!(top_bar.at[0], (2560 - top_bar.size[0]) / 2);
+    assert_eq!(top_bar.at[1], 22);
+
+    // Bottom corner docks Bar at Bottom-Center.
+    let mut bot_look = look.clone();
+    bot_look.corner = Some([true, true]);
+    let bot_bar = overlay.painted(bar, bot_look, [2560, 1440], 1.0, true).unwrap();
+    assert_eq!(bot_bar.at[0], (2560 - bot_bar.size[0]) / 2);
+    assert_eq!(bot_bar.at[1], 1440 - 22 - bot_bar.size[1]);
+
+    // Deck fits strictly inside small viewports even at large scale.
     for picture in [[1280, 720], [3840, 2160], [640, 360]] {
-        let pane = paint(&all, picture, 2.5, true);
+        let pane = overlay.painted(deck.clone(), look.clone(), picture, 2.0, true).unwrap();
         assert!((0..2).all(|i| pane.at[i] + pane.size[i] <= picture[i]), "{picture:?}: {:?} at {:?}", pane.size, pane.at);
     }
-    let little = Says::Little(Said::of(Some(16.7), None, None, true));
-    let small = paint(&little, [2560, 1440], 1.0, false);
-    assert!(small.size[1] < 60);
-    // Every size begins at the same place.
-    let medium = paint(&Says::Medium(facts().glance(&Look::default())), [2560, 1440], 1.0, false);
-    assert_eq!([small.at, medium.at], [first.at; 2]);
-    assert_eq!(medium.size[0], first.size[0]);
-    assert!(medium.size[1] * 2 < first.size[1]);
+
+    // Theme epoch bump invalidates cached Pane immediately.
+    let cached_a = overlay.painted(deck.clone(), look.clone(), [1920, 1080], 1.0, true).unwrap();
+    let prev = carbon::active();
+    let next = if prev == UiTheme::ViceCrimson { UiTheme::TacticalAmber } else { UiTheme::ViceCrimson };
+    carbon::set(next);
+    let cached_b = overlay.painted(deck, look, [1920, 1080], 1.0, true).unwrap();
+    carbon::set(prev);
+    assert!(!Arc::ptr_eq(&cached_a, &cached_b), "theme switch must repaint HUD");
 }
 
-/// This PC and nothing drawn: every question has an answer or none, and the panel is there.
 #[test]
 fn it_is_there_before_the_first_frame() {
     let (mut overlay, now) = (Overlay::default(), Instant::now());
     let numbers = Figures::of_frames(&[]);
-    for (i, how) in [ALL, MEDIUM, SMALL].into_iter().enumerate() {
+    for (i, how) in [ALL, MEDIUM, BAR, SMALL].into_iter().enumerate() {
         assert!(overlay.pane(&numbers, how, [1920, 1080], now + EVERY * i as u32).is_some());
-    }
-    assert_eq!(overlay.graphs[0].len(), 2);
-}
-
-/// Every size over a picture, as files to look at: in the folder `pictures` of the folder that was built in.
-#[test]
-fn pictures_of_every_size() {
-    let folder = std::env::current_exe().unwrap().ancestors().nth(3).unwrap().join("pictures");
-    std::fs::create_dir_all(&folder).unwrap();
-    let mut overlay = Overlay::default();
-    let mut facts = facts();
-    facts.numbers.shown = Some(118);
-    let n = facts.numbers.clone();
-    let line = Says::Little(Said::of(n.frame, None, n.shown, false));
-    let little = Says::Little(Said::of(n.frame, n.slow.map(|s| s[0]), n.shown, true));
-    let medium = Says::Medium(facts.glance(&Look::default()));
-    for (name, says) in [("line", line), ("small", little), ("medium", medium), ("full", Says::All(facts.stats(&Look::default())))] {
-        // (Over an ordinary picture, and over one so bright that words are hard to read on it.)
-        for (picture, bright) in [([1280, 720], 0), ([1920, 1080], 0), ([2560, 1440], 0), ([3840, 2160], 0), ([2560, 1440], 1)] {
-            let pane = overlay.painted(says.clone(), Look::default(), picture, 1.0, false).unwrap();
-            // (Of the picture only the corner.)
-            let size = [0, 1].map(|i| (pane.at[i] * 2 + pane.size[i]).min(picture[i]));
-            let mut texels: Vec<u8> = (0..size[0] * size[1]).flat_map(|i| if bright == 1 { [225, 235, 245] } else { [70 + (i % size[0] * 120 / size[0]) as u8, 110, 90 + (i / size[0] * 100 / size[1]) as u8] }).collect();
-            for (i, &t) in pane.texels.iter().enumerate() {
-                let at = (pane.at[1] + i as u32 / pane.size[0]) * size[0] + pane.at[0] + i as u32 % pane.size[0];
-                let under = &mut texels[3 * at as usize..][..3];
-                for (c, shift) in under.iter_mut().zip([16, 8, 0]) {
-                    *c = (u32::from(*c) * (255 - (t >> 24)) / 255 + (t >> shift & 255)).min(255) as u8;
-                }
-            }
-            std::fs::write(folder.join(format!("{name}-{}{}.png", picture[1], ["", "-bright"][bright])), render::pictures::png(size, &texels)).unwrap();
-        }
     }
 }

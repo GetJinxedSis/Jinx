@@ -2262,10 +2262,60 @@ mod tests {
     fn drill_triggers_without_stick_caches() {
         #[repr(align(8))]
         struct Aligned<T>(T);
+        struct HighBuffer {
+            ptr: *mut u8,
+            len: usize,
+        }
+        impl HighBuffer {
+            fn new(len: usize, min_addr: usize) -> Self {
+                const MEM_COMMIT_RESERVE_TOP_DOWN: u32 = 0x0010_3000;
+                const PAGE_READWRITE: u32 = 0x04;
+                unsafe extern "system" {
+                    fn VirtualAlloc(addr: *mut core::ffi::c_void, size: usize, alloc_type: u32, protect: u32) -> *mut core::ffi::c_void;
+                }
+                // SAFETY: allocates fresh zeroed read/write virtual pages from the top of user space.
+                let ptr = unsafe { VirtualAlloc(std::ptr::null_mut(), len, MEM_COMMIT_RESERVE_TOP_DOWN, PAGE_READWRITE) };
+                if !ptr.is_null() && ptr as usize >= min_addr {
+                    return Self { ptr: ptr.cast(), len };
+                }
+                if !ptr.is_null() {
+                    const MEM_RELEASE: u32 = 0x8000;
+                    unsafe extern "system" {
+                        fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+                    }
+                    // SAFETY: `ptr` was returned by `VirtualAlloc` above.
+                    unsafe { VirtualFree(ptr, 0, MEM_RELEASE) };
+                }
+                panic!("could not allocate {len}-byte test buffer at or above {min_addr:#x}");
+            }
+        }
+        impl std::ops::Deref for HighBuffer {
+            type Target = [u8];
+            fn deref(&self) -> &[u8] {
+                // SAFETY: `self.ptr` is valid for `self.len` committed bytes until drop.
+                unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+            }
+        }
+        impl std::ops::DerefMut for HighBuffer {
+            fn deref_mut(&mut self) -> &mut [u8] {
+                // SAFETY: `self.ptr` is exclusively owned and valid for `self.len` bytes until drop.
+                unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+            }
+        }
+        impl Drop for HighBuffer {
+            fn drop(&mut self) {
+                const MEM_RELEASE: u32 = 0x8000;
+                unsafe extern "system" {
+                    fn VirtualFree(addr: *mut core::ffi::c_void, size: usize, free_type: u32) -> i32;
+                }
+                // SAFETY: `self.ptr` was returned by `VirtualAlloc` with `MEM_RESERVE | MEM_COMMIT`.
+                unsafe { VirtualFree(self.ptr.cast(), 0, MEM_RELEASE) };
+            }
+        }
         // Only the two headers and the gap between them need backing storage.
         const MAP: usize = SOURCES_CAP - CONTROLS_COUNT;
         let scan = |count: u32, lt_enabled: bool, rt_active: bool, keys: [u32; 2]| {
-            let mut headers = [0u8; MAP + 16];
+            let mut headers = HighBuffer::new(MAP + 16, CONTROLS_COUNT);
             let mut controls = Aligned([[0u8; CONTROL_SIZE]; 2]);
             let mut mappings = Aligned([[0u8; 0x60]; 2]);
             let mut entries = [0u64; 2];

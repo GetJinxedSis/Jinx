@@ -1,12 +1,15 @@
-//! How the panels look, as the player wants it: the options of Darner's menu (`panel_*`, `stats_*`), each with the environment variable that says it
-//! at the start.
+//! How the F9 telemetry overlay looks: Jinx Carbon modular `panel_*` toggles and legacy
+//! Darner `stats_*` keys, routed through `jinx_native_core::switch::env_var` so
+//! `JINX_NATIVE_*`, `LARP_*`, and `DARNER_*` prefixes all work seamlessly.
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::super::page::Colour;
 use super::draw::{Ground, theme};
 
-/// The parts of the whole panel that can be left out, by their variables and the menu's names; whether they are there if nothing is said.
-const PARTS: [(&str, &str, bool); 10] = [
+/// Parts of the F9 HUD that can be toggled independently.
+/// Tuple: `(env_var, legacy_or_primary_key, default_on)`.
+const PARTS: [(&str, &str, bool); 12] = [
     ("DARNER_PANEL_FPS", "stats_fps", true),
     ("DARNER_PANEL_GAME", "stats_game", true),
     ("DARNER_PANEL_PICTURE", "stats_picture", true),
@@ -14,27 +17,40 @@ const PARTS: [(&str, &str, bool); 10] = [
     ("DARNER_PANEL_MEMORY", "stats_memory", true),
     ("DARNER_PANEL_CPU", "stats_cpu", true),
     ("DARNER_PANEL_SPECS", "stats_specs", true),
-    ("DARNER_PANEL_GRAPHS", "stats_graphs", true),
+    ("DARNER_PANEL_GRAPH", "stats_graphs", true),
     ("DARNER_PANEL_COST", "stats_cost", false),
-    ("DARNER_PANEL_GPU_TEMP", "stats_gpu_temp", false),
+    ("DARNER_PANEL_SENSORS", "stats_gpu_temp", true),
+    ("DARNER_PANEL_VRAM_POOLS", "panel_vram_pools", true),
+    ("DARNER_PANEL_ENGINE_STATS", "panel_engine_stats", true),
 ];
 
-/// One of them, by its place in [`PARTS`].
-#[derive(Clone, Copy, Debug)]
+/// Carbon modular toggle aliases mapped onto [`PARTS`] indices.
+const PART_ALIASES: [(&str, &str, Part); 5] = [
+    ("DARNER_PANEL_GRAPHS", "panel_graph", Part::Graphs),
+    ("DARNER_PANEL_GPU_TEMP", "panel_sensors", Part::Warm),
+    ("DARNER_PANEL_GRAPH", "panel_graphs", Part::Graphs),
+    ("DARNER_PANEL_VRAM_POOLS", "stats_vram_pools", Part::VramPools),
+    ("DARNER_PANEL_ENGINE_STATS", "stats_engine", Part::EngineStats),
+];
+
+/// One toggleable section of the F9 HUD, indexed directly into [`PARTS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
-    Fps,
-    Game,
-    Picture,
-    Gpu,
-    Memory,
-    Cpu,
-    Specs,
-    Graphs,
-    Cost,
-    Warm,
+    Fps = 0,
+    Game = 1,
+    Picture = 2,
+    Gpu = 3,
+    Memory = 4,
+    Cpu = 5,
+    Specs = 6,
+    Graphs = 7,
+    Cost = 8,
+    Warm = 9,
+    VramPools = 10,
+    EngineStats = 11,
 }
 
-/// The rest: variables and names.
+/// Non-part options: `(env_var, key)`.
 const OTHERS: [(&str, &str); 6] = [
     ("DARNER_PANEL_CORNER", "panel_corner"),
     ("DARNER_PANEL_OPACITY", "panel_opacity"),
@@ -44,7 +60,8 @@ const OTHERS: [(&str, &str); 6] = [
     ("DARNER_UI_PCT", "ui_pct"),
 ];
 
-/// The colours of the ground at its corners (top left, top right, bottom left, bottom right); the first is the usual one, the menu's.
+/// Legacy colour presets retained so existing `settings.ini` values remain accepted cleanly.
+/// Carbon HUD surfaces always derive their live translucent backdrop from `panels::theme::current()`.
 const COLOURS: [(&str, [Colour; 4]); 11] = [
     ("darner", [theme::BG, theme::BG_FAR, theme::BG, theme::BG_FAR]),
     ("black", [[0, 0, 0], [22, 22, 26], [0, 0, 0], [8, 8, 10]]),
@@ -61,30 +78,50 @@ const COLOURS: [(&str, [Colour; 4]); 11] = [
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Look {
-    /// Whether they are on the right side, and at the bottom; none: `panel_side` of the settings says the side.
+    /// Whether the HUD is on the right side (`[0]`) and at the bottom (`[1]`).
+    /// `None` defers side selection to `settings::panel_left()`.
     pub(super) corner: Option<[bool; 2]>,
-    /// How much of the ground covers (0 to 1), and how much one sees through that of the whole one if it has a say of its own.
+    /// Backdrop opacity (0.0 to 1.0).
     pub(super) opacity: f32,
+    /// Optional transparency override for the `Pro` tier (`stats_see`).
     pub(super) see: Option<f32>,
     colour: usize,
-    /// The small one says more than how fast it is.
+    /// Whether `Pill` displays frame time (`ms`) and `1%` low details.
     pub(super) detail: bool,
-    /// The scale of the text in percent, in the place of the one for the picture's height.
+    /// Optional explicit UI scale percentage overriding resolution scaling.
     pub(super) percent: Option<u32>,
     parts: [bool; PARTS.len()],
 }
 
 impl Default for Look {
     fn default() -> Look {
-        Look { corner: None, opacity: 0.75, see: None, colour: 0, detail: true, percent: None, parts: PARTS.map(|p| p.2) }
+        Look {
+            corner: None,
+            opacity: 0.78,
+            see: None,
+            colour: 0,
+            detail: true,
+            percent: None,
+            parts: PARTS.map(|p| p.2),
+        }
     }
 }
 
 impl Look {
-    fn of(says: impl Fn(&str) -> Option<String>) -> Look {
+    pub(super) fn of(says: impl Fn(&str) -> Option<String>) -> Look {
         let mut look = Look::default();
-        let names = OTHERS.into_iter().chain(PARTS.map(|(variable, key, _)| (variable, key)));
-        for (variable, key) in names {
+        for (variable, key) in OTHERS {
+            if let Some(value) = says(variable).filter(|v| !v.trim().is_empty()) {
+                look.set(key, &value);
+            }
+        }
+        // Apply legacy env vars first, then primary/Carbon env vars so Carbon wins if both are set.
+        for &(variable, key, _) in &PARTS {
+            if let Some(value) = says(variable).filter(|v| !v.trim().is_empty()) {
+                look.set(key, &value);
+            }
+        }
+        for &(variable, key, _) in &PART_ALIASES {
             if let Some(value) = says(variable).filter(|v| !v.trim().is_empty()) {
                 look.set(key, &value);
             }
@@ -92,14 +129,16 @@ impl Look {
         look
     }
 
-    /// An option by the menu's name for it; what is no value of it is its usual one. `false`: it is none of these.
-    fn set(&mut self, key: &str, value: &str) -> bool {
+    /// Updates an option by either its Jinx Carbon name (`panel_*`) or legacy Darner name (`stats_*`).
+    /// Returns `false` if `key` is not an overlay option.
+    pub(super) fn set(&mut self, key: &str, value: &str) -> bool {
         let (value, usual) = (value.trim(), Look::default());
-        let part = || value.trim_end_matches('%').parse::<f32>().ok().map(|n| n.clamp(0.0, 100.0) / 100.0);
-        let off = matches!(value, "0" | "off" | "false" | "hidden");
+        let part_pct = || value.trim_end_matches('%').parse::<f32>().ok().map(|n| n.clamp(0.0, 100.0) / 100.0);
+        let lower = value.to_ascii_lowercase();
+        let off = matches!(lower.as_str(), "0" | "off" | "false" | "no" | "hidden");
         match key {
             "panel_corner" => {
-                self.corner = match value {
+                self.corner = match lower.as_str() {
                     "top-left" | "left" => Some([false, false]),
                     "top-right" | "right" => Some([true, false]),
                     "bottom-left" => Some([false, true]),
@@ -107,15 +146,21 @@ impl Look {
                     _ => None,
                 }
             }
-            "panel_opacity" => self.opacity = part().unwrap_or(usual.opacity),
-            "panel_color" => self.colour = COLOURS.iter().position(|c| c.0 == value).unwrap_or(0),
+            "panel_opacity" => self.opacity = part_pct().unwrap_or(usual.opacity),
+            "panel_color" => self.colour = COLOURS.iter().position(|c| c.0 == lower).unwrap_or(0),
             "panel_small_detail" => self.detail = !off,
-            "stats_see" => self.see = part(),
+            "stats_see" => self.see = part_pct(),
             "ui_pct" => self.percent = value.parse().ok().filter(|&n| n >= 50).map(|n: u32| n.min(400)),
-            _ => match PARTS.iter().position(|p| p.1 == key) {
-                Some(i) => self.parts[i] = if value.is_empty() { PARTS[i].2 } else { !off },
-                None => return false,
-            },
+            _ => {
+                if let Some(i) = PARTS.iter().position(|p| p.1 == key) {
+                    self.parts[i] = if value.is_empty() { PARTS[i].2 } else { !off };
+                } else if let Some(&(_, _, target)) = PART_ALIASES.iter().find(|a| a.1 == key) {
+                    let idx = target as usize;
+                    self.parts[idx] = if value.is_empty() { PARTS[idx].2 } else { !off };
+                } else {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -124,38 +169,51 @@ impl Look {
         self.parts[part as usize]
     }
 
-    /// The ground of every size but the whole one.
+    #[cfg(test)]
+    pub(super) fn set_part(&mut self, part: Part, on: bool) {
+        self.parts[part as usize] = on;
+    }
+
+    /// Translucent backdrop parameters for `Pill`, `Bar`, and `Deck`.
     pub(super) fn ground(&self) -> Ground {
-        // (Some are light: words have to be read on them.)
         let dark = |c: u8| if self.colour > 1 { (u16::from(c) * 3 / 5) as u8 } else { c };
         Ground { colours: COLOURS[self.colour].1.map(|colour| colour.map(dark)), covers: self.opacity }
     }
 
-    /// That of the whole one.
+    /// Translucent backdrop parameters for `Pro` (honoring `stats_see` if set).
     pub(super) fn whole_ground(&self) -> Ground {
-        Ground { covers: self.see.map_or(self.opacity, |see| 1.0 - see), ..self.ground() }
+        Ground { covers: self.see.map_or(self.opacity, |see| (1.0 - see).clamp(0.0, 1.0)), ..self.ground() }
     }
 }
 
 static LOOK: Mutex<Option<Look>> = Mutex::new(None);
+static EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn held() -> MutexGuard<'static, Option<Look>> {
     LOOK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn from_start() -> Look {
-    Look::of(|name| std::env::var(name).ok())
+    Look::of(|name| jinx_native_core::switch::env_var(name).ok())
 }
 
 pub(super) fn now() -> Look {
     held().get_or_insert_with(from_start).clone()
 }
 
-/// The menu changes one of the options, by Darner's name for it (`panel_corner`, `panel_opacity`, `panel_color`, `panel_small_detail`, `stats_*`): the
-/// panel follows with its next figures. `false`: it is none of these.
-#[allow(dead_code, reason = "for Darner's menu, which has these options")]
+pub(super) fn epoch() -> u64 {
+    EPOCH.load(Relaxed)
+}
+
+/// Updates an overlay option from the F10/F1 menu by either Carbon (`panel_*`) or legacy (`stats_*`) key.
+/// Bumps [`epoch`] so the next frame repaints immediately.
+#[allow(dead_code, reason = "called by the F10/F1 menu settings dispatch")]
 pub(crate) fn set(key: &str, value: &str) -> bool {
-    held().get_or_insert_with(from_start).set(key, value)
+    let changed = held().get_or_insert_with(from_start).set(key, value);
+    if changed {
+        EPOCH.fetch_add(1, Relaxed);
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -165,19 +223,64 @@ mod tests {
     #[test]
     fn options_come_from_the_start_and_from_the_menu() {
         assert_eq!(Look::of(|_| None), Look::default());
-        let says = [("DARNER_PANEL_CORNER", "bottom-right"), ("DARNER_PANEL_OPACITY", "100"), ("DARNER_PANEL_GRAPHS", "0"), ("DARNER_PANEL_COST", "1"), ("DARNER_UI_PCT", "20")];
+        let says = [
+            ("DARNER_PANEL_CORNER", "bottom-right"),
+            ("DARNER_PANEL_OPACITY", "100"),
+            ("DARNER_PANEL_GRAPH", "0"),
+            ("DARNER_PANEL_COST", "1"),
+            ("DARNER_UI_PCT", "20"),
+        ];
         let mut look = Look::of(|name| says.iter().find(|s| s.0 == name).map(|s| s.1.to_owned()));
         assert_eq!((look.corner, look.opacity, look.percent), (Some([true, true]), 1.0, None));
         assert!(!look.has(Part::Graphs) && look.has(Part::Cost) && look.has(Part::Fps));
-        assert!(look.set("panel_color", "navy") && look.set("stats_see", "25%") && look.set("stats_graphs", "1") && look.set("panel_opacity", "much"));
-        assert_eq!((look.ground().colours[0], look.see, look.has(Part::Graphs), look.opacity), ([8, 14, 34], Some(0.25), true, 0.75));
-        assert_eq!((look.ground().covers, look.whole_ground().covers), (0.75, 0.75));
+        assert!(
+            look.set("panel_color", "navy")
+                && look.set("stats_see", "25%")
+                && look.set("stats_graphs", "1")
+                && look.set("panel_opacity", "much")
+        );
+        assert_eq!(
+            (look.ground().colours[0], look.see, look.has(Part::Graphs), look.opacity),
+            ([8, 14, 34], Some(0.25), true, 0.78)
+        );
+        assert_eq!((look.ground().covers, look.whole_ground().covers), (0.78, 0.75));
         assert!(look.set("panel_opacity", "100") && look.set("stats_see", ""));
-        assert_eq!(look.whole_ground().covers, 1.0, "what is said of all counts for the whole one too");
-        // Nothing said: both grounds are the menu's, and one sees through both alike.
+        assert_eq!(look.whole_ground().covers, 1.0);
         assert_eq!((Look::default().ground(), Look::default().ground().colours[0]), (Look::default().whole_ground(), theme::BG));
         assert!(!look.set("vignette", "off"));
-        // Each part is where its name says.
         assert_eq!([Part::Fps, Part::Specs, Part::Cost].map(|p| PARTS[p as usize].1), ["stats_fps", "stats_specs", "stats_cost"]);
+    }
+
+    #[test]
+    fn carbon_modular_toggles_map_cleanly_with_legacy_aliases() {
+        let mut look = Look::default();
+        assert!(look.has(Part::Graphs));
+        assert!(look.has(Part::Warm));
+        assert!(look.has(Part::VramPools));
+        assert!(look.has(Part::EngineStats));
+        assert!(look.detail);
+
+        assert!(look.set("panel_graph", "0"));
+        assert!(!look.has(Part::Graphs));
+        assert!(look.set("stats_graphs", "1"));
+        assert!(look.has(Part::Graphs));
+
+        assert!(look.set("panel_sensors", "off"));
+        assert!(!look.has(Part::Warm));
+        assert!(look.set("stats_gpu_temp", "on"));
+        assert!(look.has(Part::Warm));
+
+        assert!(look.set("panel_vram_pools", "false"));
+        assert!(!look.has(Part::VramPools));
+        assert!(look.set("panel_engine_stats", "0"));
+        assert!(!look.has(Part::EngineStats));
+        assert!(look.set("panel_small_detail", "0"));
+        assert!(!look.detail);
+
+        assert!(set("panel_graph", "1"));
+        let e0 = epoch();
+        assert!(set("panel_graph", "0"));
+        assert!(epoch() > e0);
+        assert!(set("panel_graph", "1"));
     }
 }

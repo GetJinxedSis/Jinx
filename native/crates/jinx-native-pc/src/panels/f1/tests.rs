@@ -316,7 +316,36 @@ fn the_menu_opens_changes_what_it_shows_and_closes() {
     assert!(!input_with_state(0, 0, &[]) && overlay::painted((output[0], output[1])).is_none());
     assert!(press(TOGGLE) && menu_open());
 
+    // `tools::list_clicks` probes the centered box at x=640; verify it under `middle`, then restore default right-docked drawer.
+    menu::set_value(state().as_mut().unwrap(), "menu_layout", Some("middle"));
     tools::list_clicks();
+    menu::set_value(state().as_mut().unwrap(), "menu_layout", None);
+    menu::show(state().as_ref().unwrap());
+    let docked_pane = overlay::painted((output[0], output[1])).expect("default right-docked drawer paints");
+    assert_eq!(docked_pane.at[0] + docked_pane.size[0], output[0], "default drawer docks flush right");
+    assert_eq!(docked_pane.size[1], output[1], "default drawer spans full output height");
+    assert!(docked_pane.texels.iter().any(|t| (t >> 24) == 204), "glass backdrop carries ~80% alpha for Kawase blur");
+    assert!(docked_pane.texels.iter().any(|t| (t >> 24) == 255), "text and controls stay crisp opaque");
+
+    // Peek mode collapses to a compact floating pill and Esc restores the full drawer.
+    assert!(look::search_input(state().as_mut().unwrap(), &[0x50]));
+    menu::show(state().as_ref().unwrap());
+    let peek_pane = overlay::painted((output[0], output[1])).expect("peek pill paints");
+    assert!(peek_pane.size[1] < 120 && peek_pane.size[0] < 500, "peek pill is compact: {:?}", peek_pane.size);
+    assert!(matches!(overlay::dmenu::hit_at((peek_pane.at[0] + peek_pane.size[0] / 2, peek_pane.at[1] + peek_pane.size[1] / 2)), Some(overlay::dmenu::Hit::Peek)));
+    assert!(look::search_input(state().as_mut().unwrap(), &[0x1B]));
+    menu::show(state().as_ref().unwrap());
+
+    // Live theme switch recolors the Carbon drawer immediately and bumps overlay::changed().
+    let theme_row = extra::start("ui_theme").expect("ui_theme row exposed in F1");
+    let c0 = overlay::changed();
+    extra::set(state().as_mut().unwrap(), theme_row, 1); // Vice Crimson
+    assert_ne!(overlay::changed(), c0, "theme switch bumps overlay::changed()");
+    assert_eq!(crate::panels::theme::active(), crate::panels::theme::UiTheme::ViceCrimson);
+    extra::set(state().as_mut().unwrap(), theme_row, 2); // Tactical Amber
+    assert_eq!(crate::panels::theme::active(), crate::panels::theme::UiTheme::TacticalAmber);
+    extra::set(state().as_mut().unwrap(), theme_row, 0); // Obsidian Ice
+    assert_eq!(crate::panels::theme::active(), crate::panels::theme::UiTheme::ObsidianIce);
 
     let pictures = jinx_native_core::switch::env_var_os("DARNER_TEST_PICTURES").map(PathBuf::from);
     for page in 0..12 {
