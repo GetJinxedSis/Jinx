@@ -39,6 +39,7 @@ const fn nothing(key: &'static str, why: &'static str) -> Row {
 
 pub static ROWS: &[Row] = &[
     now("card_budget", "DARNER_CARD_BUDGET_MB", &["", "4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "14336", "16384", "18432", "20480", "22528"]),
+    now("vram_mode", "JINX_NATIVE_VRAM_MODE", &["auto", "balanced", "tight", "relaxed"]),
     now("rrb", "DARNER_RRB", &["0", "1"]),
     Row {
         key: "host_cache",
@@ -78,7 +79,7 @@ pub static ROWS: &[Row] = &[
 ];
 
 /// Which of its values each row has.
-static AT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
+static AT: [AtomicUsize; 40] = [const { AtomicUsize::new(0) }; 40];
 const _: () = assert!(ROWS.len() <= AT.len());
 /// Whether the start's advice is wanted, and what limits the frames is shown.
 static ADVICE: AtomicBool = AtomicBool::new(true);
@@ -128,6 +129,12 @@ pub fn set(key: &str, value: &str) -> bool {
     let (value, on) = (values[at], values[at] == "1");
     match key {
         "card_budget" => limit::set_most(value.parse().ok()),
+        "vram_mode" => {
+            if !limit::set_vram_mode_str(value) {
+                return false;
+            }
+            crate::panels::changed();
+        }
         "rrb" => limit::set_beside(on),
         "host_cache" => {
             if !render::host_cache::set(value) {
@@ -198,7 +205,11 @@ pub(crate) fn begins(base: usize, bytes: usize) {
     let _ = TITLE.set((base, bytes));
     for row in ROWS {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
-        let asked = std::env::var(var).ok();
+        let asked = if row.key == "vram_mode" {
+            jinx_native_core::switch::env_var(var).ok()
+        } else {
+            std::env::var(var).ok()
+        };
         if let Some(asked) = asked.as_deref().filter(|text| !set(row.key, text)) {
             tracing::warn!("{var}={asked}: it has to be one of {}", values.join(", "));
         } else if asked.is_some() {

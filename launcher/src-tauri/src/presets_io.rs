@@ -91,6 +91,7 @@ fn is_rig_game_key(key: &str) -> bool {
             | "sun_shadows_above_medium"
             | "water_disturber_order"
             | "vrs_mode"
+            | "vram_mode"
             | "vrs_enabled"
             | "ui_half"
             | "mip_bias"
@@ -402,6 +403,10 @@ pub fn sync_from_settings_ini(cfg: JinxConfig) -> SyncFromIniResult {
                     _ => "safe",
                 };
                 runtime_patch.insert("vrsMode".into(), serde_json::Value::String(mapped.into()));
+            }
+            "vram_mode" => {
+                let mapped = crate::normalize_vram_mode(&val_lc);
+                runtime_patch.insert("vramMode".into(), serde_json::Value::String(mapped.into()));
             }
             "vrs_enabled" => {
                 if !runtime_patch.contains_key("vrsMode") && matches!(val_lc.as_str(), "0" | "off" | "false") {
@@ -900,6 +905,10 @@ fn parse_toml_preset_str(raw: &str, file_path: &str, fallback_name: String) -> P
                         _ => "safe",
                     };
                     rig_settings.insert("vrsMode".into(), serde_json::Value::String(mapped.into()));
+                }
+                "vram_mode" => {
+                    let mapped = crate::normalize_vram_mode(&v_lc);
+                    rig_settings.insert("vramMode".into(), serde_json::Value::String(mapped.into()));
                 }
                 "ui_half" => {
                     let mapped = match v_lc.as_str() {
@@ -1695,6 +1704,47 @@ water_reflection_ssr = true
             );
             assert!(is_rig_game_key("engine"));
             assert!(!synced.game_settings.extra_cvars.contains_key("engine"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_ini_round_trip_preserves_vram_mode_as_rig_key() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jinx-launcher-vram-mode-ini-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        for (raw, expected) in [
+            ("auto", "auto"),
+            ("balanced", "balanced"),
+            ("tight", "tight"),
+            ("relaxed", "relaxed"),
+            ("bogus", "auto"),
+        ] {
+            let mut cfg = JinxConfig {
+                runtime_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            };
+            cfg.settings.vram_mode = raw.into();
+            let updates = crate::collect_f10_ini_updates(&cfg);
+            crate::features::sync_launch_settings_to_ini(&cfg.runtime_dir, &updates);
+
+            let synced = sync_from_settings_ini(cfg);
+            assert!(synced.found);
+            assert_eq!(
+                synced.runtime_patch.get("vramMode").and_then(|v| v.as_str()),
+                Some(expected)
+            );
+            assert!(is_rig_game_key("vram_mode"));
+            assert!(!synced.game_settings.extra_cvars.contains_key("vram_mode"));
         }
 
         let _ = fs::remove_dir_all(&dir);

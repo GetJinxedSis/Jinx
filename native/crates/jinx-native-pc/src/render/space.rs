@@ -35,9 +35,9 @@
 //! and a window's beginning is no multiple of 12. So the windows can begin one or two granules earlier as well ([`Space::on_twelve`]): a
 //! granule is 4 bytes more than a multiple of 12, and one of the three fits.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -72,10 +72,13 @@ const HEAP_ON_WINE: u64 = 4 << 20;
 /// ... and so they are for cards that are not NVIDIA's: with the small ones a Radeon drew 6 frames a second where it had drawn 26.
 const HEAP_ELSEWHERE: u64 = 4 << 20;
 /// Frames such a heap stays with nothing in it.
+#[cfg(test)]
 const KEPT: u64 = 300;
 /// With fewer free granules than this, heaps are made ahead of need ...
+#[cfg(test)]
 const LOW: usize = (32 << 20) / GRANULE as usize;
 /// ... and up to 48 MiB of empty heaps stay for reuse.
+#[cfg(test)]
 const SPARE: u64 = 48 << 20;
 /// The most blocks of the title's memory that the card is shown.
 const SHOWS: usize = 4096;
@@ -143,9 +146,37 @@ fn dealt_from(wine: bool, maker: Option<u32>, said: Option<&str>) -> u64 {
     }
 }
 
+/// Empty heaps of `each` bytes above `spare_bytes`, regardless of their age.
+fn excess_heaps_for(empty: usize, each: u64, spare_bytes: u64) -> usize {
+    empty.saturating_sub((spare_bytes / each) as usize)
+}
+
 /// Empty heaps of `each` bytes above the reserve, regardless of their age.
+#[cfg(test)]
 fn excess_heaps(empty: usize, each: u64) -> usize {
-    empty.saturating_sub((SPARE / each) as usize)
+    excess_heaps_for(empty, each, SPARE)
+}
+
+#[inline]
+fn low_tiles_for(low_bytes: u64) -> usize {
+    (low_bytes / GRANULE) as usize
+}
+
+/// A single GPU copy scheduled by Phase 1 of 2-phase sparse-heap granule compaction.
+pub(crate) struct CompactCopy {
+    pub(crate) src: ID3D12Resource,
+    pub(crate) src_offset: u64,
+    pub(crate) dst: ID3D12Resource,
+    pub(crate) dst_offset: u64,
+}
+
+/// In-flight granule relocation awaiting GPU completion before atomic remap in Phase 2.
+struct PendingMove {
+    commit_frame: u64,
+    g: u64,
+    src: (u32, u32),
+    dst: (u32, u32),
+    written_stamp: u32,
 }
 
 /// A heap by its number.
@@ -154,6 +185,9 @@ struct Tiles {
     heap: Option<Heap>,
     /// How many of its tiles are dealt out.
     used: u32,
+    /// True while compaction is evacuating this heap or retiring it after evacuation.
+    /// `back_locked` never allocates from a closing heap and `heaps_go` never drops it.
+    closing: bool,
     /// For each tile the places in the windows it was mapped to; some show another one by now. None for a heap that is somebody's as a whole:
     /// that stays for good.
     shows: Vec<Vec<Place>>,
@@ -161,10 +195,10 @@ struct Tiles {
 
 impl Tiles {
     fn whole(heap: Heap) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: Vec::new() }
+        Tiles { heap: Some(heap), used: 0, closing: false, shows: Vec::new() }
     }
     fn dealt(heap: Heap, bytes: u64) -> Tiles {
-        Tiles { heap: Some(heap), used: 0, shows: vec![Vec::new(); (bytes / GRANULE) as usize] }
+        Tiles { heap: Some(heap), used: 0, closing: false, shows: vec![Vec::new(); (bytes / GRANULE) as usize] }
     }
     fn there(&self) -> &Heap {
         self.heap.as_ref().expect("a heap something lies in is there")
@@ -233,6 +267,16 @@ struct Backing {
     left: HashMap<u64, u64>,
     /// Granules whose bytes are a copy of the title's ([`Space::copy_for_now`]), with no buffer in them.
     copied: BTreeSet<u64>,
+    /// Granules touched by a UAV view or GPU write (never compacted while live).
+    uav: HashSet<u64>,
+    /// Per-granule CPU-write quiescence tracker: `(written_count, frame_first_seen_unchanged)`.
+    quiescent: HashMap<u64, (u32, u64)>,
+    /// Source tiles vacated by compaction waiting `FRAMES` frames before re-entering `free`.
+    retiring: VecDeque<(u64, (u32, u32))>,
+    /// Source heaps emptied by compaction waiting `FRAMES` frames before entering `empty`.
+    retiring_heaps: VecDeque<(u64, u32)>,
+    /// In-flight compaction moves scheduled to commit once `commit_frame <= now`.
+    moving: VecDeque<PendingMove>,
 }
 
 /// Who needs the title's own memory in a granule.
@@ -401,9 +445,16 @@ pub(crate) struct Space {
     /// One for every [`STEP`] of the span.
     parts: Box<[OnceLock<Box<Part>>]>,
     shown: Box<[OnceLock<Shown>]>,
+    /// Shared during CPU `read`/`write`; exclusive only during `commit_compaction`.
+    /// Strict lock order: ALWAYS acquire `relocate_gate` BEFORE `backing`.
+    relocate_gate: RwLock<()>,
     backing: Mutex<Backing>,
+    /// True while `Backing::moving` is non-empty (avoids touching `relocate_gate` on idle frames).
+    moving_now: AtomicBool,
     /// How many [`Backing::copied`] there are.
     copied_now: AtomicUsize,
+    #[cfg(test)]
+    test_policy: Option<super::limit::SpacePolicy>,
     mapper: Arc<Mapper>,
     /// The processor cannot write the card's memory in place: what it writes goes by copies ([`Mapper::carry`]).
     copies: bool,
@@ -464,6 +515,9 @@ pub(crate) struct Counts {
     pub(crate) no_second: AtomicU64,
     /// Granules seen from a window that begins earlier.
     pub(crate) earlier: AtomicU64,
+    /// Granules relocated and sparse heaps emptied by 2-phase compaction.
+    pub(crate) compacted_tiles: AtomicU64,
+    pub(crate) compacted_heaps: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the rest is atomics and a mutex.
@@ -671,7 +725,11 @@ impl Space {
             device: device.clone(),
             parts: (0..SPAN / STEP).map(|_| OnceLock::new()).collect(),
             shown: (0..SHOWS).map(|_| OnceLock::new()).collect(),
+            relocate_gate: RwLock::new(()),
+            moving_now: AtomicBool::new(false),
             copied_now: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_policy: None,
             backing: Mutex::new(Backing {
                 second,
                 heaps: Vec::new(),
@@ -686,6 +744,11 @@ impl Space {
                 leaving: VecDeque::new(),
                 left: HashMap::new(),
                 copied: BTreeSet::new(),
+                uav: HashSet::new(),
+                quiescent: HashMap::new(),
+                retiring: VecDeque::new(),
+                retiring_heaps: VecDeque::new(),
+                moving: VecDeque::new(),
             }),
             mapper: if copies { Mapper::with_copies(device) } else { Mapper::new(device) }?,
             copies,
@@ -1427,18 +1490,344 @@ impl Space {
         self.frame.load(Relaxed)
     }
 
+    #[inline]
+    fn policy(&self) -> super::limit::SpacePolicy {
+        #[cfg(test)]
+        if let Some(p) = self.test_policy {
+            return p;
+        }
+        super::limit::space_policy()
+    }
+
+    #[inline]
+    fn should_prealloc_for(free_len: usize, policy: super::limit::SpacePolicy, is_short: bool) -> bool {
+        if policy.skip_prealloc_when_short && is_short {
+            return false;
+        }
+        free_len < low_tiles_for(policy.low_bytes)
+    }
+
+    #[inline]
+    fn written_count(&self, g: u64) -> u32 {
+        self.part(g / PER).map_or(0, |p| p.written[(g % PER) as usize].load(Acquire))
+    }
+
+    /// Marks every granule touched by `[address, address + len)` as GPU-written so compaction never relocates it while live.
+    pub(crate) fn note_gpu_written(&self, address: u64, len: u64) {
+        if len == 0 || !Self::holds(address, len) {
+            return;
+        }
+        let mut b = self.lock();
+        for (g, _) in Self::touched(address, len) {
+            b.uav.insert(g);
+        }
+    }
+
+    /// Phase 1 of 2-phase pipelined sparse-heap granule compaction.
+    ///
+    /// Selects sparse dealt heaps whose live granules are all non-UAV, non-pool, non-leaving, non-copied, and CPU-quiescent,
+    /// reserves destination tiles strictly from existing non-empty non-closing heaps, marks source heaps `closing`, and returns
+    /// whole-heap buffer copy descriptors to execute on the GPU.
+    pub(crate) fn plan_compaction(&self) -> Vec<CompactCopy> {
+        let policy = self.policy();
+        let now = self.frame.load(Relaxed);
+        if !policy.compact_enabled
+            || policy.compact_every_frames == 0
+            || !now.is_multiple_of(policy.compact_every_frames)
+            || policy.compact_max_heaps_per_pass == 0
+            || policy.compact_max_tiles_per_pass == 0
+        {
+            return Vec::new();
+        }
+        let mut b = self.lock();
+        if !b.moving.is_empty() || b.free.is_empty() {
+            return Vec::new();
+        }
+        let max_used = policy.compact_max_used_tiles;
+        let mut candidates: HashMap<u32, Vec<(u64, u32)>> = HashMap::new();
+        for (h, t) in b.heaps.iter().enumerate() {
+            if t.heap.is_some() && !t.shows.is_empty() && !t.closing && (1..=max_used).contains(&t.used) {
+                candidates.insert(h as u32, Vec::with_capacity(t.used as usize));
+            }
+        }
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        for (&g, &(h, tile)) in &b.places {
+            if let Some(list) = candidates.get_mut(&h) {
+                list.push((g, tile));
+            }
+        }
+        let mut order: Vec<(u32, u32)> = candidates
+            .iter()
+            .filter_map(|(&h, live)| (live.len() == b.heaps[h as usize].used as usize && !live.is_empty()).then_some((b.heaps[h as usize].used, h)))
+            .collect();
+        if order.is_empty() {
+            return Vec::new();
+        }
+        // Emptiest heaps first for the highest reclaimed-heap ratio per copied tile.
+        order.sort_unstable();
+
+        // Eligible destination tiles: only from other non-empty, non-closing dealt heaps. Never allocate new heaps.
+        let mut dst_pool: Vec<(u32, (u32, u32))> = b
+            .free
+            .iter()
+            .copied()
+            .filter_map(|(h, tile)| {
+                let t = &b.heaps[h as usize];
+                (t.heap.is_some() && !t.shows.is_empty() && !t.closing && t.used > 0).then_some((t.used, (h, tile)))
+            })
+            .collect();
+        if dst_pool.is_empty() {
+            return Vec::new();
+        }
+        dst_pool.sort_by_key(|&(used, (h, tile))| (std::cmp::Reverse(used), h, tile));
+
+        let mut copies = Vec::new();
+        let mut chosen_heaps = 0usize;
+        let mut chosen_tiles = 0usize;
+        let mut dst_taken = vec![false; dst_pool.len()];
+        let mut used_as_dst: HashSet<u32> = HashSet::new();
+
+        for (_, src_h) in order {
+            if chosen_heaps >= policy.compact_max_heaps_per_pass || chosen_tiles >= policy.compact_max_tiles_per_pass {
+                break;
+            }
+            if b.heaps[src_h as usize].closing || used_as_dst.contains(&src_h) {
+                continue;
+            }
+            let Some(live) = candidates.get(&src_h) else { continue };
+            let mut eligible = true;
+            let mut stamps = Vec::with_capacity(live.len());
+            for &(g, _) in live {
+                if b.uav.contains(&g) || b.copied.contains(&g) || b.left.contains_key(&g) || crate::system::memory::in_pool(g * GRANULE) {
+                    eligible = false;
+                    break;
+                }
+                let w = self.written_count(g);
+                let is_quiescent = match b.quiescent.get_mut(&g) {
+                    Some((prev_w, since)) if *prev_w == w => now.saturating_sub(*since) >= policy.compact_quiescent_frames,
+                    Some(entry) => {
+                        *entry = (w, now);
+                        false
+                    }
+                    None => {
+                        b.quiescent.insert(g, (w, now));
+                        false
+                    }
+                };
+                if !is_quiescent {
+                    eligible = false;
+                }
+                stamps.push(w);
+            }
+            if !eligible || chosen_tiles + live.len() > policy.compact_max_tiles_per_pass {
+                continue;
+            }
+            let mut picked_indices = Vec::with_capacity(live.len());
+            for (idx, &(_, (dst_h, _))) in dst_pool.iter().enumerate() {
+                if picked_indices.len() == live.len() {
+                    break;
+                }
+                if !dst_taken[idx] && dst_h != src_h && !b.heaps[dst_h as usize].closing {
+                    picked_indices.push(idx);
+                }
+            }
+            if picked_indices.len() < live.len() {
+                continue;
+            }
+            b.heaps[src_h as usize].closing = true;
+            let src_res = b.heaps[src_h as usize].there()._whole.clone();
+            let commit_frame = now + FRAMES;
+            for ((&(g, src_tile), written_stamp), dst_idx) in live.iter().zip(stamps).zip(picked_indices) {
+                dst_taken[dst_idx] = true;
+                let dst = dst_pool[dst_idx].1;
+                used_as_dst.insert(dst.0);
+                b.free.remove(&dst);
+                b.heaps[dst.0 as usize].used += 1;
+                let dst_res = b.heaps[dst.0 as usize].there()._whole.clone();
+                b.moving.push_back(PendingMove { commit_frame, g, src: (src_h, src_tile), dst, written_stamp });
+                copies.push(CompactCopy {
+                    src: src_res.clone(),
+                    src_offset: u64::from(src_tile) * GRANULE,
+                    dst: dst_res,
+                    dst_offset: u64::from(dst.1) * GRANULE,
+                });
+            }
+            chosen_heaps += 1;
+            chosen_tiles += live.len();
+        }
+        if !copies.is_empty() {
+            self.moving_now.store(true, Release);
+        }
+        copies
+    }
+
+    /// Aborts an in-flight compaction batch when Phase 1 could not begin recording GPU copies.
+    pub(crate) fn abort_compaction(&self) {
+        if !self.moving_now.load(Acquire) {
+            return;
+        }
+        let now = self.frame.load(Relaxed);
+        let mut b = self.lock();
+        let mut sources = HashSet::new();
+        while let Some(m) = b.moving.pop_front() {
+            sources.insert(m.src.0);
+            let now_empty = {
+                let dst_heap = &mut b.heaps[m.dst.0 as usize];
+                dst_heap.used = dst_heap.used.saturating_sub(1);
+                dst_heap.used == 0 && dst_heap.heap.is_some() && !dst_heap.shows.is_empty() && !dst_heap.closing
+            };
+            b.free.insert(m.dst);
+            if now_empty {
+                b.empty.push_back((now, m.dst.0, Instant::now()));
+            }
+        }
+        for src_h in sources {
+            let src_heap = &mut b.heaps[src_h as usize];
+            src_heap.closing = false;
+            if src_heap.used == 0 && src_heap.heap.is_some() && !src_heap.shows.is_empty() {
+                b.empty.push_back((now, src_h, Instant::now()));
+            }
+        }
+        self.moving_now.store(false, Release);
+    }
+
+    /// Phase 2 of 2-phase compaction: after `FRAMES` frames have elapsed so Phase 1 GPU copies are complete,
+    /// acquires `relocate_gate.write()` then `backing`, re-validates every move, atomically remaps all windows,
+    /// and retires vacated source tiles/heaps for `FRAMES` frames.
+    fn commit_compaction(&self, now: u64) {
+        if !self.moving_now.load(Acquire) {
+            return;
+        }
+        {
+            let b = self.lock();
+            if b.moving.front().is_none_or(|m| m.commit_frame > now) {
+                return;
+            }
+        }
+        // Strict lock order: ALWAYS acquire `relocate_gate` BEFORE `backing`.
+        let _gate = self.relocate_gate.write().unwrap_or_else(|e| e.into_inner());
+        let mut b = self.lock();
+        let mut runs = Runs::default();
+        let mut sources = HashSet::new();
+        let mut committed_sources = HashSet::new();
+        let mut committed_tiles = 0u64;
+        while let Some(m) = b.moving.front()
+            && m.commit_frame <= now
+        {
+            let m = b.moving.pop_front().expect("just checked");
+            sources.insert(m.src.0);
+            let valid = b.places.get(&m.g) == Some(&m.src)
+                && !b.uav.contains(&m.g)
+                && !b.left.contains_key(&m.g)
+                && !b.copied.contains(&m.g)
+                && self.written_count(m.g) == m.written_stamp;
+            if valid {
+                b.places.insert(m.g, m.dst);
+                let dst_cpu = match b.heaps[m.dst.0 as usize].there().cpu {
+                    0 => NO_ADDRESS,
+                    cpu => cpu + m.dst.1 as usize * GRANULE as usize,
+                };
+                self.set_granule(m.g, dst_cpu);
+                runs.add(m.g / PER, 0, (m.g % PER) as u32, m.dst);
+                if self.also_before(m.g) && m.g >= PER {
+                    let before = m.g / PER - 1;
+                    runs.add(before, 0, (m.g - before * PER) as u32, m.dst);
+                }
+                for (step, earlier, to) in self.seen_earlier(m.g) {
+                    runs.add(step, earlier, to, m.dst);
+                }
+                if let Some(second) = &b.second {
+                    for &(n, _) in second.at.get(&m.g).into_iter().flatten() {
+                        runs.add(second.from / STEP, 0, (second.from % STEP / GRANULE) as u32 + n, m.dst);
+                    }
+                }
+                let src_heap = &mut b.heaps[m.src.0 as usize];
+                src_heap.used = src_heap.used.saturating_sub(1);
+                // Always retire vacated source tiles for `FRAMES` frames so every tile returns to `b.free`
+                // even when an emptied heap is later spared by `heaps_go` (`spare_bytes > 0`).
+                b.retiring.push_back((now, m.src));
+                committed_sources.insert(m.src.0);
+                committed_tiles += 1;
+            } else {
+                let now_empty = {
+                    let dst_heap = &mut b.heaps[m.dst.0 as usize];
+                    dst_heap.used = dst_heap.used.saturating_sub(1);
+                    dst_heap.used == 0 && dst_heap.heap.is_some() && !dst_heap.shows.is_empty() && !dst_heap.closing
+                };
+                b.free.insert(m.dst);
+                if now_empty {
+                    b.empty.push_back((now, m.dst.0, Instant::now()));
+                }
+            }
+        }
+        for src_h in sources {
+            let src_heap = &mut b.heaps[src_h as usize];
+            if src_heap.used == 0 && src_heap.heap.is_some() && !src_heap.shows.is_empty() {
+                if committed_sources.contains(&src_h) {
+                    // Keep `closing = true` and delay entering `empty` by `FRAMES` frames so in-flight GPU lists
+                    // reading the pre-remap window mapping finish before `heaps_go` can reclaim it (even if short).
+                    b.retiring_heaps.push_back((now, src_h));
+                    self.counts.compacted_heaps.fetch_add(1, Relaxed);
+                } else {
+                    src_heap.closing = false;
+                    b.empty.push_back((now, src_h, Instant::now()));
+                }
+            } else {
+                src_heap.closing = false;
+            }
+        }
+        if b.moving.is_empty() {
+            self.moving_now.store(false, Release);
+        }
+        if committed_tiles != 0 {
+            self.counts.compacted_tiles.fetch_add(committed_tiles, Relaxed);
+        }
+        if !runs.0.is_empty()
+            && let Err(why) = self.map(&mut b, runs.0)
+        {
+            tracing::warn!(why, "PC renderer: space compaction remap failed");
+        }
+    }
+
     /// A frame ended: memory nobody has held for [`FRAMES`] of them is free for others.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        self.commit_compaction(now);
+        let policy = self.policy();
         let mut b = self.lock();
+        // Drain `retiring_heaps` before `retiring` so emptied heaps clear `closing` and receive all
+        // vacated tiles back into `b.free` (preserving tile conservation when `heaps_go` spares them).
+        while let Some(&(retired_at, heap_n)) = b.retiring_heaps.front()
+            && retired_at + FRAMES <= now
+        {
+            b.retiring_heaps.pop_front();
+            let h = &mut b.heaps[heap_n as usize];
+            h.closing = false;
+            if h.used == 0 && h.heap.is_some() && !h.shows.is_empty() {
+                b.empty.push_back((now, heap_n, Instant::now()));
+            }
+        }
+        while let Some(&(retired_at, tile)) = b.retiring.front()
+            && retired_at + FRAMES <= now
+        {
+            b.retiring.pop_front();
+            let h = &b.heaps[tile.0 as usize];
+            if h.heap.is_some() && !h.shows.is_empty() {
+                b.free.insert(tile);
+            }
+        }
         while let Some(g) = b.over(now) {
+            b.uav.remove(&g);
+            b.quiescent.remove(&g);
             if b.copied.remove(&g) {
                 self.copied_now.store(b.copied.len(), Release);
             }
             if let Some(tile) = b.places.remove(&g) {
                 let heap = &mut b.heaps[tile.0 as usize];
                 heap.used -= 1;
-                if heap.used == 0 {
+                if heap.used == 0 && !heap.closing {
                     b.empty.push_back((now, tile.0, Instant::now()));
                 }
                 // Its old place in the window still shows the tile until the address is used again: nothing reads there.
@@ -1455,9 +1844,10 @@ impl Space {
                 self.counts.given_back.fetch_add(GRANULE, Relaxed);
             }
         }
-        self.heaps_go(&mut b, now);
+        self.heaps_go(&mut b, now, policy);
         if self.worker.load(Acquire) {
-            let to_do = b.free.len() < LOW || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
+            let to_do = Self::should_prealloc_for(b.free.len(), policy, card::short())
+                || b.gone.front().is_some_and(|(sent, _)| *sent <= self.mapper.done());
             drop(b);
             if to_do {
                 self.called.notify_one();
@@ -1487,7 +1877,8 @@ impl Space {
         let (gone, more) = {
             let mut b = self.lock();
             loop {
-                let (gone, more) = (self.past(&mut b), b.free.len() < LOW);
+                let policy = self.policy();
+                let (gone, more) = (self.past(&mut b), Self::should_prealloc_for(b.free.len(), policy, card::short()));
                 if more || !gone.is_empty() {
                     break (gone, more);
                 }
@@ -1532,14 +1923,15 @@ impl Space {
         b.free.extend((0..(self.dealt / GRANULE) as u32).map(|t| (n, t)));
     }
 
-    /// Heaps nothing was in for [`KEPT`] frames, or for too long by the clock ([`card::is_done_with`]), go back to the card, but for [`SPARE`].
-    fn heaps_go(&self, b: &mut Backing, now: u64) {
-        let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty();
+    /// Heaps nothing was in for `policy.kept_frames` frames, or for too long by the clock ([`card::is_done_with`]), go back to the card,
+    /// but for `policy.spare_bytes`.
+    fn heaps_go(&self, b: &mut Backing, now: u64, policy: super::limit::SpacePolicy) {
+        let idle = |t: &Tiles| t.used == 0 && t.heap.is_some() && !t.shows.is_empty() && !t.closing;
         let (mut going, mut spared) = (Vec::new(), Vec::new());
         // (Counted once: there are thousands of heaps, and hundreds can run empty in one frame.)
         let mut empty = None;
         while let Some(&(since, n, at)) = b.empty.front()
-            && (since + KEPT <= now || card::is_done_with(at))
+            && (since + policy.kept_frames <= now || card::is_done_with(at))
         {
             b.empty.pop_front();
             // (Used again since: if it ran empty again, that is written down behind this one.)
@@ -1547,7 +1939,7 @@ impl Space {
                 continue;
             }
             let empty = empty.get_or_insert_with(|| b.heaps.iter().filter(|t| idle(t)).count());
-            if excess_heaps(*empty, self.dealt) == 0 {
+            if excess_heaps_for(*empty, self.dealt, policy.spare_bytes) == 0 {
                 spared.push((now, n, Instant::now()));
                 continue;
             }
@@ -1601,14 +1993,22 @@ impl Space {
             if self.granule(g) == 0 {
                 // (A mapping that failed half way left a place without a window: it is used now.)
                 if !b.places.contains_key(&g) {
-                    if b.free.is_empty() {
-                        let hurry = std::time::Instant::now();
-                        self.deal(b, self.heap_to_deal()?);
-                        self.counts.at_once.fetch_add(1, Relaxed);
-                        slow::spent(On::Heaps, hurry.elapsed());
-                    }
-                    // (The first ones first: the heaps behind them run empty.)
-                    let tile = b.free.pop_first().ok_or("no tile")?;
+                    // (The first ones first: the heaps behind them run empty. Never allocate from a closing heap.)
+                    let pop_open = |b: &mut Backing| -> Option<(u32, u32)> {
+                        let tile = b.free.iter().copied().find(|&(h, _)| !b.heaps[h as usize].closing)?;
+                        b.free.remove(&tile);
+                        Some(tile)
+                    };
+                    let tile = match pop_open(b) {
+                        Some(tile) => tile,
+                        None => {
+                            let hurry = std::time::Instant::now();
+                            self.deal(b, self.heap_to_deal()?);
+                            self.counts.at_once.fetch_add(1, Relaxed);
+                            slow::spent(On::Heaps, hurry.elapsed());
+                            pop_open(b).ok_or("no tile")?
+                        }
+                    };
                     b.heaps[tile.0 as usize].used += 1;
                     b.places.insert(g, tile);
                 }
@@ -1630,7 +2030,7 @@ impl Space {
             }
         }
         self.map(b, runs.0)?;
-        if b.free.len() < LOW && self.worker.load(Acquire) {
+        if Self::should_prealloc_for(b.free.len(), self.policy(), card::short()) && self.worker.load(Acquire) {
             self.called.notify_one();
         }
         self.counts.backed.fetch_add(fresh.len() as u64 * GRANULE, Relaxed);
@@ -2071,6 +2471,7 @@ impl Space {
     /// # Safety
     /// `to` has room for `len` bytes, and nobody writes the bytes meanwhile.
     pub(crate) unsafe fn read(&self, address: u64, to: *mut u8, len: u64) -> bool {
+        let _gate = self.relocate_gate.read().unwrap_or_else(|e| e.into_inner());
         let mut done = 0;
         while done < len {
             let at = address + done;
@@ -2096,6 +2497,7 @@ impl Space {
     /// # Safety
     /// `from` is readable for `len` bytes.
     pub(crate) unsafe fn write(&self, address: u64, from: *const u8, len: u64) -> Result<(), String> {
+        let _gate = self.relocate_gate.read().unwrap_or_else(|e| e.into_inner());
         self.back(address, len)?;
         let mut done = 0u64;
         while done < len {
@@ -2184,10 +2586,12 @@ impl Space {
             for_good,
             c.with_others.load(Relaxed)
         ) + &format!(
-            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes",
+            "; {} granules with a second address, {} constants without one, {} granules in windows for texels of 12 bytes; {} compacted tiles, {} compacted heaps",
             c.second.load(Relaxed),
             c.no_second.load(Relaxed),
-            c.earlier.load(Relaxed)
+            c.earlier.load(Relaxed),
+            c.compacted_tiles.load(Relaxed),
+            c.compacted_heaps.load(Relaxed)
         )
             + &self.arena.get().map_or(String::new(), |b| {
                 let cached = b.cached.as_ref().map_or(String::new(), |c| format!(", the last {} MiB with a copy on the card: {}", c.len() >> 20, c.line()));
@@ -3573,5 +3977,205 @@ mod tests {
         assert!(line.contains("lasting watch ") && line.contains("(1 pages, 0 full)"), "{line}");
         assert_eq!(gpu.read_buffer(window, place + page2_off as u64, payload2.len() as u64), payload2);
         assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn tight_vram_gating_respects_spare_and_skips_prealloc_when_short() {
+        use super::super::limit::{VramMode, space_policy_for};
+
+        let tight = space_policy_for(VramMode::Tight);
+        let balanced = space_policy_for(VramMode::Balanced);
+        let relaxed = space_policy_for(VramMode::Relaxed);
+
+        assert_eq!(tight.spare_bytes, 8 << 20);
+        assert_eq!(balanced.spare_bytes, 24 << 20);
+        assert_eq!(relaxed.spare_bytes, 48 << 20);
+
+        assert_eq!(excess_heaps_for(12, 1 << 20, tight.spare_bytes), 4);
+        assert_eq!(excess_heaps_for(8, 1 << 20, tight.spare_bytes), 0);
+        assert_eq!(excess_heaps_for(26, 1 << 20, balanced.spare_bytes), 2);
+        assert_eq!(excess_heaps_for(50, 1 << 20, relaxed.spare_bytes), 2);
+
+        assert_eq!(low_tiles_for(tight.low_bytes) as u64 * GRANULE, 8 << 20);
+        assert_eq!(low_tiles_for(balanced.low_bytes) as u64 * GRANULE, 16 << 20);
+        assert_eq!(low_tiles_for(relaxed.low_bytes) as u64 * GRANULE, 32 << 20);
+
+        // When card is short, Tight & Balanced skip speculative pre-allocations; Relaxed does not.
+        assert!(!Space::should_prealloc_for(0, tight, true));
+        assert!(Space::should_prealloc_for(0, tight, false));
+        assert!(!Space::should_prealloc_for(0, balanced, true));
+        assert!(Space::should_prealloc_for(0, balanced, false));
+        assert!(Space::should_prealloc_for(0, relaxed, true));
+    }
+
+    #[test]
+    fn sparse_heaps_compact_and_preserve_data_across_all_windows() {
+        let Some(gpu) = Gpu::get() else { return };
+        let mut space = Space::new(&gpu.device).expect("the space");
+        // Use Tight compaction parameters with `spare_bytes = 0` so the emptied heap is returned
+        // without allocating 9 extra spare heaps.
+        let mut policy = super::super::limit::space_policy_for(super::super::limit::VramMode::Tight);
+        policy.spare_bytes = 0;
+        policy.compact_max_used_tiles = 4;
+        space.test_policy = Some(policy);
+
+        let tiles_per_heap = (space.dealt / GRANULE) as usize;
+        assert!(tiles_per_heap >= 8, "unexpectedly small dealt heap: {tiles_per_heap} tiles");
+        let base = 12u64 << 30;
+        let g_addr = |heap_idx: usize, tile_idx: usize| base + ((heap_idx * tiles_per_heap + tile_idx) as u64) * GRANULE;
+
+        // Allocate 4 dealt heaps completely full, writing a distinct pattern into every granule.
+        let mut patterns: HashMap<u64, Vec<u8>> = HashMap::new();
+        for h in 0..4 {
+            for t in 0..tiles_per_heap {
+                let addr = g_addr(h, t);
+                let data = bytes_of(h * 100 + t + 1, GRANULE as u32);
+                space.hold(addr, GRANULE).expect("held");
+                // SAFETY: `data` is valid for `GRANULE` bytes.
+                unsafe { space.write(addr, data.as_ptr(), GRANULE) }.expect("written");
+                patterns.insert(addr, data);
+            }
+        }
+        let heaps_before = space.counts.heaps.load(Relaxed);
+        assert_eq!(heaps_before, 4 * space.dealt);
+
+        // Give one granule in heap 1 a `< 2 GiB` short second address.
+        let h1_g0 = g_addr(1, 0);
+        let h1_g1 = g_addr(1, 1);
+        let short_h1_g0 = space.short(h1_g0, 256).expect("short address for heap 1 granule 0");
+
+        // Mark heap 2's surviving granule as GPU-written (UAV) so it must never be compacted.
+        let h2_g0 = g_addr(2, 0);
+        space.note_gpu_written(h2_g0, 256);
+
+        // Heap 3's surviving granule will be modified by CPU mid-flight so its relocation must abort.
+        let h3_g0 = g_addr(3, 0);
+
+        // Keep:
+        // - heap 0: all except 4 tiles (4 free destination slots)
+        // - heap 1: 2 tiles (eligible sparse source heap)
+        // - heap 2: 1 tile (UAV-excluded sparse heap)
+        // - heap 3: 1 tile (mid-flight CPU-written sparse heap)
+        for t in (tiles_per_heap - 4)..tiles_per_heap {
+            space.let_go(g_addr(0, t), GRANULE);
+        }
+        for t in 2..tiles_per_heap {
+            space.let_go(g_addr(1, t), GRANULE);
+        }
+        for t in 1..tiles_per_heap {
+            space.let_go(g_addr(2, t), GRANULE);
+            space.let_go(g_addr(3, t), GRANULE);
+        }
+        for _ in 0..=FRAMES {
+            space.frame();
+        }
+
+        // Advance to a scan frame to seed `quiescent`, then advance `compact_quiescent_frames`.
+        let step = policy.compact_every_frames;
+        let rem = space.frames() % step;
+        if rem != 0 {
+            for _ in 0..(step - rem) {
+                space.frame();
+            }
+        }
+        assert!(space.plan_compaction().is_empty(), "first scan should only seed quiescence");
+        let wait_frames = policy.compact_quiescent_frames.next_multiple_of(step);
+        for _ in 0..wait_frames {
+            space.frame();
+        }
+
+        let ops = space.plan_compaction();
+        assert_eq!(ops.len(), 3, "expected heap 1 (2 tiles) + heap 3 (1 tile) to plan, excluding UAV heap 2");
+        {
+            let b = space.lock();
+            assert!(b.moving.iter().any(|m| m.g == h1_g0 / GRANULE));
+            assert!(b.moving.iter().any(|m| m.g == h1_g1 / GRANULE));
+            assert!(b.moving.iter().any(|m| m.g == h3_g0 / GRANULE));
+            assert!(!b.moving.iter().any(|m| m.g == h2_g0 / GRANULE), "UAV granule must never move");
+        }
+
+        let h1_g0_before_place = space.lock().places[&(h1_g0 / GRANULE)];
+        let h1_g1_before_place = space.lock().places[&(h1_g1 / GRANULE)];
+        let h2_g0_before_place = space.lock().places[&(h2_g0 / GRANULE)];
+        let h3_g0_before_place = space.lock().places[&(h3_g0 / GRANULE)];
+
+        // Record & execute Phase 1 GPU CopyBufferRegion commands on `gpu.queue`.
+        gpu.run(|list| {
+            for op in &ops {
+                // SAFETY: distinct live whole-heap buffers and granule-aligned offsets inside both heaps.
+                unsafe { list.CopyBufferRegion(&op.dst, op.dst_offset, &op.src, op.src_offset, GRANULE) };
+            }
+        });
+
+        // Modify heap 3's granule mid-flight to verify safe abort with zero data loss.
+        let updated_h3 = bytes_of(999, GRANULE as u32);
+        // SAFETY: `updated_h3` is valid for `GRANULE` bytes.
+        unsafe { space.write(h3_g0, updated_h3.as_ptr(), GRANULE) }.expect("mid-flight write");
+        patterns.insert(h3_g0, updated_h3);
+
+        // Advance `FRAMES` frames so Phase 2 commits heap 1 and aborts heap 3.
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        assert_eq!(space.counts.compacted_tiles.load(Relaxed), 2);
+        assert_eq!(space.counts.compacted_heaps.load(Relaxed), 1);
+
+        {
+            let b = space.lock();
+            assert_ne!(b.places[&(h1_g0 / GRANULE)].0, h1_g0_before_place.0, "heap 1 granule 0 should have moved");
+            assert_ne!(b.places[&(h1_g1 / GRANULE)].0, h1_g1_before_place.0, "heap 1 granule 1 should have moved");
+            assert_eq!(b.places[&(h2_g0 / GRANULE)], h2_g0_before_place, "UAV heap 2 granule must stay put");
+            assert_eq!(b.places[&(h3_g0 / GRANULE)], h3_g0_before_place, "mid-flight written heap 3 must stay put");
+        }
+
+        // Verify bit-exact GPU reads (primary + short window) and CPU reads for every surviving granule.
+        let check = |addr: u64| {
+            let expected = &patterns[&addr];
+            let (win, off) = space.place(addr).expect("primary window");
+            assert_eq!(&gpu.read_buffer(win, off, GRANULE), expected, "GPU primary mismatch at {addr:#x}");
+            let mut cpu_buf = vec![0u8; GRANULE as usize];
+            // SAFETY: `cpu_buf` has `GRANULE` bytes.
+            assert!(unsafe { space.read(addr, cpu_buf.as_mut_ptr(), GRANULE) }, "CPU read failed at {addr:#x}");
+            assert_eq!(&cpu_buf, expected, "CPU mismatch at {addr:#x}");
+        };
+        for t in 0..(tiles_per_heap - 4) {
+            check(g_addr(0, t));
+        }
+        check(h1_g0);
+        check(h1_g1);
+        check(h2_g0);
+        check(h3_g0);
+        let (short_win, short_off) = space.place(short_h1_g0).expect("short window");
+        assert_eq!(gpu.read_buffer(short_win, short_off, 256), patterns[&h1_g0][..256], "GPU short window mismatch");
+
+        // Advance exactly `FRAMES` frames so `retiring_heaps` + `retiring` drain: verify tile conservation
+        // (every single tile of the emptied heap returned to `b.free` before `heaps_go` drops it).
+        for _ in 0..FRAMES {
+            space.frame();
+        }
+        {
+            let b = space.lock();
+            let h1_free = b.free.iter().filter(|&&(h, _)| h == h1_g0_before_place.0).count();
+            assert_eq!(h1_free, tiles_per_heap, "emptied compacted heap must conserve all {tiles_per_heap} tiles in b.free");
+        }
+        // Advance past `kept_frames`, flush mapper fence, and confirm the emptied heap went back.
+        for _ in 0..(policy.kept_frames + 1) {
+            space.frame();
+        }
+        gpu.run(|_| {});
+        space.frame();
+        let heaps_after = space.counts.heaps.load(Relaxed);
+        assert!(heaps_after < heaps_before, "expected active heaps to decrease ({heaps_after} < {heaps_before})");
+        assert!(space.counts.heaps_gone.load(Relaxed) >= 1);
+
+        // Verify `abort_compaction` cleanly releases reserved tiles without changing mappings.
+        assert!(space.plan_compaction().is_empty() || {
+            space.abort_compaction();
+            !space.moving_now.load(Acquire)
+        });
+
+        let said = gpu.complaints();
+        assert!(said.is_empty(), "{}", said.join(" | "));
+        println!("{}", space.line());
     }
 }

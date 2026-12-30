@@ -887,7 +887,10 @@ impl Recorder {
     /// Our list ends here, if one is open: it runs in front of the engine's list it was begun for.
     pub(crate) fn end(&mut self) {
         self.loose = false;
-        let Some(mut open) = self.open.take() else { return };
+        let Some(mut open) = self.open.take() else {
+            self.trim_idle_bench();
+            return;
+        };
         let r = self.shared();
         self.end_queries(&open.list);
         let read = self.tracker.leave();
@@ -926,6 +929,7 @@ impl Recorder {
             r.lists.waste(open);
         }
         self.tell();
+        self.trim_idle_bench();
     }
 
     /// Records something of our own in a list by itself, with textures of ours in `COMMON` for it. `false`: there is no list to be had.

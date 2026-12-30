@@ -708,6 +708,9 @@ impl Views {
             return false;
         }
         let count = u64::from(v.count).min(room / element) as u32;
+        if v.unordered && count != 0 {
+            self.space.note_gpu_written(v.address, u64::from(count) * element);
+        }
         for h in [&self.plain, &self.seen] {
             // SAFETY: a view inside a live window, in our own heap.
             unsafe {

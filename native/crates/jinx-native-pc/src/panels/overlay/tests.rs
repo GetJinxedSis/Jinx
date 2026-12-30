@@ -214,3 +214,44 @@ fn it_is_there_before_the_first_frame() {
         assert!(overlay.pane(&numbers, how, [1920, 1080], now + EVERY * i as u32).is_some());
     }
 }
+
+#[test]
+fn nvml_sensor_chips_render_cleanly_when_present_or_absent() {
+    let p = UiTheme::ObsidianIce.palette();
+    let look = Look::default();
+    let ground = look.ground();
+
+    let mut full = sample_snapshot();
+    full.gpu_temp_c = Some(72);
+    full.gpu_power_w = Some(62.4);
+    full.gpu_clock_mhz = Some(2460);
+    full.mem_clock_mhz = Some(8001);
+
+    let mut none = full.clone();
+    none.gpu_temp_c = None;
+    none.gpu_power_w = None;
+    none.gpu_clock_mhz = None;
+    none.mem_clock_mhz = None;
+
+    let mut partial = full.clone();
+    partial.gpu_power_w = None;
+    partial.mem_clock_mhz = None;
+
+    for snap in [&full, &partial, &none] {
+        let ([bw, bh], btex) = bar::Bar::from_hud(snap, true, true).paint_with(100, &ground, 1920, &p);
+        assert!(bw > 120 && bw <= 1920 && bh == 34 && btex.len() == (bw * bh) as usize);
+
+        let ([dw, dh], dtex) = stats::paint_with(snap, false, &look, 100, &ground, &p);
+        assert!(dw == 336 && dh > 180 && dtex.len() == (dw * dh) as usize);
+
+        let ([pw, ph], ptex) = stats::paint_with(snap, true, &look, 100, &ground, &p);
+        assert!(pw == 356 && ph > dh && ptex.len() == (pw * ph) as usize);
+    }
+
+    let ([_, full_h], _) = stats::paint_with(&full, false, &look, 100, &ground, &p);
+    let ([_, none_h], _) = stats::paint_with(&none, false, &look, 100, &ground, &p);
+    assert!(full_h > none_h, "expected sensor chip row ({full_h}) taller than commit-only row ({none_h})");
+    let ([bar_full_w, _], _) = bar::Bar::from_hud(&full, true, true).paint_with(100, &ground, 1920, &p);
+    let ([bar_none_w, _], _) = bar::Bar::from_hud(&none, true, true).paint_with(100, &ground, 1920, &p);
+    assert!(bar_full_w > bar_none_w, "expected bar with sensors ({bar_full_w}) wider than without ({bar_none_w})");
+}

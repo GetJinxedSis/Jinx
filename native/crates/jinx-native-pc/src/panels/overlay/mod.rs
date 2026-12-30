@@ -443,13 +443,10 @@ impl Overlay {
         let idle_or_reflex_ms = render::reflex::holds();
         let bound = classify_bound(fps, numbers.card, card_wait_ms, draws_per_frame, vram, moved_out_bytes, shared_vram);
 
-        let gpu_temp_c = if look.has(Part::Warm) {
-            match temps::gpu() {
-                temps::Reading::Celsius(c) => Some(c),
-                _ => None,
-            }
+        let sens = if look.has(Part::Warm) {
+            temps::sensors()
         } else {
-            None
+            temps::Sensors::default()
         };
 
         let cache = render::host_cache::stats();
@@ -489,10 +486,10 @@ impl Overlay {
             idle_ms: None,
             idle_or_reflex_ms,
             bound,
-            gpu_temp_c,
-            gpu_power_w: None,
-            gpu_clock_mhz: None,
-            mem_clock_mhz: None,
+            gpu_temp_c: sens.temp_c,
+            gpu_power_w: sens.power_w,
+            gpu_clock_mhz: sens.gpu_clock_mhz,
+            mem_clock_mhz: sens.mem_clock_mhz,
             commit_bytes,
             ram_used_bytes,
             ram_total_bytes,

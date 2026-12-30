@@ -254,7 +254,7 @@ impl Heap {
     /// empty went at once, a quarter of a second later the next texture needed one again, and Windows had to put something away for that.)
     fn goes(&mut self, short: bool, spare: &mut bool) -> bool {
         let Some(empty) = self.empty else { return false };
-        if empty.elapsed() >= KEPT {
+        if empty.elapsed() >= limit::empty_heap_kept() {
             return true;
         }
         if !short {
@@ -1219,7 +1219,7 @@ impl Card {
         unsafe { self.adapter.as_ref()?.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.ok()?;
         self.given.store(info.Budget, Relaxed);
         let (room, used) = (limit::room(info.Budget), info.CurrentUsage);
-        self.short.store(used + limit::SHORT > room, Relaxed);
+        self.short.store(used + limit::short_threshold() > room, Relaxed);
         // (What Windows still looks for room for need not be in its figures yet.)
         let came = self.came();
         let comes: u64 = lock(&self.heaps).iter().flatten().flatten().filter(|h| h.ready > came).map(|h| h.bytes).sum();

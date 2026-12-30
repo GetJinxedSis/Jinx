@@ -72,7 +72,7 @@ const CONTROLLER_SECTION: &str = bindings::SECTION;
 /// Keys that are never exported and never imported besides the layer's own
 /// (`LAYER_KEYS`: folders): the memory budgets, which depend on the machine's
 /// card and memory.
-const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "host_cache"];
+const EXCLUDED: &[&str] = &["stream_budget", "card_budget", "host_cache", "vram_mode"];
 
 /// Whether `key` is machine-specific: by name, or by looking like a folder,
 /// a path, a library or a device.

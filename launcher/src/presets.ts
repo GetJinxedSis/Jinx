@@ -107,6 +107,7 @@ export const DEFAULT_RUNTIME_SETTINGS: RuntimeSettings = {
   dstorageLowIoPrio: false,
   tightCopies: false,
   vramLimit: "menu",
+  vramMode: "auto",
   nvapiCvv: false,
   gpuDebug: false,
   streamBudgetMb: null,
@@ -311,6 +312,7 @@ export const TAB_SETTING_KEYS: Record<
     "nvapiCvv",
     "gpuDebug",
     "streamBudgetMb",
+    "vramMode",
     "cardBudgetMb",
     "extraEnv",
   ],
@@ -368,6 +370,9 @@ function canonicalSettingVal(key: keyof RuntimeSettings, v: unknown): string {
     case "vramLimit":
       if (n === "default" || n === "") return "menu";
       return n.endsWith("%") ? n.slice(0, -1) : n;
+    case "vramMode":
+      if (n === "balanced" || n === "tight" || n === "relaxed") return n;
+      return "auto";
     case "prompts":
       return n === "kbm" ? "keys" : n || "auto";
     default:

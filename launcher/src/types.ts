@@ -105,6 +105,7 @@ export interface RuntimeSettings {
   dstorageLowIoPrio: boolean;
   tightCopies: boolean;
   vramLimit: string;
+  vramMode: string;
   nvapiCvv: boolean;
   gpuDebug: boolean;
   streamBudgetMb: number | null;

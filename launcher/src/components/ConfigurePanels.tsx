@@ -119,6 +119,13 @@ const CPU_CORES_OPTS: ChoiceOption[] = [
   { value: "title", label: "Title" },
 ];
 
+const VRAM_MODE_OPTS: ChoiceOption[] = [
+  { value: "auto", label: "Auto", tooltip: "Selects Tight on <= 6 GB GPUs, Balanced on 7–10 GB, and Relaxed on > 10 GB" },
+  { value: "balanced", label: "Balanced", tooltip: "Moderate proactive target offload, heap compaction, and RT scratch trimming" },
+  { value: "tight", label: "Tight", tooltip: "Aggressive zero-visual-loss containment for <= 6 GB GPUs" },
+  { value: "relaxed", label: "Relaxed", tooltip: "Upstream defaults for 12+ GB GPUs" },
+];
+
 const VRS_MODE_OPTS: ChoiceOption[] = [
   { value: "safe", label: "Safe (Default)", tooltip: "Hardware VRS on secondary/forward passes while keeping G-buffer passes at 1×1 (zero asphalt/foliage grain under 1080p DLSS-RR)" },
   { value: "2x1", label: "Steady 2×1", tooltip: "Adds non-alternating 2×1 G-buffer VRS for extra GPU savings (~3–5 ms on heavy scenes); slight leaf grain possible at 1080p Balanced" },
@@ -1328,6 +1335,24 @@ export function PerfEnvPanel({
                 </div>
               )}
             </div>
+          </SettingRow>
+        )}
+
+        {show("vramMode", "VRAM Control Mode", "vram mode auto balanced tight relaxed offload compact reserve settings.ini JINX_NATIVE_VRAM_MODE") && (
+          <SettingRow
+            label="VRAM Control Mode"
+            description="Coordinates idle target offload, sparse buffer compaction, RT scratch trimming, and VRAM reserve. Auto selects Tight on <= 6 GB GPUs."
+            stacked
+            isModified={diff("vramMode")}
+            defaultLabel="Auto"
+            onReset={() => updateSettings({ vramMode: base.vramMode })}
+          >
+            <ChoicePills
+              value={s.vramMode || "auto"}
+              defaultValue={base.vramMode}
+              options={VRAM_MODE_OPTS}
+              onChange={(v) => updateSettings({ vramMode: v })}
+            />
           </SettingRow>
         )}
 

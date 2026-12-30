@@ -995,6 +995,7 @@ extern "system" fn frame_ends() -> u64 {
         with(ctx, false, "the frame's end", |r| unsafe {
             r.rows_in_place();
             r.move_pictures(super::stale::full());
+            r.compact_space();
             if super::listing::on() {
                 super::listing::lay("-buffers.txt".into(), s.buffers.all().into_bytes());
                 if labels::on() {

@@ -147,6 +147,8 @@ pub(super) fn words(row: &str, what: &str) -> &'static str {
         ("ui_theme", "about") => return "Color accent theme shared across the F10 drawer, F9 telemetry HUD, and launcher.",
         ("vrs_mode", "label") => return "Variable-rate shading",
         ("vrs_mode", "about") => return "Hardware VRS policy. Safe keeps G-buffer and forward glass at 1x1 while accelerating shaded passes.",
+        ("vram_mode", "label") => return "VRAM control",
+        ("vram_mode", "about") => return "Coordinates idle target offload, buffer heap compaction, RT scratch trimming, and texture reserve. Auto selects Tight on <= 6 GB GPUs.",
         _ => {}
     }
     let of = match (row, what) {
@@ -742,6 +744,12 @@ pub(super) const STARTS: &[Start] = &[
         store: Store::Menu,
         values: &[("safe", "Safe"), ("2x1", "2x1"), ("full", "Full"), ("off", "menu.choice.off")],
         first: Some("JINX_NATIVE_VRS"),
+    },
+    Start {
+        key: "vram_mode",
+        store: Store::Menu,
+        values: &[("auto", "Auto"), ("balanced", "Balanced"), ("tight", "Tight"), ("relaxed", "Relaxed")],
+        first: Some("JINX_NATIVE_VRAM_MODE"),
     },
     Start { key: "menu_graphs", store: Store::Menu, values: ON_OFF, first: Some("DARNER_MENU_GRAPHS") },
     Start { key: "bindings_only", store: Store::Menu, values: OFF_ON, first: Some("DARNER_BINDINGS_ONLY") },

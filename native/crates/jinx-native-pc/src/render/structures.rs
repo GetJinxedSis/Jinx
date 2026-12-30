@@ -4,8 +4,6 @@ use super::super::records;
 use super::*;
 use crate::system::pieces;
 
-/// Room for builds to work in, at first. A build that needs more gets it.
-const BENCH: u64 = 32 << 20;
 /// Threads of a group of our programs, and what one thread of the unpacking of triangles does.
 const THREADS: u32 = 64;
 const TRIANGLES_A_THREAD: u32 = 2;
@@ -17,6 +15,7 @@ pub(super) struct Bench {
     va: u64,
     bytes: u64,
     used: u64,
+    last_used_frame: u64,
 }
 
 /// A structure the engine wants built.
@@ -437,20 +436,41 @@ impl Recorder {
         }
         if self.bench.as_ref().is_none_or(|b| bytes > b.bytes) {
             let r = self.shared();
-            let bytes = bytes.next_power_of_two().max(BENCH);
+            let initial = super::super::limit::bench_policy().initial_bytes;
+            let bytes = bytes.next_power_of_two().max(initial);
             let buffer = rays::own_buffer(&r.device, bytes)?;
             // SAFETY: a plain query.
             let va = unsafe { buffer.GetGPUVirtualAddress() };
+            let last_used_frame = r.space.frames();
             let counts = &r.rays.counts;
             counts.bench_bytes.fetch_add(bytes, Relaxed);
-            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0 }) {
+            if let Some(old) = self.bench.replace(Bench { buffer, va, bytes, used: 0, last_used_frame }) {
                 counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
                 r.rays.no_longer(old.buffer);
             } else {
                 counts.benches.fetch_add(1, Relaxed);
             }
+        } else if let Some(b) = &mut self.bench {
+            b.last_used_frame = self.r.space.frames();
         }
         Ok(())
+    }
+
+    /// Releases this context's RT build scratch bench once it has gone unused for `bench_policy().idle_frames`.
+    /// Must only be called from the thread owning this `Recorder`.
+    pub(super) fn trim_idle_bench(&mut self) {
+        let policy = super::super::limit::bench_policy();
+        if policy.idle_frames == 0 {
+            return;
+        }
+        let now = self.r.space.frames();
+        let stale = self.bench.as_ref().is_some_and(|b| now.saturating_sub(b.last_used_frame) >= policy.idle_frames);
+        if stale && let Some(old) = self.bench.take() {
+            let r = self.shared();
+            r.rays.counts.bench_bytes.fetch_sub(old.bytes, Relaxed);
+            r.rays.counts.benches.fetch_sub(1, Relaxed);
+            r.rays.no_longer(old.buffer);
+        }
     }
 
     /// Records everything of a batch.
@@ -461,6 +481,9 @@ impl Recorder {
         }
         if batch.builds.is_empty() {
             return;
+        }
+        if let Some(b) = &mut self.bench {
+            b.last_used_frame = self.r.space.frames();
         }
         let r = self.shared();
         let list = self.list();
@@ -540,6 +563,7 @@ impl Recorder {
                     r.why("a structure's smaller size has nowhere to go");
                     continue;
                 };
+                r.space.note_gpu_written(address, 8);
                 list.CopyBufferRegion(buffer, to, &bench.buffer, at - bench.va, 8);
                 copied = true;
             }

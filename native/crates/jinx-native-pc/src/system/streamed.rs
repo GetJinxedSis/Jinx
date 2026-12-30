@@ -611,32 +611,46 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
     }
 }
 
-/// Cards under 7 GiB enable automatic over-budget texture shrinking and tighter hysteresis.
-const TINY_CARD_MEMORY: u64 = 7 << 30;
+/// Automatic over-budget texture shrinking thresholds modulated by [`crate::render::limit::VramMode`].
 const ROOM_AGAIN: u64 = 512 << 20;
-const TINY_TRIGGER_HEADROOM: u64 = 256 << 20;
-const TINY_ROOM_AGAIN: u64 = 640 << 20;
+const BALANCED_TRIGGER_HEADROOM: u64 = 256 << 20;
+const BALANCED_ROOM_AGAIN: u64 = 576 << 20;
+const TIGHT_TRIGGER_HEADROOM: u64 = 320 << 20;
+const TIGHT_ROOM_AGAIN: u64 = 704 << 20;
 
-/// Resolves whether texture shrinking is enabled from an optional env override and card memory.
-/// Defaults to `true` on `< 7 GiB` GPUs; `0`/`off`/`false`/`no` opts out, `1`/`on`/`true`/`yes` opts in.
-fn shrink_wanted(env: Option<&str>, card_bytes: u64) -> bool {
+/// Resolves whether texture shrinking is enabled from an optional env override, effective `VramMode`, and card memory.
+/// `0`/`off`/`false`/`no` opts out, `1`/`on`/`true`/`yes` opts in; unset/empty follows `VramMode`.
+fn shrink_wanted_for(env: Option<&str>, mode: crate::render::limit::VramMode, card_bytes: u64) -> bool {
+    use crate::render::limit::VramMode;
     match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1" | "on" | "true" | "yes") => true,
         Some("0" | "off" | "false" | "no") => false,
-        Some("") | None => card_bytes > 0 && card_bytes < TINY_CARD_MEMORY,
+        Some("") | None => match mode {
+            VramMode::Tight => true,
+            VramMode::Balanced => card_bytes > 0 && card_bytes < (9 << 30),
+            VramMode::Relaxed | VramMode::Auto => false,
+        },
         Some(_) => true,
     }
 }
 
-/// Whether the engine is to make textures smaller that are over their budget, for a card with so much of its `[used, room]`: from when
-/// it has more than Windows gives it (or within 256 MiB on `< 7 GiB` cards) until there is some room again (`512 MiB`, or `640 MiB` on `< 7 GiB`),
-/// or they would come and go. (Not from where the budgets give back, a tenth before that: a card of 10 GB is beyond that most of the time and
-/// runs well.) While they are within their budget they are as large as ever.
-fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
+/// Whether the engine is to make textures smaller that are over their budget, for a card with `[used, room]` under `mode`.
+fn shrinks_for(now: bool, memory: Option<[u64; 2]>, mode: crate::render::limit::VramMode) -> bool {
+    use crate::render::limit::VramMode;
     let Some([used, room]) = memory else { return false };
-    let tiny = room > 0 && room < TINY_CARD_MEMORY;
-    let trigger = if tiny { used.saturating_add(TINY_TRIGGER_HEADROOM) >= room } else { used > room };
-    let room_again = if tiny { TINY_ROOM_AGAIN } else { ROOM_AGAIN };
+    if room == 0 {
+        return false;
+    }
+    let (trigger_headroom, room_again) = match mode {
+        VramMode::Tight => (TIGHT_TRIGGER_HEADROOM, TIGHT_ROOM_AGAIN),
+        VramMode::Balanced => (BALANCED_TRIGGER_HEADROOM, BALANCED_ROOM_AGAIN),
+        VramMode::Relaxed | VramMode::Auto => (0, ROOM_AGAIN),
+    };
+    let trigger = if trigger_headroom > 0 {
+        used.saturating_add(trigger_headroom) >= room
+    } else {
+        used > room
+    };
     if trigger {
         true
     } else if room.saturating_sub(used) >= room_again {
@@ -646,32 +660,37 @@ fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
     }
 }
 
-/// Once a second, automatically on `< 7 GiB` GPUs (opt-out with `JINX_NATIVE_PC_TEXTURES_SHRINK=0` /
-/// `DARNER_PC_TEXTURES_SHRINK=0`) or opt-in on larger cards (`=1`): [`shrinks`].
+#[cfg(test)]
+fn shrinks(now: bool, memory: Option<[u64; 2]>) -> bool {
+    shrinks_for(now, memory, crate::render::limit::effective_vram_mode())
+}
+
+/// Once a second, automatically modulated by `VramMode` (opt-out with `JINX_NATIVE_PC_TEXTURES_SHRINK=0` /
+/// `DARNER_PC_TEXTURES_SHRINK=0`, opt-in with `=1`): [`shrinks_for`].
 fn shrink() {
-    static WANTED: OnceLock<bool> = OnceLock::new();
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    static LOGGED_WANTED: Mutex<Option<bool>> = Mutex::new(None);
     static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-    let wanted = match WANTED.get().copied() {
-        Some(v) => v,
-        None => {
-            let env = jinx_native_core::switch::env_var("JINX_NATIVE_PC_TEXTURES_SHRINK").ok();
-            let card_bytes = crate::render::card_memory();
-            if env.as_deref().is_none_or(|s| s.trim().is_empty()) && card_bytes == 0 {
-                return;
-            }
-            let on = shrink_wanted(env.as_deref(), card_bytes);
-            if on {
+    let env = ENV.get_or_init(|| jinx_native_core::switch::env_var("JINX_NATIVE_PC_TEXTURES_SHRINK").ok());
+    let card_bytes = crate::render::card_memory();
+    if env.as_deref().is_none_or(|s| s.trim().is_empty()) && card_bytes == 0 {
+        return;
+    }
+    let mode = crate::render::limit::effective_vram_mode();
+    let wanted = shrink_wanted_for(env.as_deref(), mode, card_bytes);
+    {
+        let mut logged = LOGGED_WANTED.lock().unwrap_or_else(PoisonError::into_inner);
+        if *logged != Some(wanted) {
+            *logged = Some(wanted);
+            if wanted {
                 tracing::info!(
-                    "streamed memory: over-budget texture shrinking enabled (card={} MiB, override={:?})",
+                    "streamed memory: over-budget texture shrinking enabled (mode={}, card={} MiB, override={:?})",
+                    mode.label(),
                     card_bytes >> 20,
                     env
                 );
             }
-            *WANTED.get_or_init(|| on)
         }
-    };
-    if !wanted {
-        return;
     }
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     if last.is_some_and(|last| last.elapsed() < Duration::from_secs(1)) {
@@ -681,7 +700,7 @@ fn shrink() {
     // SAFETY: a byte of the engine's that it only reads, for as long as the program runs.
     let says = unsafe { AtomicU8::from_ptr((super::base() + place::SHRINKS) as *mut u8) };
     let now = says.load(Relaxed) != 0;
-    let to = shrinks(now, crate::render::card_memory_used());
+    let to = if wanted { shrinks_for(now, crate::render::card_memory_used(), mode) } else { false };
     if to != now {
         says.store(to.into(), Relaxed);
         let what = if to { "the card is full: textures over their budget are made smaller" } else { "the card has room: textures are as large as the engine wants them" };
@@ -810,39 +829,58 @@ mod tests;
 
 #[cfg(test)]
 mod shrink_tests {
-    use super::{shrink_wanted, shrinks};
+    use super::{shrink_wanted_for, shrinks_for};
+    use crate::render::limit::VramMode;
 
     #[test]
-    fn shrink_defaults_on_for_tiny_cards_and_honors_overrides() {
+    fn shrink_follows_vram_mode_and_honors_overrides() {
         let tiny = 5_921 << 20;
+        let mid = 8 << 30;
+        let ten = 10 << 30;
         let large = 12 << 30;
-        assert!(shrink_wanted(None, tiny));
-        assert!(shrink_wanted(Some(""), tiny));
-        assert!(!shrink_wanted(Some("0"), tiny));
-        assert!(!shrink_wanted(Some("off"), tiny));
-        assert!(!shrink_wanted(Some("false"), tiny));
-        assert!(shrink_wanted(Some("1"), tiny));
-
-        assert!(!shrink_wanted(None, large));
-        assert!(!shrink_wanted(Some(""), large));
-        assert!(shrink_wanted(Some("1"), large));
-        assert!(!shrink_wanted(Some("0"), large));
-        assert!(!shrink_wanted(None, 0));
+        // Tight: defaults on.
+        assert!(shrink_wanted_for(None, VramMode::Tight, large));
+        assert!(shrink_wanted_for(Some(""), VramMode::Tight, tiny));
+        assert!(!shrink_wanted_for(Some("0"), VramMode::Tight, tiny));
+        assert!(!shrink_wanted_for(Some("off"), VramMode::Tight, tiny));
+        assert!(!shrink_wanted_for(Some("false"), VramMode::Tight, tiny));
+        assert!(shrink_wanted_for(Some("1"), VramMode::Tight, tiny));
+        // Balanced: on for < 9 GiB, off for >= 9 GiB.
+        assert!(shrink_wanted_for(None, VramMode::Balanced, mid));
+        assert!(!shrink_wanted_for(None, VramMode::Balanced, ten));
+        assert!(!shrink_wanted_for(None, VramMode::Balanced, 0));
+        assert!(shrink_wanted_for(Some("1"), VramMode::Balanced, ten));
+        // Relaxed: defaults off unless overridden.
+        assert!(!shrink_wanted_for(None, VramMode::Relaxed, tiny));
+        assert!(!shrink_wanted_for(Some(""), VramMode::Relaxed, large));
+        assert!(shrink_wanted_for(Some("1"), VramMode::Relaxed, large));
+        assert!(!shrink_wanted_for(Some("0"), VramMode::Relaxed, large));
     }
 
     #[test]
-    fn shrinks_triggers_earlier_and_clears_wider_on_tiny_cards() {
+    fn shrinks_thresholds_match_vram_mode_hysteresis() {
         let mib = |used: u64, room: u64| Some([used << 20, room << 20]);
-        let room = 5_854;
-        // Triggers at used + 256 >= room -> 5,598 MiB
-        assert!(!shrinks(false, mib(room - 257, room)));
-        assert!(shrinks(false, mib(room - 256, room)));
-        assert!(shrinks(false, mib(room + 50, room)));
-        // Hysteresis: stays on until room - used >= 640 -> 5,214 MiB
-        assert!(shrinks(true, mib(room - 639, room)));
-        assert!(!shrinks(true, mib(room - 640, room)));
-        // Zero budget never panics or triggers
-        assert!(!shrinks(false, mib(0, 0)));
-        assert!(shrinks(true, mib(0, 0)));
+        let room = 5_848;
+        // Tight: trigger at used + 320 >= room, clear at room - used >= 704.
+        assert!(!shrinks_for(false, mib(room - 321, room), VramMode::Tight));
+        assert!(shrinks_for(false, mib(room - 320, room), VramMode::Tight));
+        assert!(shrinks_for(false, mib(room + 50, room), VramMode::Tight));
+        assert!(shrinks_for(true, mib(room - 703, room), VramMode::Tight));
+        assert!(!shrinks_for(true, mib(room - 704, room), VramMode::Tight));
+        // Balanced: trigger at used + 256 >= room, clear at room - used >= 576.
+        let bal_room = 8_192;
+        assert!(!shrinks_for(false, mib(bal_room - 257, bal_room), VramMode::Balanced));
+        assert!(shrinks_for(false, mib(bal_room - 256, bal_room), VramMode::Balanced));
+        assert!(shrinks_for(true, mib(bal_room - 575, bal_room), VramMode::Balanced));
+        assert!(!shrinks_for(true, mib(bal_room - 576, bal_room), VramMode::Balanced));
+        // Relaxed: trigger at used > room, clear at room - used >= 512.
+        let rel_room = 12_288;
+        assert!(!shrinks_for(false, mib(rel_room, rel_room), VramMode::Relaxed));
+        assert!(shrinks_for(false, mib(rel_room + 1, rel_room), VramMode::Relaxed));
+        assert!(shrinks_for(true, mib(rel_room - 511, rel_room), VramMode::Relaxed));
+        assert!(!shrinks_for(true, mib(rel_room - 512, rel_room), VramMode::Relaxed));
+        // Zero budget never panics or triggers.
+        assert!(!shrinks_for(false, mib(0, 0), VramMode::Tight));
+        assert!(!shrinks_for(true, mib(0, 0), VramMode::Tight));
     }
 }

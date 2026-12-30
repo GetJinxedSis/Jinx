@@ -28,13 +28,9 @@ const LATELY: u32 = 600;
 const PICTURES: usize = 8;
 const WIDE: u64 = 640;
 
-/// Whether the card is full is looked at after so many frames, and it is when less than so much is left of what Windows gives us: what is made then
-/// lies outside, and Windows leaves it there.
+/// Whether the card is full is looked at after so many frames, when less than the policy's `left_trigger` remains:
+/// what is made then lies outside, and Windows leaves it there.
 const LOOK: u32 = 30;
-const LEFT: u64 = 256 << 20;
-/// So many bytes go beside the card at a time, and so many textures.
-const AT_A_TIME: u64 = 32 << 20;
-const FEW: usize = 16;
 
 /// Frames since the start.
 static NOW: AtomicU32 = AtomicU32::new(0);
@@ -48,7 +44,8 @@ pub(super) fn frame() -> Option<u32> {
 /// The frame's number, when it is time to look whether the card is full, and it is.
 pub(super) fn full() -> Option<u32> {
     let now = NOW.load(Relaxed);
-    (now.is_multiple_of(LOOK) && super::card::memory_to_fill().is_some_and(|[used, room]| used + LEFT > room)).then_some(now)
+    let trigger = super::limit::stale_policy().left_trigger;
+    (now.is_multiple_of(LOOK) && super::card::memory_to_fill().is_some_and(|[used, room]| used + trigger > room)).then_some(now)
 }
 
 /// A size as the one it is counted with: the second set of pictures is rounded up to 32, 3840x2176 beside a frame of 3840x2160.
@@ -146,16 +143,25 @@ enum Keeps {
 }
 
 fn keeps(said: Option<&str>) -> Keeps {
+    explicit_keeps(said).unwrap_or(Keeps::Nothing)
+}
+
+fn explicit_keeps(said: Option<&str>) -> Option<Keeps> {
     match said.map(str::trim) {
-        Some("1") => Keeps::Small,
-        Some("2") => Keeps::More,
-        _ => Keeps::Nothing,
+        None | Some("") => None,
+        Some("1") => Some(Keeps::Small),
+        Some("2") => Some(Keeps::More),
+        Some(_) => Some(Keeps::Nothing),
     }
 }
 
 fn asked() -> Keeps {
-    static ASKED: OnceLock<Keeps> = OnceLock::new();
-    *ASKED.get_or_init(|| keeps(jinx_native_core::switch::env_var("DARNER_KEEP_ON_CARD").ok().as_deref()))
+    static EXPLICIT: OnceLock<Option<Keeps>> = OnceLock::new();
+    match *EXPLICIT.get_or_init(|| explicit_keeps(jinx_native_core::switch::env_var("DARNER_KEEP_ON_CARD").ok().as_deref())) {
+        Some(k) => k,
+        None if super::limit::stale_policy().default_keeps_small => Keeps::Small,
+        None => Keeps::Nothing,
+    }
 }
 
 /// Whether a texture of so many bytes with these flags comes before all the rest: the card writes it, and it is not large. Windows ranks what is drawn
@@ -192,17 +198,23 @@ pub(super) struct Idle {
     pub(super) back: u32,
 }
 
-/// Which of these go beside the card now: those nobody wrote for [`OLD`], the largest first. One that came back stays twice as long each time.
+/// Which of these go beside the card now: those nobody wrote for the policy's `idle_frames`, the largest first.
+/// One that came back stays twice as long each time.
 pub(super) fn go_beside(all: &[Idle], now: u32) -> Vec<usize> {
-    let mut old: Vec<usize> = (0..all.len()).filter(|&i| now.saturating_sub(all[i].last) >= OLD << all[i].back.min(8)).collect();
+    let policy = super::limit::stale_policy();
+    go_beside_with(all, now, policy.idle_frames, policy.batch_bytes, policy.batch_count)
+}
+
+fn go_beside_with(all: &[Idle], now: u32, idle_frames: u32, max_bytes: u64, max_count: usize) -> Vec<usize> {
+    let mut old: Vec<usize> = (0..all.len()).filter(|&i| now.saturating_sub(all[i].last) >= idle_frames << all[i].back.min(8)).collect();
     old.sort_by_key(|&i| std::cmp::Reverse(all[i].bytes));
     let mut bytes = 0;
     old.retain(|&i| {
-        let goes = bytes == 0 || bytes + all[i].bytes <= AT_A_TIME;
+        let goes = bytes == 0 || bytes + all[i].bytes <= max_bytes;
         bytes += if goes { all[i].bytes } else { 0 };
         goes
     });
-    old.truncate(FEW);
+    old.truncate(max_count);
     old
 }
 
@@ -303,6 +315,28 @@ mod tests {
         assert_eq!(go_beside(&[idle(127, OLD, 0), idle(1, OLD, 0)], NOW_IS), [0], "one goes however large it is");
         assert_eq!(go_beside(&[idle(1, OLD, 0); 40], NOW_IS).len(), 16);
         assert!(go_beside(&all[1..2], NOW_IS).is_empty());
+    }
+
+    #[test]
+    fn tight_and_relaxed_policies_control_idle_offload_and_explicit_override() {
+        const MIB: u64 = 1 << 20;
+        let idle = |mib: u64, ago: u32, back: u32| Idle { bytes: mib * MIB, last: NOW_IS - ago, back };
+        // Tight policy: 1800 frames, 64 MiB batch, 24 textures max.
+        let tight = super::super::limit::stale_policy_for(super::super::limit::VramMode::Tight);
+        let all = [idle(30, 1800, 0), idle(24, 1800, 0), idle(12, 1800, 0), idle(10, 1799, 0), idle(8, 2000, 0)];
+        assert_eq!(go_beside_with(&all, NOW_IS, tight.idle_frames, tight.batch_bytes, tight.batch_count), [0, 1, 4], "64 MiB batch keeps 30+24+8 MiB");
+        assert_eq!(go_beside_with(&[idle(1, 1800, 0); 40], NOW_IS, tight.idle_frames, tight.batch_bytes, tight.batch_count).len(), 24);
+        // Relaxed policy: 3600 frames, 32 MiB batch, 16 textures max.
+        let relaxed = super::super::limit::stale_policy_for(super::super::limit::VramMode::Relaxed);
+        assert!(go_beside_with(&all, NOW_IS, relaxed.idle_frames, relaxed.batch_bytes, relaxed.batch_count).is_empty());
+        assert_eq!(go_beside_with(&[idle(1, 3600, 0); 40], NOW_IS, relaxed.idle_frames, relaxed.batch_bytes, relaxed.batch_count).len(), 16);
+        // Explicit env overrides win; unset/empty delegates to policy default_keeps_small.
+        assert_eq!(explicit_keeps(None), None);
+        assert_eq!(explicit_keeps(Some("")), None);
+        assert_eq!(explicit_keeps(Some("0")), Some(Keeps::Nothing));
+        assert_eq!(explicit_keeps(Some("1")), Some(Keeps::Small));
+        assert_eq!(explicit_keeps(Some("2")), Some(Keeps::More));
+        assert_eq!(explicit_keeps(Some("9")), Some(Keeps::Nothing));
     }
 
     #[test]

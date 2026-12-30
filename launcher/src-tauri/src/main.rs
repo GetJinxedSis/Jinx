@@ -314,6 +314,19 @@ fn default_engine_mode() -> String {
     "classic".into()
 }
 
+fn default_vram_mode() -> String {
+    "auto".into()
+}
+
+pub fn normalize_vram_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "balanced" => "balanced",
+        "tight" => "tight",
+        "relaxed" => "relaxed",
+        _ => "auto",
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -434,6 +447,8 @@ pub struct RuntimeSettings {
     pub dstorage_low_io_prio: bool,
     pub tight_copies: bool,
     pub vram_limit: String,
+    #[serde(default = "default_vram_mode")]
+    pub vram_mode: String,
     pub nvapi_cvv: bool,
     pub gpu_debug: bool,
     pub stream_budget_mb: Option<u32>,
@@ -546,6 +561,7 @@ impl Default for RuntimeSettings {
             dstorage_low_io_prio: false,
             tight_copies: false,
             vram_limit: "menu".into(),
+            vram_mode: default_vram_mode(),
             nvapi_cvv: false,
             gpu_debug: false,
             stream_budget_mb: None,
@@ -981,6 +997,7 @@ fn collect_f10_ini_updates(cfg: &JinxConfig) -> Vec<(&'static str, &'static str,
         _ => "safe",
     };
     f10_ini.push(("jinx", "vrs_mode", vrs_norm.to_owned()));
+    f10_ini.push(("jinx", "vram_mode", normalize_vram_mode(&s.vram_mode).to_owned()));
     f10_ini.push((
         "untested",
         "vrs_enabled",
@@ -1332,6 +1349,11 @@ fn build_native_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bo
     if !vrs_val.is_empty() {
         set_env("JINX_NATIVE_VRS", vrs_val.to_owned(), "setting");
     }
+    set_env(
+        "JINX_NATIVE_VRAM_MODE",
+        normalize_vram_mode(&cfg.settings.vram_mode).to_owned(),
+        "setting",
+    );
     let theme_val = normalize_ui_theme(&cfg.ui_theme);
     set_env("JINX_NATIVE_UI_THEME", theme_val.to_owned(), "setting");
 
@@ -2608,6 +2630,47 @@ mod launch_plan_tests {
     }
 
     #[test]
+    fn vram_mode_defaults_to_auto_and_syncs_env_and_ini() {
+        let mut cfg = JinxConfig {
+            game_dir: "C:\\Games\\Title".into(),
+            runtime_dir: "C:\\Games\\Jinx\\runtime".into(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.settings.vram_mode, "auto");
+
+        // Classic plan stays valid and keeps [jinx] vram_mode in sync.
+        let classic = build_launch_plan(&cfg, false, false).expect("classic default plan");
+        assert!(classic
+            .ini_updates
+            .iter()
+            .any(|i| i.section == "jinx" && i.key == "vram_mode" && i.value == "auto"));
+
+        cfg.settings.engine_mode = "native".into();
+        for (raw, expected) in [
+            ("auto", "auto"),
+            ("balanced", "balanced"),
+            ("tight", "tight"),
+            ("relaxed", "relaxed"),
+            ("TIGHT", "tight"),
+            ("invalid", "auto"),
+        ] {
+            cfg.settings.vram_mode = raw.into();
+            let ini = super::collect_f10_ini_updates(&cfg);
+            assert!(
+                ini.iter().any(|(s, k, v)| *s == "jinx" && *k == "vram_mode" && v == expected),
+                "expected [jinx] vram_mode={expected} for raw={raw}"
+            );
+            let plan = build_launch_plan(&cfg, false, false).expect("native plan");
+            let env_val = plan
+                .env
+                .iter()
+                .find(|e| e.key == "JINX_NATIVE_VRAM_MODE")
+                .map(|e| e.value.as_str());
+            assert_eq!(env_val, Some(expected), "expected JINX_NATIVE_VRAM_MODE={expected} for raw={raw}");
+        }
+    }
+
+    #[test]
     fn classic_mode_targets_bin_jinx_with_run_args() {
         let cfg = JinxConfig {
             game_dir: "C:\\Games\\Title".into(),
@@ -2650,6 +2713,7 @@ mod launch_plan_tests {
         assert_eq!(get("JINX_NATIVE_CONSOLE"), Some("series-s"));
         assert_eq!(get("DARNER_CONSOLE"), Some("series-s"));
         assert_eq!(get("JINX_NATIVE_VRS"), Some("safe"));
+        assert_eq!(get("JINX_NATIVE_VRAM_MODE"), Some("auto"));
         assert_eq!(get("JINX_NATIVE_UI_THEME"), Some("obsidian-ice"));
         assert_eq!(get("JINX_NATIVE_NO_MODS"), Some("1"));
         assert_eq!(get("DARNER_NO_MODS"), Some("1"));

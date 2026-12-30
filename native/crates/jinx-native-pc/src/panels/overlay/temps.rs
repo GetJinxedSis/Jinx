@@ -24,6 +24,12 @@ const GIVE_UP_AFTER: u32 = 5;
 
 /// The last reading in °C, or [`WAITING`] or [`NONE`].
 static CELSIUS: AtomicU32 = AtomicU32::new(WAITING);
+/// The last power reading in milliwatts, or [`WAITING`] or [`NONE`].
+static POWER_MW: AtomicU32 = AtomicU32::new(WAITING);
+/// The last graphics clock reading in MHz, or [`WAITING`] or [`NONE`].
+static CORE_MHZ: AtomicU32 = AtomicU32::new(WAITING);
+/// The last memory clock reading in MHz, or [`WAITING`] or [`NONE`].
+static MEM_MHZ: AtomicU32 = AtomicU32::new(WAITING);
 /// When the panel last asked, in milliseconds after [`epoch`] (plus one: 0 is never).
 static ASKED: AtomicU64 = AtomicU64::new(0);
 static STARTED: Once = Once::new();
@@ -188,10 +194,50 @@ fn millis() -> u64 {
 
 /// The card's temperature, as last read on the reader's thread; the first call starts the
 /// reader. Reads only atomics after that: made for the panel's refresh.
+#[allow(dead_code, reason = "kept for backward compatibility with temperature-only callers")]
 pub(super) fn gpu() -> Reading {
     ASKED.store(millis(), Ordering::Relaxed);
     STARTED.call_once(start);
     reading_of(CELSIUS.load(Ordering::Relaxed))
+}
+
+/// Live NVML telemetry snapshot read lock-free from the background reader's atomics.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Sensors {
+    pub(super) temp_c: Option<u32>,
+    pub(super) power_w: Option<f32>,
+    pub(super) gpu_clock_mhz: Option<u32>,
+    pub(super) mem_clock_mhz: Option<u32>,
+}
+
+/// Decodes a raw atomic sensor reading, returning `None` for [`WAITING`], [`NONE`], or `0`.
+fn decode_sensor(raw: u32) -> Option<u32> {
+    match raw {
+        WAITING | NONE | 0 => None,
+        value => Some(value),
+    }
+}
+
+fn sensors_from(temp_raw: u32, power_raw: u32, core_raw: u32, mem_raw: u32) -> Sensors {
+    Sensors {
+        temp_c: decode_sensor(temp_raw).and_then(plausible),
+        power_w: decode_sensor(power_raw).map(|mw| mw as f32 / 1000.0).filter(|&w| w > 0.0 && w <= 1500.0),
+        gpu_clock_mhz: decode_sensor(core_raw).filter(|&mhz| (1..=10_000).contains(&mhz)),
+        mem_clock_mhz: decode_sensor(mem_raw).filter(|&mhz| (1..=50_000).contains(&mhz)),
+    }
+}
+
+/// The card's live sensor readings, as last polled on the reader's thread; the first call
+/// starts the reader. Reads only atomics after that so the overlay thread never blocks.
+pub(super) fn sensors() -> Sensors {
+    ASKED.store(millis(), Ordering::Relaxed);
+    STARTED.call_once(start);
+    sensors_from(
+        CELSIUS.load(Ordering::Relaxed),
+        POWER_MW.load(Ordering::Relaxed),
+        CORE_MHZ.load(Ordering::Relaxed),
+        MEM_MHZ.load(Ordering::Relaxed),
+    )
 }
 
 /// How hot the row looks.
@@ -235,6 +281,9 @@ fn pick(cards: &[(u32, u32)], (vendor, device, subsystem): (u32, u32, u32)) -> O
 
 fn give_up(why: &str) {
     CELSIUS.store(NONE, Ordering::Relaxed);
+    POWER_MW.store(NONE, Ordering::Relaxed);
+    CORE_MHZ.store(NONE, Ordering::Relaxed);
+    MEM_MHZ.store(NONE, Ordering::Relaxed);
     tracing::info!("panel: no GPU temperature ({why})");
 }
 
@@ -285,6 +334,9 @@ fn run(card: (u32, u32, u32)) {
                     CELSIUS.store(WAITING, Ordering::Relaxed);
                 }
             }
+            POWER_MW.store(nvml.power_mw(device).unwrap_or(NONE), Ordering::Relaxed);
+            CORE_MHZ.store(nvml.clock_mhz(device, CLOCK_GRAPHICS).unwrap_or(NONE), Ordering::Relaxed);
+            MEM_MHZ.store(nvml.clock_mhz(device, CLOCK_MEM).unwrap_or(NONE), Ordering::Relaxed);
         }
         std::thread::sleep(EVERY);
     }
@@ -439,6 +491,20 @@ impl Nvml {
         // SAFETY: a handle NVML gave; room for the answer.
         (unsafe { (self.temperature)(device, SENSOR_GPU, &mut celsius) } == SUCCESS).then_some(celsius)
     }
+
+    /// The card's power usage in milliwatts.
+    fn power_mw(&self, device: Device) -> Option<u32> {
+        let mut milliwatts = 0u32;
+        // SAFETY: a handle NVML gave; room for the answer.
+        (unsafe { self.power?(device, &mut milliwatts) } == SUCCESS).then_some(milliwatts)
+    }
+
+    /// A clock domain's frequency in MHz (`CLOCK_GRAPHICS` or `CLOCK_MEM`).
+    fn clock_mhz(&self, device: Device, which: u32) -> Option<u32> {
+        let mut mhz = 0u32;
+        // SAFETY: a handle NVML gave; room for the answer.
+        (unsafe { self.clock?(device, which, &mut mhz) } == SUCCESS).then_some(mhz)
+    }
 }
 
 #[cfg(test)]
@@ -530,6 +596,44 @@ mod tests {
         assert_eq!(plausible(125), Some(125));
         assert_eq!(plausible(126), None);
         assert_eq!(plausible(u32::MAX), None);
+    }
+
+    #[test]
+    fn decode_sensor_and_sensors_enforce_plausibility_bounds() {
+        assert_eq!(decode_sensor(WAITING), None);
+        assert_eq!(decode_sensor(NONE), None);
+        assert_eq!(decode_sensor(0), None);
+        assert_eq!(decode_sensor(2460), Some(2460));
+
+        assert_eq!(sensors_from(WAITING, WAITING, WAITING, WAITING), Sensors::default());
+        assert_eq!(sensors_from(NONE, NONE, NONE, NONE), Sensors::default());
+        assert_eq!(sensors_from(0, 0, 0, 0), Sensors::default());
+
+        assert_eq!(
+            sensors_from(72, 62_400, 2460, 8001),
+            Sensors {
+                temp_c: Some(72),
+                power_w: Some(62.4),
+                gpu_clock_mhz: Some(2460),
+                mem_clock_mhz: Some(8001),
+            }
+        );
+
+        assert_eq!(
+            sensors_from(126, 1_500_001, 10_001, 50_001),
+            Sensors::default(),
+            "out-of-range values must be filtered out"
+        );
+        assert_eq!(
+            sensors_from(1, 1_500_000, 10_000, 50_000),
+            Sensors {
+                temp_c: Some(1),
+                power_w: Some(1500.0),
+                gpu_clock_mhz: Some(10_000),
+                mem_clock_mhz: Some(50_000),
+            },
+            "inclusive upper bounds should be accepted"
+        );
     }
 
     #[test]

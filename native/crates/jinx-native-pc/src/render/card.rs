@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -183,7 +183,7 @@ static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_to_fill().is_some_and(|[used, room]| used + limit::SHORT > room), Relaxed);
+    IS_SHORT.store(memory_to_fill().is_some_and(|[used, room]| used + limit::short_threshold() > room), Relaxed);
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
@@ -191,17 +191,10 @@ pub(super) fn short() -> bool {
     IS_SHORT.load(Relaxed)
 }
 
-/// What is kept for so long with nothing in it is not wanted any more.
-const KEPT: Duration = Duration::from_secs(5);
-/// Shorter empty-heap hold time on tight (< 7 GiB) cards to curb WDDM spills.
-const KEPT_TINY: Duration = Duration::from_secs(2);
-const TINY_CARD_MEMORY: u64 = 7 << 30;
-
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    let kept = if get().is_some_and(|c| c.memory > 0 && c.memory < TINY_CARD_MEMORY) { KEPT_TINY } else { KEPT };
-    short() || since.elapsed() >= kept
+    short() || since.elapsed() >= limit::empty_heap_kept()
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
