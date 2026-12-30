@@ -25,6 +25,8 @@ struct One {
     core: u8,
     /// Which last cache it stands under; counted in its group.
     cache: u8,
+    /// Efficiency class from `SYSTEM_CPU_SET_INFORMATION` (higher = faster P-core on hybrid CPUs).
+    efficiency: u8,
 }
 
 /// A cache of the third level: its group, the processors under it, and its bytes.
@@ -84,8 +86,15 @@ fn number(bytes: &[u8]) -> u64 {
 fn processors() -> Vec<One> {
     // SAFETY: Windows writes as much as it is told there is room for.
     let ask = |at: *mut u8, room, bytes: &mut u32| unsafe { GetSystemCpuSetInformation(at.cast(), room, bytes, GetCurrentProcess(), 0) };
-    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core and last cache.
-    let of = |e: &Vec<u8>| One { id: number(&e[8..12]) as u32, group: number(&e[12..14]) as u16, number: e[14], core: e[15], cache: e[16] };
+    // `SYSTEM_CPU_SET_INFORMATION`: size, kind (0), then its name, group, number, core, last cache, NUMA node, efficiency class.
+    let of = |e: &Vec<u8>| One {
+        id: number(&e[8..12]) as u32,
+        group: number(&e[12..14]) as u16,
+        number: e[14],
+        core: e[15],
+        cache: e[16],
+        efficiency: e.get(18).copied().unwrap_or(0),
+    };
     entries(0, ask).iter().filter(|e| e.len() >= 17 && number(&e[4..8]) == 0).map(of).collect()
 }
 
@@ -132,6 +141,41 @@ pub(crate) fn keep(on: bool) {
     }
 }
 
+/// Performance-core CPU set IDs on a hybrid CPU (e.g. Intel 12th–14th gen P-cores + E-cores); `None` on homogeneous CPUs.
+fn performance_ids(all: &[One]) -> Option<Vec<u32>> {
+    let min_eff = all.iter().map(|o| o.efficiency).min()?;
+    let max_eff = all.iter().map(|o| o.efficiency).max()?;
+    if min_eff >= max_eff {
+        return None;
+    }
+    let ids: Vec<u32> = all.iter().filter(|o| o.efficiency == max_eff).map(|o| o.id).collect();
+    (ids.len() >= 4).then_some(ids)
+}
+
+fn p_core_ids() -> Option<&'static [u32]> {
+    static PCORES: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    PCORES.get_or_init(|| if crate::panels::on_wine() { None } else { performance_ids(&processors()) }).as_deref()
+}
+
+/// Guides the calling hot thread (e.g. main engine tick thread) onto performance cores on hybrid CPUs
+/// via a soft `SetThreadSelectedCpuSets` preference. Opt out with `JINX_NATIVE_PIN_PCORES=0`.
+pub(crate) fn prefer_performance_cores() {
+    if jinx_native_core::switch::env_var("JINX_NATIVE_PIN_PCORES").ok().is_some_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off")) {
+        return;
+    }
+    let Some(ids) = p_core_ids() else { return };
+    // SAFETY: soft OS scheduling hint for the current thread using verified CPU set IDs from Windows.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), ids.len() as u32) } != 0;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        if ok {
+            tracing::info!("threads: hybrid CPU detected; preferring {} performance logical processors for engine thread", ids.len());
+        } else {
+            tracing::warn!("threads: could not prefer performance cores: {}", std::io::Error::last_os_error());
+        }
+    });
+}
+
 /// This thread works behind the game: it goes where there is room, whatever [`keep`] says.
 pub(crate) fn anywhere() {
     if let Some(pieces) = pieces() {
@@ -149,7 +193,7 @@ mod tests {
     /// `pieces` pieces of `cores` cores with `threads` threads each, and their caches in MiB.
     fn made(cores: usize, threads: usize, sizes: &[u32]) -> (Vec<One>, Vec<Cache>) {
         let each = cores * threads;
-        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8 };
+        let one = |n: usize| One { id: 256 + n as u32, group: 0, number: n as u8, core: (n / threads * threads) as u8, cache: (n / each * each) as u8, efficiency: 0 };
         let under = |(i, mib): (usize, &u32)| (0, ((1u64 << each) - 1) << (i * each), mib << 20);
         ((0..each * sizes.len()).map(one).collect(), sizes.iter().enumerate().map(under).collect())
     }
@@ -178,7 +222,7 @@ mod tests {
         assert_eq!(numbers(4, 2, &[16, 16, 16, 16]), None);
         // A large piece beside a small one (cores that save power, under a cache of their own) is no choice either.
         let (mut all, caches) = made(8, 2, &[32]);
-        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16 }));
+        all.extend((16..18).map(|n| One { id: 256 + n, group: 0, number: n as u8, core: n as u8, cache: 16, efficiency: 0 }));
         assert!(best(&all, &caches).is_none() && best(&[], &[]).is_none());
     }
 
@@ -217,5 +261,20 @@ mod tests {
         // (On a processor of one piece both change nothing.)
         keep(false);
         anywhere();
+    }
+
+    #[test]
+    fn hybrid_cpu_selects_only_performance_cores() {
+        let mut all = Vec::new();
+        for n in 0..8u8 {
+            all.push(One { id: 256 + u32::from(n), group: 0, number: n, core: n / 2, cache: 0, efficiency: 1 });
+        }
+        for n in 8..12u8 {
+            all.push(One { id: 256 + u32::from(n), group: 0, number: n, core: n, cache: 0, efficiency: 0 });
+        }
+        let ids = performance_ids(&all).expect("hybrid CPU should select P-cores");
+        assert_eq!(ids, (256..264).collect::<Vec<u32>>());
+        let homogeneous: Vec<One> = all.iter().map(|o| One { efficiency: 0, ..*o }).collect();
+        assert!(performance_ids(&homogeneous).is_none());
     }
 }

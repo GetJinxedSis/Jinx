@@ -39,6 +39,7 @@ use super::plan::{Plan, Run, Source, StagePlan, WordsAt};
 use super::programs::{Program, Programs};
 use super::rays::Rays;
 use super::rr;
+use super::vrs;
 use super::records::{Says, Words};
 use super::resources::{self, Name, What};
 use super::slow;
@@ -607,6 +608,8 @@ struct Fixed {
     bounds: Option<[u32; 2]>,
     topology: Option<i32>,
     index: Option<(u64, u32, bool)>,
+    vrs_protected: bool,
+    vrs_applied: Option<(u32, Option<[u32; 2]>)>,
 }
 
 /// See the module.
@@ -1653,6 +1656,11 @@ impl Recorder {
                 list.OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
             self.targets_of = Some((views, colours));
+            self.fixed.vrs_protected = vrs::note_gbuffer_targets(&formats, &self.bound, colours as usize, depth.is_some());
+            // SAFETY: `list` is an open graphics command list.
+            unsafe {
+                vrs::sync_list(list, self.fixed.vrs_protected, &mut self.fixed.vrs_applied);
+            }
             if rr::makes() {
                 rr::targets(&formats[..colours as usize], &self.bound, r.space.frames());
             }
@@ -1666,6 +1674,7 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's; plain settings on a list of ours, with values on our stack.
         unsafe {
+            vrs::sync_list(list, self.fixed.vrs_protected, &mut self.fixed.vrs_applied);
             let viewport: [u32; 6] = ctx!(self, at::VIEWPORT);
             if self.fixed.viewport != Some(viewport) {
                 self.fixed.viewport = Some(viewport);

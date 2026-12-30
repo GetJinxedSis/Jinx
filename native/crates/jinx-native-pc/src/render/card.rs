@@ -100,6 +100,12 @@ impl Can {
         unsafe {
             let known = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32).is_ok();
             let plain: D3D12_FEATURE_DATA_D3D12_OPTIONS = asked(device, D3D12_FEATURE_D3D12_OPTIONS);
+            let opts6: D3D12_FEATURE_DATA_D3D12_OPTIONS6 = asked(device, D3D12_FEATURE_D3D12_OPTIONS6);
+            super::vrs::init_caps(
+                opts6.VariableShadingRateTier.0 as u32,
+                opts6.ShadingRateImageTileSize,
+                opts6.AdditionalShadingRatesSupported.as_bool(),
+            );
             Can {
                 model: if known { model.HighestShaderModel.0 } else { 0 },
                 binding: plain.ResourceBindingTier.0,

@@ -92,7 +92,7 @@ mod tests {
         assert_eq!((h, texels.len()), (36, (w * h) as usize));
         assert_eq!(texels[0] >> 24, 0, "round corners");
         assert_eq!(texels[(w * h / 2 + 4) as usize] >> 24, 191);
-        assert!(texels.iter().filter(|&&t| t == 0xff5c_ebff).count() > 50, "how fast it is, in the menu's colour");
+        assert!(texels.iter().filter(|&&t| t == 0xff7d_d3fc).count() > 50, "how fast it is, in the Carbon accent colour");
         let (large, _) = said.paint(234, &Look::default().ground()).unwrap();
         assert!(large[1] == 73 && large[0] > w * 18 / 10, "{large:?}");
     }

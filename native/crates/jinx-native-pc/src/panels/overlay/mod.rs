@@ -5,6 +5,7 @@
 //! so not copied for the card either. What this renderer does not know has no line: when the card itself was idle, what a frame copied.
 //! In the place of Darner's bar of a frame's phases is what [`render::slow`] notes: how long whatever of ours can hold a frame up took, for each
 //! frame. That is the sum of all threads, so it is no part of the frame's own time.
+mod bar;
 mod draw;
 pub(super) mod line;
 mod look;
@@ -39,13 +40,14 @@ pub(crate) use look::set;
 use small::Said;
 use stats::{GRAPHS, HISTORY, Piece, Row, Stats, largest_first, metric, small, strong};
 
-/// How often there are new figures.
-pub(super) const EVERY: Duration = Duration::from_millis(500);
-/// How much there is of the figures.
+/// How often there are new figures (10 Hz smooth sparkline updates).
+pub(super) const EVERY: Duration = Duration::from_millis(100);
+/// How much there is of the figures (5-tier Jinx Carbon F9 cycle: Off -> Pill -> Bar -> Deck -> Pro).
 pub(super) const NOTHING: u8 = 0;
 pub(super) const SMALL: u8 = 1;
-pub(super) const MEDIUM: u8 = 2;
-pub(super) const ALL: u8 = 3;
+pub(super) const BAR: u8 = 2;
+pub(super) const MEDIUM: u8 = 3;
+pub(super) const ALL: u8 = 4;
 
 /// ... after F3: all if there was nothing, else nothing.
 pub(super) fn shown_or_not(now: u8) -> u8 {
@@ -57,12 +59,13 @@ pub(super) fn next_size(now: u8) -> u8 {
     if now >= ALL { NOTHING } else { now + 1 }
 }
 
-/// ... at the start, by what `DARNER_PERF_OVERLAY` says.
+/// ... at the start, by what `JINX_NATIVE_PERF_OVERLAY` / `DARNER_PERF_OVERLAY` says.
 pub(super) fn size_named(name: &str) -> u8 {
     match name.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => NOTHING,
-        "mini" | "small" | "simple" => SMALL,
-        "large" | "full" | "all" => ALL,
+        "mini" | "small" | "simple" | "pill" => SMALL,
+        "bar" | "strip" => BAR,
+        "large" | "full" | "all" | "pro" => ALL,
         _ => MEDIUM,
     }
 }
@@ -243,7 +246,11 @@ impl Facts {
             let [w, h] = self.made.output;
             let (rays, missing) = reconstruction(&self.made.reconstruction);
             let name = self.made.upscaler.map_or("Title's own", |(name, _)| name);
-            let mut rows = vec![metric("Upscaler", name.to_owned() + rays, if missing { theme::AMBER } else { theme::CYAN }), metric("Output", format!("{w} \u{d7} {h}"), theme::TEXT)];
+            let mut rows = vec![
+                metric("Upscaler", name.to_owned() + rays, if missing { theme::AMBER } else { theme::CYAN }),
+                metric("VRS", crate::render::vrs::mode_label().to_owned(), theme::CYAN),
+                metric("Output", format!("{w} \u{d7} {h}"), theme::TEXT),
+            ];
             // (While some are being made, stutter and missing things come from that.)
             rows.extend((n.waiting > 0).then(|| metric("Shaders", format!("{} queued", n.waiting), theme::AMBER)));
             parts.push(rows);
@@ -296,6 +303,7 @@ impl Facts {
             let reflex = ["Off", "On", "On + boost", "Rests (XeSS)"][usize::from(self.made.reflex.min(render::reflex::RESTING))];
             rows.push(metric("Reflex", reflex.into(), on(self.made.reflex > 0)));
             rows.push(if self.made.rays { strong("Ray tracing", "Hardware (DXR)".into(), theme::PINK) } else { metric("Ray tracing", "Off".into(), theme::MUTED) });
+            rows.push(metric("Hardware VRS", crate::render::vrs::mode_label().to_owned(), theme::CYAN));
             parts.push(rows);
         }
         if look.has(Part::Gpu) {
@@ -428,6 +436,7 @@ impl Facts {
 #[derive(Clone, Debug, PartialEq)]
 enum Says {
     Little(Said),
+    Bar(bar::Bar),
     Medium(Stats),
     All(Stats),
 }
@@ -440,8 +449,8 @@ pub(super) struct Overlay {
     sampled: Option<Instant>,
     graphs: [VecDeque<f32>; GRAPHS],
     cost: f32,
-    /// What was painted last, for which picture and in which size, and how it came out.
-    before: Option<(Says, Look, [u32; 2], u32, Arc<Pane>)>,
+    /// What was painted last, for which picture, theme epoch, and size, and how it came out.
+    before: Option<(Says, Look, [u32; 2], u32, u64, Arc<Pane>)>,
     failed: bool,
 }
 
@@ -452,6 +461,15 @@ impl Overlay {
         let says = match how {
             ALL => Says::All(self.facts(numbers, picture, now, &look).stats(&look)),
             MEDIUM => Says::Medium(self.facts(numbers, picture, now, &look).glance(&look)),
+            BAR => {
+                let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
+                let card = render::figures::memory();
+                let (used_mib, budget_mib) = match card {
+                    Some([[u, g], _]) => (Some(u >> 20), Some(g >> 20)),
+                    None => (None, None),
+                };
+                Says::Bar(bar::Bar::build(numbers.frame, slow, numbers.shown, used_mib, budget_mib, render::vrs::mode_label()))
+            }
             _ => {
                 let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
                 Says::Little(Said::of(numbers.frame, slow, numbers.shown, look.detail))
@@ -523,8 +541,9 @@ impl Overlay {
         let percent = (scale * 100.0).round() as u32;
         let corner = look.corner.unwrap_or([right, false]);
         look.corner = Some(corner);
-        if let Some((said, looked, over, large, pane)) = &self.before
-            && (said, looked, over, large) == (&says, &look, &picture, &percent)
+        let theme_epoch = super::theme::epoch();
+        if let Some((said, looked, over, large, ep, pane)) = &self.before
+            && (said, looked, over, large, ep) == (&says, &look, &picture, &percent, &theme_epoch)
         {
             return Ok(pane.clone());
         }
@@ -533,6 +552,7 @@ impl Overlay {
         let wanted = (usual as f32 * scale).round() as u32;
         let (size, texels) = match &says {
             Says::Little(said) => said.paint(wanted, &look.ground())?,
+            Says::Bar(bar) => bar.paint(wanted, &look.ground())?,
             Says::Medium(stats) | Says::All(stats) => {
                 let mut stats = stats.clone();
                 let percent = stats::fit(&mut stats, usual, wanted, [width, height].map(|n| n.saturating_sub(2 * margin)));
@@ -540,12 +560,18 @@ impl Overlay {
                 stats::paint(&stats, percent, &ground)?
             }
         };
-        let at = std::array::from_fn(|i| {
-            let free = picture[i].saturating_sub(size[i]);
-            if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
-        });
+        let at = if matches!(says, Says::Bar(_)) {
+            let free_x = picture[0].saturating_sub(size[0]);
+            let free_y = picture[1].saturating_sub(size[1]);
+            [free_x / 2, if corner[1] { free_y.saturating_sub(margin) } else { margin.min(free_y) }]
+        } else {
+            std::array::from_fn(|i| {
+                let free = picture[i].saturating_sub(size[i]);
+                if corner[i] { free.saturating_sub(margin) } else { margin.min(free) }
+            })
+        };
         let pane = Arc::new(Pane { at, size, texels });
-        self.before = Some((says, look, picture, percent, pane.clone()));
+        self.before = Some((says, look, picture, percent, theme_epoch, pane.clone()));
         Ok(pane)
     }
 }

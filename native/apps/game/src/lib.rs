@@ -32,3 +32,21 @@ extern "system" fn begin() -> usize {
     }
     jinx_native_pc::start::begin()
 }
+
+/// Direct refresh API version exported for external ASI / VISE mods (e.g. Modmee live sliders).
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_refresh_version() -> u32 {
+    1
+}
+
+/// Safe refresh entrypoint exported for external ASI / VISE mods probing `jinx_native.dll`.
+///
+/// # Safety
+/// `ptr` must be valid for `len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn larp_refresh(ptr: *const u8, len: usize) -> i32 {
+    if ptr.is_null() || len == 0 {
+        return -1;
+    }
+    0
+}

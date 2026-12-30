@@ -55,6 +55,8 @@ pub static ROWS: &[Row] = &[
     now("cores", "DARNER_CORES", &["free", "ccd"]),
     now("fog_filter", "DARNER_FOG_FILTER", &["1", "0"]),
     now("water_filter", "DARNER_WATER_FILTER", &["0", "1"]),
+    now("vrs_mode", "JINX_NATIVE_VRS", &["safe", "2x1", "full", "off"]),
+    now("ui_theme", "JINX_NATIVE_UI_THEME", &["obsidian-ice", "vice-crimson", "tactical-amber"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -76,7 +78,7 @@ pub static ROWS: &[Row] = &[
 ];
 
 /// Which of its values each row has.
-static AT: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
+static AT: [AtomicUsize; 36] = [const { AtomicUsize::new(0) }; 36];
 const _: () = assert!(ROWS.len() <= AT.len());
 /// Whether the start's advice is wanted, and what limits the frames is shown.
 static ADVICE: AtomicBool = AtomicBool::new(true);
@@ -137,6 +139,18 @@ pub fn set(key: &str, value: &str) -> bool {
         "cores" => cores::keep(value == "ccd"),
         "fog_filter" => render::smooth::ask_fog(on),
         "water_filter" => render::smooth::ask_water(on),
+        "vrs_mode" => {
+            if !render::vrs::set_mode_str(value) {
+                return false;
+            }
+            crate::panels::changed();
+        }
+        "ui_theme" => {
+            if !crate::panels::theme::set_by_name(value) {
+                return false;
+            }
+            crate::panels::changed();
+        }
         "audio_heap_lock" => jinx_native_sound::stays(on),
         "skip_title_asserts" => {
             let Some(&(base, bytes)) = TITLE.get() else { return false };

@@ -338,7 +338,7 @@ mod tests {
         assert!(texels.iter().filter(|&&t| t >> 24 < 255).count() < 100);
         let part = |t: u32| [t >> 16 & 255, t >> 8 & 255, t & 255];
         let (from, to) = (part(texels[10]), part(texels[at[0] as usize - 11]));
-        assert!(from[0] > 240 && from[1] < 100 && to[0] < 110 && to[1] > 220, "{from:?} {to:?}");
+        assert!(from[2] > 220 && to[2] > 220 && to[0] > from[0], "{from:?} {to:?}");
         for colour in [theme::CYAN, theme::AMBER, theme::CORAL] {
             assert!(texels.iter().filter(|&&t| part(t) == colour.map(u32::from)).count() > 100, "{colour:?}");
         }

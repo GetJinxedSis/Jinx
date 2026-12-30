@@ -15,6 +15,7 @@ mod overlay;
 /// Has the log say what the card itself does (`overlay/temps.rs`).
 pub(crate) use overlay::temps::for_the_log as card_in_the_log;
 mod page;
+pub(crate) mod theme;
 mod paint;
 pub(crate) mod waiting;
 

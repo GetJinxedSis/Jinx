@@ -91,6 +91,7 @@ struct State {
     /// What of ours lies over a picture of a size.
     over: fn([u32; 2]) -> Vec<Arc<Pane>>,
     sheets: Vec<Sheet>,
+    glass: super::glass::Glass,
     pass: Pass,
     air: Air,
     /// While we make pictures: what the window shows goes to the card by a queue of its own ([`Front`]).
@@ -132,6 +133,7 @@ impl Screen {
             window,
             over,
             sheets: Vec::new(),
+            glass: super::glass::Glass::new(),
             pass: Pass::new(device)?,
             air: Air::new(device)?,
             front: None,
@@ -389,6 +391,7 @@ impl State {
             if bundled {
                 for_the_bundle = Some(copy_for_a_bundle(&self.device, &list, buffer, Use::Target.api(), &mut flight.keeps));
             }
+            self.glass.blur_panes(&self.device, &list, buffer, *view, shown, size, &panes, &mut flight.keeps);
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
@@ -1284,8 +1287,11 @@ impl Pass {
         let ([x, y], [width, height]) = (pane.at, pane.size);
         let constants = [x, y, width, height, white.to_bits()];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
-        // SAFETY: the caller's.
+        // SAFETY: the caller's. Re-bind descriptor heap & root signature because `glass::blur_panes`
+        // switches both for its Kawase passes before panels are composited.
         unsafe {
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, sheet);

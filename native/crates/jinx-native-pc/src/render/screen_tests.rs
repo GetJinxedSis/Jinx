@@ -56,8 +56,8 @@ fn texture(gpu: &Gpu, all: &Textures, object: usize, [width, height]: [u32; 2], 
 }
 
 fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32, texel: impl Fn(u32, u32) -> u32) {
-    const PITCH: u32 = 256;
-    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(PITCH * height), D3D12_RESOURCE_FLAG_NONE);
+    let pitch: u32 = (4 * width).next_multiple_of(256);
+    let from = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, u64::from(pitch * height), D3D12_RESOURCE_FLAG_NONE);
     let place = |r: &ID3D12Resource, kind, what| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer nobody releases.
         pResource: unsafe { std::mem::transmute_copy(r) },
@@ -70,12 +70,12 @@ fn fill(gpu: &Gpu, into: &ID3D12Resource, [width, height]: [u32; 2], format: u32
         from.Map(0, None, Some(&mut p)).unwrap();
         for y in 0..height {
             for x in 0..width {
-                p.cast::<u8>().add((PITCH * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
+                p.cast::<u8>().add((pitch * y + 4 * x) as usize).cast::<u32>().write(texel(x, y));
             }
         }
         let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
-            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: PITCH },
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format as i32), Width: width, Height: height, Depth: 1, RowPitch: pitch },
         };
         let to = place(into, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 });
         let of = place(&from, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: rows });
@@ -1211,4 +1211,113 @@ fn a_bright_picture_keeps_what_is_above_white() {
     assert!((brightest(&shot(3_400)) - 4.0).abs() < 0.1, "{}", brightest(&shot(3_400)));
     assert_eq!(brightest(&shot(1)), 1.0);
     assert_eq!(brightest(&Shot { white: 0.0, ..shot(3_400) }), 1.0);
+}
+/// GPU validation test: Kawase frosted-glass blur followed by `Pass::lay` produces zero D3D12 debug
+/// complaints on an Enhanced-Barriers-capable GPU (e.g. RTX 4050) and composites the panel cleanly.
+#[test]
+fn glass_blur_and_pane_composite_with_zero_d3d12_errors() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_1;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+    // Pick the first adapter supporting Enhanced Barriers (on hybrid laptops adapter 0 may be iGPU).
+    let (device, queue) = unsafe {
+        if std::env::var("HUSTLER_D3D_DEBUG").is_ok_and(|v| v == "1") {
+            let mut debug: Option<ID3D12Debug1> = None;
+            if D3D12GetDebugInterface(&mut debug).is_ok()
+                && let Some(d) = debug
+            {
+                d.EnableDebugLayer();
+            }
+        }
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return };
+        let mut chosen = None;
+        for i in 0..8 {
+            let Ok(adapter): Result<IDXGIAdapter1, _> = factory.EnumAdapters1(i) else { break };
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_1, &mut dev).is_err() {
+                continue;
+            }
+            let Some(dev) = dev else { continue };
+            let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            if dev
+                .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut opts12).cast(), size_of_val(&opts12) as u32)
+                .is_ok()
+                && opts12.EnhancedBarriersSupported.as_bool()
+            {
+                let queue: ID3D12CommandQueue = dev
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                    .unwrap();
+                chosen = Some((dev, queue));
+                break;
+            }
+        }
+        let Some(pair) = chosen else { return };
+        pair
+    };
+    let gpu = Gpu { device, queue };
+
+    let size = [128u32, 128u32];
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let device10: ID3D12Device10 = gpu.device.cast().unwrap();
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC1 {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let clear = D3D12_CLEAR_VALUE { Format: format, Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.1, 0.5, 0.9, 1.0] } };
+    let mut target: Option<ID3D12Resource> = None;
+    unsafe {
+        device10
+            .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_BARRIER_LAYOUT_RENDER_TARGET, Some(&clear), None, None, &mut target)
+            .unwrap();
+    }
+    let target = target.unwrap();
+    let rtv_heap: ID3D12DescriptorHeap = unsafe {
+        gpu.device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })
+            .unwrap()
+    };
+    let rtv = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+    unsafe { gpu.device.CreateRenderTargetView(&target, None, rtv) };
+
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    let mut glass = crate::render::glass::Glass::new();
+    let pane = Arc::new(Pane { at: [16, 16], size: [64, 32], texels: vec![0x8020_4080; 64 * 32] });
+    let mut sheets = Vec::new();
+    let mut keeps: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+
+    let read = unsafe {
+        let a: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let l: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+        let l: ID3D12GraphicsCommandList7 = l.cast().unwrap();
+        l.ClearRenderTargetView(rtv, &[0.1, 0.5, 0.9, 1.0], None);
+        glass.blur_panes(&gpu.device, &l, &target, rtv, format, size, &[pane.clone()], &mut keeps);
+        let sheet = Sheet::of(&mut sheets, &gpu.device, &pane, 0).unwrap();
+        pass.lay(&gpu.device, &l, format, &pane, sheet, 0.0).unwrap();
+        barrier(&l, &target, Use::Target, Use::CopiedFrom);
+        let read = read_back(&gpu.device, &l, &target).unwrap();
+        let closed = l.Close();
+        let msgs = gpu.complaints();
+        assert!(closed.is_ok() && msgs.is_empty(), "Close={closed:?}
+D3D12 complaints ({}):
+{}", msgs.len(), msgs.join("
+---
+"));
+        gpu.execute(&l);
+        read
+    };
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "D3D12 debug layer complaints after execute: {}", said.join(" | "));
+    let (bytes, footprint) = read;
+    let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes).unwrap(), white: 0.0 };
+    let inside = at(&shot, 32, 32);
+    let outside = at(&shot, 4, 4);
+    assert_ne!(inside, 0, "expected composited glass + pane pixels");
+    assert_ne!(inside, outside, "pane region should differ from cleared background");
 }

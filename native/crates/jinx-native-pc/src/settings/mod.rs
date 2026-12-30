@@ -162,7 +162,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
 
 fn environment(of: &Setting) -> Option<f64> {
     let name = of.env?;
-    let text = std::env::var(name).ok()?;
+    let text = jinx_native_core::switch::env_var(name).ok()?;
     let value = meant(of, &text);
     if value.is_none() {
         tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);

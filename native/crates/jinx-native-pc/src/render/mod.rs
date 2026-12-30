@@ -75,6 +75,8 @@ mod given_back;
 mod groups;
 pub(crate) mod files;
 pub(crate) mod host_cache;
+mod glass;
+pub(crate) mod vrs;
 mod files_card;
 mod files_tiles;
 pub mod frames;

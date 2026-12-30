@@ -12,11 +12,13 @@ const AUTO: u64 = u64::MAX;
 const OFF: u64 = 0;
 /// The most automatic mode may take (and the largest fixed choice offered by the menu).
 const MAX_AUTO: u64 = 16 << 30;
-/// Memory left for Windows and the rest of the program before any cache is allowed.
+/// Memory left for Windows and the rest of the program before any cache is allowed (2 GiB on >18 GiB systems, 1 GiB on <=18 GiB laptops).
 const RESERVE: u64 = 2 << 30;
+const RESERVE_16G: u64 = 1 << 30;
+const SMALL_RAM_CEILING: u64 = 18 << 30;
 const MIB: u64 = 1 << 20;
 
-const TIERS: [u64; 11] = [16 << 30, 12 << 30, 8 << 30, 6 << 30, 4 << 30, 3 << 30, 2 << 30, 1536 << 20, 1 << 30, 512 << 20, 256 << 20];
+const TIERS: [u64; 12] = [16 << 30, 12 << 30, 8 << 30, 6 << 30, 4 << 30, 3 << 30, 2 << 30, 1536 << 20, 1 << 30, 512 << 20, 256 << 20, 128 << 20];
 
 /// The values F1's row offers, in its order: automatic first, off, then fixed MiB.
 pub(crate) const CHOICES: &[&str] = &["auto", "0", "256", "512", "1024", "2048", "3072", "4096", "6144", "8192", "12288", "16384"];
@@ -177,8 +179,12 @@ fn free_memory() -> Option<(u64, u64, u64)> {
 
 /// The bytes that may be used with `used` already held by the cache. The cache's own bytes are added back so that
 /// filling the cache does not lower the very limit it is filling against.
-fn room(avail_phys: u64, avail_page: u64, used: u64) -> u64 {
-    avail_phys.saturating_add(used).min(avail_page.saturating_add(used)).saturating_sub(RESERVE)
+fn reserve_for(total_phys: u64) -> u64 {
+    if total_phys > 0 && total_phys <= SMALL_RAM_CEILING { RESERVE_16G } else { RESERVE }
+}
+
+fn room(avail_phys: u64, avail_page: u64, total_phys: u64, used: u64) -> u64 {
+    avail_phys.saturating_add(used).min(avail_page.saturating_add(used)).saturating_sub(reserve_for(total_phys))
 }
 
 /// The most that automatic takes of a PC with so much memory: a quarter. (What is free as the world loads is not free for long on a PC
@@ -191,10 +197,10 @@ fn allowed_for(choice: u64, avail_phys: u64, avail_page: u64, total_phys: u64, u
     match choice {
         OFF => 0,
         AUTO => {
-            let room = room(avail_phys, avail_page, used).min(MAX_AUTO).min(quarter(total_phys));
+            let room = room(avail_phys, avail_page, total_phys, used).min(MAX_AUTO).min(quarter(total_phys));
             TIERS.iter().copied().filter(|&tier| tier <= room).max().unwrap_or(0)
         }
-        fixed => fixed.min(room(avail_phys, avail_page, used)),
+        fixed => fixed.min(room(avail_phys, avail_page, total_phys, used)),
     }
 }
 
@@ -235,7 +241,9 @@ mod tests {
         assert_eq!(allowed_for(AUTO, 7 * GIB, 15 * GIB, 32 * GIB, 4 * GIB), 8 * GIB);
         // A fixed size is held to the same headroom, with the cache's own bytes counted back in.
         assert_eq!(allowed_for(8 * GIB, 7 * GIB, 15 * GIB, 16 * GIB, 4 * GIB), 8 * GIB);
-        assert_eq!(allowed_for(16 * GIB, 5 * GIB, 10 * GIB, 16 * GIB, 0), 3 * GIB);
+        assert_eq!(allowed_for(16 * GIB, 5 * GIB, 10 * GIB, 16 * GIB, 0), 4 * GIB);
+        // On a 16 GiB laptop under heavy gameplay (1.6 GiB avail_phys, 13 GiB pagefile), 1 GiB reserve still allows 512 MiB cache instead of 0.
+        assert_eq!(allowed_for(AUTO, 1600 * MIB, 13 * GIB, 16 * GIB - 400 * MIB, 0), 512 * MIB);
         assert_eq!(allowed_for(OFF, 30 * GIB, 30 * GIB, 64 * GIB, 4 * GIB), 0);
     }
 

@@ -2594,7 +2594,7 @@ mod tests {
 
     #[test]
     fn the_larger_heaps_are_as_large_as_somebody_says() {
-        assert_eq!([None, Some(""), Some("32"), Some("7"), Some("0"), Some(" 8 "), Some("16")].map(said), [32, 32, 32, 32, 32, 8, 16].map(|mib| mib << 20));
+        assert_eq!([None, Some(""), Some("32"), Some("7"), Some("0"), Some(" 8 "), Some("16")].map(|v| said_for(v, 12 << 30)), [32, 32, 32, 32, 32, 8, 16].map(|mib| mib << 20));
     }
 
     /// Many textures, most of which go again: those that are left move together, are the same as before, and the memory goes back.

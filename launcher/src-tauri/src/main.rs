@@ -1328,6 +1328,13 @@ fn build_native_launch_plan(cfg: &JinxConfig, safe_mode: bool, require_paths: bo
     set_env("JINX_NATIVE_CONSOLE", console_arg.to_owned(), "setting");
     set_env("DARNER_CONSOLE", console_arg.to_owned(), "setting");
 
+    let vrs_val = cfg.settings.vrs_mode.trim();
+    if !vrs_val.is_empty() {
+        set_env("JINX_NATIVE_VRS", vrs_val.to_owned(), "setting");
+    }
+    let theme_val = normalize_ui_theme(&cfg.ui_theme);
+    set_env("JINX_NATIVE_UI_THEME", theme_val.to_owned(), "setting");
+
     if safe_mode || cfg.settings.native_no_mods {
         set_env("JINX_NATIVE_NO_MODS", "1".into(), "setting");
         set_env("DARNER_NO_MODS", "1".into(), "setting");
@@ -2642,6 +2649,8 @@ mod launch_plan_tests {
         assert_eq!(get("JINX_NATIVE_LOG"), None);
         assert_eq!(get("JINX_NATIVE_CONSOLE"), Some("series-s"));
         assert_eq!(get("DARNER_CONSOLE"), Some("series-s"));
+        assert_eq!(get("JINX_NATIVE_VRS"), Some("safe"));
+        assert_eq!(get("JINX_NATIVE_UI_THEME"), Some("obsidian-ice"));
         assert_eq!(get("JINX_NATIVE_NO_MODS"), Some("1"));
         assert_eq!(get("DARNER_NO_MODS"), Some("1"));
         assert!(plan.ini_updates.iter().any(|i| i.section == "jinx" && i.key == "engine" && i.value == "native"));

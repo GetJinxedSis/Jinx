@@ -91,9 +91,10 @@ impl Sheet {
         let scale = layout_scale(pct);
         let round = s(6, scale) as f32;
         let bare = canvas.pixels().to_vec();
-        let line = rgb(theme::BORDER);
+        let pal = super::super::theme::current();
+        let line = rgb(pal.border);
         canvas.round_rect((0.0, 0.0, wide, h as f32), round, line, line, 1.0, Some(border(pct) as f32));
-        canvas.shade((0.0, 0.0, wide, s(3, scale).max(2) as f32), rgb(theme::PINK), rgb(theme::CYAN), 1.0, 1.0);
+        canvas.shade((0.0, 0.0, wide, s(2, scale).max(2) as f32), rgb(pal.accent), rgb(pal.accent_hi), 1.0, 1.0);
         Ok(Sheet { canvas, size: [w, h], bare, covers: ground.covers.clamp(0.0, 1.0), round, shadow: shadow(pct) })
     }
 

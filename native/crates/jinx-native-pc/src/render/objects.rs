@@ -188,7 +188,7 @@ static LISTS: Table<160> = Table({
     f[72] = writes_word as Method; // 0x240
     f[74] = waits as Method; // 0x250
     // The console's shading rate and the image of it, which the engine sets as it takes a list.
-    f[126] = fine as Method; // 0x3f0
+    f[126] = set_shading_rate as Method; // 0x3f0
     f[127] = fine as Method; // 0x3f8
     f[128] = fine as Method; // 0x400
     f[32] = fine as Method; // 0x100: where views lie, which each list of ours knows
@@ -232,7 +232,15 @@ extern "system" fn list_kind(this: &List) -> u32 {
     this.kind
 }
 
+extern "system" fn set_shading_rate(_this: &List, base_rate: u32, combiners: *const [u32; 2]) -> i32 {
+    // SAFETY: D3D12 RSSetShadingRate passes either null or a pointer to 2 u32 combiner enums.
+    let comb = if combiners.is_null() { None } else { Some(unsafe { combiners.read_unaligned() }) };
+    super::vrs::record_thread_request(base_rate, comb);
+    0
+}
+
 extern "system" fn begins_anew(this: &List) -> i32 {
+    super::vrs::reset_thread_request();
     let left = this.take();
     if !left.is_empty() {
         this.submission.forgotten(left);

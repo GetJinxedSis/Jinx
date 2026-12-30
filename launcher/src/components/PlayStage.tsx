@@ -318,7 +318,7 @@ export function PlayStage({
           </div>
 
           <p className="text-[10.5px] text-[#71717A] leading-snug">
-            Native uses built-in F1/F3 overlay in Phase 1; Classic-only toggles (VRS Safe, Recomp) are ignored in Native mode.
+            Native supports Hardware VRS Safe, 5-tier Jinx Carbon F9 HUD, GPU frosted glass, and UI theme sync; Classic Recomp toggles apply to Classic only.
           </p>
         </div>
       )}

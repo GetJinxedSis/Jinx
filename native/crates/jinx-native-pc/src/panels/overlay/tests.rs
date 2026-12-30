@@ -40,10 +40,10 @@ fn f3_shows_all_or_nothing() {
 
 #[test]
 fn f9_goes_through_every_size() {
-    assert_eq!([NOTHING, SMALL, MEDIUM, ALL].map(next_size), [SMALL, MEDIUM, ALL, NOTHING]);
+    assert_eq!([NOTHING, SMALL, BAR, MEDIUM, ALL].map(next_size), [SMALL, BAR, MEDIUM, ALL, NOTHING]);
     // The menu's values, by their places in its row, and what a player may write.
-    assert_eq!(["0", "mini", "1", "large"].map(size_named), [NOTHING, SMALL, MEDIUM, ALL]);
-    assert_eq!(["", " Off ", "simple", "medium", "FULL"].map(size_named), [NOTHING, NOTHING, SMALL, MEDIUM, ALL]);
+    assert_eq!(["0", "mini", "bar", "1", "large"].map(size_named), [NOTHING, SMALL, BAR, MEDIUM, ALL]);
+    assert_eq!(["", " Off ", "pill", "bar", "deck", "pro"].map(size_named), [NOTHING, NOTHING, SMALL, BAR, MEDIUM, ALL]);
 }
 
 /// The medium panel is read while playing: how fast it runs, what is full, what makes the picture.
@@ -57,7 +57,7 @@ fn the_medium_one_has_what_one_looks_at_most() {
     };
     let said = |label, value: &str, part, warn| (label, value.to_owned(), part, warn);
     assert_eq!(meters(&of), [said("GPU", "97%", 97, false), said("VRAM", "8.6 / 11.0 GB", 78, false), said("CPU", "55%", 55, false), said("RAM", "18.6 / 31 GB", 60, false)]);
-    assert_eq!(values(&of.rows), [("1% low", "32 FPS"), ("Longest", "31 ms"), ("Upscaler", "DLSS"), ("Output", "2560 \u{d7} 1440"), ("Shaders", "12 queued")]);
+    assert_eq!(values(&of.rows), [("1% low", "32 FPS"), ("Longest", "31 ms"), ("Upscaler", "DLSS"), ("VRS", "N/A"), ("Output", "2560 \u{d7} 1440"), ("Shaders", "12 queued")]);
     assert!(of.graphs.is_none() && of.below.is_empty());
     let gb = |n: f64| (n * f64::from(1 << 30)) as u64;
     facts.card = Some([[gb(10.8), gb(11.0)], [0, gb(8.0)]]);

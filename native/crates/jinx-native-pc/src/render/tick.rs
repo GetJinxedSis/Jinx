@@ -110,6 +110,12 @@ fn slow(cores: &[(u8, u8)]) -> u64 {
 
 /// `tick`, with the time of its thread counted.
 pub(super) fn timed<T>(tick: impl FnOnce() -> T) -> T {
+    thread_local! {
+        static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !PINNED.replace(true) {
+        crate::system::cores::prefer_performance_cores();
+    }
     let begins = At::now();
     if let Some(ended) = ENDED.lock().unwrap_or_else(PoisonError::into_inner).take().filter(|e| e.thread == begins.thread) {
         let apart = begins.since(&ended);
