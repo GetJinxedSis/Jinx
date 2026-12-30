@@ -318,6 +318,38 @@ impl Buffers {
         }
     }
 
+    /// Uploads a CPU-modified streamed range (`[memory, memory + len)`) requested by an external mod (`larp_refresh`).
+    /// Returns `true` when accepted, or `false` if the range is invalid, unbacked, or unreadable.
+    pub(crate) fn refresh_range(&self, memory: usize, len: usize) -> bool {
+        if memory.checked_add(len).is_none() {
+            return false;
+        }
+        let len_u64 = len as u64;
+        let address = self.space.title_address(memory as u64);
+        if !Space::holds(address, len_u64) {
+            return false;
+        }
+        if self.space.in_arena(address) {
+            self.space.in_place(address, len_u64);
+            return true;
+        }
+        if !self.space.backed(address, len_u64) || !readable(memory as u64, len_u64) {
+            return false;
+        }
+        // SAFETY: `readable` checked each granule in `[memory, memory + len)`.
+        match unsafe { self.space.write(address, memory as *const u8, len_u64) } {
+            Ok(()) => {
+                self.counts.bytes.fetch_add(len_u64, Relaxed);
+                self.counts.filled.fetch_add(1, Relaxed);
+                true
+            }
+            Err(why) => {
+                self.why(&why);
+                false
+            }
+        }
+    }
+
     /// The engine gives a buffer's memory up.
     pub(crate) fn released(&self, object: usize) {
         if self.let_go(object) {

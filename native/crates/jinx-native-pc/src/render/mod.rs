@@ -309,3 +309,9 @@ pub(crate) fn landed(landing: Landing, bytes: usize, ok: bool) {
 pub(crate) fn memory_goes(address: usize, bytes: usize) {
     hooks::streamed_out(address, bytes);
 }
+
+/// Uploads a CPU-modified streamed range (`[memory, memory + len)`) for external mods (`larp_refresh`).
+/// Returns `true` if submitted, or `false` when invalid or the renderer is not ready yet.
+pub fn refresh_range(memory: usize, len: usize) -> bool {
+    hooks::refresh_range(memory, len)
+}

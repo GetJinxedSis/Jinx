@@ -35,18 +35,16 @@ extern "system" fn begin() -> usize {
 
 /// Direct refresh API version exported for external ASI / VISE mods (e.g. Modmee live sliders).
 #[unsafe(no_mangle)]
-pub extern "C" fn larp_refresh_version() -> u32 {
+pub extern "system" fn larp_refresh_version() -> u32 {
     1
 }
 
-/// Safe refresh entrypoint exported for external ASI / VISE mods probing `jinx_native.dll`.
+/// Uploads a CPU-modified streamed vertex/mesh range (`[memory, memory + len)`)
+/// for external ASI / VISE mods probing `jinx_native.dll`.
 ///
-/// # Safety
-/// `ptr` must be valid for `len` bytes when non-null.
+/// Returns `1` when submitted, or `0` if invalid or the renderer is not ready yet
+/// (matching Classic `jinx.exe` `larp_refresh` contract where callers retry on `0`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn larp_refresh(ptr: *const u8, len: usize) -> i32 {
-    if ptr.is_null() || len == 0 {
-        return -1;
-    }
-    0
+pub extern "system" fn larp_refresh(memory: usize, len: usize) -> u32 {
+    u32::from(jinx_native_pc::render::refresh_range(memory, len))
 }

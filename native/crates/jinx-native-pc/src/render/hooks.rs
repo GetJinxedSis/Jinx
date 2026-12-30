@@ -908,6 +908,15 @@ pub(super) fn streamed_out(address: usize, bytes: usize) {
     listening("streamed memory's end", |s| s.buffers.streamed_out(address as u64, bytes as u64));
 }
 
+/// Uploads a CPU-modified streamed range (`[memory, memory + len)`) for external mods (`larp_refresh`).
+pub(super) fn refresh_range(memory: usize, len: usize) -> bool {
+    const MAX_REFRESH_BYTES: usize = 256 << 20;
+    if memory == 0 || len == 0 || len > MAX_REFRESH_BYTES || memory.checked_add(len).is_none() {
+        return false;
+    }
+    STATE.get().is_some_and(|s| s.buffers.refresh_range(memory, len))
+}
+
 /// The engine fills the vertices of a mesh it changes (a car's dents, say) in three functions, and without a lock. The mesh keeps its copy of now at
 /// +32, and that its vertex buffer at +32.
 fn vertices(as_it_was: &AtomicUsize, mesh: usize, b: u64, c: u64, d: u64) -> u64 {

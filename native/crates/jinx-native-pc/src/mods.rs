@@ -273,6 +273,29 @@ fn misplaced(program: &Path, is_file: impl Fn(&Path) -> bool) -> Vec<&'static st
     NOT_FROM_THERE.into_iter().filter(|name| is_file(&above.join(name)) && !is_file(&program.join(name))).collect()
 }
 
+/// Chooses `LARP_VISE_DIR` when `vise_loader.dll` is about to load and the caller
+/// has not already set it: prefers `<program>\vise` when `vise_core.dll` is present
+/// so Native stays isolated from Classic's `bin\vise`.
+fn vise_dir_for(program: &Path, existing: Option<&std::ffi::OsStr>, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    if existing.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let candidate = program.join("vise");
+    is_file(&candidate.join("vise_core.dll")).then_some(candidate)
+}
+
+fn configure_vise_env(program: Option<&Path>, path: &Path) {
+    let Some(program) = program else { return };
+    if !path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("vise_loader.dll")) {
+        return;
+    }
+    if let Some(dir) = vise_dir_for(program, std::env::var_os("LARP_VISE_DIR").as_deref(), Path::is_file) {
+        // SAFETY: called single-threaded during startup before title threads and before `LoadLibraryW(vise_loader.dll)`.
+        unsafe { std::env::set_var("LARP_VISE_DIR", &dir) };
+        tracing::info!(vise_dir = %dir.display(), "mods: LARP_VISE_DIR set for native VISE runtime");
+    }
+}
+
 /// Loads the [`PROXIES`], then the `.dll` and `.asi` mods ([`dirs_of`], [`load_folders`]), the mods unless `DARNER_NO_MODS=1`.
 pub fn load_mods() {
     let program = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
@@ -310,7 +333,11 @@ pub fn load_mods() {
                 .collect()
         })
         .collect();
-    load_folders(folders, load_library, |event| match event {
+    let load_with_env = |path: &Path| {
+        configure_vise_env(program.as_deref(), path);
+        load_library(path)
+    };
+    load_folders(folders, load_with_env, |event| match event {
         ModEvent::Loaded(dll) => {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
@@ -418,6 +445,21 @@ mod tests {
                 ModEvent::Loaded("b/other.dll".into()),
             ]
         );
+    }
+
+    #[test]
+    fn vise_dir_prefers_native_vise_unless_already_set() {
+        let there = |files: &'static [&'static str]| move |file: &Path| files.iter().any(|f| Path::new(f) == file);
+        let native = Path::new("root/native");
+        assert_eq!(
+            super::vise_dir_for(native, None, there(&["root/native/vise/vise_core.dll"])),
+            Some(PathBuf::from("root/native/vise"))
+        );
+        assert_eq!(
+            super::vise_dir_for(native, Some(std::ffi::OsStr::new("custom/vise")), there(&["root/native/vise/vise_core.dll"])),
+            None
+        );
+        assert_eq!(super::vise_dir_for(native, None, there(&[])), None);
     }
 
     #[test]

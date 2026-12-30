@@ -23,6 +23,7 @@ param(
     [string]$BuildName = "Jinx-Native-0.8.1",
     [string]$Card = "nvidia-32",
     [string]$ClassicBinDir = "C:\Games\Jinx\runtime\bin",
+    [switch]$StageVise,
     [switch]$SkipRaw
 )
 
@@ -305,9 +306,55 @@ if ($Deploy) {
         Write-Warning "Classic bin dir not found ($ClassicBinDir); skipping SDK sidecar staging."
     }
 
-    # Start clean with an empty mods folder for isolated Phase 1 baseline testing.
+    # Ensure native mods folder exists without clearing user-installed mods.
     $modsDir = Join-Path $DeployDir "mods"
     New-Item -ItemType Directory -Path $modsDir -Force | Out-Null
+
+    if ($StageVise) {
+        $classicLoader = Join-Path $ClassicBinDir "mods\vise_loader.dll"
+        $classicVise   = Join-Path $ClassicBinDir "vise"
+        $nativeLoader  = Join-Path $modsDir "vise_loader.dll"
+        $nativeVise    = Join-Path $DeployDir "vise"
+
+        if (Test-Path -LiteralPath $classicLoader -PathType Leaf) {
+            if (Copy-FileIfMissingOrNewer -Source $classicLoader -Destination $nativeLoader) {
+                Write-Host "  Staged vise_loader.dll -> $nativeLoader" -ForegroundColor Green
+            }
+            else {
+                Write-Host "  vise_loader.dll already up to date in $modsDir" -ForegroundColor DarkGray
+            }
+        }
+        else {
+            Write-Warning "vise_loader.dll not found at $classicLoader; skipping."
+        }
+
+        if (Test-Path -LiteralPath $classicVise -PathType Container) {
+            New-Item -ItemType Directory -Path $nativeVise -Force | Out-Null
+            $normSrc = [System.IO.Path]::GetFullPath($classicVise).TrimEnd('\') + '\'
+            $preserveConfigs = @("vise.ini", "modmee.ini", "vi-emotes-pose.ini", "vise-menu-settings.json", "vi_radio_state.json")
+            $viseCopied = 0
+            $files = Get-ChildItem -LiteralPath $classicVise -Recurse -File | Where-Object {
+                $rel = $_.FullName.Substring($normSrc.Length)
+                $rel -notmatch '(?i)(^|\\)(Modmee-backups|\.jinx-mods)(\\|$)' -and
+                $rel -notmatch '(?i)\.log$'
+            }
+            foreach ($file in $files) {
+                $rel = $file.FullName.Substring($normSrc.Length)
+                $dst = Join-Path $nativeVise $rel
+                $leaf = Split-Path -Leaf $rel
+                if ((Test-Path -LiteralPath $dst -PathType Leaf) -and ($preserveConfigs -contains $leaf.ToLowerInvariant())) {
+                    continue
+                }
+                if (Copy-FileIfMissingOrNewer -Source $file.FullName -Destination $dst) {
+                    $viseCopied++
+                }
+            }
+            Write-Host "  Staged $viseCopied VISE/Modmee file(s) -> $nativeVise (Classic bin\vise untouched)" -ForegroundColor Green
+        }
+        else {
+            Write-Warning "Classic vise dir not found at $classicVise; skipping."
+        }
+    }
 
     Write-Host "Deployed native binaries:" -ForegroundColor Green
     Show-FileHash -Label "jinx_native.dll" -Path (Join-Path $DeployDir "jinx_native.dll")
